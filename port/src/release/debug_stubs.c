@@ -105,3 +105,12 @@ int port_shadows_first(void) {
 int port_native_track(void) {
     return 0; // NR4 stays off in a player's build until the switch bench puts it on by default
 }
+
+/* P72 B (profile.h): the sound callback's time inside the timed walk; a player's build times nothing */
+#include "plat/profile.h"
+volatile int gProfWalkCore = PROF_WALK_IDLE;
+volatile unsigned long long gProfSoundInWalkNs;
+
+void prof_sound_in_walk(unsigned long long ns) {
+    (void) ns;
+}
