@@ -461,9 +461,9 @@ static const MenuPage sScreenPage = {
 #define TEST_SLIM 15
 #define TEST_SEND6 16 // Send test 6x (bugreport_3ds.c bugreport_send_test): the last results sent 6 times in a row
 void bugreport_send_test(int count);
-/* On an Old 3DS the bench batches come first (Bench 1 to 15, port_autorun.c enum BenchBatch: the switch bench a few
- * features at a time, owner 2026-11-26), then the rows above: test_row gives a row's number among those, or -1 - the
- * batch's index for a batch. */
+/* On an Old 3DS the bench batches come first (Confirm bench, then Bench 1 to 12, port_autorun.c enum BenchBatch: the
+ * switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a row's number among
+ * those, or -1 - the batch's index for a batch. */
 #ifndef PORT_AUTORUN_BATCH_REQUEST
 #define PORT_AUTORUN_BATCH_REQUEST 100 // (port.h: port_autorun_request's 100 + a batch's index)
 #endif

@@ -42,8 +42,9 @@
  *   DKR_AUTORUN_SWITCH_CONFIGS=n,...  The races' switch sets: 0 every switch at its usual setting, n switch n-1 of
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
- *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch; the Test run menu's Bench n
- *                                     buttons start them on the console, no env.txt needed).
+ *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 the Confirm bench, 2 to 13
+ *                                     Bench 1 to 12; the Test run menu's buttons start them on the console, no
+ *                                     env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
  *
@@ -207,9 +208,13 @@ typedef struct BenchSwitch {
  * usual settings there, its 1-lap check rows on Whale Bay only, and no all-together race; a freeze loses only that
  * batch. Safest and most proven first; the shader batches last, and the two that froze (slim track: race 19 on
  * 2faee86; sprite GS: run 50) each alone. The Switch bench button still races every row (the batches' union).
+ * After all 15 ran (2026-11-29, 3ds/3ds-switch-bench-786959b-o3ds-results.md) the losing and settled batches went
+ * (sprite table, water waves, sprite GS: passed twice) and the others were numbered again; the Confirm bench came first:
+ * the winners raced three times on each track (sConfirmTracks), to decide the next Old 3DS defaults.
  */
 enum BenchBatch {
     BATCH_NONE,
+    BATCH_CONFIRM, // The confirmation bench (2026-11-29): first, as the button the owner runs next
     BATCH_BASICS,
     BATCH_UNCAPPED,
     BATCH_3D,
@@ -220,11 +225,8 @@ enum BenchBatch {
     BATCH_KART_BATCH,
     BATCH_KART_RESIDENT,
     BATCH_INTERP60,
-    BATCH_SPRITE_TABLE,
-    BATCH_WAVES,
     BATCH_KART_MTX2,
     BATCH_SLIM,
-    BATCH_SPRITE_GS,
     BATCH_COUNT
 };
 /* The Test run buttons' labels (at most 24 characters: the menu's row) and whether the batch has a shader that can
@@ -234,6 +236,7 @@ static const struct {
     s8 shader;
 } sBatchInfo[BATCH_COUNT] = {
     { "", 0 },
+    { "Confirm bench", 1 }, // (Its two-matrix row has a shader program switch)
     { "Bench 1: basics", 0 },
     { "Bench 2: uncapped", 0 },
     { "Bench 3: 3D at 30 fps", 0 },
@@ -244,11 +247,8 @@ static const struct {
     { "Bench 8: kart batching", 0 },
     { "Bench 9: karts on GPU", 0 },
     { "Bench 10: 60 Hz picture", 1 },
-    { "Bench 11: sprite table", 1 },
-    { "Bench 12: water waves", 1 },
-    { "Bench 13: two-matrix", 1 },
-    { "Bench 14: slim track", 1 },
-    { "Bench 15: sprite GS", 1 },
+    { "Bench 11: two-matrix", 1 },
+    { "Bench 12: slim track", 1 },
 };
 
 /* Command list splits (P19) are off by default (#153), early depth (P20) was dropped (#155), the white-line
@@ -492,30 +492,6 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       { "DKR_GPU_KINDS", "DKR_NATIVE_TRACK=1", "BENCH_AA_OFF" }, 0, 1, 1, 0, BATCH_SLIM },
     { "GPU time by kind, slim track shader, light program switch (P65 5b)",
       { "DKR_GPU_KINDS", "DKR_NATIVE_TRACK=1", "DKR_TRACK_SLIM=1", "DKR_PROG_SWITCH=1", NULL }, 0, 1, 1, 0, BATCH_SLIM },
-    // Rank 3: the see-through water's heights and colours worked out by waves.v.pica (DKR_WAVE_SHADER), the game's
-    // per-vertex loop gone from the game core for tiles the GPU draws (log "wave shader: N tiles drawn by the GPU").
-    // Then its self-check (DKR_WAVE_SHADER_CHECK): every tile the CPU way, compared with the shader's sums; the log line
-    // "wave shader check" must say "differ on 0" and "the CPU way on 0". The first race with the wave shader writes
-    // wave_shader.txt ("testing", then "passed"); a lock there leaves it off in later runs.
-    { "water waves worked out by the GPU (P65 rank 3)", { "DKR_WAVE_SHADER", "DKR_PROG_SWITCH=1", NULL }, 0, 1, 0, 0, BATCH_WAVES },
-    { "water waves, self-check (1 lap, chk: differ on 0)",
-      { "DKR_WAVE_SHADER", "DKR_WAVE_SHADER_CHECK", "DKR_PROG_SWITCH=1", NULL }, 0, 1, 1, 1, BATCH_WAVES },
-    // P65 rank 1 (2026-11-23, proposals/3ds-sprite-table-plan.md): billboard sprite tiles handed to the GPU as the
-    // game's own vertices with one matrix per load (DKR_SPRITE_TABLE), so the game core no longer works out their
-    // corners (run 54: sprite set-up + corners + tris 1.5-2.2 ms timed). 1: draws of one load by the frame's transform
-    // program (no program switch; most draws, as each tile has its own texture), the rest by sprite_table.v.pica (the
-    // uniform table); 2: every draw by sprite_table.v.pica (two program switches a draw). Judged on the game core
-    // (4-track mean, triangle-adjusted) with the GPU and renderer core within +0.5 ms. Placed before the GS rows: a
-    // lock leaves sprite_table.txt "testing" and the next start leaves the table shader off. The log's "sprite table"
-    // lines count tiles, draws and the routes; the self-check row must say 0 wrong (chk; log "0 differ").
-    { "sprite table, one-load draws by the transform program (P65 rank 1)",
-      { "DKR_SPRITE_TABLE", "DKR_PROG_SWITCH=1", NULL }, -1, 1, 0, 0, BATCH_SPRITE_TABLE },
-    { "sprite table, every draw by the table shader (P65 rank 1)", { "DKR_SPRITE_TABLE", "DKR_PROG_SWITCH=1", NULL }, -1,
-      2, 1, 0, BATCH_SPRITE_TABLE },
-    { "sprite table, walk steps timed (1 lap)", { "DKR_SPRITE_TABLE=1", "DKR_WALK_STEPS", "DKR_PROG_SWITCH=1", NULL }, 0,
-      1, 1, 1, BATCH_SPRITE_TABLE },
-    { "sprite table, self-check (1 lap, chk: 0 wrong)",
-      { "DKR_SPRITE_TABLE=1", "DKR_SPRITE_TABLE_CHECK", "DKR_PROG_SWITCH=1", NULL }, 0, 1, 1, 1, BATCH_SPRITE_TABLE },
     // P55 S4 step 1 (2026-11-23, proposals/3ds-old3ds-s4-flat-dispatcher-plan.md): race frames run by the flat
     // dispatcher (DKR_FLAT_FRAME: the record dispatcher with the record tag first, state ops straight to native_op and
     // its record path built without the step marks, census notes, kart counts and remote vertex maths, which only run
@@ -547,7 +523,6 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // Host, Whale Bay: about 40% of kart records drawn so. Est. -0.2..-0.6 ms game core (unmeasured). Alone and on top
     // of slim runs (value 2 sets both); the self-check row must say 0 wrong (log "kart resident check").
     { "kart pieces kept on the GPU (P68 4)", { "DKR_KART_RESIDENT", NULL, NULL }, 0, 1, 1, 0, BATCH_KART_RESIDENT },
-    { "kart pieces kept on the GPU + slim runs (P68 2+4)", { "DKR_KART_BATCH", "DKR_KART_RESIDENT", NULL }, 0, 2, 0, 0, BATCH_KART_RESIDENT },
     { "kart pieces kept, self-check (1 lap, chk: 0 wrong)", { "DKR_KART_RESIDENT_CHECK", NULL, NULL }, 0, 1, 1, 1, BATCH_KART_RESIDENT },
     // P68 step 5 (2026-11-23): the ~6 kart batches a frame with two vertex loads (two matrices, the racer's head) drawn
     // by the GPU with transform2.v.pica (DKR_KART_MTX2) instead of the CPU path. Small (est. -0.1..-0.3 ms game core,
@@ -579,8 +554,7 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // promote, ..., command lists, present, C3D_FrameEnd, after), with a self-check that the parts add up to the
     // bucket (chk: 0 wrong in every usual race). This row breaks the check on purpose (rule K6: the largest part left
     // out of the sum): its chk must say 1 wrong and the line "check (broken on purpose): ... WRONG".
-    { "frame parts check broken on purpose (K6, 1 lap)", { "DKR_FRAME_PARTS_CHECK", NULL, NULL },
-      -1, 2, 1, 1, BATCH_FRAME_END_A },
+    // (Its K6 row, the check broken on purpose, reported WRONG in runs 57 and 63 as it should, so it went 2026-11-29.)
     // P57 E step 2 (2026-11-23, same plan): cuts for the frame start/end parts, each off by default until this bench
     // picks it. Compare the row's renderer core ms and its "backend frame start/end" parts with the usual race's (the
     // part named in brackets should drop), and the fps; the flashes column must not change. The log's "frame
@@ -597,31 +571,44 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       0, BATCH_FRAME_END_A },
     { "frame end: queue helper above game",
       { "DKR_FE_QUEUE_HELPER", NULL, NULL }, -1, 1, 0, 0, BATCH_FRAME_END_B },
-    { "frame end: queue helper in game idle",
-      { "DKR_FE_QUEUE_HELPER", NULL, NULL }, -1, 2, 1, 0, BATCH_FRAME_END_B },
     { "frame end: all three cuts",
       { "DKR_FE_FLUSH=2", "DKR_FE_PRESENT_EVENT", "DKR_FE_QUEUE_HELPER", NULL }, -1, 1, 1, 0, BATCH_FRAME_END_B },
-    { "frame end flush check broken (K6, 1 lap)", { "DKR_FE_FLUSH=1", "DKR_FE_FLUSH_CHECK", NULL }, -1, 2,
-      1, 1, BATCH_FRAME_END_A },
-    // (At the 60 cap, so that frames come fast enough for a swap to be pending at all: with no present wait in the race
-    // the line says 0 VBlank waits and the check isn't counted.)
-    { "present check broken (K6, 1 lap)",
-      { "DKR_FE_PRESENT_EVENT=1", "DKR_FPS_PIN=60", "DKR_FE_PRESENT_CHECK", NULL }, -1, 2, 1, 1, BATCH_FRAME_END_A },
-    { "queue helper check broken (K6, 1 lap)", { "DKR_FE_QUEUE_HELPER=1", "DKR_FE_QUEUE_CHECK", NULL }, -1,
-      2, 1, 1, BATCH_FRAME_END_B },
-    { "sprite GS, first batch a frame only (GS freeze test 2, 1 lap)", { "DKR_SPRITE_GS=2", "DKR_SPRITE_GS_CAP", NULL },
-      0, 1, 1, 1, BATCH_SPRITE_GS },
-    { "sprite GS, first 4 batches a frame (GS freeze test 2, 1 lap)", { "DKR_SPRITE_GS=2", "DKR_SPRITE_GS_CAP", NULL },
-      0, 4, 1, 1, BATCH_SPRITE_GS },
-    { "sprite GS, every batch (run 50's freeze, 1 lap)", { "DKR_SPRITE_GS", NULL, NULL }, -1, 2, 1, 1, BATCH_SPRITE_GS },
-    // Race 19 freeze diagnosis (2026-11-24, proposals/3ds-race19-slim-freeze-plan.md section 6), last as a lock stops
-    // the run: the slim track shader with the command list split before each program switch (DKR_PROG_SWITCH=2), so
-    // the GPU has finished every draw before the old full program set-up is written. Marker track_slim_m2.txt. Answer
-    // key: this passes and race 19 (the old switch) froze = the mid-frame set-up was the cause; the light row passing
-    // = fixed cheaply; this one freezing too = not the switch (the shader itself or something else). The log's "slim
-    // shaders:" lines count the splits ("after a list split").
-    { "slim track, list split before each switch (freeze diagnosis, 1 lap)",
-      { "DKR_TRACK_SLIM=1", "DKR_NATIVE_TRACK=1", "DKR_PROG_SWITCH=2", NULL }, 0, 1, 1, 1, BATCH_SLIM },
+    // 2026-11-29 (3ds/3ds-switch-bench-786959b-o3ds-results.md): queue helper in the game's idle time lost (renderer
+    // core +19 ms) and its row went; the flush and queue helper K6 rows reported WRONG as they should, so they went;
+    // the present check's K6 row said "ok" with 0 VBlank waits twice (a swap is never pending at the frame's end while
+    // frames are paced), so it moved to the Confirm bench with the probe that makes one pending (DKR_FE_PRESENT_PROBE).
+    // The three sprite GS rows passed in runs 57 and 73 (the freeze is gone) and went.
+    // The Confirm bench (2026-11-29, owner: "a confirmation bench of the Old 3DS stuff according to the summary",
+    // 3ds/3ds-switch-bench-786959b-o3ds-results.md). The 15 batches raced each row once, where a single race's game
+    // core ms varies by ~2 ms, so the winners are raced again three times on Whale Bay and on Jungle Falls (6 races a
+    // row, the tracks taking turns): all three frame end winners together ("winners on": merged flush, present on the
+    // VBlank event, queue helper above the game), each alone, then each "maybe" on top of the winners (two-matrix
+    // karts, kart runs merged, flat dispatcher with record handles). Judge each row's mean of 3 against the usual
+    // races' mean of 3 on the same track. The losers stay off (slim track, sprite table, kart pieces kept on the GPU,
+    // water waves, the queue helper in the game's idle time; slim list split froze twice), and 3D at 30 isn't raced
+    // (Bench 3: Whale Bay can't hold 30 in 3D whatever the variant, Jungle Falls holds it plain).
+    { "confirm: winners on (merged flush + present on VBlank + queue helper above)",
+      { "DKR_FE_FLUSH=1", "DKR_FE_PRESENT_EVENT=1", "DKR_FE_QUEUE_HELPER", NULL }, -1, 1, 1, 0, BATCH_CONFIRM },
+    { "confirm: merged flush alone", { "DKR_FE_FLUSH", NULL }, -1, 1, 1, 0, BATCH_CONFIRM },
+    { "confirm: present on VBlank alone", { "DKR_FE_PRESENT_EVENT", NULL }, -1, 1, 1, 0, BATCH_CONFIRM },
+    { "confirm: queue helper above game alone", { "DKR_FE_QUEUE_HELPER", NULL }, -1, 1, 1, 0, BATCH_CONFIRM },
+    { "confirm: winners + two-matrix karts",
+      { "DKR_FE_FLUSH=1", "DKR_FE_PRESENT_EVENT=1", "DKR_FE_QUEUE_HELPER=1", "DKR_PROG_SWITCH=1", "DKR_KART_MTX2", NULL },
+      0, 1, 1, 0, BATCH_CONFIRM },
+    { "confirm: winners + kart runs merged",
+      { "DKR_FE_FLUSH=1", "DKR_FE_PRESENT_EVENT=1", "DKR_FE_QUEUE_HELPER=1", "DKR_KART_BATCH", NULL }, 0, 1, 1, 0,
+      BATCH_CONFIRM },
+    { "confirm: winners + flat dispatcher + record handles",
+      { "DKR_FE_FLUSH=1", "DKR_FE_PRESENT_EVENT=1", "DKR_FE_QUEUE_HELPER=1", "DKR_FLAT_FRAME", "DKR_FLAT_RES", NULL }, 0,
+      1, 1, 0, BATCH_CONFIRM },
+    // The present check (DKR_FE_PRESENT_CHECK) with a swap really pending: DKR_FE_PRESENT_PROBE makes one every 8th
+    // frame (gfx_c3d.c present_probe: after the frame's end, once its swap is queued, the VBlank event wait), so the
+    // check is counted. Bug checks, 1 lap, Whale Bay: the plain check must say "ok" with VBlank waits > 0, the one
+    // broken on purpose (rule K6: counted as still pending) "WRONG" (chk: 1 wrong).
+    { "present check with a pending swap (probe, 1 lap, chk: 0 wrong)",
+      { "DKR_FE_PRESENT_EVENT=1", "DKR_FE_PRESENT_PROBE=1", "DKR_FE_PRESENT_CHECK", NULL }, -1, 1, 1, 1, BATCH_CONFIRM },
+    { "present check broken on purpose, probe (K6, 1 lap, chk: 1 wrong)",
+      { "DKR_FE_PRESENT_EVENT=1", "DKR_FE_PRESENT_PROBE=1", "DKR_FE_PRESENT_CHECK", NULL }, -1, 2, 1, 1, BATCH_CONFIRM },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -724,10 +711,17 @@ static void batch_rows(s32 batch, s32 *rows, s32 *checks) {
 /* The tracks a batch races (Whale Bay, then Jungle Falls for its tunnel; the 1-lap checks race the first only), and
  * how many: one when every row is a check. */
 static const s8 sBatchTracks[] = { 8, 29 };
+/* The Confirm bench: each row three times on each track, the tracks taking turns (a slow spell of the console's
+ * doesn't land on one row's races only); its 1-lap checks race the first Whale Bay only. */
+static const s8 sConfirmTracks[] = { 8, 29, 8, 29, 8, 29 };
+static const s8 *batch_tracks(s32 batch) {
+    return batch == BATCH_CONFIRM ? sConfirmTracks : sBatchTracks;
+}
 static s32 batch_track_count(s32 batch) {
     s32 rows, checks;
     batch_rows(batch, &rows, &checks);
-    return rows > checks ? (s32) ARRAY_COUNT(sBatchTracks) : 1;
+    return rows > checks ? (batch == BATCH_CONFIRM ? (s32) ARRAY_COUNT(sConfirmTracks) : (s32) ARRAY_COUNT(sBatchTracks))
+                         : 1;
 }
 
 /* Whether a bench batch leaves out config (a race's settings) on its track t: its 1-lap checks race the first only. */
@@ -1425,7 +1419,7 @@ static void build_short_list(void) {
     const s8 *defaultTracks = boss        ? sBossTracks
                               : quick     ? sQuickTracks
                               : newSwitch ? sSwitchTracksNew3ds
-                              : batch     ? sBatchTracks
+                              : batch     ? batch_tracks(sBatch)
                               : oldSwitch ? sSwitchTracksOld3ds
                                           : sBenchTracks;
     s32 numDefault = boss        ? (s32) ARRAY_COUNT(sBossTracks)
@@ -4660,8 +4654,8 @@ int port_autorun_override_check(char *report, int size) {
         }
     }
     if (plat_old_3ds()) {
-        // The bench batches (Test run > Bench 1 to 15): every Old 3DS row in one batch, no batch empty, each batch's
-        // races as its button says, and a planted row with no batch reported (rule K6).
+        // The bench batches (Test run > Confirm bench, Bench 1 to 12): every Old 3DS row in one batch, no batch empty,
+        // each batch's races as its button says, and a planted row with no batch reported (rule K6).
         static const BenchSwitch sPlanted[] = {
             { "planted, in no batch", { "DKR_PLANTED_ONE", NULL }, 0, 1, 0, 0, BATCH_NONE },
             { NULL, { NULL }, 0, 0, 0, 0, 0 },
