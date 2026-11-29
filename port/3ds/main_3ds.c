@@ -13,6 +13,7 @@ void port_boot(void);
 void port_si_flush(void);
 int bugreport_boot(void);
 void bugreport_start(void);
+void bugreport_reserve_network(void);
 void bugreport_clean_exit(void);
 void bugreport_watch_thread(const char *name);
 void plat_3ds_console_init(void);
@@ -173,6 +174,8 @@ int main(int argc, char **argv) {
     }
     // The bottom screen shows the controls itself (plat/bottom_screen.c).
     plat_3ds_console_line("Saves and settings: sdmc:/3ds/dkr/");
+    // The network's buffer, before the game fills the heap (Old 3DS, DKR_NET_SOC_KEEP; debug builds).
+    bugreport_reserve_network();
 
     port_boot();
     // Loaded here, before the menu's thread can read or change them.
