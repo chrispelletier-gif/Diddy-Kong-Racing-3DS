@@ -692,7 +692,7 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // stay 0) and "core 1 busy with the sound callback" (mean and worst against the ~26.7 ms of core 1's 80% share a
     // frame; Jungle Falls' backend alone peaked at 19.0). LISTEN in these races: crowded starts, Whale Bay's water,
     // reverb changes; any click, pop or gap is a fail whatever the numbers say.
-    { "reverb on a cached copy alone (P70 A1, to compare)", { "DKR_AUX_FAST", NULL, NULL }, 0, 1, 1, 0, BATCH_SOUND_CORE },
+    { "reverb on a cached copy alone (P70 A1, to compare)", { "DKR_AUX_FAST", NULL, NULL }, -1, 1, 1, 0, BATCH_SOUND_CORE },
     { "sound callback on core 1 (P73)", { "DKR_NDSP_CORE", NULL, NULL }, 0, 1, 1, 0, BATCH_SOUND_CORE },
     { "sound callback on core 1 + reverb cached copy", { "DKR_NDSP_CORE", "DKR_AUX_FAST=1", NULL }, 0, 1, 1, 0,
       BATCH_SOUND_CORE },
@@ -704,10 +704,10 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // shadow's ground triangles could save ~0.3-0.5 ms. One race on each track; autorun_cores.txt "late parts" and
     // "shadows (DKR_SHADOW_COUNT ...)". The late parts' self-check rides along (DKR_LATE_PARTS_CHECK 1: chk 0 wrong,
     // "check: ... ok"); the row broken on purpose (rule K6: the largest part left out) must say WRONG (chk: 1 wrong).
-    { "late parts + shadow counts (P74, measurement)", { "DKR_LATE_PARTS", "DKR_SHADOW_COUNT=1", NULL }, 0, 1, 1, 0,
+    { "late parts + shadow counts (P74, measurement)", { "DKR_LATE_PARTS", "DKR_SHADOW_COUNT=1", NULL }, -1, 1, 1, 0,
       BATCH_PROF_SPLITS },
     { "late parts check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_LATE_PARTS=1", "DKR_LATE_PARTS_CHECK", NULL },
-      0, 2, 1, 1, BATCH_PROF_SPLITS },
+      -1, 2, 1, 1, BATCH_PROF_SPLITS },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
