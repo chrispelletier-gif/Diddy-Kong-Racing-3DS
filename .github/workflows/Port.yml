@@ -671,6 +671,53 @@ jobs:
               exit 1
             fi
           done
+      - name: Object view cull check
+        # P71 (port/src/game/obj_view_cull.c): DKR_OBJ_VIEW_CULL leaves out scenery objects wholly off the screen, so
+        # the same build must draw identical frames with it on, with the Old 3DS defaults, and cull some objects. Its
+        # self-check (DKR_OBJ_VIEW_CULL_CHECK=1: every culled object drawn anyway, each vertex through the walk's
+        # matrix) must say 0 wrong, also with the 60 Hz picture extrapolated (DKR_INTERP60=2: the in-between camera
+        # too). Rule K6: the check with the spheres at half size (DKR_OBJ_VIEW_CULL_CHECK=2) must report wrong objects
+        # (2026-11-29: 202 of 1758), and culling with them (DKR_OBJ_VIEW_CULL=2) must change frames (10 of 112).
+        run: |
+          rom="$RUNNER_TEMP/rom/baserom.z64"
+          o="$RUNNER_TEMP/ovcull"
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --base port/build/host/dkr --head-env DKR_OBJ_VIEW_CULL=1 --only levels --out "$o/same" --max-images 0 \
+            --no-repeat-check --fail-on-diff &
+          DKR_HOST_OLD3DS=1 DKR_INTERP60=2 python3 port/tools/frame_regression.py --rom "$rom" \
+            --head port/build/host/dkr --head-env DKR_OBJ_VIEW_CULL=1 --head-env DKR_OBJ_VIEW_CULL_CHECK=1 \
+            --only levels --out "$o/check" --max-images 0 --no-repeat-check > /dev/null &
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --head-env DKR_OBJ_VIEW_CULL=1 --head-env DKR_OBJ_VIEW_CULL_CHECK=2 --only levels --out "$o/check-broken" \
+            --max-images 0 --no-repeat-check > /dev/null &
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --base port/build/host/dkr --head-env DKR_OBJ_VIEW_CULL=2 --only levels --out "$o/broken" \
+            --max-images 0 --no-repeat-check > "$o-broken.txt" &
+          fail=0
+          for job in $(jobs -p); do wait "$job" || fail=1; done
+          logs() { find "$o/$1/runs" -path "*/head/log.txt"; }
+          grep -h "object view cull" $(logs same) $(logs check) $(logs check-broken) | tail -n 6
+          if [ "$fail" != 0 ]; then
+            echo "::error::The object view cull changed a frame (or a run failed; see above)."
+            exit 1
+          fi
+          if ! grep -Eq "objects tested and ([1-9][0-9]*\.[0-9]|0\.[1-9]) culled" $(logs same); then
+            echo "::error::DKR_OBJ_VIEW_CULL culled no object (the switch never engaged)."
+            exit 1
+          fi
+          if ! grep "object view cull check:" $(logs check) | tail -n 1 | grep -Eq "all: [1-9][0-9]* checked, 0 wrong"; then
+            echo "::error::The object view cull's self-check found a culled object on the screen (or never ran)."
+            exit 1
+          fi
+          if grep "object view cull check" $(logs check-broken) | tail -n 1 | grep -q "checked, 0 wrong)"; then
+            echo "::error::The object view cull check broken on purpose (DKR_OBJ_VIEW_CULL_CHECK=2) reported nothing."
+            exit 1
+          fi
+          if grep -Eq "\| levels \| [0-9]+ \| 0 \|" "$o-broken.txt"; then
+            echo "::error::Culling with half spheres (DKR_OBJ_VIEW_CULL=2) changed no frame: the frame test can't see a miss."
+            exit 1
+          fi
+
       - name: 60 Hz picture check
         # S8 / P39 (proposals/3ds-interp60-plan.md): DKR_INTERP60=1 on two races (Whale Bay, then the desert track;
         # the attract demo before them). The host draws each frame's in-between picture from the walk's deltas

@@ -1946,6 +1946,12 @@ void render_level_geometry_and_objects(void) {
     port_game_section(PORT_SEC_OBJECTS);
     visibleFlags = OBJ_FLAGS_INVIS_PLAYER1 << (get_current_viewport() & 1);
 #ifdef TARGET_PORT
+    // DKR_OBJ_VIEW_CULL (P71, port/src/game/obj_view_cull.c): the loops below may leave out scenery objects wholly off
+    // the screen, tested against this list's camera (the one mtx_cam_push uses); one viewport only.
+    {
+        extern MtxF gViewProjMatrixF;
+        port_ovcull_scene(&gViewProjMatrixF[0][0], cam_get_viewport_layout() == VIEWPORT_LAYOUT_1_PLAYER);
+    }
     /*
      * DKR_SHADOWS_FIRST (Old 3DS, Taj's pond in the Central Area, bug report #482): the solid objects' shadows are
      * drawn together before the objects instead of each just before its own object. A draw costs the Old 3DS
@@ -2084,6 +2090,9 @@ void render_level_geometry_and_objects(void) {
         }
     }
 
+#ifdef TARGET_PORT
+    port_ovcull_scene_end();
+#endif
     port_draw_tag(gTrackDL++, PORT_DRAW_OTHER);
     if (gVoidData != NULL && func_80027568()) {
         void_check(segmentIds, numberOfSegments, get_current_viewport());

@@ -292,6 +292,17 @@ controls) work there, as do these renderer switches:
   wrong`); `=2` is broken on purpose (one callback left in its kind) and must report wrong. The walk steps
   (`DKR_WALK_STEPS`) are split by kind (racers / track / objects / see-through / effects / all) in the log and in
   `autorun_cores.txt`.
+- `DKR_OBJ_VIEW_CULL=1` (roadmap P71 candidate 1, off by default; `src/game/obj_view_cull.c`): scenery objects (3D
+  models, not racers, not objects with attach points) wholly outside the view are not drawn. A late cull:
+  `render_3d_model` runs its animation, shading and texture animation as before and stops before the matrix push, so
+  only the matrix, display list and walk work are saved. Sphere = the widest vertex of the buffer drawn this frame x
+  scale (x Y stretch) + a margin, against the left, right, top, bottom and near planes of the list's camera; with
+  `DKR_INTERP60` also against the in-between picture's camera (radius + the object's movement since the last frame).
+  Off with two or more viewports and in 3D. Same frames. Logs `object view cull: ... objects tested and ... culled a
+  scene` every 300 scenes. `DKR_OBJ_VIEW_CULL_CHECK=1` (test builds) culls nothing: each object it would cull is drawn
+  and every vertex put through the walk's matrix (and the in-between one) must be outside one plane (chk cells; log
+  `object view cull check: N culled objects checked, M wrong`, `0 wrong` expected). Broken on purpose (rule K6): `=2`
+  checks with half-size spheres and must report wrong objects; `DKR_OBJ_VIEW_CULL=2` culls with them (frames differ)
 - `DKR_KART_MTX2=1` (roadmap P68 step 5, off by default): kart batches of two vertex loads with their own matrices
   (render_mesh's vertOverride, about 6 a frame) go to the GPU with `transform2.v.pica` (DVLE 8,
   `GFX_MODEL_PROG_MTX2`) instead of the CPU path: each corner's `one` (1 or 2) picks the matrix, the second one is

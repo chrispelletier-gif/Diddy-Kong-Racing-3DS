@@ -226,7 +226,7 @@ s32 port_autorun_quit_race(void);
 void port_autorun_request(s32 start);
 s32 port_autorun_switch_count(void);
 s32 port_autorun_shelved_count(void);
-/* The Old 3DS bench batches (Test run > Confirm bench, Bench 1 to 12; none on a New 3DS):
+/* The Old 3DS bench batches (Test run > Confirm bench, Bench 1 to 12, 16 and 17; none on a New 3DS):
  * port_autorun_request(PORT_AUTORUN_BATCH_REQUEST + index) starts one. */
 #define PORT_AUTORUN_BATCH_REQUEST 100
 s32 port_autorun_batch_count(void);

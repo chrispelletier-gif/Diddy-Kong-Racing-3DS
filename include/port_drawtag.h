@@ -115,6 +115,19 @@ int port_native_mesh_for(int isRacer);
 #define PORT_TRACK_TAG 0x50540000 /* "PT" */
 int port_native_track(void);
 int port_shadows_first(void); // DKR_SHADOWS_FIRST: solid objects' shadows drawn together first (tracks.c)
+/* DKR_OBJ_VIEW_CULL (P71, port/src/game/obj_view_cull.c): scenery objects wholly off the screen are not drawn. tracks.c
+ * brackets its object loops with port_ovcull_scene / _scene_end; render_3d_model asks port_ovcull_skip after its state
+ * block (gPortOvcullOn: the loops' scene, the switch on) and checks gPortOvcullVerify after its matrix push. */
+extern int gPortOvcullOn;
+extern const void *gPortOvcullVerify;
+void port_ovcull_scene(const float *viewProj, int allowed);
+void port_ovcull_scene_end(void);
+struct Object;
+struct ObjectModel;
+struct ModelInstance;
+int port_ovcull_skip(struct Object *obj, struct ObjectModel *model, struct ModelInstance *mi);
+void port_ovcull_verify(struct Object *obj, struct ObjectModel *model);
+void port_ovcull_forget_models(void);
 extern unsigned int gPortLevelLoads;
 /*
  * GPU vertex lighting (DKR_GPU_LIGHT): render_mesh puts PORT_LIGHT_TAG | 1 and then

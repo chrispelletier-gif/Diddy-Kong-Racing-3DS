@@ -43,8 +43,8 @@
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 the Confirm bench, 2 to 13
- *                                     Bench 1 to 12; the Test run menu's buttons start them on the console, no
- *                                     env.txt needed).
+ *                                     Bench 1 to 12, 14 Bench 16, 15 Bench 17; the Test run menu's buttons start
+ *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
  *
@@ -227,6 +227,7 @@ enum BenchBatch {
     BATCH_INTERP60,
     BATCH_KART_MTX2,
     BATCH_SLIM,
+    BATCH_OBJ_CULL,
     BATCH_RACER_COST, // P72 (2026-11-29): numbered after P71's Bench 16
     BATCH_COUNT
 };
@@ -250,6 +251,7 @@ static const struct {
     { "Bench 10: 60 Hz picture", 1 },
     { "Bench 11: two-matrix", 1 },
     { "Bench 12: slim track", 1 },
+    { "Bench 16: object cull", 0 },
     { "Bench 17: racer cost", 0 },
 };
 
@@ -658,6 +660,23 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       { "DKR_FE_PRESENT_EVENT=1", "DKR_FE_PRESENT_PROBE=1", "DKR_FE_PRESENT_CHECK", NULL }, -1, 1, 1, 1, BATCH_CONFIRM },
     { "present check broken on purpose, probe (K6, 1 lap, chk: 1 wrong)",
       { "DKR_FE_PRESENT_EVENT=1", "DKR_FE_PRESENT_PROBE=1", "DKR_FE_PRESENT_CHECK", NULL }, -1, 2, 1, 1, BATCH_CONFIRM },
+    // P71 candidate 1 (2026-11-29, proposals/3ds-shader-occlusion-lighting-p71.md, host count
+    // proposals/3ds-p71-obj-view-host-count.md): scenery objects wholly off the screen are not drawn
+    // (DKR_OBJ_VIEW_CULL, port/src/game/obj_view_cull.c; their animation and shading still run). The host count put
+    // 43-46% of Whale Bay's object triangles off the screen (Jungle Falls 25-33%): estimate -0.5..-1.2 ms game core
+    // on Whale Bay. Bench 16 races Whale Bay and Jungle Falls three times each (sConfirmTracks: the gain is near the
+    // noise), uncapped, the usual settings against the cull: read the game core and renderer ms, the ceiling fps, the
+    // objects' walk triangles in the draw mix, and the log's "object view cull:" lines (objects culled a scene). The
+    // picture must not change (nothing culled can reach the screen). Then the self-check (every culled object drawn
+    // anyway and each vertex put through the walk's matrix: chk 0 wrong, the log's "object view cull check: ... 0
+    // wrong") and the same check with the spheres at half size (rule K6: chk must say wrong), one lap each.
+    { "uncapped (60 cap), usual (object cull's base)", { "DKR_FPS_PIN", NULL, NULL }, -1, 60, 1, 0, BATCH_OBJ_CULL },
+    { "uncapped (60 cap), object view cull (P71)", { "DKR_FPS_PIN", "DKR_OBJ_VIEW_CULL=1", NULL }, -1, 60, 1, 0,
+      BATCH_OBJ_CULL },
+    { "object view cull, self-check (1 lap, chk: 0 wrong)", { "DKR_OBJ_VIEW_CULL=1", "DKR_OBJ_VIEW_CULL_CHECK", NULL },
+      0, 1, 1, 1, BATCH_OBJ_CULL },
+    { "object view cull check broken on purpose (K6, 1 lap)",
+      { "DKR_OBJ_VIEW_CULL=1", "DKR_OBJ_VIEW_CULL_CHECK", NULL }, 0, 2, 1, 1, BATCH_OBJ_CULL },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -760,16 +779,18 @@ static void batch_rows(s32 batch, s32 *rows, s32 *checks) {
 /* The tracks a batch races (Whale Bay, then Jungle Falls for its tunnel; the 1-lap checks race the first only), and
  * how many: one when every row is a check. */
 static const s8 sBatchTracks[] = { 8, 29 };
-/* The Confirm bench: each row three times on each track, the tracks taking turns (a slow spell of the console's
- * doesn't land on one row's races only); its 1-lap checks race the first Whale Bay only. */
+/* The Confirm bench and Bench 16 (object cull, its gain near a race's noise): each row three times on each track, the
+ * tracks taking turns (a slow spell of the console's doesn't land on one row's races only); their 1-lap checks race the
+ * first Whale Bay only. */
 static const s8 sConfirmTracks[] = { 8, 29, 8, 29, 8, 29 };
 static const s8 *batch_tracks(s32 batch) {
-    return batch == BATCH_CONFIRM ? sConfirmTracks : sBatchTracks;
+    return batch == BATCH_CONFIRM || batch == BATCH_OBJ_CULL ? sConfirmTracks : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
     s32 rows, checks;
     batch_rows(batch, &rows, &checks);
-    return rows > checks ? (batch == BATCH_CONFIRM ? (s32) ARRAY_COUNT(sConfirmTracks) : (s32) ARRAY_COUNT(sBatchTracks))
+    return rows > checks ? (batch == BATCH_CONFIRM || batch == BATCH_OBJ_CULL ? (s32) ARRAY_COUNT(sConfirmTracks)
+                                                                       : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }
 
@@ -4710,8 +4731,8 @@ int port_autorun_override_check(char *report, int size) {
         }
     }
     if (plat_old_3ds()) {
-        // The bench batches (Test run > Confirm bench, Bench 1 to 12): every Old 3DS row in one batch, no batch empty,
-        // each batch's races as its button says, and a planted row with no batch reported (rule K6).
+        // The bench batches (Test run > Confirm bench, Bench 1 to 12, 16 and 17): every Old 3DS row in one batch, no
+        // batch empty, each batch's races as its button says, and a planted row with no batch reported (rule K6).
         static const BenchSwitch sPlanted[] = {
             { "planted, in no batch", { "DKR_PLANTED_ONE", NULL }, 0, 1, 0, 0, BATCH_NONE },
             { NULL, { NULL }, 0, 0, 0, 0, 0 },
