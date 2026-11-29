@@ -80,6 +80,39 @@ void port_game_section(int section) {
     (void) section;
 }
 
+int port_late_begin(void) {
+    return 0;
+}
+
+void port_late_part(int part) {
+    (void) part;
+}
+
+void port_late_done(void) {
+}
+
+int port_shadow_count_begin(void) {
+    return 0;
+}
+
+void port_shadow_add(int what, int n) {
+    (void) what;
+    (void) n;
+}
+
+void port_shadow_time(int what, unsigned long long ns) {
+    (void) what;
+    (void) ns;
+}
+
+unsigned long long port_shadow_clock(void) {
+    return 0;
+}
+
+void port_shadow_update_done(unsigned long long ns) {
+    (void) ns;
+}
+
 void port_draw_kind_game(int kind, int object) {
     (void) kind;
     (void) object;

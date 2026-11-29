@@ -43,7 +43,7 @@
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 the Confirm bench, 2 to 13
- *                                     Bench 1 to 12, 14 Bench 16, 15 Bench 17; the Test run menu's buttons start
+ *                                     Bench 1 to 12, 14 Bench 16, 15 Bench 17, 16 Bench 18, 17 Bench 19; the Test run menu's buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -229,6 +229,8 @@ enum BenchBatch {
     BATCH_SLIM,
     BATCH_OBJ_CULL,
     BATCH_RACER_COST, // P72 (2026-11-29): numbered after P71's Bench 16
+    BATCH_SOUND_CORE, // P73 (2026-11-29): the sound callback on core 1
+    BATCH_PROF_SPLITS, // P74 (2026-11-29): the late section's parts and the shadow counts
     BATCH_COUNT
 };
 /* The Test run buttons' labels (at most 24 characters: the menu's row) and whether the batch has a shader that can
@@ -253,6 +255,8 @@ static const struct {
     { "Bench 12: slim track", 1 },
     { "Bench 16: object cull", 0 },
     { "Bench 17: racer cost", 0 },
+    { "Bench 18: sound core 1", 0 },
+    { "Bench 19: late, shadows", 0 },
 };
 
 /* Command list splits (P19) are off by default (#153), early depth (P20) was dropped (#155), the white-line
@@ -677,6 +681,33 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       0, 1, 1, 1, BATCH_OBJ_CULL },
     { "object view cull check broken on purpose (K6, 1 lap)",
       { "DKR_OBJ_VIEW_CULL=1", "DKR_OBJ_VIEW_CULL_CHECK", NULL }, 0, 2, 1, 1, BATCH_OBJ_CULL },
+    // P73 (2026-11-29, thread "Move Old 3DS sound callback to core 1"; proposals/3ds-old3ds-untried-gains-p70.md A
+    // and 2.3, proposals/3ds-old3ds-core-usage-breakdown.md): the DSP frame callback (voices' tick + both N64 reverb
+    // buses, sndcb 5.3-5.5 ms of the game core a 30 fps frame) handed to a helper on core 1 at the ndsp thread's
+    // priority 0x18 (DKR_NDSP_CORE 1, audio_ndsp.c), with and without the reverb on a cached copy (DKR_AUX_FAST). Bench
+    // 18 races Whale Bay and Jungle Falls three times each at the usual 30 fps cap, rdp numbers with the sound taken
+    // out (DKR_RDP_NO_SOUND, default 1). Read: the game core ms (should drop by about the sndcb that was on core 0)
+    // and its idle; autorun_cores.txt's "sound callback" (callbacks on core 0 / core 1: a core 1 row must say ~0 on
+    // core 0; hand-over mean/worst and "over 3 ms", a DSP frame being 4.9 ms; "DSP dropped frames": audio gaps, should
+    // stay 0) and "core 1 busy with the sound callback" (mean and worst against the ~26.7 ms of core 1's 80% share a
+    // frame; Jungle Falls' backend alone peaked at 19.0). LISTEN in these races: crowded starts, Whale Bay's water,
+    // reverb changes; any click, pop or gap is a fail whatever the numbers say.
+    { "reverb on a cached copy alone (P70 A1, to compare)", { "DKR_AUX_FAST", NULL, NULL }, 0, 1, 1, 0, BATCH_SOUND_CORE },
+    { "sound callback on core 1 (P73)", { "DKR_NDSP_CORE", NULL, NULL }, 0, 1, 1, 0, BATCH_SOUND_CORE },
+    { "sound callback on core 1 + reverb cached copy", { "DKR_NDSP_CORE", "DKR_AUX_FAST=1", NULL }, 0, 1, 1, 0,
+      BATCH_SOUND_CORE },
+    // P74 (2026-11-29, same thread; breakdown item 8 and the shadow question): profiler splits, measurements only.
+    // The game core's "late" section in parts (DKR_LATE_PARTS: see-through track, waves drawn, set-up, the pass's own
+    // loop, particles, see-through objects, their shadows and water effects, shields/magnets, end), Whale Bay 1.07 ms
+    // against Jungle Falls 0.28; and the shadows' counts (DKR_SHADOW_COUNT: shadows a frame, ground triangles searched /
+    // collected / clipped / emitted, ms of search against clip+merge and mesh build), to decide whether caching each
+    // shadow's ground triangles could save ~0.3-0.5 ms. One race on each track; autorun_cores.txt "late parts" and
+    // "shadows (DKR_SHADOW_COUNT ...)". The late parts' self-check rides along (DKR_LATE_PARTS_CHECK 1: chk 0 wrong,
+    // "check: ... ok"); the row broken on purpose (rule K6: the largest part left out) must say WRONG (chk: 1 wrong).
+    { "late parts + shadow counts (P74, measurement)", { "DKR_LATE_PARTS", "DKR_SHADOW_COUNT=1", NULL }, 0, 1, 1, 0,
+      BATCH_PROF_SPLITS },
+    { "late parts check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_LATE_PARTS=1", "DKR_LATE_PARTS_CHECK", NULL },
+      0, 2, 1, 1, BATCH_PROF_SPLITS },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -779,17 +810,19 @@ static void batch_rows(s32 batch, s32 *rows, s32 *checks) {
 /* The tracks a batch races (Whale Bay, then Jungle Falls for its tunnel; the 1-lap checks race the first only), and
  * how many: one when every row is a check. */
 static const s8 sBatchTracks[] = { 8, 29 };
-/* The Confirm bench and Bench 16 (object cull, its gain near a race's noise): each row three times on each track, the
+/* The Confirm bench, Bench 16 (object cull, its gain near a race's noise) and Bench 18 (sound on core 1, the same):
+ * each row three times on each track, the
  * tracks taking turns (a slow spell of the console's doesn't land on one row's races only); their 1-lap checks race the
  * first Whale Bay only. */
 static const s8 sConfirmTracks[] = { 8, 29, 8, 29, 8, 29 };
+#define BATCH_THRICE(batch) ((batch) == BATCH_CONFIRM || (batch) == BATCH_OBJ_CULL || (batch) == BATCH_SOUND_CORE)
 static const s8 *batch_tracks(s32 batch) {
-    return batch == BATCH_CONFIRM || batch == BATCH_OBJ_CULL ? sConfirmTracks : sBatchTracks;
+    return BATCH_THRICE(batch) ? sConfirmTracks : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
     s32 rows, checks;
     batch_rows(batch, &rows, &checks);
-    return rows > checks ? (batch == BATCH_CONFIRM || batch == BATCH_OBJ_CULL ? (s32) ARRAY_COUNT(sConfirmTracks)
+    return rows > checks ? (BATCH_THRICE(batch) ? (s32) ARRAY_COUNT(sConfirmTracks)
                                                                        : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }
@@ -2105,8 +2138,8 @@ static s32 sCoreLineCount;
 
 /* Each race's core times and game core breakdown, into CORES_FILE (and, for the usual and uncapped rows, the issue). */
 static void record_cores(const char *outcome, const ProfCoreStats *c, const ProfStats *stats) {
-    static char breakdown[3072];
-    static char text[3584];
+    static char breakdown[4096];
+    static char text[4608];
     Race *race = &sRaces[sNext];
     s32 config = is_bench() ? race->config : -1;
     prof_core_breakdown(breakdown, sizeof(breakdown));
