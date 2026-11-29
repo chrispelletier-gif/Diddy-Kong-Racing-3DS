@@ -357,6 +357,9 @@ controls) work there, as do these renderer switches:
 - `DKR_AUDIO_DSP` and `DKR_DUMP_AUDIO` (see the host table above) work here too; the dump file goes inside `sdmc:/3ds/dkr/`
 - `DKR_AUDIO_DEBUG=1` (with the DSP voices, logs how many voices play and how late their changes were applied)
 - `DKR_AUDIO_NOFX=1` (with the DSP voices, no reverb, for comparison)
+- `DKR_AUX_FAST=1` (with the DSP voices: the N64 reverb on a cached copy of the aux buses instead of in place on the
+  DSP's shared memory; bit-identical, P70 A1). `DKR_AUX_FAST_CHECK=1` compares it with the old way every 64th frame
+  ("aux fast check" log line, results "chk"); `=2` breaks the check on purpose (rule K6)
 - `DKR_AUDIO_SIMD=0` (mixes the sound with the plain C loops instead of the ARM SIMD ones; the sound is the same)
 - `DKR_AUDIO_RATE=n` (runs the mixer at n Hz, whatever the Sound page says; also works on the host build)
 - `DKR_SYSCORE_LIMIT=n` (the share of the system core, in percent, asked for when the sound is mixed there; 80)

@@ -612,6 +612,17 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       BATCH_CONFIRM },
     { "confirm: uncapped, remote vertex maths 3", { "DKR_FPS_PIN=60", "DKR_NATIVE_REMOTE", NULL }, -1, 3, 1, 0,
       BATCH_CONFIRM },
+    // P70 A1 (2026-11-29): the reverb on a cached copy of the DSP's bus (DKR_AUX_FAST), not in place on the DSP's shared
+    // memory. Bit-identical sound; judge the sndcb column and the game core ms against the uncapped usual row (the
+    // reverb off row is the most it can save). Then its self-check (DKR_AUX_FAST_CHECK: old and fast way from the same
+    // state every 64th frame, log "aux fast check"): plain must say 0 wrong, broken on purpose (rule K6: the state
+    // restore before the fast run left out) must say WRONG (chk: 1 wrong). Bug checks: 1 lap.
+    { "confirm: uncapped, reverb on a cached copy (P70 A1)", { "DKR_FPS_PIN=60", "DKR_AUX_FAST", NULL }, -1, 1, 1, 0,
+      BATCH_CONFIRM },
+    { "reverb cached copy self-check (1 lap, chk: 0 wrong)", { "DKR_AUX_FAST=1", "DKR_AUX_FAST_CHECK", NULL }, 0, 1, 1,
+      1, BATCH_CONFIRM },
+    { "reverb cached copy check broken on purpose (K6, 1 lap, chk: 1 wrong)",
+      { "DKR_AUX_FAST=1", "DKR_AUX_FAST_CHECK", NULL }, 0, 2, 1, 1, BATCH_CONFIRM },
     // The present check (DKR_FE_PRESENT_CHECK) with a swap really pending: DKR_FE_PRESENT_PROBE makes one every 8th
     // frame (gfx_c3d.c present_probe: after the frame's end, once its swap is queued, the VBlank event wait), so the
     // check is counted. Bug checks, 1 lap, Whale Bay: the plain check must say "ok" with VBlank waits > 0, the one

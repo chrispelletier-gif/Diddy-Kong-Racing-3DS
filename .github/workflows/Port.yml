@@ -392,6 +392,19 @@ jobs:
 
       - name: Build the host version
         run: make -C port TARGET=host -j"$(nproc)"
+      - name: Reverb on a cached copy matches the old way (P70 A1)
+        # DKR_AUX_FAST_CHECK: every 64th DSP frame of a bus, the reverb the old way (in place) and on the cached copy from
+        # the same state must give the same returns and the same state after, over a Whale Bay race; rule K6: =2 leaves
+        # out the state restore before the fast run, and must be reported wrong.
+        run: |
+          for c in 1 2; do
+            d="$RUNNER_TEMP/auxfast$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+            (cd "$d" && DKR_DATA_DIR=. DKR_FRAMES=1500 DKR_AUTORUN=1 DKR_AUTORUN_TRACKS=8 DKR_AUTORUN_RESTART=1 \
+              DKR_AUX_FAST=1 DKR_AUX_FAST_CHECK=$c "$GITHUB_WORKSPACE/port/build/host/dkr" > log.txt 2>&1) || true
+            grep -a "aux fast check" "$d/log.txt" | tail -1 | tee "$d/last.txt"
+          done
+          grep -Eq ": [1-9][0-9]* checks, 0 wrong" "$RUNNER_TEMP/auxfast1/last.txt" || { echo "::error::The reverb cached copy check ran no checks or found a difference."; exit 1; }
+          grep -Eq "broken on purpose.*: ([1-9][0-9]*) checks, [1-9][0-9]* wrong" "$RUNNER_TEMP/auxfast2/last.txt" || { echo "::error::The reverb cached copy check broken on purpose (DKR_AUX_FAST_CHECK=2) reported nothing."; exit 1; }
       - name: Profiler pages fit the terminal font
         # every page of the bottom screen's profiler, with the longest bench row, fits 47 columns by 14 lines
         run: DKR_PROF_TERM_CHECK=1 port/build/host/dkr

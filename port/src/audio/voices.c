@@ -18,6 +18,7 @@
  */
 #include <ultra64.h>
 #include <string.h>
+#include <stdlib.h>
 #include "synthInternals.h"
 #include "types.h"
 #include "port.h"
@@ -1014,6 +1015,177 @@ void pv_aux_process(int bus, int *left, int *right, int count) {
         s32 n = (count - done > FX_MAX) ? FX_MAX : count - done;
         fx_process(&drvr->auxBus[bus].fx[0], left + done, right + done, n, port_fx_rate_scale());
         done += n;
+    }
+}
+
+/*
+ * P70 A1 (DKR_AUX_FAST, proposals/3ds-old3ds-untried-gains-p70.md): the reverb on a cached copy of the bus. On the
+ * 3DS the buses live in the DSP's shared memory, and pv_aux_process worked on it in place, sample by sample (two
+ * reads and a write a sample for the input, the returns, the zero scan): the callback cost ~0.8 ms each on an Old
+ * 3DS (the results' sndcb column, 5.3-5.5 ms of the game core a 30 fps frame), several times the arithmetic. Here one
+ * block copy in to a cached buffer, the same pv_aux_process on it, one block copy out to where the DSP reads the
+ * returns. Same arithmetic in the same order: bit-identical, which DKR_AUX_FAST_CHECK proves on the console.
+ */
+static int sAuxBuf[2 * PV_FRAME_SAMPLES] __attribute__((aligned(32)));
+
+static void aux_run_fast(int bus, const int *in, int *out, int count) {
+    memcpy(sAuxBuf, in, 2 * count * sizeof(int));
+    pv_aux_process(bus, sAuxBuf, sAuxBuf + count, count);
+    memcpy(out, sAuxBuf, 2 * count * sizeof(int));
+}
+
+/* The old way: in place on the bus (the DSP's memory on the 3DS), then the returns to where the DSP reads them. */
+static void aux_run_old(int bus, int *in, int *out, int count) {
+    pv_aux_process(bus, in, in + count, count);
+    if (out != in) {
+        memcpy(out, in, 2 * count * sizeof(int));
+    }
+}
+
+/*
+ * DKR_AUX_FAST_CHECK: every 64th frame of a bus, the old way and the fast way from the same reverb state on the same
+ * sends; the returns and the state after (delay line, write position, each section's chorus, resampler and low pass
+ * state) must be identical. Counted in the race's checks (CSV "chk", "aux fast"), logged every 256 checks. Rule K6:
+ * DKR_AUX_FAST_CHECK=2 leaves out the state restore before the fast run (so it starts one frame on), which must be
+ * reported as wrong on every check.
+ */
+#define AUX_SNAP_SECTIONS 16
+typedef struct {
+    s16 *ring;
+    u32 cap;
+    s16 *input;
+    f32 rsval[AUX_SNAP_SECTIONS], rsfrac[AUX_SNAP_SECTIONS];
+    s32 rsdelta[AUX_SNAP_SECTIONS], lpFirst[AUX_SNAP_SECTIONS];
+    s16 lpState[AUX_SNAP_SECTIONS];
+    u32 auxFrames;
+} AuxSnap;
+
+static AuxSnap sAuxSnap[3];
+static u32 sAuxCheckFrames[2], sAuxChecks, sAuxChecksWrong, sAuxSamplesWrong;
+
+/* Whether the bus's reverb state can be saved (a ring of at most a known number of sections). */
+static ALFx *aux_fx(int bus) {
+    ALFx *r;
+    if (!sActive || !__atomic_load_n(&sSynthRunning, __ATOMIC_ACQUIRE) || alGlobals == NULL) {
+        return NULL;
+    }
+    r = &alGlobals->drvr.auxBus[bus].fx[0];
+    return (r->section_count <= AUX_SNAP_SECTIONS) ? r : NULL;
+}
+
+static s32 aux_snap_save(ALFx *r, int bus, AuxSnap *s) {
+    s32 i;
+    if (s->cap < r->length) {
+        s16 *ring = realloc(s->ring, r->length * sizeof(s16));
+        if (ring == NULL) {
+            return FALSE;
+        }
+        s->ring = ring;
+        s->cap = r->length;
+    }
+    if (r->length != 0 && r->base != NULL) {
+        memcpy(s->ring, r->base, r->length * sizeof(s16));
+    }
+    s->input = r->input;
+    for (i = 0; i < r->section_count; i++) {
+        ALDelay *d = &r->delay[i];
+        s->rsval[i] = d->rsval;
+        s->rsdelta[i] = d->rsdelta;
+        s->rsfrac[i] = d->rs != NULL ? d->rs->delta : 0;
+        s->lpState[i] = d->lp != NULL ? ((s16 *) d->lp->fstate)[3] : 0;
+        s->lpFirst[i] = d->lp != NULL ? d->lp->first : 0;
+    }
+    s->auxFrames = sAuxFrames[bus];
+    return TRUE;
+}
+
+static void aux_snap_restore(ALFx *r, int bus, const AuxSnap *s) {
+    s32 i;
+    if (r->length != 0 && r->base != NULL) {
+        memcpy(r->base, s->ring, r->length * sizeof(s16));
+    }
+    r->input = s->input;
+    for (i = 0; i < r->section_count; i++) {
+        ALDelay *d = &r->delay[i];
+        d->rsval = s->rsval[i];
+        d->rsdelta = s->rsdelta[i];
+        if (d->rs != NULL) {
+            d->rs->delta = s->rsfrac[i];
+        }
+        if (d->lp != NULL) {
+            ((s16 *) d->lp->fstate)[3] = s->lpState[i];
+            d->lp->first = s->lpFirst[i];
+        }
+    }
+    sAuxFrames[bus] = s->auxFrames;
+}
+
+/* How many of the state's values differ (the ring's samples one each). Floats compared by their bits. */
+static u32 aux_snap_differ(const ALFx *r, const AuxSnap *a, const AuxSnap *b) {
+    u32 n = 0;
+    s32 i;
+    for (i = 0; i < (s32) r->length; i++) {
+        n += a->ring[i] != b->ring[i];
+    }
+    n += a->input != b->input;
+    n += __builtin_memcmp(a->rsval, b->rsval, r->section_count * sizeof(f32)) != 0;
+    n += __builtin_memcmp(a->rsfrac, b->rsfrac, r->section_count * sizeof(f32)) != 0;
+    n += __builtin_memcmp(a->rsdelta, b->rsdelta, r->section_count * sizeof(s32)) != 0;
+    n += __builtin_memcmp(a->lpState, b->lpState, r->section_count * sizeof(s16)) != 0;
+    n += __builtin_memcmp(a->lpFirst, b->lpFirst, r->section_count * sizeof(s32)) != 0;
+    return n;
+}
+
+static void aux_check(ALFx *r, int bus, int *in, int *out, int count, s32 broken) {
+    static int sOrig[2 * PV_FRAME_SAMPLES], sRef[2 * PV_FRAME_SAMPLES];
+    u32 wrong = 0;
+    s32 i;
+
+    if (!aux_snap_save(r, bus, &sAuxSnap[0])) {
+        aux_run_fast(bus, in, out, count);
+        return;
+    }
+    memcpy(sOrig, in, 2 * count * sizeof(int));
+    aux_run_old(bus, in, out, count);
+    memcpy(sRef, out, 2 * count * sizeof(int));
+    aux_snap_save(r, bus, &sAuxSnap[1]);
+    if (!broken) {
+        aux_snap_restore(r, bus, &sAuxSnap[0]);
+    }
+    memcpy(in, sOrig, 2 * count * sizeof(int));
+    aux_run_fast(bus, in, out, count);
+    aux_snap_save(r, bus, &sAuxSnap[2]);
+    for (i = 0; i < 2 * count; i++) {
+        wrong += out[i] != sRef[i];
+    }
+    sAuxSamplesWrong += wrong;
+    wrong += aux_snap_differ(r, &sAuxSnap[1], &sAuxSnap[2]);
+    sAuxChecks++;
+    sAuxChecksWrong += wrong != 0;
+    plat_check_report("aux fast", wrong != 0);
+    if ((sAuxChecks % 256) == 1) {
+        plat_log("aux fast check%s: %u checks, %u wrong (%u return samples differ)",
+                 broken ? " (broken on purpose: state restore left out)" : "", (unsigned) sAuxChecks,
+                 (unsigned) sAuxChecksWrong, (unsigned) sAuxSamplesWrong);
+    }
+}
+
+void pv_aux_frame(int bus, int *in, int *out, int count) {
+    s32 check;
+    ALFx *r;
+    if (bus < 0 || bus > 1 || count > PV_FRAME_SAMPLES) {
+        aux_run_old(bus, in, out, count);
+        return;
+    }
+    check = plat_switch("DKR_AUX_FAST_CHECK", 0);
+    if (check != 0 && (sAuxCheckFrames[bus]++ % 64) == 0 && (r = aux_fx(bus)) != NULL) {
+        aux_check(r, bus, in, out, count, check == 2);
+        return;
+    }
+    if (plat_switch("DKR_AUX_FAST", 0) == 1) {
+        aux_run_fast(bus, in, out, count);
+    } else {
+        aux_run_old(bus, in, out, count);
     }
 }
 

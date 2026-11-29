@@ -146,7 +146,7 @@ static void mix_frame(void) {
         }
     }
     for (bus = 0; bus < 2; bus++) {
-        pv_aux_process(bus, aux[bus][0], aux[bus][1], PV_FRAME_SAMPLES);
+        pv_aux_frame(bus, aux[bus][0], aux[bus][0], PV_FRAME_SAMPLES); // [0] then [1]: the DSP's layout
         for (i = 0; i < PV_FRAME_SAMPLES; i++) {
             main[i][0] += aux[bus][0][i];
             main[i][1] += aux[bus][1][i];
