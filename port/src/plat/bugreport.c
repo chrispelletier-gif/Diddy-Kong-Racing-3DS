@@ -91,6 +91,96 @@ static void curl_done(void) {
     }
 }
 
+/*
+ * Breadcrumbs (always on when the caller gives the paths): before each request the trace file says what is being sent,
+ * so a send that freezes the console leaves its last step on the SD card (the next start reports it). Every failed
+ * send is appended to the error log, which a later good send does not clear (results_unsent.txt was, so no failed
+ * send ever said why).
+ */
+#define ERROR_LOG_CAP (16 * 1024)
+#define SEND_LIMIT_NS (600ULL * 1000000000ULL) /* DKR_NET_LIMIT: the longest one report may take */
+static const char *sStep = "start", *sStepFile = "";
+static int sStepPart, sStepParts;
+static unsigned long long sSendStart;
+static int sLimit;
+
+static void trace_step(const char *step, const char *file, int part, int parts) {
+    sStep = step;
+    sStepFile = file != NULL ? file : "";
+    sStepPart = part;
+    sStepParts = parts;
+}
+
+static void trace_line(const BugReportConfig *config, char *line, size_t size) {
+    char extra[160];
+    extra[0] = '\0';
+    if (config->traceExtra != NULL) {
+        config->traceExtra(extra, sizeof(extra));
+    }
+    snprintf(line, size, "step %s, file %s, part %d of %d, %s%s%llu ms since the send began", sStep,
+             sStepFile[0] != '\0' ? sStepFile : "-", sStepPart, sStepParts, extra, extra[0] != '\0' ? ", " : "",
+             (plat_time_ns() - sSendStart) / 1000000ULL);
+}
+
+static void trace_write(const BugReportConfig *config) {
+    char line[400];
+    FILE *file;
+    if (config->tracePath == NULL) {
+        return;
+    }
+    trace_line(config, line, sizeof(line));
+    file = fopen(config->tracePath, "w");
+    if (file != NULL) {
+        fprintf(file, "%s\n", line);
+        fclose(file);
+    }
+}
+
+/* Appends text (one line) to the error log; past ERROR_LOG_CAP only its newer half is kept. */
+static void error_log_append(const char *path, const char *text) {
+    FILE *file;
+    long size = 0;
+    if (path == NULL) {
+        return;
+    }
+#ifdef BUGREPORT_BREAK_ERRLOG
+    // Rule K6: the append left out on purpose; bugreport_stream_test must report it.
+    (void) file;
+    (void) size;
+    (void) text;
+    return;
+#else
+    file = fopen(path, "rb");
+    if (file != NULL) {
+        fseek(file, 0, SEEK_END);
+        size = ftell(file);
+        if (size + (long) strlen(text) + 2 > ERROR_LOG_CAP) {
+            static char sKeep[ERROR_LOG_CAP / 2];
+            size_t n;
+            const char *start;
+            fseek(file, size - (long) sizeof(sKeep) + 1, SEEK_SET);
+            n = fread(sKeep, 1, sizeof(sKeep) - 1, file);
+            sKeep[n] = '\0';
+            fclose(file);
+            start = strchr(sKeep, '\n'); // From a whole line
+            file = fopen(path, "wb");
+            if (file != NULL) {
+                fputs("(older lines dropped)\n", file);
+                fputs(start != NULL ? start + 1 : sKeep, file);
+                fclose(file);
+            }
+        } else {
+            fclose(file);
+        }
+    }
+    file = fopen(path, "ab");
+    if (file != NULL) {
+        fprintf(file, "%s\n", text);
+        fclose(file);
+    }
+#endif
+}
+
 /* Sends JSON to apiUrl + path with method (NULL: POST). Returns the HTTP status (0 if the request failed), with the
  * response in response. */
 static long send_json(const BugReportConfig *config, const char *method, const char *path, const char *json,
@@ -105,6 +195,13 @@ static long send_json(const BugReportConfig *config, const char *method, const c
         snprintf(error, errorSize, "out of memory (curl)");
         return 0;
     }
+    if (sLimit && plat_time_ns() - sSendStart > SEND_LIMIT_NS) {
+        // DKR_NET_LIMIT: the files not sent stay on the SD card for "Send test results again".
+        curl_give_back(curl);
+        snprintf(error, errorSize, "gave up after 10 minutes");
+        return 0;
+    }
+    trace_write(config);
     snprintf(url, sizeof(url), "%s%s", config->apiUrl, path);
     snprintf(auth, sizeof(auth), "Authorization: Bearer %s", config->token);
     headers = curl_slist_append(headers, auth);
@@ -120,6 +217,11 @@ static long send_json(const BugReportConfig *config, const char *method, const c
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long) strlen(json));
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+    if (sLimit) {
+        // DKR_NET_LIMIT: a request that moves nothing for 30 s ends then, not at the 120 s timeout.
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+    }
     code = curl_easy_perform(curl);
     if (code != CURLE_OK) {
         snprintf(error, errorSize, "%s", curlError[0] != '\0' ? curlError : curl_easy_strerror(code));
@@ -265,6 +367,7 @@ static int post_part(const BugReportConfig *config, const char *commentsPath, co
         snprintf(line, sizeof(line), "Sending %s (%d of %d)", file->name, part + 1, parts);
         progress(line);
     }
+    trace_step("attachment", file->name, part + 1, parts);
     snprintf(line, sizeof(line),
              "<details><summary>Attachment %s, part %d of %d</summary>\n\n"
              "<!-- dkr-attachment name=%s part=%d parts=%d size=%u encoding=gzip+base64 -->\n\n```\n",
@@ -298,12 +401,15 @@ static int post_part(const BugReportConfig *config, const char *commentsPath, co
  * compression.
  */
 #define STREAM_IN 16384
+#define YIELD_EVERY 65536
+static int sYield;
 #define PACKED_PER_COMMENT (BASE64_PER_COMMENT / 4 * 3) /* Whole 3-byte groups, so the parts' base64 joins up. */
 
 typedef struct Packer {
     z_stream z;
     FILE *file;
     unsigned int left; /* Bytes of the file still to read. */
+    unsigned int sinceYield; /* DKR_NET_YIELD: bytes read since the last pause */
     int done;
     unsigned char in[STREAM_IN];
 } Packer;
@@ -311,6 +417,7 @@ typedef struct Packer {
 static int packer_open(Packer *p, const BugReportFile *file) {
     memset(&p->z, 0, sizeof(p->z));
     p->left = file->size;
+    p->sinceYield = 0;
     p->done = 0;
     p->file = fopen(file->path, "rb");
     if (p->file == NULL) {
@@ -344,6 +451,13 @@ static int packer_read(Packer *p, unsigned char *out, unsigned int outSize, unsi
                 return -1; // The file got shorter
             }
             p->left -= (unsigned int) want;
+            p->sinceYield += (unsigned int) want;
+            if (p->sinceYield >= YIELD_EVERY && sYield) {
+                // DKR_NET_YIELD (default 1): 1 ms off the core every 64 KB read, so the threads of the sender's
+                // priority and below (the GSP events, the watchdog, the bottom screen) get to run during the deflate.
+                p->sinceYield = 0;
+                plat_sleep_ns(1000000ULL);
+            }
             p->z.next_in = p->in;
             p->z.avail_in = (uInt) want;
         }
@@ -373,6 +487,8 @@ static int post_file_streamed(const BugReportConfig *config, const char *comment
         return -1;
     }
     // First pass: the compressed size, for the budget and the number of parts.
+    trace_step("compressing (counting parts)", file->name, 0, 0);
+    trace_write(config);
     if (packer_open(packer, file) != 0) {
         outcome = 1;
         goto out;
@@ -498,6 +614,7 @@ static int send_report(const BugReportConfig *config, const char *issue, const c
         if (progress != NULL) {
             progress("Adding to the issue");
         }
+        trace_step("comment on the issue", NULL, 0, 0);
         if (post_comment(config, path, body, result, resultSize) != 201) {
             return -1;
         }
@@ -518,6 +635,7 @@ static int send_report(const BugReportConfig *config, const char *issue, const c
     if (progress != NULL) {
         progress("Creating the issue");
     }
+    trace_step("creating the issue", NULL, 0, 0);
     sb_add(&json, "{\"title\":\"");
     sb_add_json(&json, title);
     sb_add(&json, "\",\"body\":\"");
@@ -574,6 +692,7 @@ attach:
         StrBuf text = { 0 };
         sb_add(&text, "These files were too big to attach and are still on the SD card in `sdmc:/3ds/dkr/`:\n\n");
         sb_add(&text, skipped.data);
+        trace_step("list of files too big", NULL, 0, 0);
         if (!text.failed) {
             post_comment(config, path, text.data, curlError, sizeof(curlError));
         }
@@ -589,7 +708,22 @@ int bugreport_send_to(const BugReportConfig *config, const char *issue, const ch
                       BugReportProgress progress, char *result, size_t resultSize) {
     int status;
     sReuse = plat_switch("DKR_NET_REUSE", 1) != 0;
+    sYield = plat_switch("DKR_NET_YIELD", 1) != 0;
+    sLimit = plat_switch("DKR_NET_LIMIT", 1) != 0;
+    sSendStart = plat_time_ns();
+    trace_step("start", NULL, 0, 0);
+    trace_write(config);
     status = send_report(config, issue, title, body, files, fileCount, maxAttachmentBytes, progress, result, resultSize);
     curl_done();
+    if (status != 0) {
+        char line[900], where[400];
+        trace_line(config, where, sizeof(where));
+        snprintf(line, sizeof(line), "%s %s: %s (at %s)", status > 0 ? "partly sent" : "not sent",
+                 title != NULL ? title : "(comment)", result, where);
+        error_log_append(config->errorLogPath, line);
+    }
+    if (config->tracePath != NULL) {
+        remove(config->tracePath); // Ended, so not a freeze
+    }
     return status;
 }

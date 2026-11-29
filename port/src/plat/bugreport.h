@@ -24,6 +24,13 @@ typedef struct BugReportConfig {
     const char *caPem;  /* Root certificates (PEM), or NULL for libcurl's default. */
     const char *caFile; /* A certificate file to use instead of caPem, or NULL. */
     const char *userAgent;
+    /* Breadcrumbs (NULL: none). tracePath is overwritten before each request with one line: the step, the file, its
+     * part, traceExtra's text (the 3DS: heap free and its largest block) and the ms since the send began; it is
+     * removed when the send ends, so one left behind says where a send froze. Each failed send appends a line to
+     * errorLogPath, which is never emptied (only its oldest half dropped past 16 KB). */
+    const char *tracePath;
+    const char *errorLogPath;
+    void (*traceExtra)(char *out, size_t size);
 } BugReportConfig;
 
 /* Shown while the report is being sent ("Creating the issue", "Sending log.txt (2 of 3)"). */

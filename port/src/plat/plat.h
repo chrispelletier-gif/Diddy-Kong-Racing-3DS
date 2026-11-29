@@ -255,8 +255,11 @@ void plat_3ds_quit_point(int parkedState);
 /* Whether the renderer is to stop at its next quit point (closing or suspending): see gfxb_end_frame. */
 int plat_3ds_renderer_should_park(void);
 void plat_3ds_pause_renderer(int pause);
-/* Holds the game (as the HOME menu does) while a network transfer runs, on an Old 3DS (DKR_NET_HOLD). Counted. */
-void plat_3ds_hold_game_for_net(int hold);
+/* Holds the game (as the HOME menu does) while a network transfer runs, on an Old 3DS (DKR_NET_HOLD). Counted.
+ * Returns nonzero if this call holds (or still holds) the game. */
+int plat_3ds_hold_game_for_net(int hold);
+/* A test-results send is about to run (1) or has ended (0): DKR_NET_HOLD_RUN holds the game for it in a test run too. */
+void plat_3ds_net_results_send(int on);
 /* Keeps the console awake when the lid closes while held (counted: each hold needs a release). */
 void plat_3ds_hold_sleep(int hold);
 void plat_3ds_exit(void) __attribute__((noreturn));

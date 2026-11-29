@@ -3,6 +3,9 @@
  * is sent from memory and the same file by its path (DKR_NET_STREAM, read and compressed a piece at a time); each is
  * put back together the way port/tools/bugreport_fetch.py does (the parts' base64 joined, then gunzipped) and must
  * match the original. The streamed file also grows while it is sent, as log.txt can: only its first bytes count.
+ * Then the breadcrumbs (plan part E): a send whose second attachment comment fails appends a line to the error log
+ * and leaves no trace file, and a later good send keeps that line. Rule K6: built with -DBUGREPORT_BREAK_ERRLOG
+ * (bugreport.c skips the append) the test must fail.
  *   gcc -Iport/tools/stub_curl -Iport/src/plat -o t port/tools/bugreport_stream_test.c port/src/plat/bugreport.c -lz
  */
 #include "bugreport.h"
@@ -12,10 +15,27 @@
 #include <string.h>
 #include <zlib.h>
 
+#include <time.h>
+
 int plat_switch(const char *name, int fallback) {
     (void) name;
     return fallback;
 }
+
+unsigned long long plat_time_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long) ts.tv_sec * 1000000000ULL + (unsigned long long) ts.tv_nsec;
+}
+
+static int sSleeps;
+void plat_sleep_ns(unsigned long long ns) {
+    (void) ns;
+    sSleeps++; // DKR_NET_YIELD's pauses
+}
+
+static int sFailAt; // Breadcrumb test: the request number (from 1) that fails, 0 none
+static int sRequests;
 
 #define MAX_PARTS 64
 static char *sParts[2][MAX_PARTS]; // Each file's parts' base64, by part number
@@ -51,6 +71,10 @@ long bugreport_test_request(const char *body) {
     char *text;
     size_t n = 0;
 
+    if (sFailAt != 0) {
+        // Breadcrumb test: only count, and fail the chosen request as GitHub would.
+        return ++sRequests == sFailAt ? 502 : 201;
+    }
     if (marker == NULL) {
         return 201;
     }
@@ -113,11 +137,87 @@ static int check(int which, const unsigned char *original, unsigned int size) {
     return 0;
 }
 
+static long file_size(const char *path) {
+    FILE *f = fopen(path, "rb");
+    long n;
+    if (f == NULL) {
+        return -1;
+    }
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fclose(f);
+    return n;
+}
+
+/* Plan part E: the error log keeps every failure across later good sends, and the trace is gone once a send ends. */
+static int breadcrumbs(const unsigned char *data, unsigned int size) {
+    const char *trace = "bugreport_trace_test.tmp", *errors = "bugreport_errors_test.tmp";
+    const char *path = "bugreport_crumbs_test.tmp";
+    BugReportConfig config = { "token", "o/r", "https://api.example", "label", NULL, NULL, "test", NULL, NULL, NULL };
+    BugReportFile file;
+    char result[300], text[2048];
+    long afterFail, afterGood;
+    int status, failed = 0;
+    FILE *f;
+
+    remove(errors);
+    f = fopen(path, "wb");
+    fwrite(data, 1, size, f);
+    fclose(f);
+    memset(&file, 0, sizeof(file));
+    file.name = "results.csv";
+    file.path = path;
+    file.size = size;
+    config.tracePath = trace;
+    config.errorLogPath = errors;
+    sGrowPath = NULL;
+    // 1 the issue, 2 the first part, 3 the second part fails
+    sFailAt = 3;
+    sRequests = 0;
+    status = bugreport_send_to(&config, NULL, "crumbs", "body", &file, 1, 900 * 1024, NULL, result, sizeof(result));
+    afterFail = file_size(errors);
+    if (status != 1) {
+        printf("breadcrumbs: the failed send returned %d, expected 1 (partly sent): %s\n", status, result);
+        failed = 1;
+    }
+    if (file_size(trace) >= 0) {
+        printf("breadcrumbs: the trace file is still there after the send ended\n");
+        failed = 1;
+    }
+    if (afterFail <= 0) {
+        printf("breadcrumbs: the failed send left nothing in the error log\n");
+        failed = 1;
+    } else {
+        f = fopen(errors, "rb");
+        text[fread(text, 1, sizeof(text) - 1, f)] = '\0';
+        fclose(f);
+        if (strstr(text, "partly sent crumbs") == NULL || strstr(text, "part 2 of") == NULL) {
+            printf("breadcrumbs: the error line lacks what failed and where: %s\n", text);
+            failed = 1;
+        }
+    }
+    sFailAt = 1000000; // Nothing fails
+    sRequests = 0;
+    status = bugreport_send_to(&config, NULL, "good", "body", &file, 1, 900 * 1024, NULL, result, sizeof(result));
+    afterGood = file_size(errors);
+    if (status != 0 || afterGood != afterFail) {
+        printf("breadcrumbs: good send %d, error log %ld bytes after it (%ld before): it must be kept as it was\n",
+               status, afterGood, afterFail);
+        failed = 1;
+    }
+    sFailAt = 0;
+    remove(path);
+    remove(errors);
+    remove(trace);
+    printf("%s\n", failed ? "bug report breadcrumbs: FAILED" : "bug report breadcrumbs: ok");
+    return failed;
+}
+
 int main(void) {
     const char *path = "bugreport_stream_test.tmp";
     unsigned int size = 300000, i, seed = 1;
     unsigned char *data = malloc(size);
-    BugReportConfig config = { "token", "o/r", "https://api.example", "label", NULL, NULL, "test" };
+    BugReportConfig config = { "token", "o/r", "https://api.example", "label", NULL, NULL, "test", NULL, NULL, NULL };
     BugReportFile files[2];
     char result[300];
     FILE *f;
@@ -151,5 +251,11 @@ int main(void) {
         failed = 1;
     }
     printf("%s\n", failed ? "bug report attachments: FAILED" : "bug report attachments: ok");
+    if (sSleeps < 4) {
+        // 300 KB read twice: at least 4 pauses of DKR_NET_YIELD (one per 64 KB)
+        printf("the deflate yielded %d times; expected at least 4\n", sSleeps);
+        failed = 1;
+    }
+    failed |= breadcrumbs(data, size);
     return failed;
 }

@@ -17,6 +17,11 @@ void net_3ds_end(void);
  */
 void net_3ds_background(int background);
 
+/* DKR_NET_SOC_KEEP: takes the socket service's buffer at start-up on an Old 3DS (512 KB), kept for every send. */
+void net_3ds_reserve(void);
+/* The socket buffer's size (KB), 0 if none is made yet. */
+unsigned long net_3ds_buffer_kb(void);
+
 /* Root certificates for libcurl: sdmc:/3ds/dkr/cacert.pem if it exists (net_3ds_ca_file), else the built in ones. */
 const char *net_3ds_ca_file(void);
 const char *net_3ds_ca_pem(void);

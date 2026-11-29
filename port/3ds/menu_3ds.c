@@ -452,13 +452,15 @@ static const MenuPage sScreenPage = {
  * S8 / P39, gpu_interp.inc), a setting tried in play (left / right), never an env.txt line. The slim track shader row
  * (DKR_TRACK_SLIM with DKR_PROG_SWITCH, the race 19 freeze fix) is one too: off, with the light program switch, or
  * with the command list split before each switch (the freeze diagnosis); each way has its own hang marker. */
-#define TEST_ROWS 16
+#define TEST_ROWS 17
 #define TEST_SHELVED 7
 #define TEST_GS_LADDER 11
 #define TEST_60_MODE 12
 #define TEST_60_LOD 13
 #define TEST_INTERP60 14
 #define TEST_SLIM 15
+#define TEST_SEND6 16 // Send test 6x (bugreport_3ds.c bugreport_send_test): the last results sent 6 times in a row
+void bugreport_send_test(int count);
 /* On an Old 3DS the bench batches come first (Bench 1 to 15, port_autorun.c enum BenchBatch: the switch bench a few
  * features at a time, owner 2026-11-26), then the rows above: test_row gives a row's number among those, or -1 - the
  * batch's index for a batch. */
@@ -531,7 +533,7 @@ static const char *test_label_row(int i) {
                                                    "Shelved switches", "Lean switch bench", "Lean quick test",
                                                    "Lean full test", "GS freeze test",
                                                    "60 fps mode (Old 3DS)", "60 fps: far karts simpler",
-                                                   "60 Hz picture", "Slim track shader" };
+                                                   "60 Hz picture", "Slim track shader", "Send test 6x" };
     if (port_autorun_enabled()) {
         return "Stop the test run";
     }
@@ -588,7 +590,8 @@ static const char *test_hint_row(int i) {
         "Old 3DS: 60 fps in 2D, AA off; 3D stays 30",
         "Test: other karts' models swap sooner at 60",
         "Old 3DS at 30 fps, 3D off: a picture every retrace",
-        "Native track's shader; split = freeze diagnosis" };
+        "Native track's shader; split = freeze diagnosis",
+        "Sends the last results 6 times, ~10-20 min" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
         return "The results so far go out as a report";
@@ -647,6 +650,9 @@ static void test_change_row(int i, int step) {
     }
     if (port_autorun_enabled()) {
         port_autorun_request(0);
+    } else if (i == TEST_SEND6) {
+        // Not a test run: the button thread sends while the game waits at the title (Old 3DS, DKR_NET_HOLD_RUN).
+        bugreport_send_test(6);
     } else if (i == TEST_GS_LADDER) {
         // Armed on the SD card, so it also carries on after a power-off; a .cia starts again by itself, a .3dsx goes
         // back to the Homebrew Launcher to be started again.

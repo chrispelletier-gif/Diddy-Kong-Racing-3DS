@@ -15,17 +15,20 @@
 static LightLock sLock = 1; // Unlocked (LightLock_Init) before anything runs.
 static int sUsers;
 static u32 *sSocBuffer;
+static u32 sSocSize;
 
 // The lowest priority a game thread gets is 0x3F (plat_3ds.c, which only the idle meter uses); this is just above.
 #define BACKGROUND_PRIO 0x3E
 static __thread s32 sSavedPrio = -1;
+static __thread s32 sHeldPrio = -1; // DKR_NET_PRIO_OLD: the priority before the held transfer lowered it
 
 void net_3ds_background(int background) {
     s32 prio = 0;
 
     if (plat_old_3ds()) {
         // Below the game on an Old 3DS, whose game core is busy all race (and on the overworld), the report or
-        // upload never ran: the bug report shortcut did nothing at all. It keeps its priority and costs some frames.
+        // upload never ran: the bug report shortcut did nothing at all. It keeps its priority until the transfer
+        // holds the game (net_3ds_begin, DKR_NET_PRIO_OLD).
         return;
     }
     if (background && sSavedPrio < 0) {
@@ -37,6 +40,57 @@ void net_3ds_background(int background) {
         svcSetThreadPriority(CUR_THREAD_HANDLE, sSavedPrio);
         sSavedPrio = -1;
     }
+}
+
+/*
+ * DKR_NET_PRIO_OLD (default 0x30 on an Old 3DS; 0 keeps the caller's priority, as before): once the game is held for
+ * the transfer (DKR_NET_HOLD), the sender drops from 0x18 to this, below the game's threads (0x19-0x2F) and above the
+ * idle meters. The send, run at 0x18 on the game's core, kept the GSP event thread and the watchdog (both 0x18 there
+ * on an Old 3DS) from running while it compressed and encrypted: the 3DS kernel does not share time between equal
+ * priorities. A lost GPU event leaves the renderer waiting for good, with no watchdog to say so (the Bench 6 freeze,
+ * 2026-11-28). Held, the game is idle, so the send still gets the core. Only while held: before that the game is
+ * running, and below it the report would never be made.
+ */
+static void held_priority(int lower) {
+    s32 prio = 0;
+    if (lower && sHeldPrio < 0) {
+        int want = plat_switch("DKR_NET_PRIO_OLD", 0x30);
+        if (want >= 0x19 && want <= 0x3F && R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)) &&
+            prio < want) {
+            sHeldPrio = prio;
+            svcSetThreadPriority(CUR_THREAD_HANDLE, want);
+            plat_log("network: sender at 0x%02X (was 0x%02lX)", want, (long) prio);
+        }
+    } else if (!lower && sHeldPrio >= 0) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, sHeldPrio);
+        sHeldPrio = -1;
+    }
+}
+
+/*
+ * DKR_NET_SOC_KEEP (default 1): the socket service's buffer is made once and kept, instead of a new one (1 MB, or
+ * less if that does not fit) taken from the heap the game also uses on every send and freed after it. On an Old 3DS
+ * after a bench that heap is nearly full, and each send cut it into smaller pieces: the third to fifth sends of one
+ * night made their issue and then had no room for the attachments (2026-11-28). socInit and socExit still run per
+ * send. net_3ds_reserve takes it at start-up on an Old 3DS (512 KB), before the game has filled the heap.
+ */
+static int soc_keep(void) {
+    return plat_switch("DKR_NET_SOC_KEEP", 1) != 0;
+}
+
+void net_3ds_reserve(void) {
+    LightLock_Lock(&sLock);
+    if (sSocBuffer == NULL && plat_old_3ds() && soc_keep()) {
+        sSocBuffer = memalign(0x1000, 0x80000);
+        sSocSize = sSocBuffer != NULL ? 0x80000 : 0;
+        plat_log("network: socket buffer %lu KB kept from start-up%s", (unsigned long) (sSocSize / 1024),
+                 sSocBuffer != NULL ? "" : " (did not fit)");
+    }
+    LightLock_Unlock(&sLock);
+}
+
+unsigned long net_3ds_buffer_kb(void) {
+    return (unsigned long) (sSocSize / 1024);
 }
 
 int net_3ds_begin(char *error, size_t errorSize) {
@@ -56,21 +110,27 @@ int net_3ds_begin(char *error, size_t errorSize) {
     LightLock_Lock(&sLock);
     if (sUsers == 0) {
         // The network buffer comes from the heap the game also uses; take less if a full one does not fit.
+        int made = sSocBuffer == NULL;
         while (sSocBuffer == NULL && socSize >= 0x40000) {
             sSocBuffer = memalign(0x1000, socSize);
             if (sSocBuffer == NULL) {
                 socSize /= 2;
+            } else {
+                sSocSize = socSize;
             }
         }
         if (sSocBuffer == NULL) {
             snprintf(error, errorSize, "not enough memory for the network");
             status = -1;
-        } else if (R_FAILED(socInit(sSocBuffer, socSize))) {
+        } else if (R_FAILED(socInit(sSocBuffer, sSocSize))) {
             free(sSocBuffer);
             sSocBuffer = NULL;
+            sSocSize = 0;
             snprintf(error, errorSize, "could not start the network");
             status = -1;
         } else {
+            plat_log("network: socket buffer %lu KB (%s)", (unsigned long) (sSocSize / 1024),
+                     made ? "new" : "kept (DKR_NET_SOC_KEEP)");
             sslcInit(0); // For the TLS library's random numbers.
             if (!sCurlReady) {
                 curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -83,19 +143,26 @@ int net_3ds_begin(char *error, size_t errorSize) {
     }
     LightLock_Unlock(&sLock);
     if (status == 0) {
-        plat_3ds_hold_game_for_net(1); // Old 3DS: the game waits while the transfer runs (DKR_NET_HOLD)
+        // Old 3DS: the game waits while the transfer runs (DKR_NET_HOLD), and the sender then steps below it.
+        if (plat_3ds_hold_game_for_net(1) && plat_old_3ds()) {
+            held_priority(1);
+        }
     }
     return status;
 }
 
 void net_3ds_end(void) {
+    held_priority(0); // Back to its own priority before the game goes on
     plat_3ds_hold_game_for_net(0);
     LightLock_Lock(&sLock);
     if (sUsers > 0 && --sUsers == 0) {
         sslcExit();
         socExit();
-        free(sSocBuffer);
-        sSocBuffer = NULL;
+        if (!soc_keep()) {
+            free(sSocBuffer);
+            sSocBuffer = NULL;
+            sSocSize = 0;
+        }
         plat_3ds_hold_sleep(0);
     }
     LightLock_Unlock(&sLock);
