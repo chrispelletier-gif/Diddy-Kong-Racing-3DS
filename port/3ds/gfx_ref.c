@@ -24,14 +24,33 @@
 #define gfxb_gpu_kinds_frame refb_gpu_kinds_frame
 #define gfxb_gpu_kind refb_gpu_kind
 #define gfxb_gpu_kind_call refb_gpu_kind_call
+#define gfxb_wave_table refb_wave_table
+#define gfxb_wave_table_call refb_wave_table_call
+#define gfxb_wave_tile refb_wave_tile
+#define gfxb_wave_tile_call refb_wave_tile_call
+#define gfxb_wave_shader_ok refb_wave_shader_ok
+#define gfxb_model_mtx2 refb_model_mtx2
+#define gfxb_model_mtx2_call refb_model_mtx2_call
+#define gfxb_model_mtx2_ok refb_model_mtx2_ok
+#define gfxb_interp_frame refb_interp_frame
+#define gfxb_interp_call refb_interp_call
+#define gfxb_interp_check_counts refb_interp_check_counts
 #define gfxb_walk_frame_start refb_walk_frame_start
 #define gfxb_walk_draw_indexed refb_walk_draw_indexed
 #define gfxb_walk_coverage refb_walk_coverage
 #define gfxb_model_split_totals refb_model_split_totals
 #define gGfxbModelSplitOn gRefbModelSplitOn
+#define gfxb_frame_parts_totals refb_frame_parts_totals
+#define gfxb_frame_cuts_line refb_frame_cuts_line
+#define gGfxbFramePartsOn gRefbFramePartsOn
 #define gfxb_sprite_points refb_sprite_points
 #define gfxb_draw_sprites refb_draw_sprites
+#define gfxb_sprite_table refb_sprite_table
+#define gfxb_draw_sprite_table refb_draw_sprite_table
 #define host_frames_rendered ref_frames_rendered
+#define gfxb_soft_ready refb_ready
+// The whole-screen buffers from the heap, only once a snapshot or DKR_DIFF_EVERY starts it (refb_init)
+#define GFX_SOFT_HEAP_BUFFERS 1
 #include <stdlib.h>
 // None of the host renderer's own debug settings apply here.
 #define getenv(name) ((char *) 0)

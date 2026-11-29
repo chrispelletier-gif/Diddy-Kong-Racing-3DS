@@ -326,17 +326,30 @@ void plat_3ds_pause_renderer(int pause) {
  * cores. A race is paused first, as START would, so it does not carry on the moment the transfer ends. Not during a
  * test run (its progress reports go out between races, and a held race would spoil its timings). The bottom screen's
  * own thread still draws the progress. Calls nest: the last release lets the game go.
+ *
+ * DKR_NET_HOLD_RUN (default 1 on an Old 3DS): a test run's results (the end-of-run send, Send test results again and
+ * Send test 6x, bugreport_3ds.c) hold the game too, test run or not. The races are over when they go, so the pause
+ * costs nothing, and the game, the two-core renderer and the sound no longer run beside a 1.6 MB compress and TLS
+ * upload on the game's core. The send used to rely on the test run having switched itself off a moment earlier (a
+ * race between two threads); now it is asked for. Progress reports in the middle of a long run keep the old way.
  */
 long port_autorun_enabled(void);
+static volatile int sNetResults; // plat_3ds_net_results_send
 
-void plat_3ds_hold_game_for_net(int hold) {
+void plat_3ds_net_results_send(int on) {
+    sNetResults = on;
+}
+
+int plat_3ds_hold_game_for_net(int hold) {
     static LightLock sHoldLock = 1; // Unlocked
     static int sHolds, sHolding;
+    int held;
     LightLock_Lock(&sHoldLock);
     if (hold) {
-        if (sHolds++ == 0 && plat_switch("DKR_NET_HOLD", !sNew3DS) != 0 && !port_autorun_enabled()) {
+        int results = sNetResults && plat_switch("DKR_NET_HOLD_RUN", !sNew3DS) != 0;
+        if (sHolds++ == 0 && plat_switch("DKR_NET_HOLD", !sNew3DS) != 0 && (results || !port_autorun_enabled())) {
             unsigned long long start = plat_time_ns();
-            plat_log("network: holding the game while it runs (DKR_NET_HOLD)");
+            plat_log("network: holding the game while it runs (DKR_NET_HOLD%s)", results ? ", results send" : "");
             plat_request_game_pause();
             svcSleepThread(100 * 1000 * 1000); // A few frames for a race to take the pause
             sHolding = 1;
@@ -352,7 +365,9 @@ void plat_3ds_hold_game_for_net(int hold) {
         sPauseRequested = sAwayPause;
         plat_log("network: game released");
     }
+    held = sHolding;
     LightLock_Unlock(&sHoldLock);
+    return held;
 }
 
 void port_audio_output_exit(void);

@@ -13,7 +13,9 @@
 #include <string.h>
 
 #include "gfx/gfx_backend.h"
+#include "gfx/gfx_frame_cuts.h"
 #include "gfx/gfx_split.h"
+#include "gfx/gfx_waves.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
 #include "plat/settings.h"
@@ -51,6 +53,7 @@ typedef struct C3DContextStart {
     size_t cmdBufSize;
     float cmdBufUsage;
     u32 flags; // Which groups of settings C3Di_UpdateContext writes next (citro3d's C3DiF_ bits, below)
+    shaderProgram_s *program; // The bound program (C3D_BindProgram; DKR_PROG_SWITCH's light switch reads it)
 } C3DContextStart;
 extern C3DContextStart __C3D_Context;
 // Where citro3d's own code (C3D_TexBind) finds the flags.
@@ -90,6 +93,7 @@ typedef struct C3DVertexOld { // VFMT_OLD
 /* VFMT_MODEL is the game's own vertices for GPU vertex maths (P30, GfxModelVertex): s16 position and texture
  * coordinates and byte colours, 16 bytes; the second coordinates come from the fixed attribute. */
 /* VFMT_SPRITE is a sprite point for the geometry shader (P60 D, SpriteGpuPoint below): seven attributes, v0 to v6. */
+/* VFMT_STAB is a sprite table vertex (P65 rank 1, gfx_backend.h GfxTabVertex): two s16 x 4 and a byte x 4 attribute. */
 typedef struct SpriteGpuPoint {
     float p[4], e1[4], e2[4]; // In the 3DS screen's clip space (to_screen's, z not yet pinned)
     float tc[4];              // p's texture coordinates, then e1's
@@ -97,9 +101,9 @@ typedef struct SpriteGpuPoint {
     u8 color[4];              // The colour, with p's alpha
     u8 alpha[4];              // q's, r's and d's alpha, then 0
 } SpriteGpuPoint;
-enum { VFMT_SHORT, VFMT_LONG, VFMT_OLD, VFMT_MODEL, VFMT_SPRITE, VFMT_COUNT };
+enum { VFMT_SHORT, VFMT_LONG, VFMT_OLD, VFMT_MODEL, VFMT_SPRITE, VFMT_STAB, VFMT_COUNT };
 static const int sVfmtStride[VFMT_COUNT] = { sizeof(C3DVertex), sizeof(C3DVertex2), sizeof(C3DVertexOld),
-                                             sizeof(GfxModelVertex), sizeof(SpriteGpuPoint) };
+                                             sizeof(GfxModelVertex), sizeof(SpriteGpuPoint), sizeof(GfxTabVertex) };
 _Static_assert(sizeof(SpriteGpuPoint) == 88, "the sprite point format's attributes must add up to its stride");
 _Static_assert(sizeof(GfxModelVertex) == 16, "the model vertex format's attributes must add up to its stride");
 static C3D_AttrInfo sVfmtAttr[VFMT_COUNT];
@@ -210,6 +214,11 @@ typedef struct VertConsts {
 static int sEyeUniform = -1; // The shader's eye uniform register, if found
 static int sStereoOnce;      // DKR_STEREO_ONCE (P33): stereo frames made once and drawn twice, see stereo_once_lists
 static int sOnceFrame;       // This frame is
+static int sInterpFrame;     // DKR_INTERP60: this frame is made for two runs, two pictures (gpu_interp.inc)
+static volatile int sInterpChain; // gpu_interp.inc: 0 idle, 1 and 2 its runs on the GPU, 3 its second picture waits
+static shaderProgram_s sProgramI; // interp.v.pica (gpu_interp.inc)
+static int sEyeUniformI;
+static void init_interp(void);
 static int stereo_wanted(float slider);
 #define EYE_CMD_WORDS 128
 /* citro3d's flags (internal.h C3DiF_*): the target, and the groups of settings a frame made once writes again at its
@@ -230,6 +239,8 @@ static const struct RawBlock *sRawLast; // The block the GPU has from the last d
 static int raw_set_all_state(const GfxDrawState *state, float *su0, float *sv0, float *su1, float *sv1);
 static int raw_again(void);
 static void raw_emit_uniforms(unsigned changed);
+static void init_model_programs(void);            // P65 slim programs (below, with model_program)
+static void model_programs_frame_drawn(int frame); // Their hang markers: a frame drawn with them
 static void raw_draw_elements(int count, const u16 *indices);
 static void raw_frame_start(void);
 static void raw_read_switches(void);
@@ -327,6 +338,44 @@ static void gpu_flush(const void *data, u32 size) {
 }
 
 /*
+ * P57 E step 2 (proposals/3ds-old3ds-frame-start-end-plan.md): cuts for the parts of the backend's frame start and end
+ * (GFXB_FPART_*), each behind its own switch (read_switches), default off until the Old 3DS switch bench picks them:
+ *  - DKR_FE_FLUSH (vertex flush, command lists, C3D_FrameEnd): the frame's command list parts and the rest of the list
+ *    (split off here instead of in C3D_FrameEnd, so the GSP service no longer flushes it in its own process) written
+ *    out of the data cache by one system call over the span they share in the slot's buffer, not one per part.
+ *    1 = clean and invalidate (svcFlushProcessDataCache, as now); 2 = clean only (svcStoreProcessDataCache: the GPU
+ *    only reads these, so nothing needs dropping from the cache), for the vertices and indices too.
+ *    DKR_FE_FLUSH_CHECK (1 default, 2 broken on purpose: the merged range left out of the check, rule K6): every list
+ *    handed to the GPU lies inside a flushed range (gfx_frame_cuts.h).
+ *  - DKR_FE_PRESENT_EVENT (present): a frame whose screen swap is still pending waits for the top screen's VBlank
+ *    event instead of polling in 0.5 ms sleeps (each of which can cost the system core's time slice).
+ *    DKR_FE_PRESENT_CHECK (1 default, 2 broken on purpose: counted before the wait): the swap is shown after it.
+ *  - DKR_FE_QUEUE_HELPER (C3D_FrameEnd): the GPU queue's start (its first jobs' submission and the GSP request) handed
+ *    to a thread on the game core, 1 above the game (as libctru's GSP event thread), 2 below it (the game's idle time).
+ *    The queue is only waited on, stopped or cleared once that thread (or, after 3 ms, the renderer itself) started
+ *    it. DKR_FE_QUEUE_CHECK (1 default, 2 broken on purpose: one job more counted): every clear finds the queue done.
+ * gfxb_frame_cuts_line reports them (the log and autorun_cores.txt) and puts the checks in the results' chk cells.
+ */
+static int sFeFlush, sFeFlushCheck = 1, sFePresent, sFePresentCheck = 1, sFeHelper, sFeQueueCheck = 1;
+static unsigned int sFeFlushFrames, sFeFlushCalls, sFeFlushLists, sFeFlushMissing, sFeFlushChecked;
+static unsigned long long sFeFlushBytes;
+static unsigned int sFePresentWaits, sFePresentStill;
+static volatile unsigned int sFeHanded, sFeByHelper, sFeBySelf, sFeClears, sFeClearsWrong;
+
+/* DKR_FE_FLUSH: a range written out for the GPU, by one system call (clean only with 2). */
+static void fe_store(const void *data, u32 size) {
+    sLastFlushData = data;
+    sLastFlushSize = size;
+    if (sFeFlush == 2) {
+        svcStoreProcessDataCache(CUR_PROCESS_HANDLE, (u32) data, size);
+    } else {
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32) data, size);
+    }
+    sFeFlushCalls++;
+    sFeFlushBytes += size;
+}
+
+/*
  * Textures in VRAM (roadmap item P17). Every texture used to live in the linear heap in main memory, so the GPU
  * fetched its texels over the bus the CPU uses too; VRAM is the GPU's own. The CPU may not write VRAM (a write there
  * is a data abort, bug report #172), so with DKR_TEX_VRAM=1 a texture is still made and written in the linear heap,
@@ -400,7 +449,9 @@ static void move_shares(const void *from, void *to) {
 static void promote_textures(void) {
     C3DTexture *t;
     int done = 0;
-    if (sToVram == 0) {
+    if (sToVram == 0 || sInterpChain == 1 || sInterpChain == 2) {
+        // The 60 Hz picture's second run is queued from the GSP's thread (gpu_interp.inc): not two threads adding
+        // to the queue at once. The textures go to VRAM on a later frame.
         return;
     }
     for (t = sTextures; t != NULL && sToVram > 0 && done < PROMOTE_PER_FRAME; t = t->next) {
@@ -487,6 +538,24 @@ static void flush_new_vertices(void) {
     }
     if (sIboUsed > sIboFlushed && sIbo != NULL) {
         gpu_flush(sIbo + sIboFlushed, (sIboUsed - sIboFlushed) * sizeof(u16));
+    }
+    sIboFlushed = sIboUsed;
+}
+
+/* DKR_FE_FLUSH: flush_new_vertices by system call (clean only with 2), whatever DKR_SVC_FLUSH says. */
+static void fe_flush_new_vertices(void) {
+    if (sVboFlushed > sVboUsed) {
+        sVboFlushed = 0;
+    }
+    if (sVboUsed > sVboFlushed) {
+        fe_store(sVbo + sVboFlushed, sVboUsed - sVboFlushed);
+    }
+    sVboFlushed = sVboUsed;
+    if (sIboFlushed > sIboUsed) {
+        sIboFlushed = 0;
+    }
+    if (sIboUsed > sIboFlushed && sIbo != NULL) {
+        fe_store(sIbo + sIboFlushed, (sIboUsed - sIboFlushed) * sizeof(u16));
     }
     sIboFlushed = sIboUsed;
 }
@@ -579,6 +648,12 @@ PLAT_COLD static void init_vertex_formats(void) {
     for (i = 0; i < VFMT_COUNT; i++) {
         attr = &sVfmtAttr[i];
         AttrInfo_Init(attr);
+        if (i == VFMT_STAB) {
+            AttrInfo_AddLoader(attr, 0, GPU_SHORT, 4);
+            AttrInfo_AddLoader(attr, 1, GPU_SHORT, 4);
+            AttrInfo_AddLoader(attr, 2, GPU_UNSIGNED_BYTE, 4);
+            continue;
+        }
         if (i == VFMT_SPRITE) {
             int k;
             for (k = 0; k < 5; k++) {
@@ -632,8 +707,8 @@ static void __attribute__((noinline)) bind_vertex_format(int fmt) {
     }
     BufInfo_Init(buf);
     BufInfo_Add(buf, sVbo + sVfmtBase, sVfmtStride[fmt],
-                fmt == VFMT_SPRITE ? 7 : fmt == VFMT_SHORT || fmt == VFMT_MODEL ? 3 : 4,
-                fmt == VFMT_SPRITE ? 0x6543210 : fmt == VFMT_SHORT || fmt == VFMT_MODEL ? 0x210 : 0x3210);
+                fmt == VFMT_SPRITE ? 7 : fmt == VFMT_SHORT || fmt == VFMT_MODEL || fmt == VFMT_STAB ? 3 : 4,
+                fmt == VFMT_SPRITE ? 0x6543210 : fmt == VFMT_SHORT || fmt == VFMT_MODEL || fmt == VFMT_STAB ? 0x210 : 0x3210);
     sBufMesh = NULL;
     if (sVfmtBound >= 0) {
         sVfmtSwitches++;
@@ -671,6 +746,10 @@ static void transform_frame_drawn(int frame);
 static void sprite_gs_init(void);
 static void sprite_gs_frame_drawn(int frame);
 static void sprite_gs_log(void);
+static void sprite_table_init(void);
+static void prog_light_init(void); // With the model programs (DKR_PROG_SWITCH)
+static void sprite_table_frame_drawn(int frame);
+static void sprite_table_log(void);
 /* citro3d's own function that writes the changed settings to the command list (not in its public header). */
 void C3Di_UpdateContext(void);
 
@@ -1779,9 +1858,14 @@ static void apply_screen_mode(void) {
     if (stereo && slider <= 0.0f) {
         slider = 1.0f;
     }
-    int wide800 = plat_switch("BENCH_WIDE800", s800Setting) && !stereo && !sWideUnsupported;
+    // The Old 3DS 60 fps mode (plat.h plat_o3ds_60_live): its 60 fps frames drop anti-aliasing and 800 pixels
+    // (DKR_O3DS_60_AA=1, the 60 fps bench's row, keeps them, to measure what they cost); 3D frames run at 30.
+    int sixty;
+    gPlatStereoFrames = stereo;
+    sixty = plat_o3ds_60_mode() && plat_frame_retraces() == 1 && !plat_switch("DKR_O3DS_60_AA", 0);
+    int wide800 = plat_switch("BENCH_WIDE800", s800Setting) && !stereo && !sixty && !sWideUnsupported;
     int depth24 = plat_switch("DKR_DEPTH24", 0) != 0;
-    int aa = stereo ? PLAT_AA_OFF : sWantedAa;
+    int aa = stereo || sixty ? PLAT_AA_OFF : sWantedAa;
     int scale = aa != PLAT_AA_OFF ? 2 : 1;
     int across = (aa == PLAT_AA_4X || wide800) ? 2 : 1;
     int newTarget;
@@ -1938,7 +2022,11 @@ void gfxb_init(void) {
     C3D_BindProgram(&sProgram);
     sEyeUniform = shaderInstanceGetUniformLocation(sProgram.vertexShader, "eye");
     init_transform();
+    init_model_programs();
+    init_interp(); // gpu_interp.inc
     sprite_gs_init();
+    sprite_table_init();
+    prog_light_init(); // DKR_PROG_SWITCH=1: which programs can be switched the light way
 
     init_vertex_formats();
     alloc_frame_slots();
@@ -2046,14 +2134,21 @@ __attribute__((used)) u8 *__wrap_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide
 }
 
 /* What libctru's gfxPresentFramebuffer does for the top screen, with our buffer (in linear memory). */
+static void triple_present_buf(int buf, bool hasStereo);
 static void triple_present(bool hasStereo) {
+    triple_present_buf(sTripleNext, hasStereo);
+    sTripleSwaps++;
+}
+
+/* Buffer buf presented (triple_present; the 60 Hz picture's own presents, gpu_interp.inc). */
+static void triple_present_buf(int buf, bool hasStereo) {
     GSPGPU_FramebufferFormat format = gfxGetScreenFormat(GFX_TOP);
     // Bits 8-9 say where the buffer lives: 1 main memory, 3 VRAM (as libctru's gfxPresentFramebuffer sets them). The
     // screen shows either way, but the HOME menu's picture of the game is read the way they say: a VRAM buffer
     // (DKR_FB_VRAM) marked as main memory came out as a white and grey box when the HOME menu opened and closed
     // ("Fix grey box after HOME resume", 2026-11-12).
     u32 mode = format | ((sTripleSetNow == 1 ? 3u : 1u) << 8);
-    const u8 *fbA = sTriple[sTripleNext], *fbB = fbA;
+    const u8 *fbA = sTriple[buf], *fbB = fbA;
     if (gfxIs3D()) {
         mode |= BIT(5);
         fbB = hasStereo ? fbA + TRIPLE_BYTES / 2 : fbA;
@@ -2066,10 +2161,9 @@ static void triple_present(bool hasStereo) {
         sTripleShown = sTriplePresented;
         sTripleMaybe = -1;
     }
-    sTriplePresented = sTripleNext;
+    sTriplePresented = buf;
     sTripleId ^= 1;
     gspPresentBuffer(GSP_SCREEN_TOP, sTripleId, fbA, fbB, GSP_SCREEN_WIDTH * gspGetBytesPerPixel(format), mode);
-    sTripleSwaps++;
 }
 
 /* P56 K7: the pictures that reached the screen (plat/shown.h), from the top screen's swaps. GSP thread; the
@@ -2143,16 +2237,8 @@ static int fb_vram_wanted(void);   // gpu_cuts.inc
 static int triple_use_set(int vram);
 static u8 *sTripleSets[2][3];
 
-static int triple_choose(void) {
-    int i;
-    if (sTripleFrame && !triple_poll(triple_swapped)) {
-        plat_log("top screen: the last frame's swap never came, two buffers from now");
-        sTripleFail = 1;
-    }
-    sTripleFrame = 0;
-    if (!sTripleWanted || sStereo || sTripleFail) {
-        return 0;
-    }
+/* The three buffers made (or moved) if they need to be; 0 if there is no room for them. */
+static int triple_alloc(void) {
     if (fb_vram_wanted() != sTripleSetNow || sTriple[0] == NULL) {
         // The buffers in VRAM (DKR_FB_VRAM, gpu_cuts.inc), else in linear memory.
         if (!(fb_vram_wanted() && triple_use_set(1))) {
@@ -2171,6 +2257,19 @@ static int triple_choose(void) {
                 return 0;
             }
         }
+    }
+    return 1;
+}
+
+static int triple_choose(void) {
+    int i;
+    if (sTripleFrame && !triple_poll(triple_swapped)) {
+        plat_log("top screen: the last frame's swap never came, two buffers from now");
+        sTripleFail = 1;
+    }
+    sTripleFrame = 0;
+    if (!sTripleWanted || sStereo || sTripleFail || !triple_alloc()) {
+        return 0;
     }
     i = triple_free();
     if (i < 0 && triple_poll(triple_shown)) {
@@ -2208,6 +2307,15 @@ static void wait_for_present(void) {
     }
     sPresentWaits++;
     start = plat_time_ns();
+    if (sFePresent) {
+        // DKR_FE_PRESENT_EVENT (P57 E step 2): woken by the VBlank that shows it, not by polling in short sleeps.
+        gspWaitForEvent(GSPGPU_EVENT_VBlank0, true);
+        sFePresentWaits++;
+        if (sFePresentCheck != 0) {
+            // Broken on purpose (2, rule K6): counted as still pending, as it was before the wait.
+            sFePresentStill += sFePresentCheck == 2 || gspIsPresentPending(GSP_SCREEN_TOP);
+        }
+    }
     // Polled, at most two refreshes: the next VBlank shows it.
     for (i = 0; i < 70 && gspIsPresentPending(GSP_SCREEN_TOP); i++) {
         svcSleepThread(500 * 1000);
@@ -3350,6 +3458,120 @@ static void split_command_list(void) {
     }
 }
 
+/*
+ * DKR_FE_QUEUE_HELPER (P57 E step 2, see fe_store): C3D_FrameEnd's start of the GPU queue (gxCmdQueueRun: the first
+ * jobs written to the GSP's shared memory and, for the first, the request to the GSP service) run by a thread on the
+ * game core, so that the system core's renderer goes on at once. libctru's queue may not be waited on, stopped or
+ * cleared before it has been started (a clear while it runs is a panic), so those calls are wrapped
+ * (-Wl,--wrap=gxCmdQueueWait/Stop/Clear in port/Makefile, DKR_FE_QUEUE_WRAPS) to first wait for the hand-off: up to
+ * FE_GRACE_NS for the helper, then the renderer starts the queue itself. Who starts it is decided by one atomic swap
+ * (sFeState 1 -> 2), so it is started once. Built only where the wraps are (not in the backend replay).
+ */
+void __real_gxCmdQueueRun(gxCmdQueue_s *queue);
+#if DKR_FE_QUEUE_WRAPS
+#define FE_GRACE_NS 3000000LL
+bool __real_gxCmdQueueWait(gxCmdQueue_s *queue, s64 timeout);
+void __real_gxCmdQueueStop(gxCmdQueue_s *queue);
+void __real_gxCmdQueueClear(gxCmdQueue_s *queue);
+static volatile int sFeState; // 0 nothing handed over, 1 handed over, 2 being started
+static gxCmdQueue_s *volatile sFeQueue;
+static LightEvent sFeGo, sFeDone;
+static int sFeHelperUp, sFeHelperPrio; // 1 running (at sFeHelperPrio), -1 couldn't be started
+static Thread sFeThread;
+static int sFeHandOff;                 // Set around C3D_FrameEnd: its queue start may be handed over
+
+static void fe_helper(void *arg) {
+    (void) arg;
+    for (;;) {
+        LightEvent_Wait(&sFeGo);
+        if (__sync_bool_compare_and_swap(&sFeState, 1, 2)) {
+            __real_gxCmdQueueRun(sFeQueue);
+            sFeByHelper++;
+            __atomic_store_n(&sFeState, 0, __ATOMIC_RELEASE);
+            LightEvent_Signal(&sFeDone);
+        }
+    }
+}
+
+/* Before anything else touches the queue: it has been started (by the helper, or here after FE_GRACE_NS). */
+static void fe_queue_sync(void) {
+    unsigned long long start;
+    if (__atomic_load_n(&sFeState, __ATOMIC_ACQUIRE) == 0) {
+        return;
+    }
+    start = plat_time_ns();
+    while (__atomic_load_n(&sFeState, __ATOMIC_ACQUIRE) == 1 && plat_time_ns() - start < (unsigned long long) FE_GRACE_NS) {
+        LightEvent_WaitTimeout(&sFeDone, 500000);
+    }
+    if (__sync_bool_compare_and_swap(&sFeState, 1, 2)) {
+        __real_gxCmdQueueRun(sFeQueue); // The helper is late: started here, as without it
+        sFeBySelf++;
+        __atomic_store_n(&sFeState, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&sFeState, __ATOMIC_ACQUIRE) != 0) {
+        LightEvent_WaitTimeout(&sFeDone, 500000); // The helper is starting it now
+    }
+}
+
+/* From __wrap_gxCmdQueueRun (gpu_cuts.inc): TRUE when the start was handed to the helper. */
+static int fe_take_run(gxCmdQueue_s *queue) {
+    if (!sFeHandOff || !sFeHelper) {
+        fe_queue_sync(); // (Nothing should start a queue while one waits for the helper, but never twice.)
+        return 0;
+    }
+    if (sFeHelperUp == 0) {
+        LightEvent_Init(&sFeGo, RESET_ONESHOT);
+        LightEvent_Init(&sFeDone, RESET_ONESHOT);
+        sFeHelperPrio = sFeHelper == 1 ? 0x1A : 0x3E;
+        sFeThread = threadCreate(fe_helper, NULL, 8 * 1024, sFeHelperPrio, 0, true);
+        sFeHelperUp = sFeThread != NULL ? 1 : -1;
+        plat_log("frame end: GPU queue start helper on the game core %s (priority 0x%X)",
+                 sFeHelperUp > 0 ? "started" : "NOT started", sFeHelperPrio);
+    } else if (sFeHelperUp > 0 && sFeHelperPrio != (sFeHelper == 1 ? 0x1A : 0x3E)) {
+        // The switch bench moved it to the other setting: its priority follows.
+        sFeHelperPrio = sFeHelper == 1 ? 0x1A : 0x3E;
+        svcSetThreadPriority(threadGetHandle(sFeThread), sFeHelperPrio);
+        plat_log("frame end: GPU queue start helper now at priority 0x%X", sFeHelperPrio);
+    }
+    if (sFeHelperUp <= 0) {
+        return 0;
+    }
+    sFeQueue = queue;
+    __atomic_store_n(&sFeState, 1, __ATOMIC_RELEASE);
+    sFeHanded++;
+    LightEvent_Signal(&sFeGo);
+    return 1;
+}
+
+__attribute__((used)) bool __wrap_gxCmdQueueWait(gxCmdQueue_s *queue, s64 timeout) {
+    fe_queue_sync();
+    return __real_gxCmdQueueWait(queue, timeout);
+}
+
+__attribute__((used)) void __wrap_gxCmdQueueStop(gxCmdQueue_s *queue) {
+    fe_queue_sync();
+    __real_gxCmdQueueStop(queue);
+}
+
+__attribute__((used)) void __wrap_gxCmdQueueClear(gxCmdQueue_s *queue) {
+    fe_queue_sync();
+    if (sFeHelper && sFeQueueCheck != 0 && queue->numEntries > 0) {
+        // DKR_FE_QUEUE_CHECK: every job the queue held was done before it is cleared (2: broken on purpose, K6).
+        sFeClears++;
+        sFeClearsWrong += gfx_fc_clear_wrong(queue->lastEntry, queue->numEntries, sFeQueueCheck == 2);
+    }
+    __real_gxCmdQueueClear(queue);
+}
+#else
+static inline void fe_queue_sync(void) {
+}
+static inline int fe_take_run(gxCmdQueue_s *queue) {
+    (void) queue;
+    return 0;
+}
+#endif
+
 #include "gpu_cuts.inc"
 
 /******************************** Stereo ********************************/
@@ -3821,6 +4043,12 @@ static void adaptive_observe(const FrameSlot *slot, float gpuMs) {
  * Waits for the GPU to finish the frame it was given last, and begins a citro3d frame (which sets citro3d's own
  * command buffer: the caller sets the slot's). Then that frame's freed textures are deleted.
  */
+/* citro3d's frame begun, if the GPU has finished: also the 60 Hz picture's second run, which the GSP's thread queues
+ * once the first is done (the queue is idle for a moment in between). */
+static int frame_begin(void) {
+    return sInterpChain != 1 && sInterpChain != 2 && C3D_FrameBegin(C3D_FRAME_NONBLOCK);
+}
+
 static void wait_for_gpu(int measure) {
     unsigned long long waitStart;
     if (sFrameCount < 3) {
@@ -3833,11 +4061,11 @@ static void wait_for_gpu(int measure) {
         plat_log("DKR_GPU_HANG_TEST: writing gpu_hang.txt as a hang would");
         save_gpu_hang();
     }
-    if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
+    if (!frame_begin()) {
         // Poll instead of blocking, so that a GPU that never finishes the previous frame gets reported.
         unsigned long long start = plat_time_ns();
         int reported = 0;
-        while (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
+        while (!frame_begin()) {
             if (!reported && plat_time_ns() - start > 3000000000ULL) {
                 reported = 1;
                 gPlatGfxStage = "GPU not responding";
@@ -3851,7 +4079,9 @@ static void wait_for_gpu(int measure) {
     }
     if (sOnGpu >= 0) {
         transform_frame_drawn(sSlots[sOnGpu].frame);
+        model_programs_frame_drawn(sSlots[sOnGpu].frame);
         sprite_gs_frame_drawn(sSlots[sOnGpu].frame);
+        sprite_table_frame_drawn(sSlots[sOnGpu].frame);
         adaptive_observe(&sSlots[sOnGpu], C3D_GetDrawingTime());
     }
     timeline_take(sOnGpu); // gpu_cuts.inc
@@ -3907,7 +4137,9 @@ static int sTransformOn;     // This frame is drawn with transform.v.pica
 static int sTransformTestFrame = -1; // The first frame drawn with it this run, until it is known to work
 static int sEyeUniformP, sEyeUniformT; // The eye uniform of each program
 
-enum { UNIF_MTX, UNIF_CAMOFF = 4, UNIF_TEXA, UNIF_TEXC, UNIF_TEXB, UNIF_FOGP, UNIF_LIGHT, UNIF_COUNT };
+/* UNIF_DLT: the 60 Hz picture's delta rows (interp.v.pica only, DKR_INTERP60, gpu_interp.inc); set only while that
+ * program is bound. */
+enum { UNIF_MTX, UNIF_CAMOFF = 4, UNIF_TEXA, UNIF_TEXC, UNIF_TEXB, UNIF_FOGP, UNIF_LIGHT, UNIF_DLT, UNIF_COUNT = UNIF_DLT + 4 };
 static int sUnifLoc[UNIF_COUNT];
 static float sUnifVal[UNIF_COUNT][4];
 static int sUnifKnown; // sUnifVal holds what citro3d has
@@ -3936,7 +4168,10 @@ static void init_transform(void) {
     sProgramTUsable = sShaderDvlb->numDVLE >= 2 && shaderProgramSetVsh(&sProgramT, &sShaderDvlb->DVLE[1]) == 0;
     sEyeUniformP = sEyeUniform;
     sEyeUniformT = sProgramTUsable ? shaderInstanceGetUniformLocation(sProgramT.vertexShader, "eye") : -1;
-    for (i = 0; i < UNIF_COUNT; i++) {
+    for (i = UNIF_DLT; i < UNIF_COUNT; i++) {
+        sUnifLoc[i] = -1; // transform.v.pica has no delta rows (interp.v.pica, gpu_interp.inc)
+    }
+    for (i = 0; i < UNIF_DLT; i++) {
         int name = i < UNIF_CAMOFF ? 0 : i - UNIF_CAMOFF + 1;
         int loc = sProgramTUsable ? shaderInstanceGetUniformLocation(sProgramT.vertexShader, sNames[name]) : -1;
         sUnifLoc[i] = loc >= 0 && i < UNIF_CAMOFF ? loc + i : loc;
@@ -4022,7 +4257,12 @@ static inline void unif_write_twice(void) {
 }
 
 /* The uniforms for a draw the CPU transformed: the shader passes it through, as shader.v.pica does. */
+static void model_program(int prog);
+static int sProgCur;
 static void PLAT_COLD set_cpu_uniforms_now(void) {
+    if (sProgCur != 0) { // A slim program (P65) drew the last model draw: transform.v.pica again
+        model_program(0);
+    }
     set_unif(UNIF_MTX + 0, 1.0f, 0.0f, 0.0f, 0.0f);
     set_unif(UNIF_MTX + 1, 0.0f, 1.0f, 0.0f, 0.0f);
     set_unif(UNIF_MTX + 2, 0.0f, 0.0f, 1.0f, 0.0f);
@@ -4054,6 +4294,14 @@ static inline void set_cpu_uniforms(void) {
  * matrix takes to x = y = w = 0) is taken off each vertex first, which is exact for whole numbers this size, and the
  * matrix only keeps what is left of its offset.
  */
+/* P68 step 5 (transform2.v.pica, GFX_MODEL_PROG_MTX2): the second matrix as given (gfxb_model_mtx2), where its four
+ * uniform rows go (stab rows 54..57: the waves use 0..53, and the sprite table program rewrites all of stab on its own
+ * draws, so they are written before every two-matrix draw), and the camera offset the last model draw's matrix was
+ * given (set_model_uniforms), which the second matrix shares. */
+static float sMtx2[4][4];
+static int sMtx2Loc = -1;
+static double sLastCam[3];
+
 static void set_model_uniforms(const GfxModelParams *p, float su0, float sv0, float su1, float sv1) {
 #ifdef PICA_ALL
     // PICA_ALL: the camera solve in single precision (the camera is rounded to whole numbers anyway, and only the
@@ -4160,6 +4408,7 @@ rest:
         set_unif(UNIF_MTX + k, (float) rows[k][0], (float) rows[k][1], (float) rows[k][2], (float) t);
     }
 #endif
+    sLastCam[0] = cam[0], sLastCam[1] = cam[1], sLastCam[2] = cam[2]; // (P68 step 5: the second matrix's too)
     set_unif(UNIF_CAMOFF, (float) cam[0], (float) cam[1], (float) cam[2], 0.0f);
     set_unif(UNIF_TEXA, p->texScale[0] * su0, -p->texScale[1] * sv0, p->texScale[2] * su1, -p->texScale[3] * sv1);
     set_unif(UNIF_TEXC, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -4183,13 +4432,22 @@ rest:
 
 /* At the start of a frame: binds the program the frame is drawn with, and watches the first frames drawn with the
  * transform one (see above). */
+static int sInterpBound;
+static shaderProgram_s *sProgBase; // The frame's program (set here; defined with the model programs below)
+static void interp_use_locations(int interp);
 static void transform_frame_start(void) {
     int on = sTransformWanted && sProgramTUsable && !sTransformHung;
+    int interp = on && sInterpFrame; // DKR_INTERP60: interp.v.pica, transform.v.pica with the delta (gpu_interp.inc)
+    if (on != sTransformOn || interp != sInterpBound) {
+        sInterpBound = interp;
+        C3D_BindProgram(!on ? &sProgram : interp ? &sProgramI : &sProgramT);
+        sProgBase = !on ? &sProgram : interp ? &sProgramI : &sProgramT; // What model_program(PROG_T) binds
+        sEyeUniform = !on ? sEyeUniformP : interp ? sEyeUniformI : sEyeUniformT;
+        interp_use_locations(interp);
+        sUnifKnown = 0;
+    }
     if (on != sTransformOn) {
         sTransformOn = on;
-        C3D_BindProgram(on ? &sProgramT : &sProgram);
-        sEyeUniform = on ? sEyeUniformT : sEyeUniformP;
-        sUnifKnown = 0;
         plat_log("GPU vertex maths %s (frame %d)", on ? "on" : "off", sFrameCount);
         if (on && sTransformTestFrame == -1) {
             transform_marker_write("testing");
@@ -4204,6 +4462,523 @@ static void transform_frame_drawn(int frame) {
         sTransformTestFrame = -2;
         transform_marker_write("passed");
         plat_log("GPU vertex maths: %d frames drawn, the shader works on this console", TRANSFORM_TEST_FRAMES);
+    }
+}
+
+/*
+ * Slimmer vertex shaders for some kinds of model draws (custom shader plan P65, proposals/3ds-custom-shader-plan.md
+ * 5b and rank 3). Both are in the game's blob next to transform.v.pica and share its uniforms (picasso gives uniforms
+ * of the same name the same registers), so a switch between them keeps every uniform the GPU has:
+ *  - track.v.pica (DVLE 6, DKR_TRACK_SLIM): the native track's batches (gfx_rdp.c native_track marks them
+ *    GFX_MODEL_PROG_TRACK) without the light path and second texture factor the track never uses: 26 instructions of
+ *    the 39, the same results bit for bit (port/tools/pica_sim.py checks it in CI);
+ *  - waves.v.pica (DVLE 7, DKR_WAVE_SHADER): wave tiles' heights and colours worked out on the GPU (gfxb_draw_waves);
+ *  - transform2.v.pica (DVLE 8, DKR_KART_MTX2): kart batches of two vertex loads, each with its own matrix.
+ * The program is switched only where the kind of draw changes: the sorted opaque track is drawn as a run of buckets,
+ * and the waves as a run of tiles, so a frame has a few switches. Each switch is written twice (the GPU misses some
+ * settings written right after a draw, see drain_before_draw) and its draw's settings and uniforms too.
+ * Each shader is watched like transform.v.pica: track_slim.txt / wave_shader.txt / kart_mtx2.txt say "testing" from
+ * its first draw until 30 frames with it have been drawn, then "passed"; a start that finds "testing" (the console
+ * hung) writes "hung" and leaves that shader off until its version below changes.
+ *
+ * How a switch is written (DKR_PROG_SWITCH, Old 3DS bench race 19 freeze, proposals/3ds-race19-slim-freeze-plan.md):
+ *  0: as before, citro3d's whole program set-up (GEOSTAGE_CONFIG, VSH_COM_MODE, entry point, outmaps, AttrInfo) twice,
+ *     right after the previous draw. The slim track row froze an Old 3DS so (run of 2faee86, race 19);
+ *  1: light: the programs share one DVLP, have no geometry shader and the same outmaps (checked at start-up, light_ok),
+ *     so only the entry point, the program's constants and bool uniforms are written (each twice); nothing that
+ *     reconfigures the shader units while the previous draw's vertices may still be in them;
+ *  2: diagnosis: the command list split before each switch (the GPU finishes everything before it), then the old way.
+ * Each mode has its own marker files (track_slim_m1.txt ...), so a freeze in one mode leaves the others to be tried.
+ * The marker is written at the start of a frame that wants the shader (before any draw) or once a frame is done, never
+ * from the middle of building a frame's command list.
+ */
+#define SLIM_TEST_VERSION 1
+#define WAVE_TEST_VERSION 1
+#define MTX2_TEST_VERSION 1
+enum { PROG_T, PROG_K, PROG_W, PROG_2 };
+typedef struct ShaderTest {
+    const char *file[3], *what; // file: the marker for each DKR_PROG_SWITCH mode (0 keeps the name it always had)
+    int version, hung, testFrame; // testFrame: the first frame drawn with it, -1 before, -2 once it passed
+    int mode;    // The DKR_PROG_SWITCH mode file[] was read for, -1 before
+    int armed;   // "testing" is on the SD card for this mode (written at a frame start that wanted the shader)
+    int pending; // Drawn before it was armed: "testing" written once a frame is done (model_programs_frame_drawn)
+} ShaderTest;
+static ShaderTest sSlimTest = { { "track_slim.txt", "track_slim_m1.txt", "track_slim_m2.txt" }, "slim track shader",
+                                SLIM_TEST_VERSION, 0, -1, -1, 0, 0 };
+static ShaderTest sWaveTest = { { "wave_shader.txt", "wave_shader_m1.txt", "wave_shader_m2.txt" }, "wave shader",
+                                WAVE_TEST_VERSION, 0, -1, -1, 0, 0 };
+static ShaderTest sMtx2Test = { { "kart_mtx2.txt", "kart_mtx2_m1.txt", "kart_mtx2_m2.txt" }, "two-matrix shader",
+                                MTX2_TEST_VERSION, 0, -1, -1, 0, 0 };
+static shaderProgram_s sProgramK, sProgramW, sProgram2;
+static int sProgramKUsable, sProgramWUsable, sProgram2Usable;
+static int sProgCur = PROG_T;  // The model program citro3d has bound while sTransformOn
+static int sSlimWanted;        // DKR_TRACK_SLIM
+static int sSlimOn;            // This frame's
+static int sProgFirst;         // The program was just switched: the draw's settings and uniforms are written twice
+// Switches, slim draws, wave draws, slim draws declined (not marked unlit), two-matrix draws, light switches, list
+// splits before a switch (mode 2), shader draws left to the frame's program in a 60 Hz picture frame.
+static unsigned int sProgStats[8];
+static unsigned int sProgFrameSwitches, sProgMaxFrame; // This frame's switches, and the most in a frame (600 frames)
+static int sProgSwitchMode;    // DKR_PROG_SWITCH (read with the frame's switches)
+static int sWaveSwitchOn, sMtx2SwitchOn; // DKR_WAVE_SHADER, DKR_KART_MTX2 (or its check): the walk may tag draws for them
+static shaderProgram_s *sProgBase = &sProgramT; // The frame's program (transform_frame_start): what PROG_T binds
+static int sInterpWanted;      // DKR_INTERP60 (defined with the frame's switches below)
+static shaderProgram_s sProgramST; // sprite_table.v.pica (defined with the sprite table below)
+static int sSpriteTableUsable;     // (Likewise)
+// Whether a program may be switched to and from the light way (light_ok), for PROG_T..PROG_2, then these:
+enum { LIGHT_I = 4, LIGHT_P, LIGHT_ST, LIGHT_COUNT };
+static u8 sProgLight[LIGHT_COUNT];
+
+static void shader_test_write(const ShaderTest *t, const char *what) {
+    char path[256], text[32];
+    snprintf(path, sizeof(path), "%s/%s", plat_data_dir(), t->file[t->mode > 0 ? t->mode : 0]);
+    snprintf(text, sizeof(text), "%s %d\n", what, t->version);
+    plat_save_file(path, text, strlen(text));
+}
+
+/* What an earlier run left in the marker of this switch mode; again whenever the mode changes (bench races do). */
+static void PLAT_COLD shader_test_read(ShaderTest *t, int mode) {
+    char path[256], text[32];
+    int got;
+    if (mode < 0 || mode > 2) {
+        mode = 0;
+    }
+    if (t->mode >= 0 && t->armed && t->testFrame == -1) {
+        shader_test_write(t, "unused"); // Armed but never drawn in that mode: not a hang
+    }
+    t->mode = mode;
+    t->hung = 0;
+    t->testFrame = -1;
+    t->armed = 0;
+    t->pending = 0;
+    snprintf(path, sizeof(path), "%s/%s", plat_data_dir(), t->file[mode]);
+    got = plat_load_file_start(path, text, sizeof(text) - 1);
+    if (got > 0) {
+        text[got] = '\0';
+        if ((strncmp(text, "testing ", 8) == 0 && atoi(text + 8) == t->version) ||
+            (strncmp(text, "hung ", 5) == 0 && atoi(text + 5) == t->version)) {
+            t->hung = 1;
+            shader_test_write(t, "hung");
+            plat_log("%s: left off, the GPU hung with it in an earlier run (%s)", t->what, t->file[mode]);
+        }
+    }
+}
+
+/* At a frame start (model_programs_frame_start, before any draw of the frame): "testing" on the SD card once the
+ * shader is wanted, so that a lock at its first draws leaves the marker; "unused" again if it is no longer wanted
+ * before it was ever drawn. */
+static void PLAT_COLD shader_test_arm(ShaderTest *t, int wanted) {
+    if (wanted && !t->armed && !t->hung && t->testFrame == -1) {
+        t->armed = 1;
+        shader_test_write(t, "testing");
+    } else if (!wanted && t->armed && t->testFrame == -1) {
+        t->armed = 0;
+        shader_test_write(t, "unused");
+    }
+}
+
+/* At its draws, in the middle of building a frame: only notes it (no SD card access there, plan 5c). */
+static inline void shader_test_used(ShaderTest *t) {
+    if (__builtin_expect(t->testFrame == -1, 0)) {
+        t->testFrame = sFrameCount;
+        t->pending = !t->armed;
+        plat_log("%s: first drawn (frame %d, program switch mode %d)", t->what, sFrameCount, t->mode);
+    }
+}
+
+static void shader_test_drawn(ShaderTest *t, int frame) {
+    if (__builtin_expect(t->pending, 0)) {
+        t->pending = 0;
+        t->armed = 1;
+        shader_test_write(t, "testing");
+    }
+    if (t->testFrame >= 0 && frame >= t->testFrame + TRANSFORM_TEST_FRAMES) {
+        t->testFrame = -2;
+        shader_test_write(t, "passed");
+        plat_log("%s: %d frames drawn, the shader works on this console", t->what, TRANSFORM_TEST_FRAMES);
+    }
+}
+
+static void model_programs_frame_drawn(int frame) {
+    shader_test_drawn(&sSlimTest, frame);
+    shader_test_drawn(&sWaveTest, frame);
+    shader_test_drawn(&sMtx2Test, frame);
+}
+
+/* Whether a program of the blob has transform.v.pica's uniforms at transform.v.pica's registers. */
+static int PLAT_COLD same_uniforms(shaderProgram_s *p) {
+    static const char *const sNames[] = { "eye", "mtx", "camoff", "texa", "texc", "texb", "fogp" };
+    int i;
+    for (i = 0; i < (int) (sizeof(sNames) / sizeof(sNames[0])); i++) {
+        int a = shaderInstanceGetUniformLocation(sProgramT.vertexShader, sNames[i]);
+        int b = shaderInstanceGetUniformLocation(p->vertexShader, sNames[i]);
+        if (a < 0 || a != b) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * The wave shader's uniforms (waves.v.pica: its tables in stab rows 0..49, the tile's four in rows 50..53; gfx_backend.h
+ * gfxb_wave_*). stab is shared with the sprite table program (the blob has room for one 75-row table beside the 60 Hz
+ * picture's uniforms), which rewrites it on each of its draws, so draw_table_gpu marks the wave tables and tile as
+ * needing writing again. They are written as words when a wave tile is drawn: the tile's four each wave draw, the tables at the first
+ * wave draw of a frame (and when they change or a sprite table draw came between), each twice, as the other uniforms
+ * are (unif_write_twice). citro3d's copy is kept for after the HOME menu but not marked.
+ */
+static int sWaveLocTile = -1, sWaveLocTab = -1, sWaveLocSc = -1;
+static C3D_FVec sWaveTileVec[4], sWaveTabVec[GFX_WAVE_TABLE_MAX / 4], sWaveScVec[GFX_WAVE_SCALES / 4];
+static int sWaveTileNew, sWaveTabFrame = -1, sWaveTabGiven;
+
+static void PLAT_COLD wave_init_uniforms(void) {
+    sWaveLocTab = shaderInstanceGetUniformLocation(sProgramW.vertexShader, "stab");
+    sWaveLocSc = sWaveLocTab < 0 ? -1 : sWaveLocTab + GFX_WAVE_TABLE_MAX / 4;
+    sWaveLocTile = sWaveLocTab < 0 ? -1 : sWaveLocSc + GFX_WAVE_SCALES / 4; // stab rows 50..53 (waves.v.pica)
+    if (sWaveLocTab < 0 || sWaveLocTile + 4 > 96 ||
+        shaderInstanceGetUniformLocation(sProgramW.vertexShader, "mtx") < 0) {
+        sProgramWUsable = 0;
+    }
+    plat_log("wave shader: uniforms stab %d (scales %d, tile %d)", sWaveLocTab, sWaveLocSc, sWaveLocTile);
+}
+
+static void wave_vecs(C3D_FVec *out, const float *in, int count) {
+    int i;
+    for (i = 0; i < count; i++) {
+        out[i].x = in[i * 4 + 0];
+        out[i].y = in[i * 4 + 1];
+        out[i].z = in[i * 4 + 2];
+        out[i].w = in[i * 4 + 3];
+    }
+}
+
+void gfxb_wave_table(const GfxWaveTable *table) {
+    float h[GFX_WAVE_TABLE_MAX];
+    int n = table->count < GFX_WAVE_TABLE_MAX ? table->count : GFX_WAVE_TABLE_MAX;
+    memset(h, 0, sizeof(h));
+    memcpy(h, table->heights, (size_t) (n > 0 ? n : 0) * sizeof(float));
+    wave_vecs(sWaveTabVec, h, GFX_WAVE_TABLE_MAX / 4);
+    wave_vecs(sWaveScVec, table->scales, GFX_WAVE_SCALES / 4);
+    sWaveTabFrame = -1;
+    sWaveTabGiven = 1;
+}
+
+void gfxb_wave_table_call(void *payload) {
+    gfxb_wave_table((const GfxWaveTable *) payload);
+}
+
+void gfxb_wave_tile(const float unif[16]) {
+    wave_vecs(sWaveTileVec, unif, 4);
+    sWaveTileNew = 1;
+}
+
+void gfxb_wave_tile_call(void *payload) {
+    gfxb_wave_tile((const float *) payload);
+}
+
+int gfxb_wave_shader_ok(void) {
+    return sProgramWUsable && !sWaveTest.hung && !sInterpWanted; // (No interpolation delta in waves.v.pica)
+}
+
+/* Uniform vectors as words: the start register, then their values (the order citro3d's C3D_FVec keeps). */
+static void wave_unif_words(int loc, const C3D_FVec *v, int count) {
+    int i;
+    for (i = 0; i < count; i++) {
+        C3D_FVUnif[GPU_VERTEX_SHADER][loc + i] = v[i];
+    }
+    GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000u | (u32) loc);
+    GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, (const u32 *) v, (u32) count * 4);
+}
+
+/* Before a wave draw (model_program_for, the wave program bound): what it needs that the GPU doesn't have yet. */
+static void PLAT_COLD wave_uniforms_write(void) {
+    int t, tab = sWaveTabFrame != sFrameCount && sWaveTabGiven;
+    if (!tab && !sWaveTileNew) {
+        return;
+    }
+    C3Di_UpdateContext(); // citro3d's waiting settings first, so the words land after them
+    for (t = 0; t < 2; t++) {
+        if (tab) {
+            wave_unif_words(sWaveLocTab, sWaveTabVec, GFX_WAVE_TABLE_MAX / 4);
+            wave_unif_words(sWaveLocSc, sWaveScVec, GFX_WAVE_SCALES / 4);
+        }
+        if (sWaveTileNew) {
+            wave_unif_words(sWaveLocTile, sWaveTileVec, 4);
+        }
+    }
+    if (tab) {
+        sWaveTabFrame = sFrameCount;
+    }
+    sWaveTileNew = 0;
+}
+
+/* At start-up, after init_transform: the slim programs, and what happened with them in earlier runs. */
+static void PLAT_COLD init_model_programs(void) {
+    shaderProgramInit(&sProgramK);
+    shaderProgramInit(&sProgramW);
+    sProgramKUsable = sProgramTUsable && sShaderDvlb->numDVLE >= 7 &&
+                      shaderProgramSetVsh(&sProgramK, &sShaderDvlb->DVLE[6]) == 0 && same_uniforms(&sProgramK);
+    sProgramWUsable = sProgramTUsable && sShaderDvlb->numDVLE >= 8 &&
+                      shaderProgramSetVsh(&sProgramW, &sShaderDvlb->DVLE[7]) == 0 && same_uniforms(&sProgramW);
+    if (sProgramWUsable) {
+        wave_init_uniforms();
+    }
+    shaderProgramInit(&sProgram2);
+    sProgram2Usable = sProgramTUsable && sShaderDvlb->numDVLE >= 9 &&
+                      shaderProgramSetVsh(&sProgram2, &sShaderDvlb->DVLE[8]) == 0 && same_uniforms(&sProgram2);
+    if (sProgram2Usable) {
+        int stab = shaderInstanceGetUniformLocation(sProgram2.vertexShader, "stab");
+        sMtx2Loc = stab < 0 ? -1 : stab + 54;
+        if (sMtx2Loc < 0 || sMtx2Loc + 4 > 96) {
+            sProgram2Usable = 0;
+        }
+    }
+    plat_log("slim shaders: track %s, waves %s, two matrices %s (stab row %d)", sProgramKUsable ? "found" : "NOT usable",
+             sProgramWUsable ? "found" : "NOT usable", sProgram2Usable ? "found" : "NOT usable", sMtx2Loc);
+    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", 0);
+    if (sProgSwitchMode < 0 || sProgSwitchMode > 2) {
+        sProgSwitchMode = 0;
+    }
+    shader_test_read(&sSlimTest, sProgSwitchMode);
+    shader_test_read(&sWaveTest, sProgSwitchMode);
+    shader_test_read(&sMtx2Test, sProgSwitchMode);
+}
+
+/* Whether a switch between p and transform.v.pica can be the light one (DKR_PROG_SWITCH=1): the same shader code (one
+ * DVLP, so no code upload), no geometry shader on either, and the same outputs (outmap mask, mode, clock and all 8
+ * outmap words), so the only program set-up words that differ are the entry point. */
+static int PLAT_COLD light_ok(const shaderProgram_s *p) {
+    const DVLE_s *a, *b;
+    int i;
+    if (p == NULL || p->vertexShader == NULL || sProgramT.vertexShader == NULL || p->geometryShader != NULL ||
+        sProgramT.geometryShader != NULL) {
+        return 0;
+    }
+    a = p->vertexShader->dvle;
+    b = sProgramT.vertexShader->dvle;
+    if (a == NULL || b == NULL || a->dvlp != b->dvlp || a->outmapMask != b->outmapMask || a->outmapMode != b->outmapMode ||
+        a->outmapClock != b->outmapClock) {
+        return 0;
+    }
+    for (i = 0; i < 8; i++) {
+        if (a->outmapData[i] != b->outmapData[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void PLAT_COLD prog_light_init(void) {
+    sProgLight[PROG_T] = sProgramTUsable;
+    sProgLight[PROG_K] = sProgramTUsable && sProgramKUsable && light_ok(&sProgramK);
+    sProgLight[PROG_W] = sProgramTUsable && sProgramWUsable && light_ok(&sProgramW);
+    sProgLight[PROG_2] = sProgramTUsable && sProgram2Usable && light_ok(&sProgram2);
+    sProgLight[LIGHT_I] = sProgramTUsable && sProgramI.vertexShader != NULL && light_ok(&sProgramI);
+    sProgLight[LIGHT_P] = sProgramTUsable && light_ok(&sProgram);
+    sProgLight[LIGHT_ST] = sProgramTUsable && sSpriteTableUsable && light_ok(&sProgramST);
+    plat_log("program switch: light for track %d, waves %d, two matrices %d, 60 Hz picture %d, pass-through %d, sprite "
+             "table %d",
+             sProgLight[PROG_K], sProgLight[PROG_W], sProgLight[PROG_2], sProgLight[LIGHT_I], sProgLight[LIGHT_P],
+             sProgLight[LIGHT_ST]);
+}
+
+/* The light flag of a program (sProgLight), 0 for one not known here. */
+static int prog_light_of(const shaderProgram_s *p) {
+    return p == &sProgramT    ? sProgLight[PROG_T]
+           : p == &sProgramK  ? sProgLight[PROG_K]
+           : p == &sProgramW  ? sProgLight[PROG_W]
+           : p == &sProgram2  ? sProgLight[PROG_2]
+           : p == &sProgramI  ? sProgLight[LIGHT_I]
+           : p == &sProgram   ? sProgLight[LIGHT_P]
+           : p == &sProgramST ? sProgLight[LIGHT_ST]
+                              : 0;
+}
+
+/*
+ * Binds p now, inside the frame being built, the light way (DKR_PROG_SWITCH=1): citro3d binds it (its bookkeeping:
+ * the context's program, constants and bool uniforms marked), but its program set-up (shaderProgramConfigure) and
+ * AttrInfo are not written unless they were already waiting for another reason; the constants and bool uniforms go out
+ * (C3Di_UpdateContext), then the entry point and the constants once more each, twice in all, as every switch setting
+ * is. The context's program is p, so a later full bind (frame start, HOME menu return) still configures it all.
+ * DKR_PROG_SWITCH_BREAK (K6, host check only): the entry point left out, which the replay's state compare must report.
+ * 0: the old program or p can't be switched the light way, or citro3d wants a code upload (nothing done then).
+ */
+static int PLAT_COLD prog_bind_light(shaderProgram_s *p) {
+    const u32 keep = (1u << 8) | (1u << 2); // citro3d's C3DiF_Program, C3DiF_AttrInfo
+    const u32 code = (1u << 11) | (1u << 12); // C3DiF_VshCode, C3DiF_GshCode
+    static int sBreak = -1;
+    const shaderProgram_s *old = (const shaderProgram_s *) __C3D_Context.program;
+    shaderInstance_s *vs = p->vertexShader;
+    u32 pending, entry;
+    int t, i;
+    if (old == p) {
+        return 1;
+    }
+    if (!prog_light_of(p) || !prog_light_of(old) || (__C3D_Context.flags & code) != 0) {
+        return 0;
+    }
+    if (sBreak < 0) {
+        sBreak = plat_switch("DKR_PROG_SWITCH_BREAK", 0) != 0;
+    }
+    pending = __C3D_Context.flags & keep;
+    C3D_BindProgram(p);
+    if ((__C3D_Context.flags & code) != 0) {
+        return -1; // (Not reached with one DVLP: the caller does the full set-up then)
+    }
+    __C3D_Context.flags &= ~keep | pending;
+    C3Di_UpdateContext();
+    entry = 0x7FFF0000u | (vs->dvle->mainOffset & 0xFFFF);
+    for (t = 0; t < 2; t++) {
+        if (!sBreak) {
+            GPUCMD_AddWrite(GPUREG_VSH_ENTRYPOINT, entry);
+        }
+        for (i = 0; i < vs->numFloat24Uniforms; i++) {
+            GPUCMD_AddIncrementalWrites(GPUREG_VSH_FLOATUNIFORM_CONFIG, (u32 *) &vs->float24Uniforms[i], 4);
+        }
+    }
+    sProgStats[5]++;
+    return 1;
+}
+
+/* Binds a program that isn't a model program's switch (the sprite table's and sprite GS's returns, ...) the light way
+ * when DKR_PROG_SWITCH=1 allows, else citro3d's way (C3D_BindProgram + C3Di_UpdateContext). */
+static void PLAT_COLD prog_bind_now(shaderProgram_s *p) {
+    int r = sProgSwitchMode == 1 ? prog_bind_light(p) : 0;
+    if (r == 0) {
+        C3D_BindProgram(p);
+    }
+    if (r <= 0) {
+        C3Di_UpdateContext();
+    }
+}
+
+void gfxb_model_mtx2(const float m[4][4]) {
+    memcpy(sMtx2, m, sizeof(sMtx2));
+}
+
+void gfxb_model_mtx2_call(void *payload) {
+    gfxb_model_mtx2((const float(*)[4]) payload);
+}
+
+int gfxb_model_mtx2_ok(void) {
+    return sProgram2Usable && !sMtx2Test.hung && !sInterpWanted; // (No interpolation delta in transform2.v.pica)
+}
+
+/* Before a two-matrix draw (model_draw_begin, after set_model_uniforms gave the camera offset): the second matrix's
+ * four rows, mapped to the 3DS screen and moved by the same camera offset as the first (set_model_uniforms), written
+ * twice as the other uniforms are. */
+static void PLAT_COLD mtx2_uniforms_write(void) {
+    C3D_FVec v[4];
+    double rows[4][4];
+    int r, k, t;
+    for (r = 0; r < 4; r++) {
+        rows[0][r] = sMtx2[r][1];
+        rows[1][r] = -(double) sMtx2[r][0] * sScale3D;
+        rows[2][r] = 0.5 * ((double) sMtx2[r][2] - sMtx2[r][3]);
+        rows[3][r] = sMtx2[r][3];
+    }
+    for (k = 0; k < 4; k++) {
+        double tr = rows[k][3] + sLastCam[0] * rows[k][0] + sLastCam[1] * rows[k][1] + sLastCam[2] * rows[k][2];
+        v[k].x = (float) rows[k][0];
+        v[k].y = (float) rows[k][1];
+        v[k].z = (float) rows[k][2];
+        v[k].w = (float) tr;
+    }
+    C3Di_UpdateContext(); // citro3d's waiting settings first, so the words land after them
+    for (t = 0; t < 2; t++) {
+        wave_unif_words(sMtx2Loc, v, 4);
+    }
+}
+
+/* Binds a model program now, inside the frame being built, and writes its settings twice. */
+/* PROG_T is the frame's program (sProgBase: transform.v.pica, or interp.v.pica in a 60 Hz picture frame). How it is
+ * written: DKR_PROG_SWITCH (sProgSwitchMode, see above). */
+static void PLAT_COLD model_program(int prog) {
+    shaderProgram_s *p = prog == PROG_K ? &sProgramK : prog == PROG_W ? &sProgramW : prog == PROG_2 ? &sProgram2 : sProgBase;
+    int light = 0;
+    if (sProgSwitchMode == 2 && sSlots[sRec].numParts < MAX_LIST_PARTS - 2) {
+        // Diagnosis: the GPU finishes everything so far (vertices flushed for its first part) before the switch.
+        flush_new_vertices();
+        split_command_list();
+        sProgStats[6]++;
+    }
+    if (sProgSwitchMode == 1) {
+        light = prog_bind_light(p);
+    }
+    if (light <= 0) {
+        if (light == 0) {
+            C3D_BindProgram(p);
+        }
+        C3Di_UpdateContext();
+        __C3D_Context.flags |= 1u << 8; // citro3d's C3DiF_Program: the program's settings (not its code) once more
+        C3Di_UpdateContext();
+    }
+    sProgCur = prog;
+    sProgFirst = 1;
+    sProgStats[0]++;
+    sProgFrameSwitches++;
+}
+
+/* The program a model draw uses (model_draw_begin), bound if it isn't. */
+static inline void model_program_for(const GfxModelParams *params) {
+    int want = PROG_T;
+    if (__builtin_expect(params->pad[1] != GFX_MODEL_PROG_ANY, 0)) {
+        if (sInterpBound) {
+            // A 60 Hz picture frame: the slim programs have no interpolation delta, so the frame's program draws it
+            // (the walk doesn't tag wave or two-matrix draws while DKR_INTERP60 is on: gfxb_wave_shader_ok).
+            sProgStats[7]++;
+        } else if (params->pad[1] == GFX_MODEL_PROG_WAVES) {
+            want = PROG_W;
+            sProgStats[2]++;
+            shader_test_used(&sWaveTest);
+        } else if (params->pad[1] == GFX_MODEL_PROG_MTX2) {
+            want = PROG_2;
+            sProgStats[4]++;
+            shader_test_used(&sMtx2Test);
+        } else if (sSlimOn && !params->pad[0]) {
+            want = PROG_K;
+            sProgStats[1]++;
+            shader_test_used(&sSlimTest);
+        } else if (sSlimOn) {
+            sProgStats[3]++;
+        }
+    }
+    if (__builtin_expect(want != sProgCur, 0)) {
+        model_program(want);
+    }
+    if (__builtin_expect(want == PROG_W, 0)) {
+        wave_uniforms_write();
+    }
+}
+
+/* At the start of a frame (with transform_frame_start): transform.v.pica bound again, this frame's slim switch, and
+ * the counts every 600 frames. */
+static void model_programs_frame_start(void) {
+    if (sTransformOn && sProgCur != PROG_T) {
+        C3D_BindProgram(sProgBase); // Before the frame's first draw, in a new command list: the full set-up
+    }
+    sProgCur = PROG_T;
+    if (sProgSwitchMode != sSlimTest.mode) { // DKR_PROG_SWITCH changed (a bench race): that mode's markers
+        shader_test_read(&sSlimTest, sProgSwitchMode);
+        shader_test_read(&sWaveTest, sProgSwitchMode);
+        shader_test_read(&sMtx2Test, sProgSwitchMode);
+    }
+    sSlimOn = sSlimWanted && sProgramKUsable && !sSlimTest.hung && sTransformOn && !sInterpBound;
+    shader_test_arm(&sSlimTest, sSlimOn);
+    shader_test_arm(&sWaveTest, sWaveSwitchOn && sProgramWUsable && sTransformOn && !sInterpWanted);
+    shader_test_arm(&sMtx2Test, sMtx2SwitchOn && sProgram2Usable && sTransformOn && !sInterpWanted);
+    if (sProgFrameSwitches > sProgMaxFrame) {
+        sProgMaxFrame = sProgFrameSwitches;
+    }
+    sProgFrameSwitches = 0;
+    if (sFrameCount % 600 == 0 && (sProgStats[0] | sProgStats[1] | sProgStats[2] | sProgStats[7]) != 0) {
+        plat_log("slim shaders: %u program switches (most %u in a frame; %u light, %u after a list split; switch mode "
+                 "%d), %u slim track draws, %u wave draws, %u track draws lit (left to the transform shader), %u "
+                 "two-matrix kart draws, %u left to the 60 Hz picture's program, in 600 frames",
+                 sProgStats[0], sProgMaxFrame, sProgStats[5], sProgStats[6], sProgSwitchMode, sProgStats[1],
+                 sProgStats[2], sProgStats[3], sProgStats[4], sProgStats[7]);
+        memset(sProgStats, 0, sizeof(sProgStats));
+        sProgMaxFrame = 0;
     }
 }
 
@@ -4276,6 +5051,8 @@ static int sFastClip = 1;  // DKR_FAST_CLIP (roadmap P22): triangles wholly beyo
 static int sBackendLoadMs; // DKR_BACKEND_LOAD: milliseconds of busy waiting at each frame end (tunnel bench)
 static int sDrawParts;     // DKR_DRAW_PARTS: time each draw's parts while the profiler is on (gfxb_draw_indexed)
 
+static int sInterpWanted;
+static void interp_read_switches(void);
 static void read_switches(void) {
     int recent, i;
     if (sSwitchEpoch == gPlatSwitchEpoch) {
@@ -4291,10 +5068,26 @@ static void read_switches(void) {
     // Off on an Old 3DS: switch bench run 22 (v46) counted no Jungle Falls tunnel flashes in two races with the depth
     // clear drawn, 5-11 in every other pair (#306: walls and ceiling missing for a frame or two).
     sDepthFill = plat_switch("DKR_DEPTH_FILL", !plat_old_3ds()) != 0;
-    sFillWait = plat_switch("DKR_FILL_WAIT", 0) != 0;
+    // On by default on an Old 3DS, where the native track is (gfx_rdp.c; run 54: with it, -0.7 ms game core and -1.0 ms
+    // renderer core against the usual races, the best of the native track rows).
+    sFillWait = plat_switch("DKR_FILL_WAIT", plat_old_3ds()) != 0;
     sCheckBandSafe = plat_switch("DKR_CHECK_BAND", 1) != 0;
     sBackendLoadMs = plat_switch("DKR_BACKEND_LOAD", 0);
     sFastState = plat_switch("DKR_FAST_STATE", 1) != 0;
+    // P57 E step 2: the frame start/end cuts (see fe_store)
+    sFeFlush = plat_switch("DKR_FE_FLUSH", 0);
+    sFeFlushCheck = plat_switch("DKR_FE_FLUSH_CHECK", 1);
+    sFePresent = plat_switch("DKR_FE_PRESENT_EVENT", 0) != 0;
+    sFePresentCheck = plat_switch("DKR_FE_PRESENT_CHECK", 1);
+    sFeHelper = plat_switch("DKR_FE_QUEUE_HELPER", 0);
+    sFeQueueCheck = plat_switch("DKR_FE_QUEUE_CHECK", 1);
+    if (sFeFlush || sFePresent || sFeHelper) {
+        plat_log("frame start/end cuts: flush %s, present wait %s, queue start %s",
+                 sFeFlush == 2 ? "merged, clean only" : sFeFlush ? "merged" : "per part",
+                 sFePresent ? "on the VBlank event" : "polled",
+                 sFeHelper == 1 ? "game core helper above the game" : sFeHelper ? "game core helper below the game"
+                                                                       : "renderer");
+    }
     sColourFill = -1; // gpu_cuts.inc: DKR_COLOUR_FILL, DKR_GPU_TIMELINE, DKR_GPU_KINDS and DKR_FB_VRAM read again
     sTimeline = -1;
     sGpuKinds = -1;
@@ -4316,7 +5109,8 @@ static void read_switches(void) {
     sFogMode = -1;
     sIboAlign = plat_switch("DKR_IBO_ALIGN", 0) != 0;
     sFastClip = plat_switch("DKR_FAST_CLIP", 1) != 0;
-    sTripleWanted = plat_switch("DKR_TRIPLE_BUFFER", !plat_old_3ds()) != 0;
+    interp_read_switches(); // DKR_INTERP60 (gpu_interp.inc): needs the third top screen buffer and GPU vertex maths
+    sTripleWanted = plat_switch("DKR_TRIPLE_BUFFER", !plat_old_3ds()) != 0 || sInterpWanted;
     // The lean draw (gfxb_draw_indexed): on by default on an Old 3DS only, until a New 3DS bench has measured it.
     sDrawLean = plat_switch("DKR_DRAW_LEAN", plat_old_3ds()) != 0;
     // Off on an Old 3DS: the five to seven clock reads a draw are system calls there (see the draws' parts below).
@@ -4324,9 +5118,17 @@ static void read_switches(void) {
     // GPU vertex maths (P30) and stereo frames made once (P33): Settings > Picture rows, off by default.
     // The native track (NR4, gfx_rdp.c native_track) draws with GPU vertex maths, whatever DKR_GPU_TRANSFORM says.
     sTransformWanted = plat_switch("DKR_GPU_TRANSFORM", plat_gpu_maths_setting() >= 1) != 0 ||
-                       plat_switch("DKR_NATIVE_TRACK", 0) != 0 ||
-                       plat_switch("DKR_NATIVE_GPU", plat_old_3ds()) != 0;
+                       plat_switch("DKR_NATIVE_TRACK", plat_old_3ds()) != 0 ||
+                       plat_switch("DKR_NATIVE_GPU", plat_old_3ds()) != 0 || sInterpWanted ||
+                       plat_switch("DKR_WAVE_SHADER", 0) != 0; // P65 rank 3: wave tiles need it too
     sUnifTwice = plat_switch("DKR_UNIF_TWICE", 1) != 0;
+    sSlimWanted = plat_switch("DKR_TRACK_SLIM", 0) != 0; // P65 5b: the native track's slim shader (model_program_for)
+    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", 0); // How a program switch is written (model_program)
+    if (sProgSwitchMode < 0 || sProgSwitchMode > 2) {
+        sProgSwitchMode = 0;
+    }
+    sWaveSwitchOn = plat_switch("DKR_WAVE_SHADER", 0) != 0;
+    sMtx2SwitchOn = plat_switch("DKR_KART_MTX2", 0) != 0 || plat_switch("DKR_KART_MTX2_CHECK", 0) != 0;
     raw_read_switches(); // DKR_RAW_REGS, DKR_RAW_REGS_CHECK
     sStereoOnce = plat_switch("DKR_STEREO_ONCE", plat_stereo_once_setting()) != 0;
 #ifdef PICA_ALL
@@ -4370,8 +5172,43 @@ static void read_switches(void) {
 
 static void walk_publish_consts(void);
 
+#include "gpu_interp.inc" // DKR_INTERP60 (S8 / P39): the 60 Hz picture
+/*
+ * P57 E (gfx_backend.h GFXB_FPART_*, DKR_FRAME_PARTS default 1): the frame start and end in named parts, on the
+ * backend mix's timed frames only (an Old 3DS's 1 in 8). Each mark adds the span since the last to its part, so the
+ * parts cover the two functions end to end; gfx_split.c checks their sum against its own "frame start/end" bucket.
+ */
+volatile int gGfxbFramePartsOn;
+static int sFpOn;
+static unsigned long long sFpLast, sFpTicks[GFXB_FPART_COUNT];
+static unsigned int sFpFrames, sFpReads, sFpListParts;
+
+static inline void fpart(int part) {
+    unsigned long long now;
+    if (__builtin_expect(!sFpOn, 1)) {
+        return;
+    }
+    now = plat_ticks();
+    sFpTicks[part] += now - sFpLast;
+    sFpLast = now;
+    sFpReads++;
+}
+
+void gfxb_frame_parts_totals(unsigned long long ticks[GFXB_FPART_COUNT], unsigned int *frames, unsigned int *reads,
+                             unsigned int *listParts) {
+    memcpy(ticks, sFpTicks, sizeof(sFpTicks)); // (another core's: a torn value is one rough frame)
+    *frames = sFpFrames;
+    *reads = sFpReads;
+    *listParts = sFpListParts;
+}
+
 void gfxb_start_frame(void) {
     FrameSlot *slot;
+    sFpOn = gGfxbFramePartsOn && plat_switch("DKR_FRAME_PARTS", 1) != 0;
+    if (sFpOn) {
+        sFpLast = plat_ticks();
+        sFpReads++;
+    }
 #if PLAT_DEBUG_TOOLS
     // P56 K2 (DKR_PMU): the renderer's core counted once a frame, when it is not the game's (a New 3DS's renderer, or
     // an Old 3DS's two-core renderer backend on the system core). Once a frame: a few system calls.
@@ -4384,6 +5221,7 @@ void gfxb_start_frame(void) {
     capture_pending_frame(); // Outside a frame, so the copy waits for the GPU to finish the previous one.
     apply_screen_mode();
     adaptive_pick();
+    fpart(GFXB_FPART_CAPTURE);
     // The first frame of a render target clears it with the GPU idle, and a snapshot frame is checked once the GPU
     // has drawn it, before the next is built: those wait for the GPU first, as every frame used to.
     // A suspend or exit asked for while the renderer was idle (the HOME hook stops waiting after 2 s) is taken here,
@@ -4394,6 +5232,7 @@ void gfxb_start_frame(void) {
         // The application is closing or suspended: stop here, with the GPU idle and no frame being built.
         plat_3ds_quit_point(PLAT_3DS_PARKED_GPU_IDLE);
     }
+    fpart(GFXB_FPART_START_WAIT);
     gPlatGfxStage = "drawing";
 
     slot = &sSlots[sRec];
@@ -4411,8 +5250,12 @@ void gfxb_start_frame(void) {
     sBufMesh = NULL;
     GPUCMD_SetBuffer(slot->cmd, sCmdWords, 0);
     read_switches();
+    sInterpFrame = interp_frame_wanted(); // DKR_INTERP60: made like a stereo frame made once (gpu_interp.inc)
+    sInterpValid = 0;
+    sInterpIdentity = 1;
     transform_frame_start();
-    sOnceFrame = sStereo && sStereoOnce && sSplitMode == 0;
+    model_programs_frame_start();
+    sOnceFrame = (sStereo && sStereoOnce && sSplitMode == 0) || sInterpFrame;
     if (!sStereo) {
         write_eye(0.0f, 0.0f); // In 3D, each draw sets it (draw_arrays), or each eye's pass (stereo_once_lists).
     }
@@ -4439,7 +5282,9 @@ void gfxb_start_frame(void) {
     }
     C3D_SetViewport(0, 0, sTarget->frameBuf.width, sTarget->frameBuf.height);
     set_frame_band();
+    fpart(GFXB_FPART_SETUP);
     promote_textures();
+    fpart(GFXB_FPART_PROMOTE);
     forget_gpu_state();
     // The switch bench sets these itself (BENCH_*), so the player's settings don't change what it measures.
     sGuardBandFrame = plat_3ds_guard_band_setting();
@@ -4461,6 +5306,7 @@ void gfxb_start_frame(void) {
     sFrameStarted = 1;
     walk_publish_consts(); // DKR_WALK_VERTS: this frame's settings, for the walk
     raw_frame_start();     // DKR_RAW_REGS
+    fpart(GFXB_FPART_START_REST);
 }
 
 /* DKR_GFX_TEST draws a reference quad: a 16x16 texture, red on top, blue at the bottom, with a green left column. */
@@ -4581,7 +5427,131 @@ static void fill_wait(void) {
     }
 }
 
+/*
+ * DKR_FE_FLUSH (see fe_store): the frame's command list parts queued for the GPU, with the rest of the list split off
+ * here (what C3D_FrameEnd's C3D_FrameSplit would do: the same words, as nothing writes commands in between) and queued
+ * after them, all written out of the cache by one system call over their span in the slot's buffer (and one for any
+ * list outside it). C3D_FrameEnd then finds nothing left to split, so the GSP service doesn't flush it.
+ */
+static void fe_hand_over_lists(FrameSlot *slot) {
+    GfxFcRange lists[MAX_LIST_PARTS + 1], ranges[MAX_LIST_PARTS + 2];
+    u32 *tailAddr = NULL, tailWords = 0;
+    int i, n = 0, count;
+    if (!C3Di_SplitFrame(&tailAddr, &tailWords)) {
+        tailAddr = NULL;
+    }
+    for (i = 0; i < slot->numParts; i++) {
+        lists[n].lo = (unsigned long) slot->partAddr[i];
+        lists[n].hi = lists[n].lo + slot->partWords[i] * 4;
+        n++;
+    }
+    if (tailAddr != NULL) {
+        lists[n].lo = (unsigned long) tailAddr;
+        lists[n].hi = lists[n].lo + tailWords * 4;
+        n++;
+    }
+    count = gfx_fc_merge(lists, n, (unsigned long) slot->cmd, (unsigned long) (slot->cmd + sCmdWords), ranges,
+                         MAX_LIST_PARTS + 2);
+    for (i = 0; i < count; i++) {
+        fe_store((const void *) ranges[i].lo, (u32) (ranges[i].hi - ranges[i].lo));
+    }
+    if (sFeFlushCheck != 0) {
+        // Every list inside a flushed range; 2 leaves the merged range out (broken on purpose, rule K6).
+        sFeFlushMissing += gfx_fc_uncovered(ranges, count, lists, n, sFeFlushCheck == 2 ? 0 : -1);
+        sFeFlushChecked += n;
+    }
+    for (i = 0; i < slot->numParts; i++) {
+        GX_ProcessCommandList(slot->partAddr[i], slot->partWords[i] * 4, 0);
+        probe_after_part(i);
+    }
+    if (tailAddr != NULL) {
+        GX_ProcessCommandList(tailAddr, tailWords * 4, 0);
+    }
+    sFeFlushLists += n;
+    sFeFlushFrames++;
+}
+
+/*
+ * P57 E step 2: the frame start/end cuts' counts since this reader last read (0 the log, 1 the race's core window,
+ * which also puts the switched-on cuts' self-checks in the results' chk cells). Returns the length written, 0 when no
+ * cut is on.
+ */
+int gfxb_frame_cuts_line(int reader, char *out, int size) {
+    static unsigned int sRead[2][11];
+    unsigned int now[11], d[11];
+    static unsigned long long sReadBytes[2];
+    unsigned long long bytes = sFeFlushBytes - sReadBytes[reader & 1];
+    int k, at = 0;
+    now[0] = sFeFlushFrames;
+    now[1] = sFeFlushCalls;
+    now[2] = sFeFlushLists;
+    now[3] = sFeFlushMissing;
+    now[4] = sFeFlushChecked;
+    now[5] = sFePresentWaits;
+    now[6] = sFePresentStill;
+    now[7] = sFeHanded;
+    now[8] = sFeByHelper;
+    now[9] = sFeBySelf;
+    now[10] = sFeClearsWrong;
+    for (k = 0; k < 11; k++) {
+        d[k] = now[k] - sRead[reader & 1][k];
+        sRead[reader & 1][k] = now[k];
+    }
+    sReadBytes[reader & 1] = sFeFlushBytes;
+    if (size <= 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (!sFeFlush && !sFePresent && !sFeHelper) {
+        return 0;
+    }
+    at = plat_snprintf(out, size, "frame start/end cuts:");
+    if (sFeFlush && at < size) {
+        at += plat_snprintf(out + at, size - at, " flush %s: %.1f calls, %.1f lists, %.0f KB a frame",
+                            sFeFlush == 2 ? "merged, clean only" : "merged", d[0] ? (double) d[1] / d[0] : 0.0,
+                            d[0] ? (double) d[2] / d[0] : 0.0, d[0] ? bytes / 1024.0 / d[0] : 0.0);
+        if (sFeFlushCheck != 0 && at < size) {
+            at += plat_snprintf(out + at, size - at, ", check%s: %u of %u lists not flushed, %s",
+                                sFeFlushCheck == 2 ? " (broken on purpose)" : "", d[3], d[4], d[3] ? "WRONG" : "ok");
+            if (reader == 1 && d[4] > 0) {
+                plat_check_report("frame end flush", d[3] != 0);
+            }
+        }
+        at += at < size ? plat_snprintf(out + at, size - at, ";") : 0;
+    }
+    if (sFePresent && at < size) {
+        at += plat_snprintf(out + at, size - at, " present: %u VBlank waits", d[5]);
+        if (sFePresentCheck != 0 && at < size) {
+            // The swap may be applied just after the VBlank event wakes this thread: wrong only if most still wait.
+            int wrong = d[5] > 0 && d[6] * 2 > d[5];
+            at += plat_snprintf(out + at, size - at, ", check%s: %u still pending after it, %s",
+                                sFePresentCheck == 2 ? " (broken on purpose)" : "", d[6], wrong ? "WRONG" : "ok");
+            if (reader == 1 && d[5] > 0) {
+                plat_check_report("present event", wrong);
+            }
+        }
+        at += at < size ? plat_snprintf(out + at, size - at, ";") : 0;
+    }
+    if (sFeHelper && at < size) {
+        at += plat_snprintf(out + at, size - at, " queue start: %u handed over, %u by the helper, %u by the renderer",
+                            d[7], d[8], d[9]);
+        if (sFeQueueCheck != 0 && at < size) {
+            at += plat_snprintf(out + at, size - at, ", check%s: %u clears before the queue was done, %s",
+                                sFeQueueCheck == 2 ? " (broken on purpose)" : "", d[10], d[10] ? "WRONG" : "ok");
+            if (reader == 1 && d[7] > 0) {
+                plat_check_report("queue helper", d[10] != 0);
+            }
+        }
+    }
+    return at < size ? at : size - 1;
+}
+
 void gfxb_end_frame(void) {
+    if (sFpOn) {
+        // The span since the start's last mark is the frame's draws (other records): not a part of the start or end.
+        sFpLast = plat_ticks();
+        sFpReads++;
+    }
     if (sBackendLoadMs > 0) {
         // DKR_BACKEND_LOAD (tunnel bench): this core kept busy that long, as a heavier frame would.
         unsigned long long until = plat_time_ns() + (unsigned long long) sBackendLoadMs * 1000000ULL;
@@ -4605,7 +5575,10 @@ void gfxb_end_frame(void) {
     hand_over_draw_parts();
     gpu_kind_end_frame();
     dp_frame_end();
-    if (sOnceFrame) {
+    int interpLists = 0;
+    if (sInterpFrame) {
+        interpLists = interp_lists(&sSlots[sRec]); // DKR_INTERP60 (gpu_interp.inc)
+    } else if (sOnceFrame) {
         stereo_once_lists(&sSlots[sRec]);
     }
     {
@@ -4615,14 +5588,18 @@ void gfxb_end_frame(void) {
         float usage;
         int i;
 
+        fpart(GFXB_FPART_TALLIES);
         if (full_flush()) {
             gpu_flush(sVbo, sVboUsed);
             if (sIboUsed > 0) {
                 gpu_flush(sIbo, sIboUsed * sizeof(u16));
             }
+        } else if (sFeFlush && sFlushTest == 0 && !sOnceFrame) {
+            fe_flush_new_vertices(); // DKR_FE_FLUSH
         } else {
             flush_new_vertices();
         }
+        fpart(GFXB_FPART_VERTICES);
         slot->words = (u32) (gpuCmdBuf + gpuCmdBufOffset - slot->cmd);
         usage = (float) slot->words / sCmdWords;
         if (usage > sMaxUsage) {
@@ -4635,6 +5612,7 @@ void gfxb_end_frame(void) {
         }
         if (sFrameCount % 600 == 1) {
             sprite_gs_log();
+            sprite_table_log();
         }
         {
             static u32 sLoggedVramBytes;
@@ -4644,6 +5622,7 @@ void gfxb_end_frame(void) {
                          (unsigned long) (vramSpaceFree() / 1024));
             }
         }
+        fpart(GFXB_FPART_LOGS);
         if (sOverlap) {
             // Built while the GPU drew the last frame: wait for it now, then hand this one over.
             unsigned long long start = prof_enabled() ? plat_time_ns() : 0;
@@ -4654,6 +5633,7 @@ void gfxb_end_frame(void) {
         }
         // C3D_FrameBegin set citro3d's own command buffer: carry on in the slot's, where the frame is.
         GPUCMD_SetBuffer(tail, tailSize, tailOffset);
+        fpart(GFXB_FPART_END_WAIT);
         if (colour_fill_queue()) {
             // The colour clear's fill, with the depth clear's if it is one too (gpu_cuts.inc).
             fill_wait();
@@ -4668,15 +5648,25 @@ void gfxb_end_frame(void) {
         if (!sFull && sFlushTest == 1) {
             heap_flush();
         }
-        for (i = 0; i < slot->numParts; i++) {
-            if (sSvcFlush) {
-                gpu_flush(slot->partAddr[i], slot->partWords[i] * 4);
-                GX_ProcessCommandList(slot->partAddr[i], slot->partWords[i] * 4, 0);
-            } else {
-                GX_ProcessCommandList(slot->partAddr[i], slot->partWords[i] * 4, GX_CMDLIST_FLUSH);
-            }
-            probe_after_part(i);
+        fpart(GFXB_FPART_FILLS);
+        if (sFpOn) {
+            sFpListParts += slot->numParts;
         }
+        // DKR_INTERP60: a frame made for two runs is queued after pace_frame (interp_hand_over).
+        if (sFeFlush && !sFull && sFlushTest == 0 && !sOnceFrame && !interpLists) {
+            fe_hand_over_lists(slot); // DKR_FE_FLUSH: one flush, the rest of the list with them
+        } else {
+            for (i = 0; i < slot->numParts && !interpLists; i++) {
+                if (sSvcFlush) {
+                    gpu_flush(slot->partAddr[i], slot->partWords[i] * 4);
+                    GX_ProcessCommandList(slot->partAddr[i], slot->partWords[i] * 4, 0);
+                } else {
+                    GX_ProcessCommandList(slot->partAddr[i], slot->partWords[i] * 4, GX_CMDLIST_FLUSH);
+                }
+                probe_after_part(i);
+            }
+        }
+        fpart(GFXB_FPART_LISTS);
         adaptive_link(slot);
         sTarget->used = true;
         if (sStereo) {
@@ -4690,14 +5680,23 @@ void gfxb_end_frame(void) {
         sOnGpu = sRec;
         sRec = (sRec + 1) % sNumSlots;
         pace_frame();
+        if (interpLists && interp_hand_over(slot, interpLists)) {
+            goto handed_over; // Both pictures queued, citro3d's frame ended (gpu_interp.inc)
+        }
+        for (i = 0; i < slot->numParts && interpLists; i++) {
+            // Drawn once after all: the real picture's short list was queued first.
+            GX_ProcessCommandList(slot->partAddr[i], slot->partWords[i] * 4, GX_CMDLIST_FLUSH);
+        }
         if (!triple_choose()) {
             wait_for_present();
         }
+        fpart(GFXB_FPART_PRESENT);
         find_recent_screen();
         history_sample();
         watch_for_line();
         sTripleGet = sTripleFrame; // citro3d's display transfer goes to our buffer (see sTripleFrame)
         timeline_arm();
+        fpart(GFXB_FPART_SCREEN);
         if (full_flush()) {
             heap_flush(); // What C3D_FrameEnd(0) would do, timed
             C3D_FrameEnd(GX_CMDLIST_FLUSH);
@@ -4709,9 +5708,17 @@ void gfxb_end_frame(void) {
             }
             C3D_FrameEnd(GX_CMDLIST_FLUSH);
         } else {
+#if DKR_FE_QUEUE_WRAPS
+            sFeHandOff = 1; // DKR_FE_QUEUE_HELPER: the queue's start may go to the game core's helper
+#endif
             C3D_FrameEnd(GX_CMDLIST_FLUSH);
+#if DKR_FE_QUEUE_WRAPS
+            sFeHandOff = 0;
+#endif
         }
+        fpart(GFXB_FPART_C3D_END);
         sTripleGet = 0;
+    handed_over:
         timeline_expect(); // gpu_cuts.inc
         history_note_copy();
         record_recent_frame();
@@ -4723,6 +5730,11 @@ void gfxb_end_frame(void) {
         wait_for_gpu(0);
         plat_3ds_quit_point(PLAT_3DS_PARKED_GPU_IDLE);
         C3D_FrameEnd(GX_CMDLIST_FLUSH); // Empty: ends the frame wait_for_gpu began.
+    }
+    if (sFpOn) {
+        fpart(GFXB_FPART_AFTER);
+        sFpFrames++;
+        sFpOn = 0;
     }
 }
 
@@ -6118,6 +7130,9 @@ static void __attribute__((noinline, cold)) read_state_cache_setting(void) {
 PLAT_HOT static void set_all_state(const GfxDrawState *state, float *su0, float *sv0, float *su1, float *sv1) {
     int newTexture;
 
+    if (__builtin_expect(sInterpFrame, 0)) {
+        interp_draw_now(state->flat); // DKR_INTERP60: the draw's delta rows (gpu_interp.inc)
+    }
     if (__builtin_expect(sRawDraw, 0) && raw_set_all_state(state, su0, sv0, su1, sv1)) {
         return; // DKR_RAW_REGS (gpu_raw.inc)
     }
@@ -7191,6 +8206,7 @@ static int __attribute__((noinline)) draw_sprites_gs(const GfxDrawState *state, 
     C3D_BindProgram(&sProgram);
     C3Di_UpdateContext();
     write_eye(0.0f, 0.0f);
+    sProgCur = PROG_T; // (Only drawn without GPU vertex maths, where sProgBase is sProgram)
     sSpriteGsStats[0]++;
     sSpriteGsStats[1] += (unsigned long) n;
     if (sSpriteGsTestFrame == -1) {
@@ -7254,6 +8270,292 @@ static PLAT_COLD void sprite_gs_log(void) {
              (sSpriteGsStats[3] & 4) ? " GPU maths/format" : "", (sSpriteGsStats[3] & 8) ? " band" : "",
              (sSpriteGsStats[3] & 16) ? " room" : "", (sSpriteGsStats[3] & 32) ? " cap" : "");
     memset(sSpriteGsStats, 0, sizeof(sSpriteGsStats));
+}
+
+/******************************** Sprite tables (P65 rank 1) ********************************/
+
+/*
+ * Roadmap P65 rank 1 (DKR_SPRITE_TABLE, default off; proposals/3ds-sprite-table-plan.md): billboard sprite tiles come
+ * as the game's own vertices with a 4x4 matrix per load (gfx_backend.h GfxTabGroup), and sprite_table.v.pica works out
+ * the corners from a table of uniforms, so the game's core no longer does. Each draw writes its groups' rows (the
+ * matrix mapped as to_screen maps a position, and the texture axes with the padded size and flipped t of
+ * write_vertices), binds the table program, draws the triangles straight from its vertices (no indices) and binds the
+ * frame's program back. The rows sit in registers of their own (sprite_table.v.pica), so the other programs' uniforms
+ * stay as they were. They are written twice, as unif_write_twice writes uniforms changed right after a draw.
+ *
+ * Where it can't take a draw (3D, the 48-byte vertex format, a group whose box reaches past the guard band, no room,
+ * the program not found, or after a hang) gfx_tab_expand makes the corners on this core and the draw goes the usual
+ * way. Its first frames are watched as GPU vertex maths' were: sprite_table.txt says "testing" from the first frame
+ * drawn with it until 600 frames have been drawn, then "passed"; a start that finds "testing" writes "hung" and leaves
+ * it off until SPRITE_TABLE_TEST_VERSION changes.
+ */
+#define SPRITE_TABLE_TEST_VERSION 1
+#define SPRITE_TABLE_TEST_FRAMES 600
+
+static shaderProgram_s sProgramST;
+static int sSpriteTableUsable, sSpriteTableHung, sSpriteTableTestFrame = -1;
+static int sStabLoc = -1, sStfogLoc = -1;
+static unsigned long sStabStats[5]; // Draws by the shader, vertices, draws by the CPU, why not (bits), model draws
+
+static void sprite_table_marker_path(char *out, size_t size) {
+    snprintf(out, size, "%s/sprite_table.txt", plat_data_dir());
+}
+
+static void sprite_table_marker_write(const char *what) {
+    char path[256], text[32];
+    sprite_table_marker_path(path, sizeof(path));
+    snprintf(text, sizeof(text), "%s %d\n", what, SPRITE_TABLE_TEST_VERSION);
+    plat_save_file(path, text, strlen(text));
+}
+
+static PLAT_COLD void sprite_table_init(void) {
+    char path[256], text[32];
+    int got;
+    shaderProgramInit(&sProgramST);
+    sSpriteTableUsable = sShaderDvlb->numDVLE >= 5 && shaderProgramSetVsh(&sProgramST, &sShaderDvlb->DVLE[4]) == 0;
+    if (sSpriteTableUsable) {
+        sStabLoc = shaderInstanceGetUniformLocation(sProgramST.vertexShader, "stab");
+        sStfogLoc = shaderInstanceGetUniformLocation(sProgramST.vertexShader, "stfog");
+        sSpriteTableUsable = sStabLoc >= 0 && sStfogLoc >= 0 && sStabLoc + GFX_TAB_GROUPS * GFX_TAB_ROWS <= 96;
+    }
+    sprite_table_marker_path(path, sizeof(path));
+    got = plat_load_file_start(path, text, sizeof(text) - 1);
+    if (got > 0) {
+        text[got] = '\0';
+        if ((strncmp(text, "testing ", 8) == 0 && atoi(text + 8) == SPRITE_TABLE_TEST_VERSION) ||
+            (strncmp(text, "hung ", 5) == 0 && atoi(text + 5) == SPRITE_TABLE_TEST_VERSION)) {
+            sSpriteTableHung = 1;
+            sprite_table_marker_write("hung");
+        }
+    }
+    plat_log("sprite table shader: %s, uniforms stab %d stfog %d%s", sSpriteTableUsable ? "found" : "NOT usable",
+             sStabLoc, sStfogLoc,
+             sSpriteTableHung ? "; LEFT OFF: the console locked with it in an earlier run (sprite_table.txt)" : "");
+}
+
+static void sprite_table_frame_drawn(int frame) {
+    if (sSpriteTableTestFrame >= 0 && frame >= sSpriteTableTestFrame + SPRITE_TABLE_TEST_FRAMES) {
+        sSpriteTableTestFrame = -2;
+        sprite_table_marker_write("passed");
+        plat_log("sprite table shader: %d frames drawn, it works on this console", SPRITE_TABLE_TEST_FRAMES);
+    }
+}
+
+int gfxb_sprite_table(void) {
+    return 1;
+}
+
+/* Whether every group's box lies inside the guard band (the CPU's cutting would leave its triangles as they are). */
+static int table_groups_in_band(const GfxTabGroup *groups, int numGroups) {
+    const float bandX = sBandX, bandY = sBandY;
+    int i, k;
+    for (i = 0; i < numGroups; i++) {
+        const GfxTabGroup *gr = &groups[i];
+        for (k = 0; k < 8; k++) {
+            float x = (k & 1) ? gr->boxMax[0] : gr->boxMin[0], y = (k & 2) ? gr->boxMax[1] : gr->boxMin[1];
+            float z = (k & 4) ? gr->boxMax[2] : gr->boxMin[2];
+            GfxVertex v;
+            v.x = x * gr->m[0][0] + y * gr->m[0][1] + z * gr->m[0][2] + gr->m[0][3];
+            v.y = x * gr->m[1][0] + y * gr->m[1][1] + z * gr->m[1][2] + gr->m[1][3];
+            v.w = x * gr->m[3][0] + y * gr->m[3][1] + z * gr->m[3][2] + gr->m[3][3];
+            if (outside_band_of(&v, bandX, bandY)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Writes uniform rows from first on, at most 16 rows a command. */
+static void table_write_rows(int first, const C3D_FVec *rows, int count) {
+    while (count > 0) {
+        int n = count > 16 ? 16 : count;
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000u | (u32) first);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, (u32 *) rows, (u32) n * 4);
+        first += n;
+        rows += n;
+        count -= n;
+    }
+}
+
+/* The draw by the table shader; 0: it can't be (nothing done). */
+static int __attribute__((noinline)) draw_table_gpu(const GfxDrawState *state, const GfxTabGroup *groups,
+                                                    int numGroups, float fogMul, float fogOffset,
+                                                    const GfxTabVertex *verts, int numVerts) {
+    static C3D_FVec sRows[GFX_TAB_GROUPS * GFX_TAB_ROWS];
+    HangDraw *hangDraw;
+    float su0, sv0, su1, sv1;
+    const float scale3D = sScale3D;
+    int first, vertex, i, k, why = 0, tris = numVerts / 3, bytes = numVerts * (int) sizeof(GfxTabVertex);
+    C3D_FVec fogv;
+    if (!sSpriteTableUsable || sSpriteTableHung) {
+        why = 1;
+    } else if (sStereo || sVfmtOld) {
+        why = 2;
+    } else if (numGroups > GFX_TAB_GROUPS) {
+        why = 4;
+    } else if (sGuardBandFrame && !table_groups_in_band(groups, numGroups)) {
+        why = 8;
+    } else if (sVboUsed + 15 + bytes > VBO_BYTES || gpuCmdBufSize - gpuCmdBufOffset < sCmdWords / 16) {
+        why = 16;
+    }
+    if (why) {
+        sStabStats[3] |= (unsigned long) why;
+        return 0;
+    }
+    dp_draw(state, tris, 0, NULL, 0);
+    texture_scales(state->textures[0], &su0, &sv0);
+    su1 = sv1 = 1.0f;
+    hangDraw = hang_draw_start(state, tris);
+    first = drain_before_draw(state, tris);
+    if (first) {
+        forget_gpu_state();
+    }
+    set_all_state(state, &su0, &sv0, &su1, &sv1);
+    if (first) {
+        write_settings_twice(state, &su0, &sv0, &su1, &sv1);
+    }
+    prog_bind_now(&sProgramST); // The light way with DKR_PROG_SWITCH=1, where its outputs allow (prog_light_init)
+    // Each group's rows: the matrix as to_screen maps a position (x' = y, y' = -x * 3D width, z' = (z - w) / 2), then
+    // the texture row: s = u * x + y, t = v * z + w with the padded size and flipped t (write_vertices).
+    for (i = 0; i < numGroups; i++) {
+        const GfxTabGroup *gr = &groups[i];
+        C3D_FVec *r = &sRows[i * GFX_TAB_ROWS];
+        for (k = 0; k < 4; k++) {
+            r[0].c[3 - k] = gr->m[1][k];
+            r[1].c[3 - k] = -gr->m[0][k] * scale3D;
+            r[2].c[3 - k] = 0.5f * (gr->m[2][k] - gr->m[3][k]);
+            r[3].c[3 - k] = gr->m[3][k];
+        }
+        r[4].x = gr->tex[0] * su0;
+        r[4].y = -gr->tex[1] * su0;
+        r[4].z = -gr->tex[2] * sv0;
+        r[4].w = 1.0f + gr->tex[3] * sv0;
+    }
+    // The shader has z' = (z - w) / 2, so z / w = 2 z' / w + 1 (as set_model_uniforms).
+    fogv.x = 2.0f * fogMul / 255.0f;
+    fogv.y = (fogMul + fogOffset) / 255.0f;
+    fogv.z = 0.0f;
+    fogv.w = 0.0f;
+    for (k = 0; k < 2; k++) {
+        table_write_rows(sStabLoc, sRows, numGroups * GFX_TAB_ROWS);
+        table_write_rows(sStfogLoc, &fogv, 1);
+    }
+    sWaveTabFrame = -1; // the wave tables and tile share stab's rows (waves.v.pica): written again at the next wave draw
+    sWaveTileNew = 1;
+    if (sVfmtBound != VFMT_STAB) {
+        bind_vertex_format(VFMT_STAB);
+    }
+    vertex = (sVboUsed - sVfmtBase) / (int) sizeof(GfxTabVertex);
+    memcpy(sVbo + sVboUsed, verts, (size_t) bytes);
+    sFrameDraws++;
+    C3D_DrawArrays(GPU_TRIANGLES, vertex, numVerts);
+    if (hangDraw != NULL) {
+        hangDraw->cmdEnd = cmd_position();
+    }
+    sVboUsed += bytes;
+    sFrameTriangles += tris;
+    // Back to the frame's program, set on the GPU now (transform.v.pica, or interp.v.pica in a 60 Hz picture frame).
+    prog_bind_now(sProgBase);
+    sProgCur = PROG_T; // A slim program bound before the table draw is no longer bound
+    sStabStats[0]++;
+    sStabStats[1] += (unsigned long) numVerts;
+    if (sSpriteTableTestFrame == -1) {
+        sSpriteTableTestFrame = sFrameCount;
+        sprite_table_marker_write("testing");
+    }
+    return 1;
+}
+
+/*
+ * A group's triangles as a model draw of the frame's transform program (transform.v.pica, GPU vertex maths: the Old
+ * 3DS's karts since #592), which needs no program switch: most sprite table draws hold one load, as the tiles before
+ * and after it are drawn with other textures. The group's matrix is the model draw's (rows to columns), its texture
+ * axes the draw's factors; gfxb_draw_model does the rest (3D included). verts: the group's, numVerts of them.
+ */
+static void draw_table_model(const GfxDrawState *state, const GfxTabGroup *gr, float fogMul, float fogOffset,
+                             const GfxTabVertex *verts, int numVerts) {
+    static GfxModelVertex sMv[GFX_TAB_MAX_VERTS];
+    static u16 sMi[GFX_TAB_MAX_VERTS];
+    GfxModelParams p;
+    int i, k;
+    for (i = 0; i < 4; i++) {
+        for (k = 0; k < 4; k++) {
+            p.mtx[i][k] = gr->m[k][i];
+        }
+    }
+    p.texScale[0] = gr->tex[0], p.texOffset[0] = -gr->tex[1];
+    p.texScale[1] = gr->tex[2], p.texOffset[1] = -gr->tex[3];
+    p.texScale[2] = p.texScale[3] = p.texOffset[2] = p.texOffset[3] = 0.0f;
+    p.fogMul = (short) fogMul;
+    p.fogOffset = (short) fogOffset;
+    p.fog = verts[0].fog != 0;
+    p.pad[0] = p.pad[1] = p.pad[2] = 0;
+    p.light[0] = p.light[1] = p.light[2] = p.light[3] = 0.0f;
+    for (i = 0; i < numVerts; i++) {
+        const GfxTabVertex *s = &verts[i];
+        GfxModelVertex *o = &sMv[i];
+        o->x = s->x, o->y = s->y, o->z = s->z, o->one = 1;
+        o->u = s->u, o->v = s->v;
+        o->r = s->r, o->g = s->g, o->b = s->b, o->a = s->a;
+        sMi[i] = (u16) i;
+    }
+    gfxb_draw_model(state, &p, sMv, numVerts, sMi, numVerts / 3);
+    sStabStats[4]++;
+}
+
+/* A sprite table batch (the walk's flush_table_batch). DKR_SPRITE_TABLE: 1 one-load draws by the transform program and
+ * the rest by the table shader, 2 all by the table shader, 3 all by the transform program (one draw per load). */
+void gfxb_draw_sprite_table(const GfxDrawState *state, const GfxTabGroup *groups, int numGroups, float fogMul,
+                            float fogOffset, const GfxTabVertex *verts, int numVerts) {
+    static GfxVertex sVerts[GFX_TAB_MAX_VERTS];
+    static u16 sIdx[GFX_TAB_MAX_VERTS];
+    static int sEpoch = -1, sMode;
+    if (numVerts <= 0) {
+        return;
+    }
+    if (numVerts > GFX_TAB_MAX_VERTS) {
+        numVerts = GFX_TAB_MAX_VERTS - GFX_TAB_MAX_VERTS % 3;
+    }
+    if (sEpoch != gPlatSwitchEpoch) {
+        sEpoch = gPlatSwitchEpoch;
+        sMode = plat_switch("DKR_SPRITE_TABLE", 0);
+    }
+    if (sTransformOn && (sMode == 3 || (sMode != 2 && numGroups == 1)) &&
+        (!sGuardBandFrame || table_groups_in_band(groups, numGroups))) {
+        int i = 0;
+        while (i < numVerts) {
+            int row = verts[i].row, n = 0;
+            while (i + n < numVerts && verts[i + n].row == row) {
+                n++;
+            }
+            draw_table_model(state, &groups[row / GFX_TAB_ROWS], fogMul, fogOffset, &verts[i], n - n % 3);
+            i += n;
+        }
+        return;
+    }
+    if (skip_invisible(state)) {
+        return;
+    }
+    if (draw_table_gpu(state, groups, numGroups, fogMul, fogOffset, verts, numVerts)) {
+        return;
+    }
+    sStabStats[2]++;
+    gfx_tab_expand(groups, fogMul, fogOffset, verts, numVerts, sVerts, sIdx);
+    gfxb_draw_indexed(state, sVerts, numVerts, sIdx, numVerts / 3);
+}
+
+/* The profiler's log line (every 600 frames, from gfxb_end_frame's logs). */
+static PLAT_COLD void sprite_table_log(void) {
+    if (sStabStats[0] + sStabStats[2] + sStabStats[4] == 0) {
+        return;
+    }
+    plat_log("sprite table draws: %lu by the transform program, %lu by the table shader (%lu vertices), %lu by the CPU "
+             "(not shader:%s%s%s%s%s)",
+             sStabStats[4], sStabStats[0], sStabStats[1], sStabStats[2], (sStabStats[3] & 1) ? " off/hung" : "",
+             (sStabStats[3] & 2) ? " 3D/format" : "", (sStabStats[3] & 4) ? " groups" : "",
+             (sStabStats[3] & 8) ? " band" : "", (sStabStats[3] & 16) ? " room" : "");
+    memset(sStabStats, 0, sizeof(sStabStats));
 }
 
 /*
@@ -7842,8 +9144,16 @@ static void model_draw_on_cpu(const GfxDrawState *state, const GfxModelParams *p
         !grow((void **) &sModelCpuIndices, &sModelCpuIndexCapacity, numTriangles * 3, sizeof(u16))) {
         return;
     }
-    for (i = 0; i < numVerts; i++) {
-        gfx_model_to_vertex(&sModelCpuVerts[i], &verts[i], params);
+    if (__builtin_expect(params->pad[1] == GFX_MODEL_PROG_MTX2, 0)) {
+        GfxModelParams second = *params;
+        memcpy(second.mtx, sMtx2, sizeof(sMtx2));
+        for (i = 0; i < numVerts; i++) {
+            gfx_model_to_vertex(&sModelCpuVerts[i], &verts[i], verts[i].one == 2 ? &second : params);
+        }
+    } else {
+        for (i = 0; i < numVerts; i++) {
+            gfx_model_to_vertex(&sModelCpuVerts[i], &verts[i], params);
+        }
     }
     for (i = 0; i < numTriangles * 3; i++) {
         sModelCpuIndices[i] = (u16) (indices[i] - base);
@@ -7893,8 +9203,14 @@ static int model_draw_begin(const GfxDrawState *state, const GfxModelParams *par
         }
         return 0;
     }
+    model_program_for(params); // P65: the slim programs (before the draw's settings, which come after the switch)
     *hangDraw = hang_draw_start(state, numTriangles);
     first = drain_before_draw(state, numTriangles);
+    if (__builtin_expect(sProgFirst, 0)) {
+        first = 1; // A program switch: this draw's settings and uniforms written twice too
+        sProgFirst = 0;
+        sUnifKnown = 0;
+    }
     if (first) {
         forget_gpu_state();
     }
@@ -7907,6 +9223,9 @@ static int model_draw_begin(const GfxDrawState *state, const GfxModelParams *par
     }
     set_model_uniforms(params, su0, sv0, su1, sv1);
     unif_write_twice();
+    if (__builtin_expect(sProgCur == PROG_2, 0)) {
+        mtx2_uniforms_write(); // P68 step 5: the second matrix, with this draw's camera offset
+    }
     msplit(t, GFXB_MSPLIT_UNIFORMS);
     return 1;
 }

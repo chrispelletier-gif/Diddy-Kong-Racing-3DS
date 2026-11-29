@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "gfx/gfx_backend.h"
+#include "gfx/gfx_waves.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
 
@@ -24,10 +25,43 @@
 static int W = GFX_SCREEN_WIDTH;
 static int sWide;
 
-static uint8_t sColor[MAX_W * H * 4];
-static float sDepth[MAX_W * H];
-static float sDepthF[MAX_W * H];          // With DKR_DEPTH_BITS: the float depth buffer kept alongside, for comparing
-static uint32_t sWinQ[MAX_W * H], sWinF[MAX_W * H]; // The opaque triangle each depth test left showing
+/*
+ * The whole-screen buffers, 3.9 MB. On the PC they are a static block as before. Built into the 3DS as the reference
+ * renderer (3ds/gfx_ref.c defines GFX_SOFT_HEAP_BUFFERS), only a snapshot or DKR_DIFF_EVERY draws with it, so there
+ * they come from the heap when it starts (gfxb_init) instead of sitting in the executable: as static arrays they took
+ * about 2.5 MB of the Old 3DS's heap all the time, which 41de820 ran out of (textures drawn white). gfxb_soft_ready
+ * says whether they could be had.
+ */
+typedef struct SoftBuffers {
+    uint8_t color[MAX_W * H * 4];
+    float depth[MAX_W * H];
+    float depthF[MAX_W * H];             // With DKR_DEPTH_BITS: the float depth buffer kept alongside, for comparing
+    uint32_t winQ[MAX_W * H], winF[MAX_W * H]; // The opaque triangle each depth test left showing
+    uint8_t tag[MAX_W * H];              // Clipping sweep: 0 not drawn by 3D this frame, 1 drawn, 2 close level geometry, 3 close object
+    float backW[MAX_W * H], visW[MAX_W * H]; // Clipping sweep's inside detection (below)
+    uint8_t fragLast[MAX_W * H];         // frag_stats.inc: the kind that last wrote each pixel this frame, +1 (0: the clear)
+    uint8_t fragSky[MAX_W * H];          // frag_stats.inc: sky fragments rasterized at each pixel this frame
+} SoftBuffers;
+#ifdef GFX_SOFT_HEAP_BUFFERS
+static SoftBuffers *sSoft;
+#else
+static SoftBuffers sSoftStatic;
+static SoftBuffers *const sSoft = &sSoftStatic;
+#endif
+#define sColor (sSoft->color)
+#define sDepth (sSoft->depth)
+#define sDepthF (sSoft->depthF)
+#define sWinQ (sSoft->winQ)
+#define sWinF (sSoft->winF)
+#define sTag (sSoft->tag)
+#define sBackW (sSoft->backW)
+#define sVisW (sSoft->visW)
+#define sFragLast (sSoft->fragLast)
+#define sFragSky (sSoft->fragSky)
+
+int gfxb_soft_ready(void) {
+    return sSoft != NULL;
+}
 static uint32_t sTriId;
 static volatile int sFramesRendered;
 static int sMipmaps = -1, sColour = -1; // DKR_MIPMAP, DKR_COLOUR: see read_upgrade_settings
@@ -47,13 +81,13 @@ static const char *sDumpDir;
  * directory (sweep_NNNNN.png), with DKR_CLIP_SWEEP_MASK=1 also a copy marking those pixels.
  */
 static FILE *sSweep;
-static uint8_t sTag[MAX_W * H]; // 0 not drawn by 3D this frame, 1 drawn, 2 close level geometry, 3 close object
+// sTag (SoftBuffers): 0 not drawn by 3D this frame, 1 drawn, 2 close level geometry, 3 close object
 extern int gGfxSweepLevel;      // gfx_rdp.c: the triangles use the level model's vertices
 static int sTagNear;            // The triangle being drawn was cut by the near plane
 static float sTagMaxArea;
 // Inside detection: the nearest distance at each pixel of a level triangle that culling dropped because it faces away
 // (the camera is behind that surface: inside a wall, a rock or the ground), and of what was drawn there.
-static float sBackW[MAX_W * H], sVisW[MAX_W * H];
+// (sBackW and sVisW: SoftBuffers)
 // How close (in the game's units, along the view) a surface has to be to count: the camera trails the kart by 120 to
 // 190, so only something between them (a wall, scenery, another kart) is this close.
 #define NEAR_DISTANCE 30.0f
@@ -67,9 +101,19 @@ int host_frames_rendered(void) {
 
 static void read_upgrade_settings(void);
 static void build_mips(GfxTexture *tex);
+static void ip_frame_start(void);
+static void ip_frame_end(void);
+static void ip_keep_draw(const GfxDrawState *state, const GfxVertex *verts, int numTriangles);
+static void ip_keep_clear(int kind, const int16_t rect[4], uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+static int sIpMode, sIpReplaying;
 
 void gfxb_init(void) {
     const char *env = getenv("DKR_DUMP_EVERY");
+#ifdef GFX_SOFT_HEAP_BUFFERS
+    if (sSoft == NULL && (sSoft = calloc(1, sizeof(SoftBuffers))) == NULL) {
+        return; // No room: the reference renderer stays off (gfxb_soft_ready)
+    }
+#endif
     if (getenv("DKR_CLIP_SWEEP") != NULL) {
         extern int gGfxSweep;
         gGfxSweep = 1;
@@ -97,6 +141,7 @@ void gfxb_init(void) {
 }
 
 void gfxb_start_frame(void) {
+    ip_frame_start(); // DKR_INTERP60
 }
 
 /* The level and the active camera, for the sweep's lines (port_autorun.c). */
@@ -159,6 +204,7 @@ static void sweep_frame(void) {
 
 void gfxb_end_frame(void) {
     sFramesRendered++;
+    ip_frame_end(); // DKR_INTERP60: the in-between picture
     frag_frame_end();
     if (sSweep != NULL) {
         sweep_frame();
@@ -194,6 +240,9 @@ static void clip_rect(const int16_t in[4], int *x0, int *y0, int *x1, int *y1) {
 
 void gfxb_clear_color(const int16_t rect[4], uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     int x, y, x0, y0, x1, y1;
+    if (sIpMode > 0 && !sIpReplaying) {
+        ip_keep_clear(1, rect, r, g, b, a);
+    }
     clip_rect(rect, &x0, &y0, &x1, &y1);
     if (frag_on()) {
         sFragClear += (unsigned long long) (x1 - x0) * (y1 - y0);
@@ -211,6 +260,9 @@ void gfxb_clear_color(const int16_t rect[4], uint8_t r, uint8_t g, uint8_t b, ui
 
 void gfxb_clear_depth(const int16_t rect[4]) {
     int x, y, x0, y0, x1, y1;
+    if (sIpMode > 0 && !sIpReplaying) {
+        ip_keep_clear(2, rect, 0, 0, 0, 0);
+    }
     clip_rect(rect, &x0, &y0, &x1, &y1);
     for (y = y0; y < y1; y++) {
         for (x = x0; x < x1; x++) {
@@ -877,6 +929,23 @@ void gfxb_draw_sprites(const GfxDrawState *state, const GfxSpritePoint *pts, int
     gfxb_draw_indexed(state, sVerts, numPoints * 4, sIdx, numPoints * 2);
 }
 
+/* Sprite tables (P65 rank 1) are the 3DS backend's: here the frontend expands them into indexed draws. */
+int gfxb_sprite_table(void) {
+    return 0;
+}
+
+void gfxb_draw_sprite_table(const GfxDrawState *state, const GfxTabGroup *groups, int numGroups, float fogMul,
+                            float fogOffset, const GfxTabVertex *verts, int numVerts) {
+    static GfxVertex sVerts[GFX_TAB_MAX_VERTS];
+    static unsigned short sIdx[GFX_TAB_MAX_VERTS];
+    (void) numGroups;
+    if (numVerts > GFX_TAB_MAX_VERTS) {
+        numVerts = GFX_TAB_MAX_VERTS;
+    }
+    gfx_tab_expand(groups, fogMul, fogOffset, verts, numVerts, sVerts, sIdx);
+    gfxb_draw_indexed(state, sVerts, numVerts, sIdx, numVerts / 3);
+}
+
 void gfxb_draw_triangles(const GfxDrawState *drawState, const GfxVertex *verts, int numTriangles) {
     static int sNullRender = -1;
     int t, i, n;
@@ -887,6 +956,9 @@ void gfxb_draw_triangles(const GfxDrawState *drawState, const GfxVertex *verts, 
     }
     if (sNullRender) {
         return;
+    }
+    if (sIpMode > 0 && !sIpReplaying) {
+        ip_keep_draw(drawState, verts, numTriangles); // DKR_INTERP60: drawn again for the in-between picture
     }
     {
         // DKR_SKIP_INVISIBLE=1: as the 3DS backend (gpu_cuts.inc), draws that can't change a pixel left out, for
@@ -990,8 +1062,9 @@ float gfxb_cpu_cull_margin(void) {
 }
 
 int gfxb_gpu_transform(void) {
-    return plat_switch("DKR_GPU_TRANSFORM", plat_gpu_maths_setting() >= 1) != 0 || plat_switch("DKR_NATIVE_TRACK", 0) != 0 ||
-           plat_switch("DKR_NATIVE_GPU", plat_old_3ds()) != 0; // as gfx_rdp.c's sNativeGpuSwitch
+    return plat_switch("DKR_GPU_TRANSFORM", plat_gpu_maths_setting() >= 1) != 0 || plat_switch("DKR_NATIVE_TRACK", plat_old_3ds()) != 0 ||
+           plat_switch("DKR_NATIVE_GPU", plat_old_3ds()) != 0 || // as gfx_rdp.c's sNativeGpuSwitch
+           plat_switch("DKR_WAVE_SHADER", 0) != 0;
 }
 
 /* No guard band to keep to here; DKR_HOST_BAND (a band in screen widths, e.g. 1.5) makes one up the way the 3DS's
@@ -1028,12 +1101,55 @@ void gfxb_model_split_totals(unsigned long long ticks[GFXB_MSPLIT_COUNT], unsign
     *draws = *reads = 0;
 }
 
+volatile int gGfxbFramePartsOn; // P57 E: the 3DS backend's frame start/end parts; this one has none
+void gfxb_frame_parts_totals(unsigned long long ticks[GFXB_FPART_COUNT], unsigned int *frames, unsigned int *reads,
+                             unsigned int *listParts) {
+    int i;
+    for (i = 0; i < GFXB_FPART_COUNT; i++) {
+        ticks[i] = 0;
+    }
+    *frames = *reads = *listParts = 0;
+}
+
+int gfxb_frame_cuts_line(int reader, char *out, int size) { // P57 E step 2: the 3DS backend's; none here
+    (void) reader;
+    if (size > 0) {
+        out[0] = '\0';
+    }
+    return 0;
+}
+
+/* P68 step 5 (GFX_MODEL_PROG_MTX2): the second matrix, as transform2.v.pica picks it by the vertex's `one`. */
+static float sMtx2[4][4];
+
+void gfxb_model_mtx2(const float m[4][4]) {
+    memcpy(sMtx2, m, sizeof(sMtx2));
+}
+
+void gfxb_model_mtx2_call(void *payload) {
+    gfxb_model_mtx2((const float(*)[4]) payload);
+}
+
+int gfxb_model_mtx2_ok(void) {
+    return 1;
+}
+
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
                      const unsigned short *indices, int numTriangles) {
     static GfxVertex sConverted[GFX_MAX_BATCH_VERTICES];
+    GfxModelParams second;
     int i;
     if (numVerts > GFX_MAX_BATCH_VERTICES) {
         numVerts = GFX_MAX_BATCH_VERTICES;
+    }
+    if (params->pad[1] == GFX_MODEL_PROG_MTX2) {
+        second = *params;
+        memcpy(second.mtx, sMtx2, sizeof(sMtx2));
+        for (i = 0; i < numVerts; i++) {
+            gfx_model_to_vertex(&sConverted[i], &verts[i], verts[i].one == 2 ? &second : params);
+        }
+        gfxb_draw_indexed(state, sConverted, numVerts, indices, numTriangles);
+        return;
     }
     for (i = 0; i < numVerts; i++) {
         gfx_model_to_vertex(&sConverted[i], &verts[i], params);
@@ -1075,12 +1191,64 @@ void gfxb_mesh_free(void *mesh) {
     }
 }
 
+/* P65 rank 3 (DKR_WAVE_SHADER): the wave shader's values, its sums done here in C (gfx_waves.h gfx_wave_eval). */
+static GfxWaveTable sWaveTable;
+static float sWaveTile[16];
+
+void gfxb_wave_table(const GfxWaveTable *table) {
+    sWaveTable = *table;
+}
+
+void gfxb_wave_table_call(void *payload) {
+    gfxb_wave_table((const GfxWaveTable *) payload);
+}
+
+void gfxb_wave_tile(const float unif[16]) {
+    memcpy(sWaveTile, unif, sizeof(sWaveTile));
+}
+
+void gfxb_wave_tile_call(void *payload) {
+    gfxb_wave_tile((const float *) payload);
+}
+
+int gfxb_wave_shader_ok(void) {
+    return 1;
+}
+
+/* A wave tile's mesh vertices as waves.v.pica makes them: height and colour worked out, texture coordinates from the
+ * column and row. */
+static void wave_mesh_vertices(GfxModelVertex *out, const GfxModelVertex *in, int numVerts) {
+    int i;
+    for (i = 0; i < numVerts; i++) {
+        short y;
+        unsigned char rgba[4];
+        int j = in[i].u, row = in[i].v;
+        gfx_wave_eval(in[i].x, in[i].y, in[i].one, j, row, in[i].r, sWaveTile, sWaveTable.heights,
+                      sWaveTable.scales, &y, rgba);
+        out[i] = in[i];
+        out[i].y = y;
+        out[i].one = 1;
+        out[i].u = (short) (sWaveTile[12] + (float) j * sWaveTile[14]);
+        out[i].v = (short) (sWaveTile[13] + (float) row * sWaveTile[15]);
+        out[i].r = rgba[0];
+        out[i].g = rgba[1];
+        out[i].b = rgba[2];
+        out[i].a = rgba[3];
+    }
+}
+
 void gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *params, const GfxMeshPart *parts,
                       int numParts) {
+    static GfxModelVertex sWaveVerts[GFX_MAX_BATCH_VERTICES];
     int i;
     for (i = 0; i < numParts; i++) {
         const SoftMesh *m = parts[i].mesh;
-        gfxb_draw_model(state, params, m->verts, m->numVerts, m->indices + parts[i].firstIndex, parts[i].numTriangles);
+        const GfxModelVertex *v = m->verts;
+        if (params->pad[1] == GFX_MODEL_PROG_WAVES && m->numVerts <= GFX_MAX_BATCH_VERTICES) {
+            wave_mesh_vertices(sWaveVerts, m->verts, m->numVerts);
+            v = sWaveVerts;
+        }
+        gfxb_draw_model(state, params, v, m->numVerts, m->indices + parts[i].firstIndex, parts[i].numTriangles);
     }
 }
 
@@ -1097,4 +1265,250 @@ void gfxb_gpu_kind(int kind) {
 
 void gfxb_gpu_kind_call(void *payload) {
     gfxb_gpu_kind(*(int *) payload);
+}
+
+/*
+ * The 60 Hz picture (DKR_INTERP60, S8 / P39; the 3DS draws it with the GPU, gpu_interp.inc). Here, so its keys, sky,
+ * karts and effects can be looked at without a 3DS: the frame's draws and clears are kept as they come, with the walk's
+ * delta in force for each (gfxb_interp_call), and at the frame's end drawn again from the picture the frame started
+ * with, every 3D vertex moved by its delta: the in-between picture. DKR_INTERP60_DUMP=n saves the real and in-between
+ * pictures of every nth frame (interp_N_real.png, interp_N_mid.png in DKR_DUMP_DIR). With DKR_INTERP60=1 each frame's
+ * in-between picture is also compared with the real pictures before and after it (the host test: it must lie between
+ * them, "60 Hz picture host check" line). DKR_INTERP60_CHECK: every delta also goes through the 3DS backend's
+ * conversion and its check (gfx_interp_math.h), so rule K6's break of it (=2) can be seen here too.
+ */
+#include "gfx/gfx_interp_math.h"
+
+typedef struct InterpOp {
+    int kind; /* 0 draw, 1 colour clear, 2 depth clear */
+    int delta; /* Index into sIpDeltas, -1 the identity */
+    GfxDrawState state;
+    int firstVert, numTriangles;
+    int16_t rect[4];
+    uint8_t rgba[4];
+} InterpOp;
+
+static int sIpDump, sIpCheck, sIpValid, sIpDelta = -1, sIpHavePrev, sIpRead;
+static InterpOp *sIpOps;
+static int sIpNumOps, sIpCapOps;
+static GfxVertex *sIpVerts;
+static int sIpNumVerts, sIpCapVerts;
+static float (*sIpDeltas)[4][4];
+static int sIpNumDeltas, sIpCapDeltas;
+/*
+ * The in-between picture's whole-screen copies (3 MB), taken from the heap only when the 60 Hz picture is on. As
+ * static arrays they sat in the 3DS build too (3ds/gfx_ref.c builds this file in as the reference renderer, where
+ * getenv is always NULL so the mode is never on): 41de820's executable took 3.5 MB more memory than b2096b8's, the
+ * Old 3DS's heap ran out at the first cutscene, textures could not be made and were drawn white (karts white, smoke
+ * as squares, missing text), and sending a bug report crashed.
+ */
+typedef struct IpBuffers {
+    uint8_t startColor[MAX_W * H * 4], prev[MAX_W * H * 4], mid[MAX_W * H * 4], real[MAX_W * H * 4];
+    float startDepth[MAX_W * H], startDepthF[MAX_W * H], realDepth[MAX_W * H], realDepthF[MAX_W * H];
+} IpBuffers;
+static IpBuffers *sIpBuf;
+#define sIpStartColor (sIpBuf->startColor)
+#define sIpPrev (sIpBuf->prev)
+#define sIpMid (sIpBuf->mid)
+#define sIpStartDepth (sIpBuf->startDepth)
+#define sIpStartDepthF (sIpBuf->startDepthF)
+static unsigned int sIpStats[6]; /* Frames two pictures, one; moving frames compared, in between; checks, wrong */
+
+static void ip_read(void) {
+    if (!sIpRead) {
+        const char *e = getenv("DKR_INTERP60");
+        sIpMode = e != NULL ? atoi(e) : 0;
+        sIpMode = sIpMode == 1 || sIpMode == 2 ? sIpMode : 0;
+        e = getenv("DKR_INTERP60_DUMP");
+        sIpDump = e != NULL ? atoi(e) : 0;
+        e = getenv("DKR_INTERP60_CHECK");
+        sIpCheck = e != NULL ? atoi(e) : 0;
+        if (sIpMode && (sIpBuf = calloc(1, sizeof(IpBuffers))) == NULL) {
+            fprintf(stderr, "60 Hz picture: no memory for its pictures, left off\n");
+            sIpMode = 0;
+        }
+        sIpRead = 1;
+    }
+}
+
+int gfxb_interp_frame(void) {
+    ip_read();
+    return sIpMode;
+}
+
+static void *ip_grow(void *p, int *cap, int need, size_t size) {
+    if (need > *cap) {
+        *cap = need * 2 + 64;
+        p = realloc(p, (size_t) *cap * size);
+        if (p == NULL) {
+            fprintf(stderr, "60 Hz picture: out of memory\n");
+            exit(1);
+        }
+    }
+    return p;
+}
+
+void gfxb_interp_call(void *payload) {
+    const GfxInterpCall *c = (const GfxInterpCall *) payload;
+    ip_read();
+    if (c->kind == GFX_INTERP_END_VALID || c->kind == GFX_INTERP_END_NOT) {
+        sIpValid = c->kind == GFX_INTERP_END_VALID;
+        return;
+    }
+    if (c->kind == GFX_INTERP_IDENTITY) {
+        sIpDelta = -1;
+        return;
+    }
+    sIpDeltas = ip_grow(sIpDeltas, &sIpCapDeltas, sIpNumDeltas + 1, sizeof(*sIpDeltas));
+    memcpy(sIpDeltas[sIpNumDeltas], c->d, sizeof(c->d));
+    sIpDelta = sIpNumDeltas++;
+    if (sIpCheck) {
+        /* The 3DS backend's conversion (gfx_interp_math.h) at two screen widths, and its check. */
+        static const float sScales[2] = { 1.0f, 0.8f };
+        int k;
+        for (k = 0; k < 2; k++) {
+            float rows[4][4];
+            gfx_interp_to_screen(c->d, sScales[k], rows, sIpCheck == 2);
+            int miss = gfx_interp_screen_check(c->d, rows, sScales[k]);
+            sIpStats[4]++;
+            sIpStats[5] += miss;
+            plat_check_report("60 Hz picture backend (host)", miss);
+        }
+    }
+}
+
+void gfxb_interp_check_counts(unsigned int *checked, unsigned int *wrong) {
+    *checked = sIpStats[4];
+    *wrong = sIpStats[5];
+}
+
+/* gfxb_start_frame: the picture the frame starts from, for the in-between picture. */
+static void ip_frame_start(void) {
+    ip_read();
+    sIpNumOps = sIpNumVerts = sIpNumDeltas = 0;
+    sIpDelta = -1;
+    sIpValid = 0;
+    if (sIpMode) {
+        memcpy(sIpStartColor, sColor, sizeof(sColor));
+        memcpy(sIpStartDepth, sDepth, sizeof(sDepth));
+        memcpy(sIpStartDepthF, sDepthF, sizeof(sDepthF));
+    }
+}
+
+static InterpOp *ip_op(int kind) {
+    InterpOp *op;
+    sIpOps = ip_grow(sIpOps, &sIpCapOps, sIpNumOps + 1, sizeof(*sIpOps));
+    op = &sIpOps[sIpNumOps++];
+    memset(op, 0, sizeof(*op));
+    op->kind = kind;
+    op->delta = sIpDelta;
+    return op;
+}
+
+static void ip_keep_draw(const GfxDrawState *state, const GfxVertex *verts, int numTriangles) {
+    InterpOp *op = ip_op(0);
+    op->state = *state;
+    op->firstVert = sIpNumVerts;
+    op->numTriangles = numTriangles;
+    sIpVerts = ip_grow(sIpVerts, &sIpCapVerts, sIpNumVerts + numTriangles * 3, sizeof(*sIpVerts));
+    memcpy(&sIpVerts[sIpNumVerts], verts, sizeof(*verts) * numTriangles * 3);
+    sIpNumVerts += numTriangles * 3;
+}
+
+static void ip_keep_clear(int kind, const int16_t rect[4], uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    InterpOp *op = ip_op(kind);
+    memcpy(op->rect, rect, sizeof(op->rect));
+    op->rgba[0] = r;
+    op->rgba[1] = g;
+    op->rgba[2] = b;
+    op->rgba[3] = a;
+}
+
+/* Mean difference of two pictures (all channels, 0-255), over the rows above the bottom one. */
+static double ip_diff(const uint8_t *a, const uint8_t *b) {
+    unsigned long long sum = 0;
+    int i, n = W * (H - 1) * 4;
+    for (i = 0; i < n; i++) {
+        if ((i & 3) != 3) {
+            sum += (unsigned long long) abs((int) a[i] - (int) b[i]);
+        }
+    }
+    return (double) sum / (W * (H - 1) * 3);
+}
+
+/* gfxb_end_frame, before the frame is dumped: the in-between picture, from the kept draws. */
+static void ip_frame_end(void) {
+#define sReal (sIpBuf->real)
+#define sRealDepth (sIpBuf->realDepth)
+#define sRealDepthF (sIpBuf->realDepthF)
+    int i, t, savedFrag = sFragStats;
+    if (!sIpMode) {
+        return;
+    }
+    if (!sIpValid) {
+        sIpStats[1]++;
+        memcpy(sIpPrev, sColor, sizeof(sColor));
+        sIpHavePrev = 1;
+        return;
+    }
+    sIpStats[0]++;
+    memcpy(sReal, sColor, sizeof(sColor));
+    memcpy(sRealDepth, sDepth, sizeof(sDepth));
+    memcpy(sRealDepthF, sDepthF, sizeof(sDepthF));
+    memcpy(sColor, sIpStartColor, sizeof(sColor));
+    memcpy(sDepth, sIpStartDepth, sizeof(sDepth));
+    memcpy(sDepthF, sIpStartDepthF, sizeof(sDepthF));
+    sIpReplaying = 1;
+    sFragStats = 0;
+    for (i = 0; i < sIpNumOps; i++) {
+        const InterpOp *op = &sIpOps[i];
+        if (op->kind == 1) {
+            gfxb_clear_color(op->rect, op->rgba[0], op->rgba[1], op->rgba[2], op->rgba[3]);
+        } else if (op->kind == 2) {
+            gfxb_clear_depth(op->rect);
+        } else {
+            GfxVertex *v = &sIpVerts[op->firstVert];
+            if (op->delta >= 0 && !gfx_flat_mode(&op->state)) {
+                const float(*d)[4] = sIpDeltas[op->delta];
+                for (t = 0; t < op->numTriangles * 3; t++) {
+                    float x = v[t].x, y = v[t].y, z = v[t].z, w = v[t].w;
+                    v[t].x = x * d[0][0] + y * d[1][0] + z * d[2][0] + w * d[3][0];
+                    v[t].y = x * d[0][1] + y * d[1][1] + z * d[2][1] + w * d[3][1];
+                    v[t].z = x * d[0][2] + y * d[1][2] + z * d[2][2] + w * d[3][2];
+                    v[t].w = x * d[0][3] + y * d[1][3] + z * d[2][3] + w * d[3][3];
+                }
+            }
+            gfxb_draw_triangles(&op->state, v, op->numTriangles);
+        }
+    }
+    sFragStats = savedFrag;
+    sIpReplaying = 0;
+    memcpy(sIpMid, sColor, sizeof(sColor));
+    memcpy(sColor, sReal, sizeof(sColor));
+    memcpy(sDepth, sRealDepth, sizeof(sDepth));
+    memcpy(sDepthF, sRealDepthF, sizeof(sDepthF));
+    if (sIpMode == 1 && sIpHavePrev) {
+        double pc = ip_diff(sIpPrev, sColor), mp = ip_diff(sIpMid, sIpPrev), mc = ip_diff(sIpMid, sColor);
+        if (pc > 1.0) {
+            sIpStats[2]++;
+            sIpStats[3] += mp < pc && mc < pc;
+        }
+    }
+    if (sIpDump > 0 && sFramesRendered % sIpDump == 0) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/interp_%05d_real.png", sDumpDir, sFramesRendered);
+        stbi_write_png(path, W, H, 4, sColor, W * 4);
+        snprintf(path, sizeof(path), "%s/interp_%05d_mid.png", sDumpDir, sFramesRendered);
+        stbi_write_png(path, W, H, 4, sIpMid, W * 4);
+    }
+    memcpy(sIpPrev, sColor, sizeof(sColor));
+    sIpHavePrev = 1;
+    if (sFramesRendered % 300 == 0) {
+        plat_log("60 Hz picture host check: %u frames as two pictures, %u as one; %u of %u moving frames have the "
+                 "in-between picture between its neighbours",
+                 sIpStats[0], sIpStats[1], sIpStats[3], sIpStats[2]);
+        if (sIpCheck) {
+            plat_log("60 Hz picture backend check (host): %u deltas checked, %u wrong", sIpStats[4], sIpStats[5]);
+        }
+    }
 }

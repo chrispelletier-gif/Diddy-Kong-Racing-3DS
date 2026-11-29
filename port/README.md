@@ -244,6 +244,41 @@ controls) work there, as do these renderer switches:
   frames. `DKR_SPLIT_REF_CHECK=1` (implies the switch) queues a copy of each handed block for the backend to compare
   before drawing (chk cells, `0 differ` expected), `=2` also fills returned blocks with 0xA5, `=3` is mode 2 broken on
   purpose (blocks returned one draw early; it must report differences))
+- `DKR_KART_BATCH` (roadmap P68, off by default; proposals/3ds-kart-draw-batching-plan.md): the karts' GPU-maths draws
+  (`DKR_NATIVE_GPU`) batched on the CPU side. `1`: records that follow one another with the same material and one
+  vertex load (a kart's batches of one texture) are drawn as one model draw, one box, check, state and params for the
+  run (opaque depth-tested states only, and a run stops before a record would put an uncull triangle after a culled
+  one, so the GPU gets the triangles in the same order). `2` (or `3`) adds slim records: each mesh's index lists for its two cull
+  groups made once, the corners and indices written straight into the two-core renderer's queue as one record for both
+  groups (`OP_MODEL2`), and the matrix, fog and light queued only when they differ from the last record's (the texture
+  factors alone otherwise). Same draws, same frames. Logs `kart batching (DKR_KART_BATCH n): ...` every 600 frames
+  after the `native GPU maths` line. `DKR_KART_BATCH_CHECK=1` (test builds; turns `DKR_KART_BATCH=3` on when it is
+  unset) draws each run the old way too and compares it triangle by triangle, and has the backend compare the params
+  it made whole with the walk's (chk cells, `0 wrong` expected; log `kart batch check: N runs compared, M wrong
+  (backend params: P compared, Q wrong)`). Broken on purpose (rule K6), each must report 1 wrong: `=2` leaves one run's
+  last record out, `=3` has the backend keep one record's old texture factors, `=4` adds no base to one record's
+  ready-made index list
+- `DKR_KART_RESIDENT=1` (roadmap P68 step 4, off by default; plan section 8): GPU-maths kart pieces whose vertices
+  have not changed for 4 frames are drawn from a mesh kept in GPU memory (their corners and both cull groups' index
+  lists, made once with `gfxb_mesh_create`), with the frame's matrix, texture factors, fog and light: no box loop,
+  corner repack, index copy or vertices through the queue. Each draw compares the game's vertices with a copy (the
+  shadow); a change frees the kept mesh (after the GPU is done with it) and the piece goes the usual way again. At most
+  8 meshes are made a frame; a run (`DKR_KART_BATCH` bit 1) only merges pieces that are all kept or all not (one
+  `OP_MESHES` record of parts for each cull group). Same frames. Logs `kart pieces kept on the GPU (DKR_KART_RESIDENT):
+  ...` with the kart batching line. `DKR_KART_RESIDENT_CHECK=1` (test builds; turns it on) makes every kept draw again
+  the usual way and compares the vertices with the shadow, the box with the kept box and every triangle's corners with
+  the kept mesh's (chk cells; log `kart resident check: N kept draws compared, M wrong`, `0 wrong` expected). Broken on
+  purpose (rule K6), each must report: `=2` takes changed vertices as unchanged once, `=3` makes one kept box too small
+- `DKR_KART_MTX2=1` (roadmap P68 step 5, off by default): kart batches of two vertex loads with their own matrices
+  (render_mesh's vertOverride, about 6 a frame) go to the GPU with `transform2.v.pica` (DVLE 8,
+  `GFX_MODEL_PROG_MTX2`) instead of the CPU path: each corner's `one` (1 or 2) picks the matrix, the second one is
+  queued before the draw (`gfxb_model_mtx2`) and written to stab rows 54..57 with the first's camera offset. No `mova`:
+  both products are made and the unpicked one multiplied by 0 (bit-identical to `transform.v.pica` with the picked
+  matrix, `port/tools/pica_sim.py`, CI "Shader checks"). Declined while vertices are lit on the GPU and on 60 Hz picture
+  frames. Watched like the other shaders (`kart_mtx2.txt`). Logs `two-matrix kart draws (DKR_KART_MTX2): ...`. Host:
+  1 pixel in 2 of 112 frames differs from the CPU path (rounding). `DKR_KART_MTX2_CHECK=1` (test builds; turns it on)
+  makes every corner again with its own load's matrix and compares (chk cells; log `kart two-matrix check: N draws
+  compared, M wrong`); `=2` (rule K6) puts one corner on the other matrix once and must report 1 wrong
 - `DKR_SPLIT_LINES=1` (roadmap P66, off by default: the two-core renderer's queue hands its head to the backend every
   `DKR_SPLIT_PUBLISH_KB` (default 2; 0 = every record, as before) instead of after every record, the walk reads the
   backend's tail only when its copy says the queue is short of room, and the backend reads the head only when it has
@@ -253,6 +288,61 @@ controls) work there, as do these renderer switches:
   (chk cells; logs `split lines: N frames compared, 0 differ, 0 frame ends not handed over` every 600 frames). `=2`
   and `=3` are broken on purpose (rule K6): 2 loses one draw record (must report 1 differ), 3 leaves one frame's end
   not handed over (must report 1 frame end))
+- `DKR_TRACK_SLIM=1` (custom shader plan P65 5b, off by default: the native track's batches, which are never lit,
+  drawn with `3ds/track.v.pica`, transform.v.pica without the light path and second texture factor: 26 instructions
+  instead of 39, same outputs bit for bit (checked on the PC, CI "Shader checks"). Needs `DKR_NATIVE_TRACK`. Logs
+  `slim shaders: N program switches, N slim track draws ...` every 600 frames; `track_slim.txt` on the SD card holds
+  its hang marker (`testing` until 30 frames drew, then `passed`; a start that finds `testing` leaves it off))
+- `DKR_PROG_SWITCH` (2026-11-24, Old 3DS switch bench race 19 froze with `DKR_TRACK_SLIM`;
+  proposals/3ds-race19-slim-freeze-plan.md; off by default): how a mid-frame switch between the model programs
+  (transform, slim track, waves, two-matrix; and the sprite table's) is written. `0` as before, citro3d's whole program
+  set-up right after the previous draw; `1` light: only the entry point, constants and bool uniforms (the programs
+  share one DVLP and their outputs, checked at start-up: log `program switch: light for track 1, ...`); `2` the command
+  list split before each switch, then the old set-up (freeze diagnosis). Each mode has its own hang markers
+  (`track_slim_m1.txt`, `wave_shader_m2.txt`, ...; mode 0 keeps the old names), written at a frame start or once a
+  frame is done, never mid-list. The `slim shaders:` log line adds the most switches in a frame and the light / split
+  counts. Test run > Slim track shader (Off / Light switch / Split list) sets both switches.
+  `DKR_PROG_SWITCH_BREAK=1` (host replay check only, rule K6) leaves the light switch's entry point out.
+- `DKR_WAVE_SHADER=1` (custom shader plan P65 rank 3, off by default: the see-through water's high detail tiles get
+  their heights and colours from `3ds/waves.v.pica` instead of the game's per-vertex loop. Each tile's mesh (grid,
+  height table indices as the level started, colour bytes) is made once a level; a frame sends each tile's offset,
+  shade, scale row and texture scroll as uniforms. Tiles near the camera (the guard band), the reference renderer and
+  two-player races stay the CPU way. Logs `wave shader: N tiles drawn by the GPU, N left out, N by the CPU` every 600
+  frames; hang marker `wave_shader.txt`. The GPU's 24-bit floats land one height unit or colour step away on about 1
+  vertex in 700. `DKR_WAVE_SHADER_CHECK=1` keeps the game's loop on and compares every tile's vertices with the
+  shader's sums on its mesh and with the renderer's own CPU way (chk cells; logs `wave shader check: N vertices ...
+  differ on 0 ..., the CPU way on 0`); `=2` is broken on purpose (rule K6: every index one step on; must report most
+  vertices))
+- `DKR_FRAME_PARTS=1` (roadmap P57 E, on by default; Old 3DS two-core renderer with the profiler on): the backend's
+  "frame start/end" bucket of the `backend records` line timed in 15 named parts on the mix's timed frames (1 in 8 on
+  an Old 3DS), logged as `backend frame start/end (ms a frame): capture/screen, start GPU wait, set-up, texture
+  promote, start rest, end tallies, vertex flush, logs, end GPU wait, fills, command lists, present, screen watch,
+  C3D_FrameEnd, after` with the command list parts a frame, on its own log line and in `autorun_cores.txt`.
+  `DKR_FRAME_PARTS_CHECK=1` (default) checks the parts add up to the bucket within 5% (chk cells, `ok`/`WRONG`);
+  `=2` is broken on purpose (rule K6: the largest part left out of the sum; must report WRONG); `0` off
+- `DKR_FE_FLUSH`, `DKR_FE_PRESENT_EVENT`, `DKR_FE_QUEUE_HELPER` (roadmap P57 E step 2, all off by default; 3DS
+  backend): cuts for the frame start/end parts. `DKR_FE_FLUSH=1` writes the frame's command list parts and the rest of
+  the list (split off by the backend instead of `C3D_FrameEnd`, so the GSP service doesn't flush it) out of the data
+  cache with one system call over their span; `=2` cleans only (`svcStoreProcessDataCache`), vertices and indices
+  too. `DKR_FE_PRESENT_EVENT=1` waits for a pending top screen swap on the VBlank event instead of 0.5 ms polling
+  sleeps. `DKR_FE_QUEUE_HELPER=1` (`=2`) hands `C3D_FrameEnd`'s GPU queue start to a thread on the game core above
+  (below) the game; the queue's wait, stop and clear are wrapped to wait for it (3 ms, then the renderer starts it).
+  Self-checks `DKR_FE_FLUSH_CHECK`, `DKR_FE_PRESENT_CHECK`, `DKR_FE_QUEUE_CHECK` (1 default, `=2` broken on purpose,
+  rule K6, `0` off), on the `frame start/end cuts:` log line (and `autorun_cores.txt`) and in the chk cells
+- `DKR_FLAT_FRAME=1` (roadmap P55 S4 step 1, off by default: race frames on the flat dispatcher, `nframe.c`
+  `run_flat_frame`: the record dispatcher with the record tag tested first, state ops straight to `native_op` and the
+  record path built a second time without the step marks, census notes, kart counts and remote vertex maths
+  (`native_record_flat`). It runs only on frames that use none of those (no `DKR_WALK_STEPS` frame being timed, no
+  `DKR_WALK_CENSUS`, no `DKR_KART_COUNTS`, `DKR_NATIVE_REMOTE` 0); other frames take the record dispatcher. Same draws,
+  same frames, fewer instruction cache misses. `DKR_FLAT_FRAME_CHECK=1` (test builds) checks at every flat record that
+  those conditions still hold (chk cells; logs `flat frame: N frames flat, M not, K records checked, 0 wrong` every 600
+  frames); `=2` is broken on purpose (rule K6: turns the kart counts on mid-frame, so every later record is reported))
+- `DKR_FLAT_RES=1` (roadmap P55 S4 stage 2, off by default, flat frames only: a DRAW record finds its tables through a
+  handle kept by its material id, two lists per id, instead of the tables' hash search (the same freshness rules), and
+  a track record reuses the previous one's clip matrix while no matrix or viewport was written. `DKR_FLAT_RES_CHECK=1`
+  (test builds) compares each handle with the tables' own search and each reused matrix with one worked out anew
+  (chk cells; logs `flat res: ... K checked, 0 wrong` every 600 frames); `=2` is broken on purpose (rule K6: each
+  frame's first comparison is given a wrong value, so it must report))
 - `DKR_GFX_TEST=1` (draws a reference quad)
 - `DKR_STATE_CACHE=0` (sends every GPU setting for every batch again, instead of only the ones that changed)
 - `DKR_STATE_CACHE=2` (only the settings that changed, even when the texture changes; this hung the GPU on hardware)
@@ -459,7 +549,9 @@ triangles are timed apart from the other roads (`billboard corners`, `billboard 
 goes on in `walk steps (more):` lines. `DKR_KART_COUNTS=1` (P65 rank 2) logs every 600 frames `kart batches (a frame,
 ...)`: the native kart batches by road (one vertex load, two, made anew each frame, billboard, no tables), their
 corners, vertices and triangles, and the share of vertices that moved since that vertex buffer was last drawn (what
-animation rewrites). On the
+animation rewrites). With `DKR_KART_BATCH` (P68) the GPU-maths kart draws leave "other paths" for `kart set-up` (box,
+matrix, check, state, params), `kart corners` (the corner repack and index lists) and `kart queue` (the flushes and the
+split ring record). On the
 backend mix's timed frames (`DKR_BACKEND_MIX`) the backend's model and mesh draws (GPU vertex maths: `DKR_NATIVE_GPU`,
 the native track) are also split into their parts (`backend model/mesh draws: N a frame, drain, state, settings
 twice, uniforms, copies, indices, draw, other`), after the `backend records` line.
