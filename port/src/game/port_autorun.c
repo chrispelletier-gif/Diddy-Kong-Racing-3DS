@@ -558,6 +558,15 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "kart stamp check broken on purpose (1 lap, K6)", { "DKR_KART_STAMP_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_RACER_COST },
     { "rdp sound self-check (1 lap, chk: 0 wrong)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 1, 1, 1, BATCH_RACER_COST },
     { "rdp sound check broken on purpose (1 lap, K6)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_RACER_COST },
+    // Model parts (2026-11-29, gap 3 of proposals/3ds-old3ds-core-usage-breakdown.md): the renderer core's model/mesh
+    // sub-parts added up to 1.4-8.1x the model/mesh total on Whale Bay, as the race-start read left their marks where
+    // the last race's line had put them (DKR_MSPLIT_FROM_HERE fixes it) and the parts were timed on whole frames, not
+    // only in the timed model records (DKR_MSPLIT_SCOPE). Every race now checks the parts against the total
+    // (DKR_MSPLIT_CHECK, log line "model parts check", chk column); the usual races must say ok. Rule K6: the row
+    // broken on purpose (the parts since start-up) and the old reader's row (both fixes off) must say WRONG.
+    { "model parts check broken on purpose (1 lap, K6)", { "DKR_MSPLIT_CHECK", NULL, NULL }, 1, 2, 1, 1, BATCH_RACER_COST },
+    { "model parts, old reader (1 lap, chk: WRONG)", { "DKR_MSPLIT_FROM_HERE", "DKR_MSPLIT_SCOPE", NULL }, 1, 0, 1, 1,
+      BATCH_RACER_COST },
     // S8 / P39 (2026-11-23, proposals/3ds-interp60-plan.md): the 60 Hz picture by interpolation. The game and its
     // frames stay at 30 Hz; each frame's GPU commands run twice, the first time with every draw moved half a step back
     // (gpu_interp.inc), so a new picture reaches the screen every retrace. A picture mode, not a speed-up: read the
