@@ -3592,7 +3592,19 @@ void render_3d_model(Object *obj) {
             obj_tex_animate(obj, objModel->texOffsetUpdateRate);
             modInst->objModel->texOffsetUpdateRate = 0;
         }
+#ifdef TARGET_PORT
+        // DKR_OBJ_VIEW_CULL (P71, obj_view_cull.c): a scenery object wholly off the screen stops here, its state above
+        // kept up to date, so it looks the same when it comes back; only its matrix, list and the walk's work are saved.
+        if (gPortOvcullOn && racerObj == NULL && port_ovcull_skip(obj, objModel, modInst)) {
+            return;
+        }
+#endif
         mtx_cam_push(&gObjectCurrDisplayList, &gObjectCurrMatrix, &obj->trans, gObjectModelScaleY, 0.0f);
+#ifdef TARGET_PORT
+        if (gPortOvcullVerify == obj) {
+            port_ovcull_verify(obj, objModel); // DKR_OBJ_VIEW_CULL_CHECK
+        }
+#endif
         vertOffset = FALSE;
         if (racerObj != NULL) {
             object_undo_player_tumble(obj);

@@ -467,6 +467,7 @@ void free_model_data(ObjectModel *mdl) {
     s16 numTextures;
 #ifdef TARGET_PORT
     gPortTrisEpoch++; // The renderer compares model triangles again (another model may come to this memory)
+    port_ovcull_forget_models(); // DKR_OBJ_VIEW_CULL's model radii (the same)
 #endif
 
     if (mdl == NULL) {

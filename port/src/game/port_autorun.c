@@ -225,6 +225,7 @@ enum BenchBatch {
     BATCH_KART_MTX2,
     BATCH_SLIM,
     BATCH_SPRITE_GS,
+    BATCH_OBJ_CULL,
     BATCH_COUNT
 };
 /* The Test run buttons' labels (at most 24 characters: the menu's row) and whether the batch has a shader that can
@@ -249,6 +250,7 @@ static const struct {
     { "Bench 13: two-matrix", 1 },
     { "Bench 14: slim track", 1 },
     { "Bench 15: sprite GS", 1 },
+    { "Bench 16: object cull", 0 },
 };
 
 /* Command list splits (P19) are off by default (#153), early depth (P20) was dropped (#155), the white-line
@@ -622,6 +624,23 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // shaders:" lines count the splits ("after a list split").
     { "slim track, list split before each switch (freeze diagnosis, 1 lap)",
       { "DKR_TRACK_SLIM=1", "DKR_NATIVE_TRACK=1", "DKR_PROG_SWITCH=2", NULL }, 0, 1, 1, 1, BATCH_SLIM },
+    // P71 candidate 1 (2026-11-29, proposals/3ds-shader-occlusion-lighting-p71.md, host count
+    // proposals/3ds-p71-obj-view-host-count.md): scenery objects wholly off the screen are not drawn
+    // (DKR_OBJ_VIEW_CULL, port/src/game/obj_view_cull.c; their animation and shading still run). The host count put
+    // 43-46% of Whale Bay's object triangles off the screen (Jungle Falls 25-33%): estimate -0.5..-1.2 ms game core
+    // on Whale Bay. Bench 16 races Whale Bay and Jungle Falls three times each (sCullTracks: the gain is near the
+    // noise), uncapped, the usual settings against the cull: read the game core and renderer ms, the ceiling fps, the
+    // objects' walk triangles in the draw mix, and the log's "object view cull:" lines (objects culled a scene). The
+    // picture must not change (nothing culled can reach the screen). Then the self-check (every culled object drawn
+    // anyway and each vertex put through the walk's matrix: chk 0 wrong, the log's "object view cull check: ... 0
+    // wrong") and the same check with the spheres at half size (rule K6: chk must say wrong), one lap each.
+    { "uncapped (60 cap), usual (object cull's base)", { "DKR_FPS_PIN", NULL, NULL }, -1, 60, 1, 0, BATCH_OBJ_CULL },
+    { "uncapped (60 cap), object view cull (P71)", { "DKR_FPS_PIN", "DKR_OBJ_VIEW_CULL=1", NULL }, -1, 60, 1, 0,
+      BATCH_OBJ_CULL },
+    { "object view cull, self-check (1 lap, chk: 0 wrong)", { "DKR_OBJ_VIEW_CULL=1", "DKR_OBJ_VIEW_CULL_CHECK", NULL },
+      0, 1, 1, 1, BATCH_OBJ_CULL },
+    { "object view cull check broken on purpose (K6, 1 lap)",
+      { "DKR_OBJ_VIEW_CULL=1", "DKR_OBJ_VIEW_CULL_CHECK", NULL }, 0, 2, 1, 1, BATCH_OBJ_CULL },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -724,10 +743,16 @@ static void batch_rows(s32 batch, s32 *rows, s32 *checks) {
 /* The tracks a batch races (Whale Bay, then Jungle Falls for its tunnel; the 1-lap checks race the first only), and
  * how many: one when every row is a check. */
 static const s8 sBatchTracks[] = { 8, 29 };
+/* Bench 16 (object view cull): each track three times, as its gain is near a race's noise. */
+static const s8 sCullTracks[] = { 8, 29, 8, 29, 8, 29 };
+static const s8 *batch_tracks(s32 batch) {
+    return batch == BATCH_OBJ_CULL ? sCullTracks : sBatchTracks;
+}
 static s32 batch_track_count(s32 batch) {
     s32 rows, checks;
     batch_rows(batch, &rows, &checks);
-    return rows > checks ? (s32) ARRAY_COUNT(sBatchTracks) : 1;
+    return rows > checks ? (batch == BATCH_OBJ_CULL ? (s32) ARRAY_COUNT(sCullTracks) : (s32) ARRAY_COUNT(sBatchTracks))
+                         : 1;
 }
 
 /* Whether a bench batch leaves out config (a race's settings) on its track t: its 1-lap checks race the first only. */
@@ -1425,7 +1450,7 @@ static void build_short_list(void) {
     const s8 *defaultTracks = boss        ? sBossTracks
                               : quick     ? sQuickTracks
                               : newSwitch ? sSwitchTracksNew3ds
-                              : batch     ? sBatchTracks
+                              : batch     ? batch_tracks(sBatch)
                               : oldSwitch ? sSwitchTracksOld3ds
                                           : sBenchTracks;
     s32 numDefault = boss        ? (s32) ARRAY_COUNT(sBossTracks)
