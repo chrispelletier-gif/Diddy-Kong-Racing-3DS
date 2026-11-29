@@ -2122,6 +2122,9 @@ static COLD void kind_switch_timed(void) {
         sKindSound = sound;
     }
     taken = soundTicks < spent ? soundTicks : spent;
+    if (PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && sRdpBreakArmed && taken == 0 && spent > 0) {
+        taken = 1; // (No callback may land in a walk at all, as on a fast PC: the break must not depend on one)
+    }
     sKindFrameSound += taken;
     sKindFrameWait += waitTicks;
     if (PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && taken > 0 && sRdpBreakArmed) {
