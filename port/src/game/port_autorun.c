@@ -227,6 +227,7 @@ enum BenchBatch {
     BATCH_INTERP60,
     BATCH_KART_MTX2,
     BATCH_SLIM,
+    BATCH_RACER_COST, // P72 (2026-11-29): numbered after P71's Bench 16
     BATCH_COUNT
 };
 /* The Test run buttons' labels (at most 24 characters: the menu's row) and whether the batch has a shader that can
@@ -249,6 +250,7 @@ static const struct {
     { "Bench 10: 60 Hz picture", 1 },
     { "Bench 11: two-matrix", 1 },
     { "Bench 12: slim track", 1 },
+    { "Bench 17: racer cost", 0 },
 };
 
 /* Command list splits (P19) are off by default (#153), early depth (P20) was dropped (#155), the white-line
@@ -531,6 +533,31 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "two-matrix kart draws by the GPU (P68 5)", { "DKR_KART_MTX2", "DKR_PROG_SWITCH=1", NULL }, 0, 1, 0, 0, BATCH_KART_MTX2 },
     { "two-matrix kart draws, self-check (1 lap, chk: 0 wrong)", { "DKR_KART_MTX2_CHECK", "DKR_PROG_SWITCH=1", NULL }, 0,
       1, 1, 1, BATCH_KART_MTX2 },
+    // P72 (2026-11-29, proposals/3ds-racer-rdp-cost-p72.md), Bench 17 "racer cost". Every rdp number in this build has
+    // the sound callbacks taken out (P72 B, DKR_RDP_NO_SOUND, default on; "rdp_sound_ms" in autorun_drawmix.csv), and
+    // the CSV has rdp_us_per_tri: the verdict for racer work is racer rdp us per racer triangle (usual Whale Bay
+    // 6.1-6.6 us before the sound came out), not one race's game core ms (noise ~2 ms). A: kart vertices stamped by
+    // the game (DKR_KART_STAMP, implies the kept pieces of P68 4): an unchanged kept piece is drawn without its
+    // vertices being read. Est. -0.7..-2.0 ms Whale Bay game core; expect racer us/tri ~3.5-4.5. 2 keeps an AI
+    // kart's moving pieces the frame they are rewritten, so they are drawn kept on the frame after (AI karts animate
+    // every other frame): host, ~1/3 of racer triangles drawn with no vertex read; 1 only keeps a piece after 2
+    // unchanged frames (host 10-18%, under the plan's 30% stop line); the kept pieces without stamps to compare. The
+    // self-check row checks mode 2 (DKR_KART_STAMP_CHECK 3). The walk steps rows split each step by kind (racers, track,
+    // objects, see-through, effects) in autorun_cores.txt (plan D); the track bake row shows the track kind's us/tri
+    // with DKR_TRACK_BAKE (plan E: if it doesn't fall to ~2-3 us, the bake isn't removing the per-vertex work). The
+    // old numbers (sound left in) once, for the step from earlier runs. The self-checks must say 0 wrong (logs "kart
+    // stamp check", "rdp sound check"); rule K6: the rows broken on purpose must say wrong.
+    { "kart stamps, AI pieces kept at once (P72 A 2)", { "DKR_KART_STAMP", NULL, NULL }, 0, 2, 1, 0, BATCH_RACER_COST },
+    { "kart stamps, kept after 2 frames (P72 A 1)", { "DKR_KART_STAMP", NULL, NULL }, 0, 1, 1, 0, BATCH_RACER_COST },
+    { "kart pieces kept, no stamps (P68 4, to compare)", { "DKR_KART_RESIDENT", NULL, NULL }, 0, 1, 1, 0, BATCH_RACER_COST },
+    { "rdp with the sound left in (old numbers)", { "DKR_RDP_NO_SOUND", NULL, NULL }, 1, 0, 1, 0, BATCH_RACER_COST },
+    { "track built during the load, track us/tri (E)", { "DKR_TRACK_BAKE", NULL, NULL }, 0, 1, 1, 0, BATCH_RACER_COST },
+    { "walk steps by kind (P72 B, 1 lap)", { "DKR_WALK_STEPS", NULL, NULL }, 0, 1, 1, 1, BATCH_RACER_COST },
+    { "walk steps by kind, kart stamps (1 lap)", { "DKR_WALK_STEPS", "DKR_KART_STAMP", NULL }, 0, 2, 1, 1, BATCH_RACER_COST }, // (2: on, mode 2)
+    { "kart stamps, self-check (1 lap, chk: 0 wrong)", { "DKR_KART_STAMP_CHECK", NULL, NULL }, 0, 3, 1, 1, BATCH_RACER_COST },
+    { "kart stamp check broken on purpose (1 lap, K6)", { "DKR_KART_STAMP_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_RACER_COST },
+    { "rdp sound self-check (1 lap, chk: 0 wrong)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 1, 1, 1, BATCH_RACER_COST },
+    { "rdp sound check broken on purpose (1 lap, K6)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_RACER_COST },
     // S8 / P39 (2026-11-23, proposals/3ds-interp60-plan.md): the 60 Hz picture by interpolation. The game and its
     // frames stay at 30 Hz; each frame's GPU commands run twice, the first time with every draw moved half a step back
     // (gpu_interp.inc), so a new picture reaches the screen every retrace. A picture mode, not a speed-up: read the
@@ -1857,6 +1884,7 @@ static void record_draw_mix(const char *outcome) {
     Race *race = &sRaces[sNext];
     char prefix[160];
     double frames, timed, gameTimed, audited, objFrames, objTimed, objRenderTimed;
+    unsigned long long sound = 0;
     u8 picked[PROF_OBJ_BUCKETS];
     s32 length = 0, k, n;
 
@@ -1874,22 +1902,27 @@ static void record_draw_mix(const char *outcome) {
     for (k = 0; k < PORT_DRAW_KINDS; k++) {
         const ProfKindStats *st = &mix.kinds[k];
         double a = st->audited ? (double) st->audited : 1.0;
+        double rdpMs = st->renderNs / 1e6 / timed, tris = st->tris / frames;
         if (st->draws == 0) {
             continue;
         }
+        sound += st->soundNs;
+        // P72 B: rdp_ms has the sound callbacks taken out (rdp_sound_ms, DKR_RDP_NO_SOUND); rdp_us_per_tri is the
+        // verdict for racer work (proposals/3ds-racer-rdp-cost-p72.md section 5)
         length += plat_snprintf(text + length, sizeof(text) - length,
-                                "%s,kind,%s,%.1f,%.1f,%.1f,%.3f,%.3f,,,,%.1f,%.1f,%.1f,%.3f,,,,,,\n", prefix,
-                                prof_kind_name(k), st->tris / frames, st->draws / frames, st->verts / frames,
-                                st->renderNs / 1e6 / timed, st->buildNs / 1e6 / gameTimed, st->offscreen * 100.0 / a,
-                                st->backface * 100.0 / a, st->tiny * 100.0 / a,
-                                st->areaPx / audited / (400.0 * 240.0));
+                                "%s,kind,%s,%.1f,%.1f,%.1f,%.3f,%.3f,,,,%.1f,%.1f,%.1f,%.3f,,,,,,,%.2f,%.3f\n", prefix,
+                                prof_kind_name(k), tris, st->draws / frames, st->verts / frames, rdpMs,
+                                st->buildNs / 1e6 / gameTimed, st->offscreen * 100.0 / a, st->backface * 100.0 / a,
+                                st->tiny * 100.0 / a, st->areaPx / audited / (400.0 * 240.0),
+                                tris > 0.0 ? rdpMs * 1000.0 / tris : 0.0, st->soundNs / 1e6 / timed);
     }
     if (scene.frames > 0) {
         length += plat_snprintf(text + length, sizeof(text) - length,
-                                "%s,scene,level,,,,,,,,,,,,,%.1f,%.1f,%.1f,%.1f,%.1f,%.3f\n", prefix,
+                                "%s,scene,level,,,,,,,,,,,,,%.1f,%.1f,%.1f,%.1f,%.1f,%.3f,,%.3f\n", prefix,
                                 (double) scene.segments / scene.frames, (double) scene.segmentsAllowed / scene.frames,
                                 (double) scene.segmentsDrawn / scene.frames, (double) scene.objects / scene.frames,
-                                (double) scene.objectsDrawn / scene.frames, mix.walkNs / 1e6 / gameTimed);
+                                (double) scene.objectsDrawn / scene.frames, mix.walkNs / 1e6 / gameTimed,
+                                sound / 1e6 / timed); // P72 B: the sound inside the walk, all kinds
     }
     objFrames = obj->frames ? (double) obj->frames : 1.0;
     objTimed = obj->timedFrames ? (double) obj->timedFrames : 1.0;
@@ -1926,7 +1959,7 @@ static void record_draw_mix(const char *outcome) {
     append_file(DRAWMIX_FILE, text,
                 "run,race,track,character,vehicle,graphics,config,outcome,what,name,tris,draws,verts,rdp_ms,build_ms,"
                 "logic_ms,updated,drawn,off_pct,back_pct,tiny_pct,overdraw,segments,segments_allowed,segments_drawn,"
-                "objects,objects_drawn,walk_ms\n");
+                "objects,objects_drawn,walk_ms,rdp_us_per_tri,rdp_sound_ms\n");
 
     // The run's totals.
     for (k = 0; k < PROF_KINDS; k++) {
@@ -1936,6 +1969,7 @@ static void record_draw_mix(const char *outcome) {
         t->tris += f->tris;
         t->verts += f->verts;
         t->renderNs += f->renderNs;
+        t->soundNs += f->soundNs;
         t->buildNs += f->buildNs;
         t->audited += f->audited;
         t->offscreen += f->offscreen;

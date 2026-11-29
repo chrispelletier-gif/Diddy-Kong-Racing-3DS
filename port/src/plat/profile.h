@@ -240,6 +240,7 @@ void gfx_native_mesh_take(unsigned long *drawn, unsigned long *declined);
 typedef struct ProfKindStats {
     unsigned long draws, tris, verts;
     unsigned long long renderNs;  /* The renderer's time from this kind's tag to the next. */
+    unsigned long long soundNs;   /* P72 B: the sound callbacks' time taken out of renderNs (DKR_RDP_NO_SOUND). */
     unsigned long long buildNs;   /* The game thread's (port_profile.c fills it in). */
     unsigned long audited;        /* Triangles looked at on audited frames, and of those: */
     unsigned long offscreen, backface, tiny;
@@ -253,6 +254,25 @@ typedef struct ProfDrawMix {
      * the game built its kinds, taken out of their buildNs (port_profile.c). */
     unsigned long long walkNs;
 } ProfDrawMix;
+/*
+ * P72 B: the sound (DSP) callback's time that fell inside the renderer walk's timed spans, for the walk to take out of
+ * its kinds (gfx_rdp.c kind_switch_timed). The walk sets gProfWalkCore to its core while a timed frame is walked and
+ * not waiting for the other core (PROF_WALK_IDLE otherwise); each callback ends with prof_sound_in_walk(its ns), which
+ * adds them only when it ran on that core (it preempted the walk). Written by the callback, read by the walk.
+ */
+#define PROF_WALK_IDLE (-100)
+extern volatile int gProfWalkCore;
+extern volatile unsigned long long gProfSoundInWalkNs;
+void prof_sound_in_walk(unsigned long long ns);
+/* The walk pauses the count while it waits (returns what to resume with) */
+static inline int prof_walk_pause(void) {
+    int core = gProfWalkCore;
+    gProfWalkCore = PROF_WALK_IDLE;
+    return core;
+}
+static inline void prof_walk_resume(int core) {
+    gProfWalkCore = core;
+}
 /* Adds the renderer's draw mix since the last call to out (gfx_rdp.c), and starts afresh. */
 void gfx_draw_mix_take(ProfDrawMix *out);
 /* The names of the kinds ("track", "racers"...). */

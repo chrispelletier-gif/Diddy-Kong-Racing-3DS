@@ -1,4 +1,7 @@
 #include "object_models.h"
+#ifdef TARGET_PORT
+#include "port_drawtag.h"
+#endif
 #include "asset_enums.h"
 #include "asset_loading.h"
 #include "common.h"
@@ -262,6 +265,9 @@ ModelInstance *model_instance_init(ObjectModel *model, s32 flags) {
     result->animationID = -1;
     result->animationFrame = -1;
     result->animationTaskNum = 0;
+#ifdef TARGET_PORT
+    port_kart_stamp_init(result); // P72 A: fresh stamps, unlike any a freed instance at this address had
+#endif
     // Shaded models need to be double buffered, so duplicate them.
     if (result->modelType != MODELTYPE_BASIC) {
         temp = 0;

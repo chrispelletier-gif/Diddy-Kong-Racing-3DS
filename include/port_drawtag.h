@@ -185,6 +185,26 @@ int port_interp_tags(void);
 void port_nmat_capture(Gfx **dl, int id, void *texture, int flags, int texOffset);
 int port_native_rect(Gfx **dl, const void *tex);
 int port_native_draw(void);
+/*
+ * P72 A (DKR_KART_STAMP, default 0, needs native draws; proposals/3ds-racer-rdp-cost-p72.md): kart vertices stamped by
+ * the writer. Each ModelInstance vertex buffer has a write count (portVertStamp), bumped right after the game writes the
+ * buffer (objects.c render_3d_model: obj_animate and obj_shade_*; nothing else writes a racer's buffers). render_mesh
+ * puts the buffer's count, as PORT_KART_STAMP_BITS bits (never 0), in bits 19 and up of a racer's draw records' second
+ * word; 0 there means no stamp. The renderer (gfx_rdp.c kart_res_look) then knows a record whose buffer and stamp are
+ * the ones it saw last time is unchanged without reading its vertices.
+ */
+#define PORT_KART_STAMP_SHIFT 19
+#define PORT_KART_STAMP_BITS 13
+struct ModelInstance;
+struct Object;
+void port_kart_stamp_init(struct ModelInstance *inst);
+/* The buffer just written (inst->vertices[inst->animationTaskNum]) gets a new stamp */
+void port_kart_stamp_bump(struct ModelInstance *inst, int racer); /* racer: the self-check lists its buffers */
+/* The record bits for the object's current buffer (0: none, the switch off or not a racer) */
+unsigned int port_kart_stamp_bits(const struct Object *obj);
+/* DKR_KART_STAMP_CHECK (test builds): the latest stamp (bits, unshifted) the game gave the buffer holding vtx, 0 if
+ * none */
+unsigned int port_kart_stamp_latest(const void *vtx);
 /* DKR_NATIVE_LEFTOVERS (needs native draws): the menus' and HUD's sprite frames and the pulsing-light track batches are
  * draw records instead of display lists. */
 int port_native_leftovers(void);

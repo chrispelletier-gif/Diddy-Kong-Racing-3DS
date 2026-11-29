@@ -3576,6 +3576,9 @@ void render_3d_model(Object *obj) {
                     obj_shade_fast(objModel, obj, gCurrentLightIntensity);
                 }
             }
+#ifdef TARGET_PORT
+            port_kart_stamp_bump(modInst, racerObj != NULL); // P72 A: the buffer obj_animate / obj_shade_* wrote
+#endif
             // Set the animation ticker for non player racers to 2, making them animate at half the framerate.
             if ((racerObj != NULL) && (racerObj->playerIndex == PLAYER_COMPUTER) &&
                 (racerObj->vehicleID < VEHICLE_BOSSES)) {
@@ -4603,6 +4606,8 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
         s32 lit = obj != NULL && port_gpu_light_get(obj->curVertData, objModel, light), lightOn = FALSE;
         // Native draws (port_drawtag.h PORT_NDRAW_TAG): no N64 commands for the batches, only a record each.
         s32 nativeDraw = obj != NULL && port_native_draw() && !gObjectTexAnim, anyNative = FALSE;
+        // P72 A (DKR_KART_STAMP): the racer's vertex buffer's stamp, for the renderer to see it unchanged
+        u32 kartStamp = nativeDraw && obj->behaviorId == BHV_RACER ? port_kart_stamp_bits(obj) : 0;
 #endif
     while (i < objModel->numberOfBatches && !endLoop) {
         if (!(objModel->batches[i].flags & RENDER_SEMI_TRANSPARENT) || flags & RENDER_SEMI_TRANSPARENT) {
@@ -4677,7 +4682,8 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
                     dList->words.w0 = OS_K0_TO_PHYSICAL(vtx);
                     dList->words.w1 = OS_K0_TO_PHYSICAL(tris);
                     dList++;
-                    dList->words.w0 = (u32) numVertices | ((u32) offsetStartVertex << 8) | ((u32) texEnabled << 16);
+                    dList->words.w0 =
+                        (u32) numVertices | ((u32) offsetStartVertex << 8) | ((u32) texEnabled << 16) | kartStamp;
                     dList->words.w1 = (u32) numTris;
                     dList++;
                     i++;

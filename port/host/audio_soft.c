@@ -173,9 +173,12 @@ void host_soft_audio_queue(unsigned numBytes) {
         {
             /* P56 K8: the DSP frame callback's stand-in, timed as the 3DS's (PROF_SOUND_CALLBACK) */
             unsigned long long start = plat_time_ns();
+            unsigned long long ns;
             mix_frame();
-            prof_add(PROF_SOUND_CALLBACK, plat_time_ns() - start);
+            ns = plat_time_ns() - start;
+            prof_add(PROF_SOUND_CALLBACK, ns);
             prof_count(PROF_SOUND_CALLBACKS, 1);
+            prof_sound_in_walk(ns); // P72 B (a PC's only under DKR_RDP_SOUND_CHECK)
         }
     }
 }

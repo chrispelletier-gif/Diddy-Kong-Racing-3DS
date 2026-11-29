@@ -467,9 +467,12 @@ static void voices_frame_run(void *arg) {
 static void voices_frame(void *arg) {
 #if PLAT_DEBUG_TOOLS
     unsigned long long start = plat_time_ns();
+    unsigned long long ns;
     voices_frame_run(arg);
-    prof_add(PROF_SOUND_CALLBACK, plat_time_ns() - start);
+    ns = plat_time_ns() - start;
+    prof_add(PROF_SOUND_CALLBACK, ns);
     prof_count(PROF_SOUND_CALLBACKS, 1);
+    prof_sound_in_walk(ns); // P72 B: taken out of the kind the walk was on, when it preempted it
 #else
     voices_frame_run(arg);
 #endif

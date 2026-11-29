@@ -698,6 +698,11 @@ typedef struct ModelInstance {
     /* 0x1E */ s8 modelType;
     /* 0x1F */ s8 animationTaskNum;
     /* 0x20 */ s8 animUpdateTimer;
+#ifdef TARGET_PORT
+    // P72 A (DKR_KART_STAMP): each vertex buffer's write count (vertices[0] and [1]), bumped by the game wherever it
+    // writes them (objects.c render_3d_model) and carried in the racers' draw records (render_mesh)
+    u16 portVertStamp[2];
+#endif
 } ModelInstance;
 
 /* Size: 0x44 bytes */

@@ -405,6 +405,25 @@ jobs:
           done
           grep -Eq ": [1-9][0-9]* checks, 0 wrong" "$RUNNER_TEMP/auxfast1/last.txt" || { echo "::error::The reverb cached copy check ran no checks or found a difference."; exit 1; }
           grep -Eq "broken on purpose.*: ([1-9][0-9]*) checks, [1-9][0-9]* wrong" "$RUNNER_TEMP/auxfast2/last.txt" || { echo "::error::The reverb cached copy check broken on purpose (DKR_AUX_FAST_CHECK=2) reported nothing."; exit 1; }
+      - name: Kart stamps and honest rdp self-checks (P72)
+        # P72 A: DKR_KART_STAMP_CHECK compares every kart record the stamp called unchanged with its vertices (records
+        # the game wrote again after making them are told apart, not counted) and must find 0 wrong over a Whale Bay
+        # race; rule K6: =2 takes one changed record as stamped unchanged and must be reported. P72 B:
+        # DKR_RDP_SOUND_CHECK adds each timed frame's kinds, the sound taken out and the waits up to its walk time and
+        # must find 0 wrong; =2 leaves one callback's time in its kind and must be reported.
+        run: |
+          for c in 1 2; do
+            d="$RUNNER_TEMP/p72-$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+            (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_KART_STAMP_CHECK=$c DKR_RDP_SOUND_CHECK=$c \
+              DKR_AUTORUN_QUICK=1 DKR_AUTORUN_QUICK_TRACKS=8 DKR_FRAMES=1500 "$GITHUB_WORKSPACE/port/build/host/dkr" \
+              > log.txt 2>&1) || true
+            grep -a "kart stamp check: [0-9]" "$d/log.txt" | tail -1 | tee "$d/stamp.txt"
+            grep -a "rdp sound check" "$d/log.txt" | tail -1 | tee "$d/sound.txt"
+          done
+          grep -Eq "check: [1-9][0-9]* stamped records compared, 0 wrong" "$RUNNER_TEMP/p72-1/stamp.txt" || { echo "::error::The kart stamp check compared nothing or found a record the stamp got wrong."; exit 1; }
+          grep -Eq "[0-9]+ stamped records compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/p72-2/stamp.txt" || { echo "::error::The kart stamp check broken on purpose (DKR_KART_STAMP_CHECK=2) reported nothing."; exit 1; }
+          grep -Eq "check: [1-9][0-9]* frames compared, 0 wrong" "$RUNNER_TEMP/p72-1/sound.txt" || { echo "::error::The rdp sound check compared nothing or a frame's kinds, sound and waits didn't add up."; exit 1; }
+          grep -Eq "frames compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/p72-2/sound.txt" || { echo "::error::The rdp sound check broken on purpose (DKR_RDP_SOUND_CHECK=2) reported nothing."; exit 1; }
       - name: Profiler pages fit the terminal font
         # every page of the bottom screen's profiler, with the longest bench row, fits 47 columns by 14 lines
         run: DKR_PROF_TERM_CHECK=1 port/build/host/dkr

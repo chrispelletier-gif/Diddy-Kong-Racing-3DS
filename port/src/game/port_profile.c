@@ -175,6 +175,17 @@ void prof_set_user_enabled(int on) {
     plat_save_file(path, on ? "1\n" : "0\n", 2);
 }
 
+volatile int gProfWalkCore = PROF_WALK_IDLE;
+volatile unsigned long long gProfSoundInWalkNs;
+
+/* P72 B (profile.h): a sound callback that preempted the timed walk on its core */
+void prof_sound_in_walk(unsigned long long ns) {
+    int core = gProfWalkCore;
+    if (core != PROF_WALK_IDLE && core == plat_core_id()) {
+        gProfSoundInWalkNs += ns;
+    }
+}
+
 void prof_add(int stage, unsigned long long ns) {
     if (stage == PROF_GPU_WAIT) {
         if (!gfx_split_active()) { // Else the waits are the second renderer thread's, not the walk's
@@ -842,6 +853,7 @@ static void add_mix(ProfDrawMix *to, const ProfDrawMix *from) {
         t->tris += f->tris;
         t->verts += f->verts;
         t->renderNs += f->renderNs;
+        t->soundNs += f->soundNs;
         t->buildNs += f->buildNs;
         t->audited += f->audited;
         t->offscreen += f->offscreen;
@@ -933,6 +945,16 @@ void prof_format_draw_mix(const ProfDrawMix *m, const ProfSceneCounts *scene, ch
                             (double) scene->segmentsDrawn / scene->frames, (double) scene->segments / scene->frames,
                             (double) scene->segmentsAllowed / scene->frames,
                             (double) scene->objectsDrawn / scene->frames, (double) scene->objects / scene->frames);
+    }
+    {
+        /* P72 B: the sound callbacks taken out of the kinds' rdp above (DKR_RDP_NO_SOUND) */
+        unsigned long long sound = 0;
+        for (k = 0; k < PORT_DRAW_KINDS; k++) {
+            sound += m->kinds[k].soundNs;
+        }
+        if (sound != 0 && at < size) {
+            at += plat_snprintf(out + at, size - at, "; sound inside the walk %.2f", sound / 1e6 / timed);
+        }
     }
     if (m->walkNs != 0 && at < size) {
         /* P54: taken out of the kinds' build times above (DKR_PROF_CORES) */
@@ -1036,7 +1058,8 @@ enum { TERM_SUMMARY, TERM_KINDS, TERM_OBJECTS, TERM_PAGES };
 #define TERM_COLS 47
 /* The tables' rows (shared with prof_term_check, which formats their widest numbers) */
 #define TERM_KIND_HEAD "%-9s %4s %3s %5s %4s %3s %3s %3s %4s\n"
-#define TERM_KIND_ROW "%-9s %4.0f %3.0f %5.2f %4.1f %3.0f %3.0f %3.0f %4.2f\n"
+// P72 B: the last column is rdp us per triangle (the overdraw it replaced is in the log line and the CSV)
+#define TERM_KIND_ROW "%-9s %4.0f %3.0f %5.2f %4.1f %3.0f %3.0f %3.0f %4.1f\n"
 #define TERM_SCENE_ROW "segments %.0f/%.0f (table %.0f) objects %.0f/%.0f\n"
 #define TERM_OBJ_HEAD "%-12s %3s %3s %5s %6s %6s %6s\n"
 #define TERM_OBJ_ROW "%-12.12s %3.0f %3.0f %5.0f %6.2f %6.2f %6.2f\n"
@@ -1321,14 +1344,14 @@ int prof_term_check(char *report, int size) {
                               TERM_DROPPABLE, status);
             } else if (page == TERM_KINDS) {
                 at += plat_snprintf(text + at, sizeof(text) - at, TERM_KIND_HEAD, "a frame:", "tris", "drw", "rdp",
-                                    "bld", "off", "bck", "tny", "over");
+                                    "bld", "off", "bck", "tny", "us/t");
                 for (k = 0; k < PORT_DRAW_KINDS; k++) {
                     at += plat_snprintf(text + at, sizeof(text) - at, TERM_KIND_ROW, "see-thru", 9999.0, 999.0, 99.99,
-                                        99.9, 100.0, 100.0, 100.0, 9.99);
+                                        99.9, 100.0, 100.0, 100.0, 99.9);
                 }
                 at += plat_snprintf(text + at, sizeof(text) - at, TERM_SCENE_ROW, 999.0, 999.0, 999.0, 999.0, 999.0);
                 plat_snprintf(text + at, sizeof(text) - at, "off/bck/tny: %% of tris off screen, culled by\n"
-                                                            "the GPU, under a pixel; over: screens covered");
+                                                            "the GPU, under a pixel; us/t: rdp us per tri");
             } else {
                 at += plat_snprintf(text + at, sizeof(text) - at, TERM_OBJ_HEAD, "a frame:", "upd", "vis", "tris",
                                     "logic", "bld", "rdp");
@@ -1466,7 +1489,6 @@ static void show_term_page(void) {
     const ProfSceneCounts *sc = &sSecondScene;
     double frames = m->frames ? (double) m->frames : 1.0, timed = m->timedFrames ? (double) m->timedFrames : 1.0;
     double gameTimed = m->gameTimedFrames ? (double) m->gameTimedFrames : 1.0;
-    double audited = m->auditedFrames ? (double) m->auditedFrames : 1.0;
     static const char *const sNames[TERM_PAGES] = { "PROFILER", "DRAW KINDS", "OBJECTS" };
     s32 page = sMonPage % TERM_PAGES, at, k;
 
@@ -1486,7 +1508,7 @@ static void show_term_page(void) {
             u8 shown[PORT_DRAW_KINDS];
             mon_kinds_shown(m, shown, PORT_DRAW_KINDS);
             at += plat_snprintf(text + at, sizeof(text) - at, TERM_KIND_HEAD, "a frame:", "tris",
-                                "drw", "rdp", "bld", "off", "bck", "tny", "over");
+                                "drw", "rdp", "bld", "off", "bck", "tny", "us/t");
             for (k = 0; k < PORT_DRAW_KINDS && at < (s32) sizeof(text); k++) {
                 const ProfKindStats *st = &m->kinds[k];
                 double a = st->audited ? (double) st->audited : 1.0;
@@ -1496,7 +1518,8 @@ static void show_term_page(void) {
                 at += plat_snprintf(text + at, sizeof(text) - at, TERM_KIND_ROW,
                                     sShort[k], st->tris / frames, st->draws / frames, st->renderNs / 1e6 / timed,
                                     st->buildNs / 1e6 / gameTimed, st->offscreen * 100.0 / a, st->backface * 100.0 / a,
-                                    st->tiny * 100.0 / a, st->areaPx / audited / (400.0 * 240.0));
+                                    st->tiny * 100.0 / a,
+                                    st->tris > 0 ? st->renderNs / 1e3 / timed / (st->tris / frames) : 0.0);
             }
             if (sc->frames > 0 && at < (s32) sizeof(text)) {
                 at += plat_snprintf(text + at, sizeof(text) - at, TERM_SCENE_ROW,
@@ -1506,7 +1529,7 @@ static void show_term_page(void) {
             }
             if (at < (s32) sizeof(text)) {
                 plat_snprintf(text + at, sizeof(text) - at, "off/bck/tny: %% of tris off screen, culled by\n"
-                                                            "the GPU, under a pixel; over: screens covered");
+                                                            "the GPU, under a pixel; us/t: rdp us per tri");
             }
             break;
         }
