@@ -1877,6 +1877,31 @@ static s32 sPortSegmentsAllowed;
 extern MtxF gViewProjMatrixF;
 void port_occl_frame(const float *viewProj, int cameraSegment, const void *level, int levelId);
 #endif
+#ifdef PORT_OBJ_VIEW_COUNT
+/* DKR_OBJ_VIEW_COUNT (host only, port/src/game/obj_view_count.c): a tag before each object's draws with what a view
+ * test would have done with it, and one after them. */
+extern Object *gSkydomeSegment;
+#define OVC_TAG(obj, cls)                                                                                              \
+    do {                                                                                                               \
+        if (port_ovc_on()) {                                                                                           \
+            gDPNoOpTag(gTrackDL++, (obj) == gSkydomeSegment ? PORT_OVC_END : port_ovc_object(obj, cls));               \
+        }                                                                                                              \
+    } while (0)
+#define OVC_END()                                                                                                      \
+    do {                                                                                                               \
+        if (port_ovc_on()) {                                                                                           \
+            gDPNoOpTag(gTrackDL++, PORT_OVC_END);                                                                      \
+        }                                                                                                              \
+    } while (0)
+#define OVC_OBJ_CLASS(obj)                                                                                             \
+    ((obj)->trans.flags & OBJ_FLAGS_PARTICLE ? OVC_EFFECT                                                              \
+     : (obj)->behaviorId == BHV_RACER        ? OVC_RACER                                                               \
+     : (obj)->header != NULL && (obj)->header->modelType == OBJECT_MODEL_TYPE_3D_MODEL ? OVC_OBJECT                    \
+                                                                                       : OVC_EFFECT)
+#else
+#define OVC_TAG(obj, cls)
+#define OVC_END()
+#endif
 
 void render_level_geometry_and_objects(void) {
     s32 objCount;
@@ -1923,6 +1948,12 @@ void render_level_geometry_and_objects(void) {
     port_occl_frame(&gViewProjMatrixF[0][0], gSceneActiveCamera->cameraSegmentID, gCurrentLevelModel,
                     get_settings()->courseId);
 #endif
+#ifdef PORT_OBJ_VIEW_COUNT
+    if (port_ovc_on()) {
+        port_ovc_frame(&gViewProjMatrixF[0][0], get_settings()->courseId, gSceneActiveCamera->cameraSegmentID);
+        gDPNoOpTag(gTrackDL++, port_ovc_frame_tag());
+    }
+#endif
     for (i = 1; i <= gCurrentLevelModel->numberOfSegments; i++) {
         objectsVisible[i] = FALSE; // why not a bzero?
     }
@@ -1964,8 +1995,10 @@ void render_level_geometry_and_objects(void) {
                 continue;
             }
             if (check_if_in_draw_range(obj) && (objectsVisible[obj->segmentID + 1] || obj->unk34 > 1000.0)) {
+                OVC_TAG(obj, OVC_SHADOW);
                 port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                 shadow_render(obj, obj->shadow);
+                OVC_END();
             }
         }
     }
@@ -1987,13 +2020,18 @@ void render_level_geometry_and_objects(void) {
         if (obj != NULL && visible == 255 && check_if_in_draw_range(obj) &&
             (objectsVisible[obj->segmentID + 1] || obj->unk34 > 1000.0)) {
             if (obj->trans.flags & OBJ_FLAGS_PARTICLE) {
+                OVC_TAG(obj, OVC_EFFECT);
                 render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                OVC_END();
                 continue;
             } else if (obj->shadow != NULL && !portShadowsFirst) {
+                OVC_TAG(obj, OVC_SHADOW);
                 port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                 shadow_render(obj, obj->shadow);
             }
+            OVC_TAG(obj, OVC_OBJ_CLASS(obj));
             render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+            OVC_END();
             if (obj->waterEffect != NULL && obj->header->flags & HEADER_FLAGS_WATER_EFFECT) {
                 port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                 watereffect_render(obj, obj->waterEffect);
@@ -2013,13 +2051,18 @@ void render_level_geometry_and_objects(void) {
         if (obj != NULL && visible && objFlags & OBJ_FLAGS_UNK_0100 && objectsVisible[obj->segmentID + 1] &&
             check_if_in_draw_range(obj)) {
             if (obj->trans.flags & OBJ_FLAGS_PARTICLE) {
+                OVC_TAG(obj, OVC_EFFECT);
                 render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                OVC_END();
                 continue;
             } else if (obj->shadow != NULL) {
+                OVC_TAG(obj, OVC_SHADOW);
                 port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                 shadow_render(obj, obj->shadow);
             }
+            OVC_TAG(obj, OVC_OBJ_CLASS(obj));
             render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+            OVC_END();
             if (obj->waterEffect != NULL && obj->header->flags & HEADER_FLAGS_WATER_EFFECT) {
                 port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                 watereffect_render(obj, obj->waterEffect);
@@ -2063,13 +2106,18 @@ void render_level_geometry_and_objects(void) {
         if (obj != NULL && visible < 255 && objectsVisible[obj->segmentID + 1] && check_if_in_draw_range(obj)) {
             if (visible > 0) {
                 if (obj->trans.flags & OBJ_FLAGS_PARTICLE) {
+                    OVC_TAG(obj, OVC_EFFECT);
                     render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                    OVC_END();
                     goto skip;
                 } else if (obj->shadow != NULL) {
+                    OVC_TAG(obj, OVC_SHADOW);
                     port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                     shadow_render(obj, obj->shadow);
                 }
+                OVC_TAG(obj, OVC_OBJ_CLASS(obj));
                 render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                OVC_END();
                 if ((obj->waterEffect != 0) && (obj->header->flags & HEADER_FLAGS_WATER_EFFECT)) {
                     port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                     watereffect_render(obj, obj->waterEffect);
@@ -2077,9 +2125,11 @@ void render_level_geometry_and_objects(void) {
             }
         skip:
             if (obj->behaviorId == BHV_RACER) {
+                OVC_TAG(obj, OVC_RACER_PARTS);
                 port_draw_tag(gTrackDL++, PORT_DRAW_EFFECTS);
                 render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
                 render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                OVC_END();
             }
         }
     }

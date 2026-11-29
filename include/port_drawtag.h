@@ -22,6 +22,26 @@ enum {
     PORT_DRAW_HUD,     /* The race HUD */
     PORT_DRAW_KINDS
 };
+#ifdef PORT_OBJ_VIEW_COUNT
+/*
+ * DKR_OBJ_VIEW_COUNT=1 (host only, P71 candidate 1's first experiment, port/src/game/obj_view_count.c): a tag before
+ * each object's draws in tracks.c's object loops says what a conservative sphere test against the view would have
+ * done with it; the walk passes it to the software renderer, which counts the object's pixels (the truth).
+ */
+#define PORT_OVC_TAG 0x4F560000 /* "OV" */
+enum { OVC_RACER, OVC_OBJECT, OVC_EFFECT, OVC_SHADOW, OVC_RACER_PARTS, OVC_CLASSES };
+int port_ovc_on(void);
+/* Once per scene, before the objects: the view the spheres are tested against. */
+void port_ovc_frame(const float *viewProj, int levelId, int cameraSegment);
+/* The tag word for an object's draws of this class (racer parts: the racer's sphere x the parts margin). */
+unsigned int port_ovc_object(const void *obj, int cls);
+unsigned int port_ovc_frame_tag(void); /* The scene's first tag (level and camera segment) */
+#define PORT_OVC_END (PORT_OVC_TAG | 0x4000) /* After an object's draws: what follows is no object's */
+/* Renderer side (gfx_rdp.c's walk, in draw order): the tag, and the triangles the walk took since the last tag. */
+void port_ovc_mark_call(void *payload);
+void port_ovc_mark(unsigned int tag, unsigned int walkTris);
+extern unsigned long long gPortOvcPixels; /* gfx_soft.c: pixels rasterized (before the depth test) */
+#endif
 /* The game thread's side: notes when each kind (and object kind, profile.h PROF_OBJ_*; -1 for none) starts, for the
  * time it spends building it (port_profile.c). */
 void port_draw_kind_game(int kind, int object);

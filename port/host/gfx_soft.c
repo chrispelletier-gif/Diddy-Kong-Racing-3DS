@@ -12,6 +12,9 @@
 #include "gfx/gfx_waves.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
+#ifdef PORT_OBJ_VIEW_COUNT
+extern unsigned long long gPortOvcPixels; // port_drawtag.h (DKR_OBJ_VIEW_COUNT)
+#endif
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STBI_WRITE_NO_STDIO_FILES_UNUSED
@@ -695,6 +698,9 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
             if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) {
                 continue;
             }
+#ifdef PORT_OBJ_VIEW_COUNT
+            gPortOvcPixels++; // obj_view_count.c: this object's pixels (before the depth test)
+#endif
             if (sFragStats > 0) {
                 sFragRaster[sFragKind]++;
 #ifdef PORT_OCCL_COUNT
