@@ -482,7 +482,7 @@ static s32 sDebug = -1;
 static double sLateSum, sLateMax;
 static u32 sLateCount;
 static u32 sAuxFrames[2];
-static s32 sNoFx = -1;
+static s32 sNoFx;
 
 /* The output clock. Playback starts when the game queues its first buffer. */
 static s32 sClockStarted;
@@ -995,10 +995,8 @@ void pv_aux_process(int bus, int *left, int *right, int count) {
         return;
     }
     drvr = &alGlobals->drvr;
-    if (sNoFx < 0) {
-        const char *env = plat_getenv("DKR_AUDIO_NOFX");
-        sNoFx = (env != NULL && env[0] == '1');
-    }
+    // A switch (not env.txt only), so a bench row can turn the reverb off for its own race (Confirm bench, P70).
+    sNoFx = plat_switch("DKR_AUDIO_NOFX", 0) == 1;
     for (done = 0; done < count; done++) {
         if (left[done] != 0 || right[done] != 0) {
             sAuxFrames[bus]++;

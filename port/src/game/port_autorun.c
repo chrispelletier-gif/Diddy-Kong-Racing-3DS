@@ -601,6 +601,17 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "confirm: winners + flat dispatcher + record handles",
       { "DKR_FE_FLUSH=1", "DKR_FE_PRESENT_EVENT=1", "DKR_FE_QUEUE_HELPER=1", "DKR_FLAT_FRAME", "DKR_FLAT_RES", NULL }, 0,
       1, 1, 0, BATCH_CONFIRM },
+    // P70 (2026-11-29, proposals/3ds-old3ds-untried-gains-p70.md): uncapped (60 cap), so a game core saving shows as
+    // fps: the N64 reverb off (DKR_AUDIO_NOFX, ~5.4 ms of the game core estimated; a measurement, not a setting: no
+    // reverb is heard) and the remote vertex maths back on (DKR_NATIVE_REMOTE 1 and 3; the renderer core is ~12 ms
+    // now, so it may win again). Judge them against the uncapped usual row on the same track, not the 30 cap races.
+    { "confirm: uncapped (60 cap), usual", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_CONFIRM },
+    { "confirm: uncapped, reverb off (P70 measurement)", { "DKR_FPS_PIN=60", "DKR_AUDIO_NOFX", NULL }, 0, 1, 1, 0,
+      BATCH_CONFIRM },
+    { "confirm: uncapped, remote vertex maths 1", { "DKR_FPS_PIN=60", "DKR_NATIVE_REMOTE", NULL }, -1, 1, 1, 0,
+      BATCH_CONFIRM },
+    { "confirm: uncapped, remote vertex maths 3", { "DKR_FPS_PIN=60", "DKR_NATIVE_REMOTE", NULL }, -1, 3, 1, 0,
+      BATCH_CONFIRM },
     // The present check (DKR_FE_PRESENT_CHECK) with a swap really pending: DKR_FE_PRESENT_PROBE makes one every 8th
     // frame (gfx_c3d.c present_probe: after the frame's end, once its swap is queued, the VBlank event wait), so the
     // check is counted. Bug checks, 1 lap, Whale Bay: the plain check must say "ok" with VBlank waits > 0, the one
