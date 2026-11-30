@@ -1,4 +1,5 @@
 # 3ds-newest holds only this commit's build (Port.yml "Publish the releases"; owner 2026-11-29: one unified build).
-# The unified Old 3DS test build: combined PR #654 (new Old 3DS defaults, Bench 16-19), branch
-# claude/project-thread-jiaoh7. Change the commit to move the pin; delete this file to lift it.
-commit=48084241c4be44fc7b9eb1f087944fe15a5164fa
+# The unified build for both consoles: combined PR (#658 object cull default, #659 reverb rewrite + Bench 21, #660
+# Bench 20 + idle map, New 3DS raw words default, P76 3D bench), branch claude/project-thread-4gv8hg. Change the commit
+# to move the pin; delete this file to lift it.
+commit=7ce7ebde1ebee422c3858409bfa664bba426ad44
