@@ -21,6 +21,7 @@
 #include "plat/profile.h"
 #include "plat/recorder.h"
 #include "gfx/gfx_split.h"
+#include "gfx/gfx_frame_parts.h"
 #include "port_drawtag.h"
 #include "plat/bottom_screen.h"
 
@@ -621,6 +622,246 @@ static const char *sec_pmu_kind_name(s32 kind) {
     }
 }
 
+/*
+ * P74 (DKR_LATE_PARTS, 2026-11-29, owner via proposals/3ds-old3ds-core-usage-breakdown.md item 8): the game core's
+ * "late" section (tracks.c render_scene after the object loops: the see-through track, the water waves' drawing, the
+ * particle and see-through object pass) split into parts, because Whale Bay's is 1.07 ms a frame against Jungle Falls'
+ * 0.28 and the waves' update (0.06) is timed apart. tracks.c marks each part (PORT_LATE_PART: one clock read ends the
+ * running part and starts the next; the pass's objects one read each); the parts are wall time (an Old 3DS's walk and
+ * sound callback inside, as the section's own number). Off by default (a clock read per drawn object); the bench row
+ * turns it on. The self-check (DKR_LATE_PARTS_CHECK, 1 by default with the parts, 2 broken on purpose: the largest
+ * part left out of the sum, rule K6; 0 off): on the same frames the parts must add up to the section's own time within
+ * 5% (gfx_frame_parts_agree); what lies outside is only the marks' own lines at the section's two ends.
+ */
+static const char *const sLateNames[PORT_LATE_PARTS] = {
+    "see-through track", "waves drawn", "set-up", "loop", "particles", "see-through objects", "object shadows",
+    "water effects", "shields/magnets", "end (void check)",
+};
+static unsigned long long sLateNs[PORT_LATE_PARTS], sLateStart, sLateCheckNs;
+static unsigned long long sLateFrameParts[PORT_LATE_PARTS];
+static s32 sLateOpen = -1; // The part running (-1: none)
+static u32 sLateFrames, sLateFramesOff, sLateCount[PORT_LATE_PARTS];
+
+int port_late_begin(void) {
+    if (sSecStartNs == 0 || sSecNow != PORT_SEC_LATE || plat_switch("DKR_LATE_PARTS", 0) == 0) {
+        sLateOpen = -1;
+        return FALSE;
+    }
+    sLateStart = plat_time_ns();
+    sLateOpen = PORT_LATE_SEGMENTS;
+    sLateCount[PORT_LATE_SEGMENTS]++;
+    return TRUE;
+}
+
+void port_late_part(int part) {
+    unsigned long long now;
+    if (sLateOpen < 0) {
+        return;
+    }
+    now = plat_time_ns();
+    sLateFrameParts[sLateOpen] += now - sLateStart;
+    sLateStart = now;
+    if (part < 0 || part >= PORT_LATE_PARTS) {
+        part = PORT_LATE_END;
+    }
+    sLateOpen = part;
+    sLateCount[part]++;
+}
+
+/* The end of the last part (tracks.c, the late pass's last line): the section closes at the next port_game_section. */
+void port_late_done(void) {
+    unsigned long long now;
+    if (sLateOpen < 0) {
+        return;
+    }
+    now = plat_time_ns();
+    sLateFrameParts[sLateOpen] += now - sLateStart;
+    sLateOpen = PORT_LATE_PARTS; // Closed; late_close_frame pairs it with the section's time
+}
+
+/* port_game_section closing the late section (spent: its wall time this time round): the parts against it. */
+static void late_close_frame(unsigned long long spent) {
+    unsigned long long sum = 0;
+    s32 k;
+    if (sLateOpen != PORT_LATE_PARTS) { // A late section without its last mark (a path the marks miss): count it all
+        port_late_done();
+    }
+    for (k = 0; k < PORT_LATE_PARTS; k++) {
+        sum += sLateFrameParts[k];
+        sLateNs[k] += sLateFrameParts[k];
+        sLateFrameParts[k] = 0;
+    }
+    sLateCheckNs += spent;
+    sLateFrames++;
+    // Frames whose parts miss the section by more than 5% and 20 us (the marks' own reads are a few us)
+    if ((sum > spent ? sum - spent : spent - sum) > spent / 20 + 20000ULL) {
+        sLateFramesOff++;
+    }
+    sLateOpen = -1;
+}
+
+/* The per-race line (prof_core_breakdown; reset 1 starts the window), "" (0) when the parts weren't on. */
+static int late_parts_window(int reset, char *out, int size) {
+    static unsigned long long sAtNs[PORT_LATE_PARTS], sAtCheck;
+    static u32 sAtFrames, sAtOff;
+    unsigned long long delta[PORT_LATE_PARTS], total;
+    long long outside;
+    u32 frames;
+    s32 k, at, check, drop = -1, agree;
+    if (reset) {
+        __builtin_memcpy(sAtNs, sLateNs, sizeof(sAtNs));
+        sAtCheck = sLateCheckNs;
+        sAtFrames = sLateFrames;
+        sAtOff = sLateFramesOff;
+        return 0;
+    }
+    frames = sLateFrames - sAtFrames;
+    if (size <= 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (frames == 0) {
+        return 0;
+    }
+    for (k = 0; k < PORT_LATE_PARTS; k++) {
+        delta[k] = sLateNs[k] - sAtNs[k];
+    }
+    total = sLateCheckNs - sAtCheck;
+    at = plat_snprintf(out, size, "late parts (ms a frame; section %.3f):", total / 1e6 / frames);
+    for (k = 0; k < PORT_LATE_PARTS && at < size; k++) {
+        at += plat_snprintf(out + at, size - at, "%s %s %.3f", k ? "," : "", sLateNames[k], delta[k] / 1e6 / frames);
+    }
+    check = plat_switch("DKR_LATE_PARTS_CHECK", 1);
+    if (check != 0 && at < size) {
+        if (check == 2) {
+            drop = gfx_frame_parts_largest(delta, PORT_LATE_PARTS); // Broken on purpose (rule K6)
+        }
+        // Floor 0: the late section keeps the plain 5% allowance (the 0.06 ms floor is for the frame start/end bucket).
+        agree = gfx_frame_parts_agree(total, delta, PORT_LATE_PARTS, drop, 0, &outside) &&
+                (drop >= 0 || sLateFramesOff - sAtOff <= frames / 100);
+        plat_check_report("late parts", !agree); // Once a race (the core window): the results' chk columns
+        at += plat_snprintf(out + at, size - at,
+                            "; check%s: %.3f of %.3f ms outside the parts, %lu of %lu frames off by over 5%%, %s",
+                            drop >= 0 ? " (broken on purpose)" : "", outside / 1e6 / frames, total / 1e6 / frames,
+                            (unsigned long) (sLateFramesOff - sAtOff), (unsigned long) frames, agree ? "ok" : "WRONG");
+    }
+    return at < size ? at : size - 1;
+}
+
+/*
+ * P74 (DKR_SHADOW_COUNT, 2026-11-29, same item): what the shadows and water ripples under objects cost on the game
+ * thread (tracks.c shadow_update: 0.73 ms a frame on Whale Bay, 0.97 on Jungle Falls), to decide whether keeping each
+ * shadow's ground triangles from the frame before (a cache) could save ~0.3-0.5 ms. Counted per frame: shadows and
+ * water effects generated, the segments searched, the ground triangles of the batches looked at, past the grid mask,
+ * past the height test, inside the shadow's square ("collected": they go to the clipper), clipped, emitted (3+
+ * corners left); and timed: the whole shadow_update, each shadow_generate, within it the clip and corner merge
+ * (func_800304C8 + func_8002FF6C + the merge loop: these stay with a cache) and the mesh build (func_8002F2AC +
+ * func_8002F440), the waves' path (func_8002EEEC), and the shading probes of objects without a shadow drawn
+ * (func_8002DE30). Search = generate - clip/merge - build - waves. Off by default (two clock reads per collected
+ * triangle). Host and console alike: the counts are the same game code, the ms are the console's.
+ */
+static unsigned long long sShcNs[PORT_SHC_TIMES];
+static u32 sShc[PORT_SHC_COUNTS];
+static s32 sShcOn;
+
+int port_shadow_count_begin(void) {
+    sShcOn = plat_switch("DKR_SHADOW_COUNT", 0) != 0;
+    if (sShcOn) {
+        sShc[PORT_SHC_UPDATES]++;
+    }
+    return sShcOn;
+}
+
+unsigned long long port_shadow_clock(void) {
+    return plat_time_ns();
+}
+
+void port_shadow_add(int what, int n) {
+    sShc[what] += (u32) n;
+}
+
+void port_shadow_time(int what, unsigned long long ns) {
+    sShcNs[what] += ns;
+}
+
+/* "shadows (DKR_SHADOW_COUNT, a frame): ..." over the given deltas. */
+static int shadow_count_format(const u32 *c, const unsigned long long *t, char *out, int size) {
+    double f = c[PORT_SHC_UPDATES] ? 1.0 / c[PORT_SHC_UPDATES] : 0.0, ms = f / 1e6;
+    u32 gen = c[PORT_SHC_SHADOWS] + c[PORT_SHC_WATER];
+    unsigned long long clip = t[PORT_SHC_T_CLIP], build = t[PORT_SHC_T_BUILD], waves = t[PORT_SHC_T_WAVES];
+    unsigned long long genNs = t[PORT_SHC_T_GENERATE], rest = clip + build + waves;
+    unsigned long long search = genNs > rest ? genNs - rest : 0;
+    return plat_snprintf(out, size,
+                         "shadows (DKR_SHADOW_COUNT, a frame over %lu frames): %.1f shadows + %.1f water effects, "
+                         "%.1f segments searched; ground tris in the batches %.1f, past the grid mask %.1f, past the "
+                         "height %.1f, collected (in the square) %.1f, clipped %.1f, emitted %.1f (%.1f corners); a "
+                         "shadow: %.1f collected, %.1f emitted; wave path %.1f; shading probes %.1f; ms: shadow_update "
+                         "%.3f = generate %.3f (search %.3f, clip+merge %.3f, mesh build %.3f, wave path %.3f) + shading "
+                         "probes %.3f + rest %.3f",
+                         (unsigned long) c[PORT_SHC_UPDATES], c[PORT_SHC_SHADOWS] * f, c[PORT_SHC_WATER] * f,
+                         c[PORT_SHC_SEGS] * f, c[PORT_SHC_TRIS] * f, c[PORT_SHC_TRIS_MASK] * f, c[PORT_SHC_TRIS_Y] * f,
+                         c[PORT_SHC_TRIS_BOX] * f, c[PORT_SHC_TRIS_CLIPPED] * f, c[PORT_SHC_TRIS_EMITTED] * f,
+                         c[PORT_SHC_CORNERS] * f, gen ? (double) c[PORT_SHC_TRIS_BOX] / gen : 0.0,
+                         gen ? (double) c[PORT_SHC_TRIS_EMITTED] / gen : 0.0, c[PORT_SHC_WAVE_SEGS] * f,
+                         c[PORT_SHC_PROBES] * f, t[PORT_SHC_T_UPDATE] * ms, genNs * ms, search * ms, clip * ms,
+                         build * ms, waves * ms, t[PORT_SHC_T_PROBES] * ms,
+                         (t[PORT_SHC_T_UPDATE] > genNs + t[PORT_SHC_T_PROBES]
+                              ? t[PORT_SHC_T_UPDATE] - genNs - t[PORT_SHC_T_PROBES]
+                              : 0) * ms);
+}
+
+/* shadow_update's end (tracks.c): the log line every 600 counted frames (the host run reads these). */
+void port_shadow_update_done(unsigned long long ns) {
+    static u32 sAtC[PORT_SHC_COUNTS];
+    static unsigned long long sAtT[PORT_SHC_TIMES];
+    sShcNs[PORT_SHC_T_UPDATE] += ns;
+    if (sShc[PORT_SHC_UPDATES] - sAtC[PORT_SHC_UPDATES] >= 600) {
+        u32 c[PORT_SHC_COUNTS];
+        unsigned long long t[PORT_SHC_TIMES];
+        char line[640];
+        s32 k;
+        for (k = 0; k < PORT_SHC_COUNTS; k++) {
+            c[k] = sShc[k] - sAtC[k];
+            sAtC[k] = sShc[k];
+        }
+        for (k = 0; k < PORT_SHC_TIMES; k++) {
+            t[k] = sShcNs[k] - sAtT[k];
+            sAtT[k] = sShcNs[k];
+        }
+        shadow_count_format(c, t, line, sizeof(line));
+        port_log("%s", line);
+    }
+}
+
+/* The per-race line (prof_core_breakdown; reset 1 starts the window), "" (0) when nothing was counted. */
+static int shadow_count_window(int reset, char *out, int size) {
+    static u32 sAtC[PORT_SHC_COUNTS];
+    static unsigned long long sAtT[PORT_SHC_TIMES];
+    u32 c[PORT_SHC_COUNTS];
+    unsigned long long t[PORT_SHC_TIMES];
+    s32 k, n;
+    if (reset) {
+        __builtin_memcpy(sAtC, sShc, sizeof(sAtC));
+        __builtin_memcpy(sAtT, sShcNs, sizeof(sAtT));
+        return 0;
+    }
+    if (size <= 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (sShc[PORT_SHC_UPDATES] == sAtC[PORT_SHC_UPDATES]) {
+        return 0;
+    }
+    for (k = 0; k < PORT_SHC_COUNTS; k++) {
+        c[k] = sShc[k] - sAtC[k];
+    }
+    for (k = 0; k < PORT_SHC_TIMES; k++) {
+        t[k] = sShcNs[k] - sAtT[k];
+    }
+    n = shadow_count_format(c, t, out, size);
+    return n < size ? n : size - 1;
+}
+
 void port_game_section(int section) {
     unsigned long long now, spent;
     if (sSecStartNs == 0) {
@@ -641,6 +882,9 @@ void port_game_section(int section) {
         sSecOtherSumNs[sSecNow] += inside;
         sSecRunOtherNs[sSecNow] += inside;
         sSecOtherLast = other;
+    }
+    if (sSecNow == PORT_SEC_LATE && sLateOpen >= 0) {
+        late_close_frame(spent); // P74: the late section's parts against its own time
     }
     sSecStartNs = now;
     sSecNow = section;
@@ -2144,6 +2388,11 @@ static unsigned long long sCoreSumUs[PROF_CORE_COUNT + 1]; /* game, renderer, GP
 static u32 sCoreFrames, sCoreLimit[PROF_CORE_COUNT];
 static unsigned long long sCoreOtherLast, sCoreBackendLast;
 static s32 sCoreOn;
+/* P73 (DKR_NDSP_CORE, audio_ndsp.c): the sound callback's own time on core 1 (written there, by the callback), and
+ * core 1's busy time a frame with it added to the backend's: sum and worst frame, and the backend's worst alone. */
+volatile unsigned long long gPortSoundCore1Ns;
+static unsigned long long sCoreSound1Last, sCore1SumUs;
+static u32 sCore1WorstUs, sCoreBackendWorstUs;
 /* The window's start for the breakdown's parts. */
 static unsigned long long sCoreSecStart[PORT_SEC_COUNT], sCoreSecOtherStart[PORT_SEC_COUNT], sCorePartStart[PROF_PART_COUNT];
 static u32 sCoreSecFramesStart, sCoreRenderedStart;
@@ -2156,6 +2405,12 @@ void prof_core_window_start(void) {
     bzero(sCoreSumUs, sizeof(sCoreSumUs));
     bzero(sCoreLimit, sizeof(sCoreLimit));
     sCoreFrames = 0;
+    sCoreSound1Last = gPortSoundCore1Ns;
+    sCore1SumUs = 0;
+    sCore1WorstUs = sCoreBackendWorstUs = 0;
+    plat_audio_callback_line(1, NULL, 0);
+    late_parts_window(1, NULL, 0);
+    shadow_count_window(1, NULL, 0);
     sCoreOtherLast = shared_core_now(plat_time_ns());
     sCoreBackendLast = gfx_split_backend_busy_ns();
     for (i = 0; i < PORT_SEC_COUNT; i++) {
@@ -2183,8 +2438,11 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
     u32 backendUs = backend > sCoreBackendLast ? (u32) ((backend - sCoreBackendLast) / 1000) : 0;
     u32 t[PROF_CORE_COUNT], worst;
     s32 i, limit = 0;
+    unsigned long long sound1 = gPortSoundCore1Ns;
+    u32 sound1Us = sound1 > sCoreSound1Last ? (u32) ((sound1 - sCoreSound1Last) / 1000) : 0;
     sCoreOtherLast = other;
     sCoreBackendLast = backend;
+    sCoreSound1Last = sound1;
     if (!sCoreOn) {
         return;
     }
@@ -2204,6 +2462,12 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
         sCoreSumUs[i] += t[i];
     }
     sCoreSumUs[PROF_CORE_COUNT] += worst;
+    if (gfx_split_active()) { // P73: core 1 = the backend, and the sound callback when it runs there
+        u32 core1 = backendUs + sound1Us;
+        sCore1SumUs += core1;
+        sCore1WorstUs = core1 > sCore1WorstUs ? core1 : sCore1WorstUs;
+        sCoreBackendWorstUs = backendUs > sCoreBackendWorstUs ? backendUs : sCoreBackendWorstUs;
+    }
     sCoreLimit[limit]++;
     sCoreBins[worst / CORE_BIN_US < CORE_BINS ? worst / CORE_BIN_US : CORE_BINS - 1]++;
     sCoreFrames++;
@@ -2322,6 +2586,46 @@ int prof_core_breakdown(char *out, int size) {
         s32 at = length;
         length += plat_snprintf(out + length, size - length, "; ");
         if (gfx_split_frame_parts(1, out + length, size - length) == 0) {
+            length = at;
+            out[length] = '\0';
+        } else {
+            length += (s32) strlen(out + length);
+        }
+    }
+    if (length < size - 2 && sCoreFrames > 0 && sCore1SumUs > 0) {
+        /* P73: core 1's busy time with the sound callback (DKR_NDSP_CORE 1 puts it there) */
+        length += plat_snprintf(out + length, size - length,
+                                "; core 1 busy with the sound callback (ms a frame): mean %.2f, worst %.2f (backend alone "
+                                "worst %.2f)",
+                                sCore1SumUs / 1000.0 / sCoreFrames, sCore1WorstUs / 1000.0, sCoreBackendWorstUs / 1000.0);
+    }
+    if (length < size - 2) {
+        /* P73: the sound callback's cores, hand-overs and the DSP's dropped frames */
+        s32 at = length;
+        length += plat_snprintf(out + length, size - length, "; ");
+        if (plat_audio_callback_line(0, out + length, size - length) == 0) {
+            length = at;
+            out[length] = '\0';
+        } else {
+            length += (s32) strlen(out + length);
+        }
+    }
+    if (length < size - 2) {
+        /* P74 (DKR_LATE_PARTS): the late section's parts and their check */
+        s32 at = length;
+        length += plat_snprintf(out + length, size - length, "; ");
+        if (late_parts_window(0, out + length, size - length) == 0) {
+            length = at;
+            out[length] = '\0';
+        } else {
+            length += (s32) strlen(out + length);
+        }
+    }
+    if (length < size - 2) {
+        /* P74 (DKR_SHADOW_COUNT): shadows generated, ground triangles searched and clipped, search vs clip ms */
+        s32 at = length;
+        length += plat_snprintf(out + length, size - length, "; ");
+        if (shadow_count_window(0, out + length, size - length) == 0) {
             length = at;
             out[length] = '\0';
         } else {

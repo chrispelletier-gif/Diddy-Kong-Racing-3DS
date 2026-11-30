@@ -61,6 +61,60 @@ enum {
 };
 void port_game_section(int section);
 /*
+ * P74 (DKR_LATE_PARTS, port_profile.c): the late section split into parts. port_late_begin (just after
+ * port_game_section(PORT_SEC_LATE)) says whether they are timed this time; then each PORT_LATE_PART ends the running
+ * part and starts the next, and port_late_done ends the last.
+ */
+enum {
+    PORT_LATE_SEGMENTS,  /* render_level_segment's see-through pass */
+    PORT_LATE_WAVES,     /* waves_render */
+    PORT_LATE_SETUP,     /* The render mode and material set-up before the pass */
+    PORT_LATE_LOOP,      /* The particle/see-through object pass itself: visibility tests, objects not drawn */
+    PORT_LATE_PARTICLES, /* Particles drawn (render_object) */
+    PORT_LATE_OBJECTS,   /* See-through (fading) objects drawn */
+    PORT_LATE_SHADOWS,   /* Their shadows (shadow_render) */
+    PORT_LATE_WATER,     /* Their water effects (watereffect_render) */
+    PORT_LATE_SHIELDS,   /* Racers' shields and magnets */
+    PORT_LATE_END,       /* The pass's end: the object view cull's end, void_check */
+    PORT_LATE_PARTS
+};
+int port_late_begin(void);
+void port_late_part(int part);
+void port_late_done(void);
+#define PORT_LATE_PART(on, part)                                                                                       \
+    do {                                                                                                               \
+        if (__builtin_expect((on), 0)) {                                                                               \
+            port_late_part(part);                                                                                      \
+        }                                                                                                              \
+    } while (0)
+/*
+ * P74 (DKR_SHADOW_COUNT, port_profile.c): shadow_update's counts and times. port_shadow_count_begin (at
+ * shadow_update's start) says whether they are counted this frame.
+ */
+enum {
+    PORT_SHC_UPDATES,       /* shadow_update calls counted (frames) */
+    PORT_SHC_SHADOWS,       /* shadow_generate, shadows */
+    PORT_SHC_WATER,         /* shadow_generate, water effects */
+    PORT_SHC_SEGS,          /* Segments searched (func_8002E904) */
+    PORT_SHC_WAVE_SEGS,     /* Wave segments (func_8002EEEC) */
+    PORT_SHC_TRIS,          /* Ground triangles in the batches looked at */
+    PORT_SHC_TRIS_MASK,     /* past the grid mask */
+    PORT_SHC_TRIS_Y,        /* past the height test */
+    PORT_SHC_TRIS_BOX,      /* inside the shadow's square (func_8002FD74): collected, to the clipper */
+    PORT_SHC_TRIS_CLIPPED,  /* clipped (func_8002FF6C called: a collision plane) */
+    PORT_SHC_TRIS_EMITTED,  /* 3 corners or more left */
+    PORT_SHC_CORNERS,       /* corners emitted */
+    PORT_SHC_PROBES,        /* func_8002DE30: the shading probe of an object without its shadow drawn */
+    PORT_SHC_COUNTS
+};
+enum { PORT_SHC_T_UPDATE, PORT_SHC_T_GENERATE, PORT_SHC_T_CLIP, PORT_SHC_T_BUILD, PORT_SHC_T_WAVES, PORT_SHC_T_PROBES,
+       PORT_SHC_TIMES };
+int port_shadow_count_begin(void);
+void port_shadow_add(int what, int n);
+void port_shadow_time(int what, unsigned long long ns);
+void port_shadow_update_done(unsigned long long ns);
+unsigned long long port_shadow_clock(void); /* plat_time_ns */
+/*
  * v31 (DKR_OBJ_PREFETCH, Old 3DS by default): the game's loops over every object (updates, shadows, sorting, the draw
  * passes) start loading the object two places ahead (its first line, with the position and flags, and the line at
  * 0x40 with its header, behaviour and parts pointers) and the header of the next one, so the misses on objects spread
@@ -315,6 +369,7 @@ void port_gpu_light_clear(const struct Vertex *verts);
 #define port_ikey_object(dl, object)
 #define port_ikey_world(dl)
 #define port_game_section(section) ((void) 0)
+#define PORT_LATE_PART(on, part) ((void) 0)
 #define PORT_PREFETCH_OBJS(list, i, end) ((void) 0)
 #define PORT_PREFETCH_OBJS_DOWN(list, i, start) ((void) 0)
 #endif

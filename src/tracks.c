@@ -37,6 +37,7 @@
 #include "port_track_cells.h"
 #ifdef TARGET_PORT
 static s32 sPortClipOnce; // v31 DKR_SHADOW_CLIP_ONCE (func_8002FF6C), read at each shadow_update
+static s32 sPortShc; // P74 DKR_SHADOW_COUNT (port_profile.c), read at each shadow_update
 #endif
 #endif
 
@@ -1902,6 +1903,7 @@ void render_level_geometry_and_objects(void) {
     s32 portFirst, portCount;
     Object **portObjs = objGetObjList(&portFirst, &portCount); // v31: for PORT_PREFETCH_OBJS
     s32 portShadowsFirst; // DKR_SHADOWS_FIRST (below)
+    s32 portLate = FALSE; // P74 DKR_LATE_PARTS (port_late_begin)
     sPortSegmentsAllowed = gCurrentLevelModel->numberOfSegments > 1 ? 0 : 1;
 #else
 #define portShadowsFirst 0
@@ -2034,21 +2036,27 @@ void render_level_geometry_and_objects(void) {
     }
 
     port_game_section(PORT_SEC_LATE);
+#ifdef TARGET_PORT
+    portLate = port_late_begin(); // P74 DKR_LATE_PARTS: the late section's parts (starts the see-through track's)
+#endif
     if (gDrawLevelSegments) {
         for (i = numberOfSegments - 1; i >= 0; i--) {
             render_level_segment(segmentIds[i], TRUE); // Render transparent segments
         }
     }
 
+    PORT_LATE_PART(portLate, PORT_LATE_WAVES);
     if (gWaveBlockCount != 0) {
         port_draw_tag(gTrackDL++, PORT_DRAW_SEE_THROUGH);
         waves_render(&gTrackDL, &gTrackMtxPtr, get_current_viewport());
     }
 
+    PORT_LATE_PART(portLate, PORT_LATE_SETUP);
     rendermode_reset(&gTrackDL);
     material_set_no_tex_offset(&gTrackDL, NULL, RENDER_FOG_ACTIVE | RENDER_Z_COMPARE);
     func_80012C3C(&gTrackDL);
 
+    PORT_LATE_PART(portLate, PORT_LATE_LOOP);
     // Particles and FX
     for (i = objCount - 1; i >= sp160; i--) {
         obj = get_object(i);
@@ -2069,27 +2077,34 @@ void render_level_geometry_and_objects(void) {
         if (obj != NULL && visible < 255 && objectsVisible[obj->segmentID + 1] && check_if_in_draw_range(obj)) {
             if (visible > 0) {
                 if (obj->trans.flags & OBJ_FLAGS_PARTICLE) {
+                    PORT_LATE_PART(portLate, PORT_LATE_PARTICLES);
                     render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
                     goto skip;
                 } else if (obj->shadow != NULL) {
+                    PORT_LATE_PART(portLate, PORT_LATE_SHADOWS);
                     port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                     shadow_render(obj, obj->shadow);
                 }
+                PORT_LATE_PART(portLate, PORT_LATE_OBJECTS);
                 render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
                 if ((obj->waterEffect != 0) && (obj->header->flags & HEADER_FLAGS_WATER_EFFECT)) {
+                    PORT_LATE_PART(portLate, PORT_LATE_WATER);
                     port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                     watereffect_render(obj, obj->waterEffect);
                 }
             }
         skip:
             if (obj->behaviorId == BHV_RACER) {
+                PORT_LATE_PART(portLate, PORT_LATE_SHIELDS);
                 port_draw_tag(gTrackDL++, PORT_DRAW_EFFECTS);
                 render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
                 render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
             }
+            PORT_LATE_PART(portLate, PORT_LATE_LOOP); // (Back to the pass's own work)
         }
     }
 
+    PORT_LATE_PART(portLate, PORT_LATE_END);
 #ifdef TARGET_PORT
     port_ovcull_scene_end();
 #endif
@@ -2097,6 +2112,11 @@ void render_level_geometry_and_objects(void) {
     if (gVoidData != NULL && func_80027568()) {
         void_check(segmentIds, numberOfSegments, get_current_viewport());
     }
+#ifdef TARGET_PORT
+    if (portLate) {
+        port_late_done();
+    }
+#endif
     gAntiAliasing = FALSE;
 }
 
@@ -3806,6 +3826,8 @@ void shadow_update(s32 group, s32 waterGroup, s32 updateRate) {
     // header are read (nothing below touches it then: most objects in a race), instead of after.
     s32 portQuick = plat_switch("DKR_SHADOW_QUICK", 1) != 0;
     sPortClipOnce = plat_switch("DKR_SHADOW_CLIP_ONCE", 1) != 0;
+    sPortShc = group == SHADOW_ACTORS && port_shadow_count_begin(); // (The scenery's group: at a level's start only)
+    unsigned long long portShcStart = sPortShc ? port_shadow_clock() : 0;
 #endif
     while (objIndex < objectCount) {
         obj = objects[objIndex];
@@ -3863,6 +3885,14 @@ void shadow_update(s32 group, s32 waterGroup, s32 updateRate) {
                 }
             }
             if (skipShading == FALSE && obj->shading != NULL) {
+#ifdef TARGET_PORT
+                if (sPortShc) {
+                    unsigned long long portT = port_shadow_clock();
+                    func_8002DE30(obj);
+                    port_shadow_add(PORT_SHC_PROBES, 1);
+                    port_shadow_time(PORT_SHC_T_PROBES, port_shadow_clock() - portT);
+                } else
+#endif
                 func_8002DE30(obj);
             }
         }
@@ -3909,6 +3939,12 @@ void shadow_update(s32 group, s32 waterGroup, s32 updateRate) {
     }
     gCurrShadowHeapData[gShadowTail].triCount = gNewShadowTriCount;
     gCurrShadowHeapData[gShadowTail].vtxCount = gNewShadowVtxCount;
+#ifdef TARGET_PORT
+    if (sPortShc) {
+        port_shadow_update_done(port_shadow_clock() - portShcStart);
+        sPortShc = FALSE;
+    }
+#endif
 }
 
 void func_8002DE30(Object *obj) {
@@ -3983,7 +4019,24 @@ void func_8002DE30(Object *obj) {
  * Generate shadow geometry for an object.
  * Handles water effects too, isWater is true.
  */
+#ifdef TARGET_PORT
+static void shadow_generate_inner(Object *obj, s32 isWater);
+/* P74 DKR_SHADOW_COUNT: each shadow or water effect generated, counted and timed whole. */
 void shadow_generate(Object *obj, s32 isWater) {
+    unsigned long long portT;
+    if (!sPortShc) {
+        shadow_generate_inner(obj, isWater);
+        return;
+    }
+    portT = port_shadow_clock();
+    shadow_generate_inner(obj, isWater);
+    port_shadow_add(isWater ? PORT_SHC_WATER : PORT_SHC_SHADOWS, 1);
+    port_shadow_time(PORT_SHC_T_GENERATE, port_shadow_clock() - portT);
+}
+static void shadow_generate_inner(Object *obj, s32 isWater) {
+#else
+void shadow_generate(Object *obj, s32 isWater) {
+#endif
     f32 dist;
     s32 yPos;
     f32 xPos;
@@ -4068,6 +4121,14 @@ void shadow_generate(Object *obj, s32 isWater) {
     for (i = 0; i < segs; i++) {
         if (inSegs[i] >= 0) {
             if (isWater && (gCurrentLevelModel->segments[inSegs[i]].hasWaves != 0) && (gWaveBlockCount != 0)) {
+#ifdef TARGET_PORT
+                if (sPortShc) {
+                    unsigned long long portT = port_shadow_clock();
+                    func_8002EEEC(inSegs[i]);
+                    port_shadow_add(PORT_SHC_WAVE_SEGS, 1);
+                    port_shadow_time(PORT_SHC_T_WAVES, port_shadow_clock() - portT);
+                } else
+#endif
                 func_8002EEEC(inSegs[i]);
             } else {
                 test = compute_grid_overlap_mask(&gCurrentLevelModel->segmentsBoundingBoxes[inSegs[i]],
@@ -4076,16 +4137,29 @@ void shadow_generate(Object *obj, s32 isWater) {
                                                  (obj->trans.x_position + gNewShadowWidth),  // x2
                                                  (obj->trans.z_position + gNewShadowLength)  // z2
                 );
+#ifdef TARGET_PORT
+                if (sPortShc) {
+                    port_shadow_add(PORT_SHC_SEGS, 1);
+                }
+#endif
                 func_8002E904(&gCurrentLevelModel->segments[inSegs[i]], test, isWater);
             }
         }
     }
     if (D_8011C230 > 0) {
+#ifdef TARGET_PORT
+        unsigned long long portT = sPortShc ? port_shadow_clock() : 0;
+#endif
         if ((obj->shading != NULL) && isWater == FALSE) {
             obj->shading->unk0 = func_8002FA64();
         }
         func_8002F2AC();
         func_8002F440();
+#ifdef TARGET_PORT
+        if (sPortShc) {
+            port_shadow_time(PORT_SHC_T_BUILD, port_shadow_clock() - portT);
+        }
+#endif
     }
     if (isWater == FALSE) {
         obj->shadow->meshEnd = gShadowTail;
@@ -4137,8 +4211,18 @@ void func_8002E904(LevelModelSegment *arg0, s32 arg1, s32 arg2) {
             nextFacesOffset = arg0->batches[spAC + 1].facesOffset;
             vertices = &arg0->vertices[arg0->batches[spAC].verticesOffset];
             sp88 = (arg0->batches[spAC].flags >> 0x13) & 7;
+#ifdef TARGET_PORT
+            if (sPortShc) {
+                port_shadow_add(PORT_SHC_TRIS, nextFacesOffset - curFacesOffset);
+            }
+#endif
             for (; curFacesOffset < nextFacesOffset; curFacesOffset++) {
                 if (((arg0->unk10[curFacesOffset] & arg1) & 0xFF) && ((arg0->unk10[curFacesOffset] & arg1) & 0xFF00)) {
+#ifdef TARGET_PORT
+                    if (sPortShc) {
+                        port_shadow_add(PORT_SHC_TRIS_MASK, 1);
+                    }
+#endif
                     triangles = &arg0->triangles[curFacesOffset];
                     maxY = minY = vertices[triangles->verticesArray[1]].y;
                     for (i = 1; i < 3; i++) {
@@ -4151,6 +4235,11 @@ void func_8002E904(LevelModelSegment *arg0, s32 arg1, s32 arg2) {
                     }
                     if (gNewShadowY2 >= minY) {
                         if (maxY >= gNewShadowY1) {
+#ifdef TARGET_PORT
+                            if (sPortShc) {
+                                port_shadow_add(PORT_SHC_TRIS_Y, 1);
+                            }
+#endif
                             for (i = 0; i < 3; i++) {
                                 sp100[i].x = vertices[triangles->verticesArray[i + 1]].x;
                                 sp100[i].z = vertices[triangles->verticesArray[i + 1]].z;
@@ -4159,9 +4248,21 @@ void func_8002E904(LevelModelSegment *arg0, s32 arg1, s32 arg2) {
                             // @note while the cast to Vec4f is incorrect, func_8002FD74 x uses unk0 and z which
                             // are both floats so this is fine as the size is the same
                             if (func_8002FD74(spD0[2].x, spD0[2].y, spD0[0].x, spD0[0].y, 3, (Vec4f *) sp100) != 0) {
+#ifdef TARGET_PORT
+                                unsigned long long portT = 0;
+                                if (sPortShc) {
+                                    port_shadow_add(PORT_SHC_TRIS_BOX, 1);
+                                    portT = port_shadow_clock();
+                                }
+#endif
                                 temp_t6 = arg0->collisionFacets[curFacesOffset].basePlaneIndex * 4;
                                 D_8011D0BC = (unk8011C8B8 *) &(arg0->collisionPlanes)[temp_t6];
                                 if (arg0->collisionPlanes[temp_t6 + 1] != 0) {
+#ifdef TARGET_PORT
+                                    if (sPortShc) {
+                                        port_shadow_add(PORT_SHC_TRIS_CLIPPED, 1);
+                                    }
+#endif
                                     if (D_8011D0F0 > 0.0f) {
                                         func_800304C8(sp100);
                                     }
@@ -4199,8 +4300,19 @@ void func_8002E904(LevelModelSegment *arg0, s32 arg1, s32 arg2) {
                                             D_8011D0EC = 0;
                                         }
                                         D_8011D0E8 = sp88;
+#ifdef TARGET_PORT
+                                        if (sPortShc) {
+                                            port_shadow_add(PORT_SHC_TRIS_EMITTED, 1);
+                                            port_shadow_add(PORT_SHC_CORNERS, someCount);
+                                        }
+#endif
                                     }
                                 }
+#ifdef TARGET_PORT
+                                if (sPortShc) {
+                                    port_shadow_time(PORT_SHC_T_CLIP, port_shadow_clock() - portT);
+                                }
+#endif
                             }
                         }
                     }

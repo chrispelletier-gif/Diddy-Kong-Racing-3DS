@@ -405,6 +405,9 @@ const char *plat_version(void);
 const char *plat_audio_setup(void);
 /* The share of the system core an Old 3DS lends the renderer (30, 50 or 80 percent), or 0 when it isn't there. */
 int plat_renderer_syscore_share(void);
+/* P73 (DKR_NDSP_CORE): the sound callback's per-race line (which core ran it, the hand-overs to the system core, the
+ * DSP's dropped frames) since the last call with reset 1; "" (0) where there is none (host, no callback). */
+int plat_audio_callback_line(int reset, char *out, int size);
 
 /*
  * Progress counters, for diagnosing hangs: on the 3DS a watchdog shows them on the bottom screen, so the one that
