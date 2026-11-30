@@ -5109,7 +5109,10 @@ static void read_switches(void) {
     sFePresent = plat_switch("DKR_FE_PRESENT_EVENT", 0) != 0;
     sFePresentCheck = plat_switch("DKR_FE_PRESENT_CHECK", 1);
     sFePresentProbe = plat_switch("DKR_FE_PRESENT_PROBE", 0) != 0;
-    sFeHelper = plat_switch("DKR_FE_QUEUE_HELPER", 0);
+    // Old 3DS default 1 (Confirm bench run 77 on 5972fdd: renderer core -2.8..-3.7 ms on Whale Bay and Jungle Falls,
+    // game core tie, queue check ok in 30 of 30 races). DKR_FE_QUEUE_HELPER=0 in env.txt brings back the renderer's
+    // own queue start. New 3DS, host and PC keep 0. Flush and present stay off: they lost in run 77.
+    sFeHelper = plat_switch("DKR_FE_QUEUE_HELPER", plat_old_3ds() ? 1 : 0);
     sFeQueueCheck = plat_switch("DKR_FE_QUEUE_CHECK", 1);
     if (sFeFlush || sFePresent || sFeHelper) {
         plat_log("frame start/end cuts: flush %s, present wait %s, queue start %s",

@@ -238,7 +238,7 @@ static const struct {
     s8 shader;
 } sBatchInfo[BATCH_COUNT] = {
     { "", 0 },
-    { "Confirm bench", 1 }, // (Its two-matrix row has a shader program switch)
+    { "Confirm bench", 0 }, // (2026-11-30: the new Old 3DS defaults, no shader rows)
     { "Bench 1: basics", 0 },
     { "Bench 2: uncapped", 0 },
     { "Bench 3: 3D at 30 fps", 0 },
@@ -598,8 +598,6 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "frame end: merged flush, clean only", { "DKR_FE_FLUSH", NULL, NULL }, -1, 2, 0, 0, BATCH_FRAME_END_A },
     { "frame end: present on VBlank event", { "DKR_FE_PRESENT_EVENT", NULL, NULL }, -1, 1, 0,
       0, BATCH_FRAME_END_A },
-    { "frame end: queue helper above game",
-      { "DKR_FE_QUEUE_HELPER", NULL, NULL }, -1, 1, 0, 0, BATCH_FRAME_END_B },
     { "frame end: all three cuts",
       { "DKR_FE_FLUSH=2", "DKR_FE_PRESENT_EVENT", "DKR_FE_QUEUE_HELPER", NULL }, -1, 1, 1, 0, BATCH_FRAME_END_B },
     // 2026-11-29 (3ds/3ds-switch-bench-786959b-o3ds-results.md): queue helper in the game's idle time lost (renderer
@@ -616,50 +614,26 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // races' mean of 3 on the same track. The losers stay off (slim track, sprite table, kart pieces kept on the GPU,
     // water waves, the queue helper in the game's idle time; slim list split froze twice), and 3D at 30 isn't raced
     // (Bench 3: Whale Bay can't hold 30 in 3D whatever the variant, Jungle Falls holds it plain).
-    { "confirm: winners on (merged flush + present on VBlank + queue helper above)",
-      { "DKR_FE_FLUSH=1", "DKR_FE_PRESENT_EVENT=1", "DKR_FE_QUEUE_HELPER", NULL }, -1, 1, 1, 0, BATCH_CONFIRM },
-    { "confirm: merged flush alone", { "DKR_FE_FLUSH", NULL }, -1, 1, 1, 0, BATCH_CONFIRM },
-    { "confirm: present on VBlank alone", { "DKR_FE_PRESENT_EVENT", NULL }, -1, 1, 1, 0, BATCH_CONFIRM },
-    { "confirm: queue helper above game alone", { "DKR_FE_QUEUE_HELPER", NULL }, -1, 1, 1, 0, BATCH_CONFIRM },
-    { "confirm: winners + two-matrix karts",
-      { "DKR_FE_FLUSH=1", "DKR_FE_PRESENT_EVENT=1", "DKR_FE_QUEUE_HELPER=1", "DKR_PROG_SWITCH=1", "DKR_KART_MTX2", NULL },
-      0, 1, 1, 0, BATCH_CONFIRM },
-    { "confirm: winners + kart runs merged",
-      { "DKR_FE_FLUSH=1", "DKR_FE_PRESENT_EVENT=1", "DKR_FE_QUEUE_HELPER=1", "DKR_KART_BATCH", NULL }, 0, 1, 1, 0,
+    // Run 77 (5972fdd, 2026-11-30, proposals/3ds-switch-bench-5972fdd-o3ds-results.md): the queue helper above the
+    // game (DKR_FE_QUEUE_HELPER 1, renderer core -2.8..-3.7 ms), the reverb on a cached copy (DKR_AUX_FAST 1, sound
+    // callback -0.3 ms) and the remote vertex maths (DKR_NATIVE_REMOTE 3, Whale Bay game core -2.8 ms uncapped) are the
+    // Old 3DS defaults now. The rows above went: merged flush and present on VBlank lost, the add-ons on top of the
+    // winners tied, NATIVE_REMOTE 1 tied, the reverb off was a measurement, and the aux fast and present probe checks
+    // (plain and K6) reported as they should. The Bench 7 queue helper row is the default now and went too.
+    // What is left confirms the new defaults together: the usual races are queue helper + NATIVE_REMOTE 3 + aux fast
+    // (never raced all together before), against remote vertex maths off with the queue helper still on (does NR3 still
+    // win next to the helper, as both load the renderer's core?) and against the previous defaults (all three off).
+    // Judge each row's mean of 3 against the usual races' mean of 3 on the same track (game core and renderer ms).
+    { "confirm: remote vertex maths off (NR 0, queue helper on)", { "DKR_NATIVE_REMOTE", NULL }, -1, 0, 1, 0,
       BATCH_CONFIRM },
-    { "confirm: winners + flat dispatcher + record handles",
-      { "DKR_FE_FLUSH=1", "DKR_FE_PRESENT_EVENT=1", "DKR_FE_QUEUE_HELPER=1", "DKR_FLAT_FRAME", "DKR_FLAT_RES", NULL }, 0,
-      1, 1, 0, BATCH_CONFIRM },
-    // P70 (2026-11-29, proposals/3ds-old3ds-untried-gains-p70.md): uncapped (60 cap), so a game core saving shows as
-    // fps: the N64 reverb off (DKR_AUDIO_NOFX, ~5.4 ms of the game core estimated; a measurement, not a setting: no
-    // reverb is heard) and the remote vertex maths back on (DKR_NATIVE_REMOTE 1 and 3; the renderer core is ~12 ms
-    // now, so it may win again). Judge them against the uncapped usual row on the same track, not the 30 cap races.
-    { "confirm: uncapped (60 cap), usual", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_CONFIRM },
-    { "confirm: uncapped, reverb off (P70 measurement)", { "DKR_FPS_PIN=60", "DKR_AUDIO_NOFX", NULL }, 0, 1, 1, 0,
+    { "confirm: previous defaults (queue helper 0, NR 0, aux fast 0)",
+      { "DKR_FE_QUEUE_HELPER=0", "DKR_AUX_FAST=0", "DKR_NATIVE_REMOTE", NULL }, -1, 0, 1, 0, BATCH_CONFIRM },
+    // The frame parts check (P57 E) allows max(5% of the bucket, 0.06 ms a frame) now: in run 77 the queue helper shrank
+    // the frame start/end bucket to ~0.8 ms, where the records' fixed ~0.04 ms tripped 5% (a false WRONG in 18 races).
+    // Its usual races (queue helper on) must say "ok"; broken on purpose (rule K6: the largest part left out, 1 lap)
+    // it must still say WRONG (chk: 1 wrong).
+    { "frame parts check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_FRAME_PARTS_CHECK", NULL }, -1, 2, 1, 1,
       BATCH_CONFIRM },
-    { "confirm: uncapped, remote vertex maths 1", { "DKR_FPS_PIN=60", "DKR_NATIVE_REMOTE", NULL }, -1, 1, 1, 0,
-      BATCH_CONFIRM },
-    { "confirm: uncapped, remote vertex maths 3", { "DKR_FPS_PIN=60", "DKR_NATIVE_REMOTE", NULL }, -1, 3, 1, 0,
-      BATCH_CONFIRM },
-    // P70 A1 (2026-11-29): the reverb on a cached copy of the DSP's bus (DKR_AUX_FAST), not in place on the DSP's shared
-    // memory. Bit-identical sound; judge the sndcb column and the game core ms against the uncapped usual row (the
-    // reverb off row is the most it can save). Then its self-check (DKR_AUX_FAST_CHECK: old and fast way from the same
-    // state every 64th frame, log "aux fast check"): plain must say 0 wrong, broken on purpose (rule K6: the state
-    // restore before the fast run left out) must say WRONG (chk: 1 wrong). Bug checks: 1 lap.
-    { "confirm: uncapped, reverb on a cached copy (P70 A1)", { "DKR_FPS_PIN=60", "DKR_AUX_FAST", NULL }, -1, 1, 1, 0,
-      BATCH_CONFIRM },
-    { "reverb cached copy self-check (1 lap, chk: 0 wrong)", { "DKR_AUX_FAST=1", "DKR_AUX_FAST_CHECK", NULL }, 0, 1, 1,
-      1, BATCH_CONFIRM },
-    { "reverb cached copy check broken on purpose (K6, 1 lap, chk: 1 wrong)",
-      { "DKR_AUX_FAST=1", "DKR_AUX_FAST_CHECK", NULL }, 0, 2, 1, 1, BATCH_CONFIRM },
-    // The present check (DKR_FE_PRESENT_CHECK) with a swap really pending: DKR_FE_PRESENT_PROBE makes one every 8th
-    // frame (gfx_c3d.c present_probe: after the frame's end, once its swap is queued, the VBlank event wait), so the
-    // check is counted. Bug checks, 1 lap, Whale Bay: the plain check must say "ok" with VBlank waits > 0, the one
-    // broken on purpose (rule K6: counted as still pending) "WRONG" (chk: 1 wrong).
-    { "present check with a pending swap (probe, 1 lap, chk: 0 wrong)",
-      { "DKR_FE_PRESENT_EVENT=1", "DKR_FE_PRESENT_PROBE=1", "DKR_FE_PRESENT_CHECK", NULL }, -1, 1, 1, 1, BATCH_CONFIRM },
-    { "present check broken on purpose, probe (K6, 1 lap, chk: 1 wrong)",
-      { "DKR_FE_PRESENT_EVENT=1", "DKR_FE_PRESENT_PROBE=1", "DKR_FE_PRESENT_CHECK", NULL }, -1, 2, 1, 1, BATCH_CONFIRM },
     // P71 candidate 1 (2026-11-29, proposals/3ds-shader-occlusion-lighting-p71.md, host count
     // proposals/3ds-p71-obj-view-host-count.md): scenery objects wholly off the screen are not drawn
     // (DKR_OBJ_VIEW_CULL, port/src/game/obj_view_cull.c; their animation and shading still run). The host count put
