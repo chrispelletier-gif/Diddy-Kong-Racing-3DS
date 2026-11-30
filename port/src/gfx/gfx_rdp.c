@@ -2094,9 +2094,24 @@ void gfx_draw_mix_take(ProfDrawMix *out) {
     __builtin_memset(&sMix, 0, sizeof(sMix));
 }
 
+#ifdef PORT_OBJ_VIEW_COUNT
+static unsigned long long sOvcTrisBase, sOvcTrisLast; // The walk's triangles over every object kind, ever
+static unsigned long long ovc_walk_tris(void) {
+    unsigned long long sum = sOvcTrisBase;
+    s32 k;
+    for (k = 0; k <= PROF_OBJ_BUCKETS; k++) {
+        sum += sObjTris[k];
+    }
+    return sum;
+}
+#endif
+
 void gfx_object_mix_take(ProfObjMix *out) {
     unsigned long long perSecond = plat_ticks_per_second();
     s32 k;
+#ifdef PORT_OBJ_VIEW_COUNT
+    sOvcTrisBase = ovc_walk_tris();
+#endif
     for (k = 0; k < PROF_OBJ_BUCKETS; k++) {
         out->objs[k].tris += sObjTris[k];
         out->objs[k].renderNs += sObjTicks[k] * 1000000000ULL / perSecond;
@@ -2990,6 +3005,11 @@ static COLD void read_switches_now(void) {
     // that have none. The frames are the same either way.
     sWalkLean = plat_switch("DKR_WALK_LEAN", plat_old_3ds()) != 0;
     sOpaqueSortSwitch = plat_switch("DKR_OPAQUE_SORT", 1) != 0 && !plat_switch("DKR_OLD_RENDERER", 0);
+#ifdef PORT_OBJ_VIEW_COUNT
+    if (port_ovc_on()) {
+        sOpaqueSortSwitch = 0; // Its buckets mix objects' draws (obj_view_count.c counts each object's pixels)
+    }
+#endif
     // The profiler's breakdown of the walk (see sWalkTimed): off on an Old 3DS, where its clock reads are system calls
     // that cost the walk a few milliseconds a frame.
     sWalkParts = plat_switch("DKR_WALK_PARTS", !plat_old_3ds()) != 0;
@@ -3109,6 +3129,9 @@ static COLD void read_switches_now(void) {
     sNativeFrame = plat_switch("DKR_NATIVE_FRAME", plat_old_3ds()) != 0;
     // P55 S4: the flat dispatcher (off until an Old 3DS bench has raced it) and its self-check.
     sFlatFrame = plat_switch("DKR_FLAT_FRAME", 0) != 0;
+#ifdef PORT_OBJ_VIEW_COUNT
+    sFlatFrame = sFlatFrame && !port_ovc_on(); // (it doesn't keep obj_view_count.c's tags)
+#endif
     sFlatCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_FLAT_FRAME_CHECK", 0) : 0;
     sFlatRes = plat_switch("DKR_FLAT_RES", 0) != 0;
     sFlatResCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_FLAT_RES_CHECK", 0) : 0;
@@ -11117,6 +11140,22 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
     }
     if ((w1 & 0xFFFF0000) == PORT_DRAW_TAG) {
         kind_switch(w1);
+#ifdef PORT_OBJ_VIEW_COUNT
+    } else if ((w1 & 0xFFFF0000) == PORT_OVC_TAG) {
+        // DKR_OBJ_VIEW_COUNT: the draws so far were the last tag's object; the renderer counts its pixels.
+        unsigned long long now = ovc_walk_tris();
+        unsigned int *p;
+        flush_batch();
+        p = gfx_split_call_reserve(port_ovc_mark_call, sizeof(unsigned int) * 2);
+        if (p == NULL) {
+            port_ovc_mark(w1, (unsigned int) (now - sOvcTrisLast));
+        } else {
+            p[0] = w1;
+            p[1] = (unsigned int) (now - sOvcTrisLast);
+            gfx_split_call_commit(p);
+        }
+        sOvcTrisLast = now;
+#endif
     } else if (w1 == PORT_NATIVE_TAG) {
         s32 used = native_mesh(dl, remaining);
         dl += used;
