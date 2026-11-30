@@ -675,10 +675,10 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // stay 0) and "core 1 busy with the sound callback" (mean and worst against the ~26.7 ms of core 1's 80% share a
     // frame; Jungle Falls' backend alone peaked at 19.0). LISTEN in these races: crowded starts, Whale Bay's water,
     // reverb changes; any click, pop or gap is a fail whatever the numbers say.
-    { "reverb on a cached copy alone (P70 A1, to compare)", { "DKR_AUX_FAST", NULL, NULL }, -1, 1, 1, 0, BATCH_SOUND_CORE },
+    // Bench upkeep (2026-11-30, combined PR): DKR_AUX_FAST 1 is the Old 3DS default now (run 77), so the "reverb on a
+    // cached copy alone" row was the usual race and "core 1 + reverb cached copy" was the core 1 row; both went. The
+    // usual races (aux fast on) are the base for the core 1 row.
     { "sound callback on core 1 (P73)", { "DKR_NDSP_CORE", NULL, NULL }, 0, 1, 1, 0, BATCH_SOUND_CORE },
-    { "sound callback on core 1 + reverb cached copy", { "DKR_NDSP_CORE", "DKR_AUX_FAST=1", NULL }, 0, 1, 1, 0,
-      BATCH_SOUND_CORE },
     // P74 (2026-11-29, same thread; breakdown item 8 and the shadow question): profiler splits, measurements only.
     // The game core's "late" section in parts (DKR_LATE_PARTS: see-through track, waves drawn, set-up, the pass's own
     // loop, particles, see-through objects, their shadows and water effects, shields/magnets, end), Whale Bay 1.07 ms

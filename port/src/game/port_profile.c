@@ -736,7 +736,8 @@ static int late_parts_window(int reset, char *out, int size) {
         if (check == 2) {
             drop = gfx_frame_parts_largest(delta, PORT_LATE_PARTS); // Broken on purpose (rule K6)
         }
-        agree = gfx_frame_parts_agree(total, delta, PORT_LATE_PARTS, drop, &outside) &&
+        // Floor 0: the late section keeps the plain 5% allowance (the 0.06 ms floor is for the frame start/end bucket).
+        agree = gfx_frame_parts_agree(total, delta, PORT_LATE_PARTS, drop, 0, &outside) &&
                 (drop >= 0 || sLateFramesOff - sAtOff <= frames / 100);
         plat_check_report("late parts", !agree); // Once a race (the core window): the results' chk columns
         at += plat_snprintf(out + at, size - at,
