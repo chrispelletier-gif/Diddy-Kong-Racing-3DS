@@ -350,6 +350,9 @@ static void gpu_flush(const void *data, u32 size) {
  *  - DKR_FE_PRESENT_EVENT (present): a frame whose screen swap is still pending waits for the top screen's VBlank
  *    event instead of polling in 0.5 ms sleeps (each of which can cost the system core's time slice).
  *    DKR_FE_PRESENT_CHECK (1 default, 2 broken on purpose: counted before the wait): the swap is shown after it.
+ *    Paced frames end long after their last swap was shown, so a race may make no wait at all and the check counts
+ *    nothing (runs 57 and 63: the broken check said "ok" with 0 waits). DKR_FE_PRESENT_PROBE (bench check rows only,
+ *    default 0) makes one every 8th frame: once the frame's own swap is queued, the event wait (present_probe).
  *  - DKR_FE_QUEUE_HELPER (C3D_FrameEnd): the GPU queue's start (its first jobs' submission and the GSP request) handed
  *    to a thread on the game core, 1 above the game (as libctru's GSP event thread), 2 below it (the game's idle time).
  *    The queue is only waited on, stopped or cleared once that thread (or, after 3 ms, the renderer itself) started
@@ -360,6 +363,8 @@ static int sFeFlush, sFeFlushCheck = 1, sFePresent, sFePresentCheck = 1, sFeHelp
 static unsigned int sFeFlushFrames, sFeFlushCalls, sFeFlushLists, sFeFlushMissing, sFeFlushChecked;
 static unsigned long long sFeFlushBytes;
 static unsigned int sFePresentWaits, sFePresentStill;
+static int sFePresentProbe;
+static unsigned int sFeProbeFrame, sFeProbeSwaps;
 static volatile unsigned int sFeHanded, sFeByHelper, sFeBySelf, sFeClears, sFeClearsWrong;
 
 /* DKR_FE_FLUSH: a range written out for the GPU, by one system call (clean only with 2). */
@@ -2295,6 +2300,36 @@ static int triple_choose(void) {
 static int sPresentWait = -1;
 static unsigned int sPresentWaits;
 
+/* DKR_FE_PRESENT_EVENT (P57 E step 2): woken by the VBlank that shows the pending swap, not by polling in short
+ * sleeps; then the check (DKR_FE_PRESENT_CHECK): the swap no longer pending. */
+static void present_event_wait(void) {
+    gspWaitForEvent(GSPGPU_EVENT_VBlank0, true);
+    sFePresentWaits++;
+    if (sFePresentCheck != 0) {
+        // Broken on purpose (2, rule K6): counted as still pending, as it was before the wait.
+        sFePresentStill += sFePresentCheck == 2 || gspIsPresentPending(GSP_SCREEN_TOP);
+    }
+}
+
+/*
+ * DKR_FE_PRESENT_PROBE (the Confirm bench's present check rows): every 8th frame, after C3D_FrameEnd, waits (at most
+ * ~35 ms) for the frame's own swap (citro3d's GSP event thread makes it once the GPU has finished the frame), which
+ * stays pending until the next VBlank, and makes the event wait on it, so the check has a real pending swap to count.
+ * Costs up to a refresh on those frames: a 1-lap check row's setting only.
+ */
+static void present_probe(void) {
+    int i;
+    if (!sFePresent || !sFePresentProbe || (++sFeProbeFrame & 7) != 0) {
+        return;
+    }
+    for (i = 0; i < 70 && sSwapCount == sFeProbeSwaps; i++) {
+        svcSleepThread(500 * 1000);
+    }
+    if (sSwapCount != sFeProbeSwaps && gspIsPresentPending(GSP_SCREEN_TOP)) {
+        present_event_wait();
+    }
+}
+
 static void wait_for_present(void) {
     unsigned long long start;
     int i;
@@ -2308,13 +2343,7 @@ static void wait_for_present(void) {
     sPresentWaits++;
     start = plat_time_ns();
     if (sFePresent) {
-        // DKR_FE_PRESENT_EVENT (P57 E step 2): woken by the VBlank that shows it, not by polling in short sleeps.
-        gspWaitForEvent(GSPGPU_EVENT_VBlank0, true);
-        sFePresentWaits++;
-        if (sFePresentCheck != 0) {
-            // Broken on purpose (2, rule K6): counted as still pending, as it was before the wait.
-            sFePresentStill += sFePresentCheck == 2 || gspIsPresentPending(GSP_SCREEN_TOP);
-        }
+        present_event_wait();
     }
     // Polled, at most two refreshes: the next VBlank shows it.
     for (i = 0; i < 70 && gspIsPresentPending(GSP_SCREEN_TOP); i++) {
@@ -5079,6 +5108,7 @@ static void read_switches(void) {
     sFeFlushCheck = plat_switch("DKR_FE_FLUSH_CHECK", 1);
     sFePresent = plat_switch("DKR_FE_PRESENT_EVENT", 0) != 0;
     sFePresentCheck = plat_switch("DKR_FE_PRESENT_CHECK", 1);
+    sFePresentProbe = plat_switch("DKR_FE_PRESENT_PROBE", 0) != 0;
     sFeHelper = plat_switch("DKR_FE_QUEUE_HELPER", 0);
     sFeQueueCheck = plat_switch("DKR_FE_QUEUE_CHECK", 1);
     if (sFeFlush || sFePresent || sFeHelper) {
@@ -5520,8 +5550,13 @@ int gfxb_frame_cuts_line(int reader, char *out, int size) {
         at += at < size ? plat_snprintf(out + at, size - at, ";") : 0;
     }
     if (sFePresent && at < size) {
-        at += plat_snprintf(out + at, size - at, " present: %u VBlank waits", d[5]);
-        if (sFePresentCheck != 0 && at < size) {
+        at += plat_snprintf(out + at, size - at, " present: %u VBlank waits%s", d[5],
+                            sFePresentProbe ? " (probe every 8th frame)" : "");
+        if (sFePresentCheck != 0 && d[5] == 0 && at < size) {
+            // Nothing to check: no swap was pending at a frame's end (paced frames). Said, not "ok" (runs 57 and 63).
+            at += plat_snprintf(out + at, size - at, ", check%s: not counted (no swap pending; DKR_FE_PRESENT_PROBE=1)",
+                                sFePresentCheck == 2 ? " (broken on purpose)" : "");
+        } else if (sFePresentCheck != 0 && at < size) {
             // The swap may be applied just after the VBlank event wakes this thread: wrong only if most still wait.
             int wrong = d[5] > 0 && d[6] * 2 > d[5];
             at += plat_snprintf(out + at, size - at, ", check%s: %u still pending after it, %s",
@@ -5697,6 +5732,7 @@ void gfxb_end_frame(void) {
         sTripleGet = sTripleFrame; // citro3d's display transfer goes to our buffer (see sTripleFrame)
         timeline_arm();
         fpart(GFXB_FPART_SCREEN);
+        sFeProbeSwaps = sSwapCount; // (present_probe: this frame's swap is the next)
         if (full_flush()) {
             heap_flush(); // What C3D_FrameEnd(0) would do, timed
             C3D_FrameEnd(GX_CMDLIST_FLUSH);
@@ -5718,6 +5754,7 @@ void gfxb_end_frame(void) {
         }
         fpart(GFXB_FPART_C3D_END);
         sTripleGet = 0;
+        present_probe();
     handed_over:
         timeline_expect(); // gpu_cuts.inc
         history_note_copy();

@@ -269,6 +269,40 @@ controls) work there, as do these renderer switches:
   the usual way and compares the vertices with the shadow, the box with the kept box and every triangle's corners with
   the kept mesh's (chk cells; log `kart resident check: N kept draws compared, M wrong`, `0 wrong` expected). Broken on
   purpose (rule K6), each must report: `=2` takes changed vertices as unchanged once, `=3` makes one kept box too small
+- `DKR_KART_STAMP=1` (roadmap P72 A, off by default; proposals/3ds-racer-rdp-cost-p72.md): kart vertices stamped by
+  the game. Each ModelInstance vertex buffer has a write count, bumped where the game writes it (objects.c
+  render_3d_model, after obj_animate / obj_shade_*); render_mesh puts it in bits 19 and up of a racer's native draw
+  records. A kept kart piece (implies `DKR_KART_RESIDENT`) whose record has the same buffer and stamp as its last one,
+  seen within 2 frames, is drawn from its kept mesh without its vertices being read (no compare); others are compared
+  as before. A stamped piece is kept after 2 unchanged frames. `=2` also keeps an AI kart's moving pieces (rewritten
+  every other frame) the frame they are rewritten, so the frame after draws them kept (up to 32 meshes made a frame).
+  Logs `kart stamps (DKR_KART_STAMP): ...` (shares of racer records and triangles: stamped unchanged and kept, kept
+  now, new stamp same vertices, changed, no stamp). `DKR_KART_STAMP_CHECK=1` (test builds; turns it on) compares every
+  stamped-unchanged record's vertices with the shadow (log `kart stamp check: N stamped records compared, M wrong (L
+  rewritten by the game since their record)`, `0 wrong` expected: the renderer is a frame or more behind the game, so a
+  one-buffer shaded model can be rewritten before its record is walked; those are counted apart). `=2` is broken on
+  purpose (rule K6: one changed record taken as stamped unchanged) and must report wrong.
+- `DKR_RDP_NO_SOUND=0` (roadmap P72 B; default 1): the profiler's per-kind rdp times with the sound (DSP) callbacks
+  left in. By default, a callback that runs on the walk's core while a timed frame is walked (on an Old 3DS the ndsp
+  thread preempts the walk) is taken out of the kind it landed in, like the two-core renderer's waits; the amount is
+  `rdp_sound_ms` in `autorun_drawmix.csv` (per kind, and all kinds on the scene row) and "sound inside the walk" in the
+  draw mix log line. The CSV also has `rdp_us_per_tri`, and the DRAW KINDS page's last column is rdp us per triangle
+  (`us/t`, in place of the overdraw, which stays in the log and the CSV). `DKR_RDP_SOUND_CHECK=1` (test builds) checks
+  that each timed frame's kinds, sound and waits add up to its walk time (log `rdp sound check: N frames compared, M
+  wrong`); `=2` is broken on purpose (one callback left in its kind) and must report wrong. The walk steps
+  (`DKR_WALK_STEPS`) are split by kind (racers / track / objects / see-through / effects / all) in the log and in
+  `autorun_cores.txt`.
+- `DKR_OBJ_VIEW_CULL=1` (roadmap P71 candidate 1, off by default; `src/game/obj_view_cull.c`): scenery objects (3D
+  models, not racers, not objects with attach points) wholly outside the view are not drawn. A late cull:
+  `render_3d_model` runs its animation, shading and texture animation as before and stops before the matrix push, so
+  only the matrix, display list and walk work are saved. Sphere = the widest vertex of the buffer drawn this frame x
+  scale (x Y stretch) + a margin, against the left, right, top, bottom and near planes of the list's camera; with
+  `DKR_INTERP60` also against the in-between picture's camera (radius + the object's movement since the last frame).
+  Off with two or more viewports and in 3D. Same frames. Logs `object view cull: ... objects tested and ... culled a
+  scene` every 300 scenes. `DKR_OBJ_VIEW_CULL_CHECK=1` (test builds) culls nothing: each object it would cull is drawn
+  and every vertex put through the walk's matrix (and the in-between one) must be outside one plane (chk cells; log
+  `object view cull check: N culled objects checked, M wrong`, `0 wrong` expected). Broken on purpose (rule K6): `=2`
+  checks with half-size spheres and must report wrong objects; `DKR_OBJ_VIEW_CULL=2` culls with them (frames differ)
 - `DKR_KART_MTX2=1` (roadmap P68 step 5, off by default): kart batches of two vertex loads with their own matrices
   (render_mesh's vertOverride, about 6 a frame) go to the GPU with `transform2.v.pica` (DVLE 8,
   `GFX_MODEL_PROG_MTX2`) instead of the CPU path: each corner's `one` (1 or 2) picks the matrix, the second one is
@@ -357,6 +391,9 @@ controls) work there, as do these renderer switches:
 - `DKR_AUDIO_DSP` and `DKR_DUMP_AUDIO` (see the host table above) work here too; the dump file goes inside `sdmc:/3ds/dkr/`
 - `DKR_AUDIO_DEBUG=1` (with the DSP voices, logs how many voices play and how late their changes were applied)
 - `DKR_AUDIO_NOFX=1` (with the DSP voices, no reverb, for comparison)
+- `DKR_AUX_FAST=1` (with the DSP voices: the N64 reverb on a cached copy of the aux buses instead of in place on the
+  DSP's shared memory; bit-identical, P70 A1). `DKR_AUX_FAST_CHECK=1` compares it with the old way every 64th frame
+  ("aux fast check" log line, results "chk"); `=2` breaks the check on purpose (rule K6)
 - `DKR_AUDIO_SIMD=0` (mixes the sound with the plain C loops instead of the ARM SIMD ones; the sound is the same)
 - `DKR_AUDIO_RATE=n` (runs the mixer at n Hz, whatever the Sound page says; also works on the host build)
 - `DKR_SYSCORE_LIMIT=n` (the share of the system core, in percent, asked for when the sound is mixed there; 80)

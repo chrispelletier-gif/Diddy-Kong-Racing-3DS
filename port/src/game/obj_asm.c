@@ -9,6 +9,7 @@
 #include "types.h"
 #include "structs.h"
 #include "objects.h"
+#include "object_models.h"
 #include "camera.h"
 #include "math_util.h"
 #include "port.h"
@@ -173,6 +174,8 @@ static NMatKey sNMatKeys[NMAT_KEYS];
 static u32 sNMatCount;
 static unsigned int sNMatLevel = 0xFFFFFFFFu;
 static int sNativeDraw, sNativeLeftovers;
+static int sKartStamp; // P72 A (DKR_KART_STAMP)
+static int sKartStampCheckGame; // DKR_KART_STAMP_CHECK's game side (port_kart_stamp_bump)
 static int sNativeCamera; // DKR_NATIVE_CAMERA (G3)
 static int sNativeParticles; // DKR_NATIVE_PARTICLES (P54 2b-D)
 volatile unsigned char gPortNMatBad[NMAT_KEYS];
@@ -183,6 +186,9 @@ static void nmat_level_reset(void) {
         __builtin_memset(sNMatKeys, 0, sizeof(sNMatKeys));
         sNMatCount = 0;
         sNativeDraw = plat_switch("DKR_NATIVE_DRAW", 0) != 0 && !plat_switch("DKR_OLD_RENDERER", 0);
+        // P72 A: racers' draw records carry their vertex buffer's stamp (the renderer's switch, gfx_rdp.c)
+        sKartStampCheckGame = PLAT_DEBUG_TOOLS && plat_switch("DKR_KART_STAMP_CHECK", 0) != 0;
+        sKartStamp = sNativeDraw && (plat_switch("DKR_KART_STAMP", 0) != 0 || sKartStampCheckGame);
         // P53: the native frame stream's game side, on by default on an Old 3DS (gfx_rdp.c read_switches).
         sNativeLeftovers = sNativeDraw && plat_switch("DKR_NATIVE_LEFTOVERS", plat_old_3ds()) != 0;
 #ifdef PORT_NATIVE_OPS
@@ -206,6 +212,92 @@ static inline __attribute__((always_inline)) void nmat_level_check(void) {
 int port_native_draw(void) {
     nmat_level_check();
     return sNativeDraw;
+}
+
+/* P72 A (port_drawtag.h): kart vertices stamped by the writer */
+static u16 sKartStampSeed;
+
+void port_kart_stamp_init(ModelInstance *inst) {
+    // A new instance's stamps start away from the last instance's (16 seeds; the renderer also needs the same buffer
+    // address and a slot seen within 2 frames, so a reused address can't pass for the freed instance)
+    sKartStampSeed += 4096;
+    inst->portVertStamp[0] = inst->portVertStamp[1] = sKartStampSeed;
+}
+
+/*
+ * DKR_KART_STAMP_CHECK's game side (test builds): each stamped buffer's latest stamp, so the renderer's check can tell
+ * a record whose buffer the game has written again since the record was made (the renderer is a frame or more behind
+ * the game: a shaded model has one buffer, rewritten while the frame before is still being drawn) from a write that
+ * nobody stamped. Racers' buffers only (the records stamped). Written by the game, read by the check; a lookup is a
+ * short scan.
+ */
+#define KART_STAMP_BUFS 128
+static struct {
+    const Vertex *start, *end;
+    u16 stamp;
+} sKartStampBufs[KART_STAMP_BUFS];
+static s32 sKartStampBufCount, sKartStampBufLevel, sKartStampBufFull;
+
+static unsigned int kart_stamp_bits_of(u32 count) {
+    // 1 .. 2^PORT_KART_STAMP_BITS - 1: 0 is "no stamp"
+    return (count % ((1u << PORT_KART_STAMP_BITS) - 1) + 1) << PORT_KART_STAMP_SHIFT;
+}
+
+void port_kart_stamp_bump(ModelInstance *inst, int racer) {
+    u32 t = (u32) inst->animationTaskNum & 1;
+    inst->portVertStamp[t]++;
+    if (PLAT_DEBUG_TOOLS && __builtin_expect(sKartStampCheckGame != 0, 0) && racer &&
+        inst->modelType != MODELTYPE_BASIC) {
+        const Vertex *start = inst->vertices[t];
+        s32 i;
+        if (sKartStampBufLevel != gPortLevelLoads) {
+            sKartStampBufLevel = gPortLevelLoads;
+            sKartStampBufCount = 0;
+        }
+        for (i = 0; i < sKartStampBufCount && sKartStampBufs[i].start != start; i++) {
+        }
+        if (i == sKartStampBufCount && i < KART_STAMP_BUFS) {
+            sKartStampBufs[i].start = start;
+            sKartStampBufs[i].end = start + inst->objModel->numberOfVertices;
+            sKartStampBufCount++;
+        }
+        if (i == KART_STAMP_BUFS && !sKartStampBufFull) {
+            sKartStampBufFull = TRUE; // (the check then reports the buffers left out as wrong, never as late)
+            plat_log("kart stamp check: the game's buffer table is full (%d racer buffers)", KART_STAMP_BUFS);
+        }
+        if (i < KART_STAMP_BUFS) {
+            sKartStampBufs[i].stamp = (u16) (kart_stamp_bits_of(inst->portVertStamp[t]) >> PORT_KART_STAMP_SHIFT);
+        }
+    }
+}
+
+unsigned int port_kart_stamp_latest(const void *vtx) {
+    const Vertex *v = (const Vertex *) vtx;
+    s32 i, n = sKartStampBufCount;
+    for (i = 0; i < n && i < KART_STAMP_BUFS; i++) {
+        if (v >= sKartStampBufs[i].start && v < sKartStampBufs[i].end) {
+            return sKartStampBufs[i].stamp;
+        }
+    }
+    return 0;
+}
+
+unsigned int port_kart_stamp_bits(const Object *obj) {
+    const ModelInstance *inst;
+    u32 t;
+    nmat_level_check();
+    if (!sKartStamp) {
+        return 0;
+    }
+    inst = obj->modelInstances[obj->modelIndex];
+    if (inst == NULL) {
+        return 0;
+    }
+    t = (u32) inst->animationTaskNum & 1;
+    if (obj->curVertData != inst->vertices[t] || inst->modelType == MODELTYPE_BASIC) {
+        return 0; // (A basic model draws the model's own vertices: no stamp)
+    }
+    return kart_stamp_bits_of(inst->portVertStamp[t]);
 }
 
 /* G3 (DKR_NATIVE_CAMERA, default on on an Old 3DS (P53), else 0, read at each level load): billboard anchors and the weather's projection matrix

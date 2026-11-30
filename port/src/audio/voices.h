@@ -31,6 +31,9 @@ int pv_active(void);
 void pv_frame_tick(void);
 /* The N64 reverb of an aux bus, on the bus's front left and right returns in place (unclipped 32 bit samples). */
 void pv_aux_process(int bus, int *left, int *right, int count);
+/* A DSP frame of an aux bus: in holds its sends (count front left, then count front right), out gets the returns (the
+ * same layout; may be in). DKR_AUX_FAST: on a cached copy (P70 A1); DKR_AUX_FAST_CHECK: proves it bit-identical. */
+void pv_aux_frame(int bus, int *in, int *out, int count);
 /* The game's audio output in this mode: osAiSetNextBuffer sizes and what is still to be played, both in bytes. */
 void pv_output_queue(unsigned numBytes);
 unsigned pv_output_remaining(void);

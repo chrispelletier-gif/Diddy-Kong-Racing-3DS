@@ -452,10 +452,7 @@ static void voices_frame_run(void *arg) {
     for (bus = 0; bus < 2; bus++) {
         int *in = (int *) ndspVars[NDSP_AUX_REGION][ndspBufferId] + bus * AUX_BUS_WORDS;
         int *out = (int *) ndspVars[NDSP_AUX_REGION][ndspBufferCurId] + bus * AUX_BUS_WORDS;
-        pv_aux_process(bus, in, in + PV_FRAME_SAMPLES, PV_FRAME_SAMPLES);
-        if (out != in) {
-            memcpy(out, in, 2 * PV_FRAME_SAMPLES * sizeof(int));
-        }
+        pv_aux_frame(bus, in, out, PV_FRAME_SAMPLES); // In place, or on a cached copy (DKR_AUX_FAST, P70 A1)
         memset(out + 2 * PV_FRAME_SAMPLES, 0, 2 * PV_FRAME_SAMPLES * sizeof(int));
     }
     if (sVoiceDump != NULL && ndspVars[NDSP_OUTPUT_REGION][ndspBufferId] != NULL) {
@@ -470,9 +467,12 @@ static void voices_frame_run(void *arg) {
 static void voices_frame(void *arg) {
 #if PLAT_DEBUG_TOOLS
     unsigned long long start = plat_time_ns();
+    unsigned long long ns;
     voices_frame_run(arg);
-    prof_add(PROF_SOUND_CALLBACK, plat_time_ns() - start);
+    ns = plat_time_ns() - start;
+    prof_add(PROF_SOUND_CALLBACK, ns);
     prof_count(PROF_SOUND_CALLBACKS, 1);
+    prof_sound_in_walk(ns); // P72 B: taken out of the kind the walk was on, when it preempted it
 #else
     voices_frame_run(arg);
 #endif

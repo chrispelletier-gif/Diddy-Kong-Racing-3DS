@@ -359,7 +359,8 @@ static unsigned long long sWalkStepLast, sWalkStepReadCost;
 static unsigned long long sWalkStepTicks[PORT_DRAW_KINDS][WS_COUNT];
 static u32 sWalkStepSpans[PORT_DRAW_KINDS][WS_COUNT];
 static volatile u32 sWalkStepFrames;
-enum { WSG_RACERS, WSG_TRACK, WSG_OBJECTS, WSG_ALL, WSG_COUNT };
+// The kinds the steps are summed for (P72 B added see-through and effects: Whale Bay's dearest per triangle)
+enum { WSG_RACERS, WSG_TRACK, WSG_OBJECTS, WSG_SEE_THROUGH, WSG_EFFECTS, WSG_ALL, WSG_COUNT };
 static unsigned long long sWalkStepRead[2][WSG_COUNT][WS_COUNT];
 static u32 sWalkStepReadFrames[2];
 
@@ -439,6 +440,10 @@ COLD int gfx_walk_steps(int reader, char *out, int size) {
                 now[WSG_TRACK][k] += t;
             } else if (i == PORT_DRAW_OBJECTS) {
                 now[WSG_OBJECTS][k] += t;
+            } else if (i == PORT_DRAW_SEE_THROUGH) {
+                now[WSG_SEE_THROUGH][k] += t;
+            } else if (i == PORT_DRAW_EFFECTS) {
+                now[WSG_EFFECTS][k] += t;
             }
         }
     }
@@ -458,18 +463,16 @@ COLD int gfx_walk_steps(int reader, char *out, int size) {
     for (k = 0; k < WS_COUNT; k++) {
         all += ms[WSG_ALL][k];
     }
-    at = plat_snprintf(out, size, reader == 0 ? "walk steps (ms a frame, racers / track / objects / all; %.2f in all):"
-                                              : "walk steps (ms a frame, all kinds; %.2f in all):", all);
+    // Both readers (the log's and autorun_cores.txt's, P72 B) split each step by kind
+    at = plat_snprintf(out, size, "walk steps (ms a frame, racers / track / objects / see-through / effects / all; "
+                                  "%.2f in all):", all);
     for (k = 0; k < WS_COUNT && at < size; k++) {
         if (ms[WSG_ALL][k] < 0.005) {
             continue;
         }
-        if (reader == 0) {
-            at += plat_snprintf(out + at, size - at, " %s %.2f/%.2f/%.2f/%.2f,", sWalkStepNames[k],
-                                ms[WSG_RACERS][k], ms[WSG_TRACK][k], ms[WSG_OBJECTS][k], ms[WSG_ALL][k]);
-        } else {
-            at += plat_snprintf(out + at, size - at, " %s %.2f,", sWalkStepNames[k], ms[WSG_ALL][k]);
-        }
+        at += plat_snprintf(out + at, size - at, " %s %.2f/%.2f/%.2f/%.2f/%.2f/%.2f,", sWalkStepNames[k],
+                            ms[WSG_RACERS][k], ms[WSG_TRACK][k], ms[WSG_OBJECTS][k], ms[WSG_SEE_THROUGH][k],
+                            ms[WSG_EFFECTS][k], ms[WSG_ALL][k]);
     }
     if (at < size) {
         at += plat_snprintf(out + at, size - at, " %lu frames timed", (unsigned long) frames);
@@ -2034,6 +2037,24 @@ static unsigned long long sObjTicks[PROF_OBJ_BUCKETS + 1];
 static unsigned long long sKindTicks[PROF_KINDS];
 static unsigned long long sKindStart, sKindWaited;
 static s32 sKindTimed;  // This frame times each kind (kind_frame_start)
+/*
+ * P72 B (DKR_RDP_NO_SOUND, default 1; proposals/3ds-racer-rdp-cost-p72.md): honest rdp numbers. On an Old 3DS the walk
+ * shares the game core with libctru's ndsp thread, which is higher priority, so each sound (DSP) callback that lands
+ * while a kind is walked was charged to that kind (~15% of every Old 3DS rdp number). The callback adds its time to
+ * gProfSoundInWalkNs while the timed walk is on its core and not waiting (prof_sound_in_walk, profile.h); each tag
+ * takes the part since the last tag out of the kind's time, the way the two-core renderer's waits are, and keeps it
+ * apart (sKindSoundTicks: the CSV's rdp_sound_ms, "sound inside the walk"). 0 gives the old numbers.
+ * DKR_RDP_SOUND_CHECK (test builds, rule K6): every timed frame's kinds + sound taken out + waits taken out must add up
+ * to the frame's walk wall time, tick for tick; 2 is broken on purpose: one callback's time is counted as taken out
+ * but left in its kind, once, and the check must report that frame.
+ */
+static s32 sRdpNoSound;      // DKR_RDP_NO_SOUND
+static s32 sRdpSoundCheck;   // DKR_RDP_SOUND_CHECK
+static s32 sRdpBreakArmed = TRUE;
+static unsigned long long sKindSoundTicks[PROF_KINDS];
+static unsigned long long sKindSound;  // gProfSoundInWalkNs at the last tag
+static unsigned long long sKindFrameStart, sKindFrameKinds, sKindFrameSound, sKindFrameWait; // (the check's sums)
+static u32 sRdpChecks, sRdpCheckWrong, sRdpCheckShown;
 static s32 sGpuKindMarks; // This frame tells the backend each change of kind (gfxb_gpu_kinds_frame): 2 to time them, 3 to time each draw
 
 /* The backend's GPU timeline (3DS gpu_cuts.inc): the draws from here on are of this kind, in order with them. */
@@ -2058,6 +2079,8 @@ void gfx_draw_mix_take(ProfDrawMix *out) {
         to->tris += in->tris;
         to->verts += in->verts;
         to->renderNs += sKindTicks[k] * 1000000000ULL / perSecond;
+        to->soundNs += sKindSoundTicks[k] * 1000000000ULL / perSecond;
+        sKindSoundTicks[k] = 0;
         to->audited += in->audited;
         to->offscreen += in->offscreen;
         to->backface += in->backface;
@@ -2089,11 +2112,51 @@ static COLD void kind_switch_timed(void) {
     // The two-core renderer's waits for the other core are no kind's (the "two-core renderer" log line has them).
     unsigned long long waitTicks =
         waited > sKindWaited ? (waited - sKindWaited) * plat_ticks_per_second() / 1000000000ULL : 0;
-    spent = spent > waitTicks ? spent - waitTicks : 0;
+    unsigned long long soundTicks = 0, taken;
+    waitTicks = waitTicks < spent ? waitTicks : spent;
+    spent -= waitTicks;
+    if (sRdpNoSound) {
+        // P72 B: the sound callbacks that ran on this core while this kind was walked are no kind's either
+        unsigned long long sound = gProfSoundInWalkNs;
+        soundTicks = sound > sKindSound ? (sound - sKindSound) * plat_ticks_per_second() / 1000000000ULL : 0;
+        sKindSound = sound;
+    }
+    taken = soundTicks < spent ? soundTicks : spent;
+    if (PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && sRdpBreakArmed && taken == 0 && spent > 0) {
+        taken = 1; // (No callback may land in a walk at all, as on a fast PC: the break must not depend on one)
+    }
+    sKindFrameSound += taken;
+    sKindFrameWait += waitTicks;
+    if (PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && taken > 0 && sRdpBreakArmed) {
+        sRdpBreakArmed = FALSE; // Rule K6's break: counted as taken out, but left in the kind, once
+    } else {
+        spent -= taken;
+    }
     sKindTicks[sDrawKind] += spent;
+    sKindSoundTicks[sDrawKind] += taken;
+    sKindFrameKinds += spent;
     sObjTicks[sDrawObj] += spent;
     sKindStart = now;
     sKindWaited = waited;
+}
+
+/* DKR_RDP_SOUND_CHECK: the timed frame's kinds, sound and waits against its walk wall time (from kind_frame_end). */
+static COLD NOINLINE void rdp_sound_check(void) {
+    unsigned long long wall = sKindStart - sKindFrameStart;
+    s32 wrong = sKindFrameKinds + sKindFrameSound + sKindFrameWait != wall;
+    sRdpChecks++;
+    sRdpCheckWrong += (u32) wrong;
+    plat_check_report("rdp sound", wrong);
+    if (wrong && sRdpCheckShown < 5) {
+        sRdpCheckShown++;
+        plat_log("rdp sound check: a frame's kinds %llu + sound %llu + waits %llu ticks != its walk %llu ticks%s",
+                 sKindFrameKinds, sKindFrameSound, sKindFrameWait, wall,
+                 sRdpSoundCheck == 2 ? " (broken on purpose, DKR_RDP_SOUND_CHECK=2)" : "");
+    }
+    if (sRdpChecks % 64 == 0) {
+        plat_log("rdp sound check: %lu frames compared, %lu wrong%s", (unsigned long) sRdpChecks,
+                 (unsigned long) sRdpCheckWrong, sRdpSoundCheck == 2 ? " (broken on purpose)" : "");
+    }
 }
 
 /* A tag's low 4 bits are the kind, bits 4-11 the object kind plus one (port_drawtag.h). */
@@ -2132,6 +2195,15 @@ static void kind_frame_start(u32 frame) {
         sMix.timedFrames++;
         sKindStart = plat_ticks();
         sKindWaited = gfx_split_walk_waited_ns();
+        sKindFrameStart = sKindStart;
+        sKindFrameKinds = sKindFrameSound = sKindFrameWait = 0;
+        if (sRdpNoSound) {
+            // P72 B: from here to the frame's end the sound callbacks on this core are the walk's to take out. A
+            // PC's cores aren't known (-1): there only the self-check counts them, to have something to add up.
+            s32 core = plat_core_id();
+            sKindSound = gProfSoundInWalkNs;
+            gProfWalkCore = core >= 0 || sRdpSoundCheck ? core : PROF_WALK_IDLE;
+        }
     }
     if (sAuditFrame) {
         sMix.auditedFrames++;
@@ -2142,6 +2214,10 @@ static void kind_frame_end(void) {
     if (sKindTimed) {
         kind_switch(PORT_DRAW_OTHER);
         sKindTimed = FALSE;
+        gProfWalkCore = PROF_WALK_IDLE;
+        if (PLAT_DEBUG_TOOLS && UNLIKELY(sRdpSoundCheck)) {
+            rdp_sound_check();
+        }
     }
 }
 
@@ -2812,6 +2888,16 @@ static u32 sKartRunStats[4];   // Runs of 2+ records made, records merged into t
 static s32 sKartResident;      // DKR_KART_RESIDENT (P68 step 4): unchanged kart pieces drawn from meshes kept on the GPU
 static s32 sKartResidentCheck; // DKR_KART_RESIDENT_CHECK (test builds): 1 the check, 2 and 3 broken on purpose (K6)
 static u32 sKartResStats[6];   // Records drawn from kept meshes, meshes made, dropped (changed), no slot, check runs, wrong
+static s32 sKartStamp;         // DKR_KART_STAMP (P72 A): records stamped by the game (port_drawtag.h) skip the compare
+static s32 sKartStampCheck;    // DKR_KART_STAMP_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
+/* P72 A's counts, racer records (and their triangles) through kart_res_look since the last log line: stamped unchanged
+ * with a kept mesh (no vertex read), stamped unchanged without one (kept now), a new stamp but the same vertices (the
+ * compare), changed, no stamp; then the check's runs and wrongs. */
+enum { KST_HIT, KST_KEEP, KST_SAME, KST_CHANGED, KST_NONE, KST_KINDS };
+static u32 sKartStampRecs[KST_KINDS], sKartStampTris[KST_KINDS], sKartStampChecks, sKartStampWrong;
+static u32 sKartStampCheckShown, sKartStampLate, sKartStampUnknown;
+static s32 sKartStampBreakArmed = TRUE; // DKR_KART_STAMP_CHECK 2 breaks once (its own: not the resident check's)
+static void kart_stamp_log(void);
 static void kart_res_drop_all(void);
 static s32 sKartMtx2;          // DKR_KART_MTX2 (P68 step 5): two-load kart batches by the two-matrix shader
 static s32 sKartMtx2Check;     // DKR_KART_MTX2_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
@@ -2908,6 +2994,13 @@ static COLD void read_switches_now(void) {
     // that cost the walk a few milliseconds a frame.
     sWalkParts = plat_switch("DKR_WALK_PARTS", !plat_old_3ds()) != 0;
     sWalkStepsSwitch = plat_switch("DKR_WALK_STEPS", 0) != 0;
+    sRdpNoSound = plat_switch("DKR_RDP_NO_SOUND", 1) != 0; // P72 B: the sound callbacks taken out of the kinds' rdp
+#if PLAT_DEBUG_TOOLS
+    sRdpSoundCheck = plat_switch("DKR_RDP_SOUND_CHECK", 0); // 2: broken on purpose (kind_switch_timed)
+    if (sRdpSoundCheck != 0) {
+        sRdpNoSound = 1;
+    }
+#endif
     sKartCounts = plat_switch("DKR_KART_COUNTS", 0) != 0; // P65 rank 2's measurement (kart_count)
     // P68 (proposals/3ds-kart-draw-batching-plan.md): GPU-maths kart draws batched on the CPU side (native_gpu_run).
     // Off until an Old 3DS bench has raced it; the picture is the same either way.
@@ -2930,6 +3023,23 @@ static COLD void read_switches_now(void) {
         sKartResident = 1;
     }
 #endif
+    // P72 A: the game says when it wrote a kart's vertices (port_drawtag.h), so an unchanged kept piece is drawn
+    // without its vertices being read (kart_res_look). Needs the kept pieces (implied). Off until an Old 3DS bench.
+    sKartStamp = plat_switch("DKR_KART_STAMP", 0); // 2: also keeps an AI kart's moving pieces for their second frame
+#if PLAT_DEBUG_TOOLS
+    // 2: broken on purpose (kart_res_look); 3: the check with DKR_KART_STAMP 2 (one bench switch for the row)
+    sKartStampCheck = plat_switch("DKR_KART_STAMP_CHECK", 0);
+    if (sKartStampCheck == 3) {
+        sKartStampCheck = 1;
+        sKartStamp = 2;
+    }
+    if (sKartStampCheck != 0 && sKartStamp == 0) {
+        sKartStamp = 1;
+    }
+#endif
+    if (sKartStamp) {
+        sKartResident = 1;
+    }
     if (!sKartResident) {
         kart_res_drop_all(); // (a bench race before had them: their arena room goes back)
     }
@@ -4826,6 +4936,9 @@ static COLD void frame_logs_600(void) {
                          (unsigned) sKartResStats[5]);
             }
             __builtin_memset(sKartResStats, 0, sizeof(sKartResStats[0]) * 4); // (the check's counts add up)
+        }
+        if (sKartStamp) {
+            kart_stamp_log();
         }
     }
     if (UNLIKELY(sKartCounts)) {
@@ -7630,6 +7743,13 @@ typedef struct KartRes {
     s16 boxMin[3], boxMax[3];
     GfxModelVertex *checkVerts; // DKR_KART_RESIDENT_CHECK: the kept corners and lists as made (pool), or NULL
     u16 *checkIdx;
+    const Vertex *stampVtx; // P72 A: the last record's vertex buffer and stamp (0: none), and the frame it came
+    u32 seen;
+    u32 stampSince;         // The frame its stamp (or buffer) last changed
+    u16 stamp;
+    u8 lookKept, lookMake;  // kart_res_look's last decision, for the record (lookRec) it was made for in lookFrame
+    const Gfx *lookRec;
+    u32 lookFrame;
 } KartRes;
 
 static KartRes sKartRes[KART_RES_SLOTS];
@@ -7713,8 +7833,109 @@ static COLD NOINLINE s32 kart_res_reshadow(KartRes *s, const Vertex *vtx, s32 to
  * mesh, else NULL; *make is set to the slot when the record, drawn the usual way, should have its corners kept
  * (kart_res_make), else NULL.
  */
-static NOINLINE KartRes *kart_res_look(NativeMesh *m, const Vertex *vtx, s32 total, KartRes **make) {
+/* P72 A's log line (with the kept pieces' one): the shares of racer records and triangles by what the stamp did. The
+ * host count's numbers (proposals/3ds-racer-rdp-cost-p72.md section 6 A: stop line under 30% of racer triangles hit).
+ */
+static COLD NOINLINE void kart_stamp_log(void) {
+    u32 recs = 0, tris = 0, k;
+    for (k = 0; k < KST_KINDS; k++) {
+        recs += sKartStampRecs[k];
+        tris += sKartStampTris[k];
+    }
+    if (recs != 0) {
+        double r = 100.0 / recs, t = tris ? 100.0 / tris : 0.0;
+        plat_log("kart stamps (DKR_KART_STAMP): %u records, %u tris: stamped unchanged and kept %.1f%% / %.1f%% of tris, "
+                 "stamped unchanged, kept now %.1f%% / %.1f%%, new stamp same vertices %.1f%% / %.1f%%, changed "
+                 "%.1f%% / %.1f%%, no stamp %.1f%% / %.1f%%",
+                 (unsigned) recs, (unsigned) tris, sKartStampRecs[KST_HIT] * r, sKartStampTris[KST_HIT] * t,
+                 sKartStampRecs[KST_KEEP] * r, sKartStampTris[KST_KEEP] * t, sKartStampRecs[KST_SAME] * r,
+                 sKartStampTris[KST_SAME] * t, sKartStampRecs[KST_CHANGED] * r, sKartStampTris[KST_CHANGED] * t,
+                 sKartStampRecs[KST_NONE] * r, sKartStampTris[KST_NONE] * t);
+    }
+    if (sKartStampCheck) {
+        plat_log("kart stamp check: %lu stamped records compared, %lu wrong%s (%lu rewritten by the game since their "
+                 "record, %lu in no buffer the game listed)", (unsigned long) sKartStampChecks,
+                 (unsigned long) sKartStampWrong, sKartStampCheck == 2 ? " (broken on purpose)" : "",
+                 (unsigned long) sKartStampLate, (unsigned long) sKartStampUnknown);
+    }
+    __builtin_memset(sKartStampRecs, 0, sizeof(sKartStampRecs));
+    __builtin_memset(sKartStampTris, 0, sizeof(sKartStampTris));
+}
+
+/*
+ * P72 A, DKR_KART_STAMP_CHECK (test builds, rule K6): a record taken as unchanged by its stamp has its vertices compared
+ * with the shadow anyway; any difference is a writer the game doesn't stamp (or a stamp mix-up). 2 is broken on
+ * purpose: one changed record is taken as stamped unchanged, once.
+ */
+static NOINLINE COLD void kart_stamp_check(const KartRes *s, const Vertex *vtx, s32 total, u32 stamp, s32 planted) {
+    s32 wrong = __builtin_memcmp(s->shadow, vtx, (u32) total * sizeof(Vertex)) != 0;
+    u32 latest = wrong && !planted ? port_kart_stamp_latest(vtx) : stamp;
+    if (latest == 0) {
+        sKartStampUnknown++; // A buffer the game's table doesn't have (full): reported, never taken as late
+    } else if (latest != stamp) {
+        // The game has written (and stamped) the buffer again since it made this record: the walk reads the newer
+        // vertices, the record's are the older ones it was drawn with. Not a missed writer.
+        sKartStampLate++;
+        return;
+    }
+    sKartStampChecks++;
+    sKartStampWrong += (u32) wrong;
+    plat_check_report("kart stamp", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sKartStampCheckShown < 5) {
+        sKartStampCheckShown++;
+        plat_log("kart stamp check: a record stamped unchanged (stamp %u, %d vertices) has changed vertices%s",
+                 (unsigned) stamp, (int) total, sKartStampCheck == 2 ? " (broken on purpose, DKR_KART_STAMP_CHECK=2)" : "");
+    }
+}
+
+/* P72 A: a stamped piece is kept after this many unchanged frames (DKR_KART_STAMP 1) */
+#define KART_STAMP_AFTER 2
+/* DKR_KART_STAMP 2 makes many more meshes (an AI kart's moving pieces every other frame): its own cap a frame */
+#define KART_STAMP_MAKES 32
+
+/* The record, drawn the usual way, has its corners kept (kart_res_make) if this frame has room for another mesh */
+static inline void kart_res_make_ok(KartRes *s, KartRes **make) {
+    if (sKartResMakeFrame != (u32) sFrameCount) {
+        sKartResMakeFrame = (u32) sFrameCount;
+        sKartResMakes = 0;
+    }
+    if (sKartResMakes < (sKartStamp == 2 ? KART_STAMP_MAKES : KART_RES_MAKES)) {
+        *make = s;
+    }
+}
+
+static NOINLINE KartRes *kart_res_look_body(NativeMesh *m, const Vertex *vtx, s32 total, s32 count, u32 stamp,
+                                            KartRes **make);
+
+/*
+ * The record's slot decision (kart_res_look_body), once a record: a run that ends at a record whose kept-ness differs
+ * (native_gpu_run) hands it on to be drawn on its own, and looking at it again would count it twice and, under
+ * DKR_KART_STAMP 2, drop the mesh the first look asked for (the second would see its stamp unchanged and no mesh).
+ */
+static inline KartRes *kart_res_look(NativeMesh *m, const Vertex *vtx, s32 total, s32 count, u32 stamp,
+                                     const Gfx *rec, KartRes **make) {
+    KartRes *s = m->resSlot != 0 && m->resSlot <= sKartResUsed ? &sKartRes[m->resSlot - 1] : NULL, *r;
+    if (s != NULL && s->owner == m && s->lookRec == rec && s->lookFrame == (u32) sFrameCount &&
+        sKartResLevel == gPortLevelLoads) {
+        *make = s->lookMake ? s : NULL;
+        return s->lookKept && s->gpu != NULL ? s : NULL;
+    }
+    r = kart_res_look_body(m, vtx, total, count, stamp, make);
+    s = m->resSlot != 0 && m->resSlot <= sKartResUsed ? &sKartRes[m->resSlot - 1] : NULL;
+    if (s != NULL && s->owner == m) {
+        s->lookRec = rec;
+        s->lookFrame = (u32) sFrameCount;
+        s->lookKept = r != NULL;
+        s->lookMake = *make != NULL;
+    }
+    return r;
+}
+
+static NOINLINE KartRes *kart_res_look_body(NativeMesh *m, const Vertex *vtx, s32 total, s32 count, u32 stamp,
+                                            KartRes **make) {
     KartRes *s;
+    s32 same = FALSE, kind;
+    u32 interval = 0;
     *make = NULL;
     if (UNLIKELY(sKartResLevel != gPortLevelLoads)) {
         kart_res_drop_all(); // Another level: its karts' slots start again (else old levels' fill the table)
@@ -7735,6 +7956,7 @@ static NOINLINE KartRes *kart_res_look(NativeMesh *m, const Vertex *vtx, s32 tot
         s->gen = m->resGen;
         m->resSlot = (u16) sKartResUsed;
         kart_res_reshadow(s, vtx, total);
+        s->stamp = (u16) stamp, s->stampVtx = vtx, s->seen = (u32) sFrameCount;
         return NULL;
     }
     if (s->gen != m->resGen || s->total != (u8) total) {
@@ -7742,9 +7964,68 @@ static NOINLINE KartRes *kart_res_look(NativeMesh *m, const Vertex *vtx, s32 tot
         s->gen = m->resGen;
         s->streak = 0;
         kart_res_reshadow(s, vtx, total);
+        s->stamp = (u16) stamp, s->stampVtx = vtx, s->seen = (u32) sFrameCount;
         return NULL;
     }
+    if (sKartStamp) {
+        // P72 A: the same buffer with the same stamp as this slot's last record, seen within the last 2 frames (a
+        // stamp has 13 bits: in so few frames it can't have come round), was not written since: unchanged by
+        // construction, so its vertices aren't read. Anything else goes to the compare below, as before.
+        same = stamp != 0 && stamp == s->stamp && vtx == s->stampVtx && (u32) sFrameCount - s->seen <= 2;
+        s32 planted = FALSE;
+        if (PLAT_DEBUG_TOOLS && sKartStampCheck == 2 && !same && sKartStampBreakArmed && s->gpu != NULL &&
+            stamp != 0 && __builtin_memcmp(s->shadow, vtx, (u32) total * sizeof(Vertex)) != 0) {
+            sKartStampBreakArmed = FALSE; // Rule K6's break: a changed record taken as stamped unchanged, once
+            same = planted = TRUE;
+        }
+        if (!same) {
+            // How long the last stamp held: 2 frames or more is a piece written every other frame (an AI kart's)
+            interval = (u32) sFrameCount - s->stampSince;
+            s->stampSince = (u32) sFrameCount;
+        }
+        s->stamp = (u16) stamp, s->stampVtx = vtx, s->seen = (u32) sFrameCount;
+        kind = stamp == 0 ? KST_NONE : same ? (s->gpu != NULL ? KST_HIT : KST_KEEP) : KST_SAME; // (changed: below)
+        if (same) {
+            if (PLAT_DEBUG_TOOLS && UNLIKELY(sKartStampCheck)) {
+                kart_stamp_check(s, vtx, total, stamp, planted);
+            }
+            sKartStampRecs[kind]++;
+            sKartStampTris[kind] += (u32) count;
+            if (s->frame != (u32) sFrameCount) {
+                s->frame = (u32) sFrameCount;
+                s->streak += s->streak < 255;
+            }
+            if (s->gpu != NULL) {
+                return s; // (the box is the slot's, kept with the shadow)
+            }
+            // Kept after KART_STAMP_AFTER unchanged frames, not KART_RES_AFTER: the stamp is exact, where the compare
+            // only sees values. Not after 1: an AI kart's moving pieces are unchanged on every other frame only, and a
+            // mesh made then is dropped at the next write without being drawn (host, Whale Bay: 18% of racer tris).
+            if (s->streak >= KART_STAMP_AFTER && kart_res_reshadow(s, vtx, total)) {
+                // (The shadow taken again from the vertices the mesh is made of: the game may have written them since
+                // the record, see kart_stamp_check, and the shadow must be the mesh's for the compare to stay sound)
+                kart_res_make_ok(s, make);
+            }
+            return NULL;
+        }
+    } else {
+        kind = KST_NONE;
+    }
     if (__builtin_memcmp(s->shadow, vtx, (u32) total * sizeof(Vertex)) != 0) {
+        if (sKartStamp) {
+            sKartStampRecs[stamp != 0 ? KST_CHANGED : KST_NONE]++;
+            sKartStampTris[stamp != 0 ? KST_CHANGED : KST_NONE] += (u32) count;
+            if (sKartStamp == 2 && stamp != 0 && interval >= 2) {
+                // DKR_KART_STAMP 2: a piece rewritten every other frame (an AI kart's) is kept as soon as it is drawn
+                // with its new vertices, for the frame after, when its stamp says it is unchanged
+                kart_res_free_gpu(s);
+                s->streak = 0;
+                if (kart_res_reshadow(s, vtx, total)) {
+                    kart_res_make_ok(s, make);
+                }
+                return NULL;
+            }
+        }
         if (PLAT_DEBUG_TOOLS && sKartResidentCheck == 2 && s->gpu != NULL && sKartResBreakArmed) {
             sKartResBreakArmed = FALSE; // Rule K6's break (2): changed vertices taken as unchanged, once
             return s;
@@ -7753,6 +8034,10 @@ static NOINLINE KartRes *kart_res_look(NativeMesh *m, const Vertex *vtx, s32 tot
         s->streak = 0;
         kart_res_reshadow(s, vtx, total);
         return NULL;
+    }
+    if (sKartStamp) {
+        sKartStampRecs[kind]++;
+        sKartStampTris[kind] += (u32) count;
     }
     if (s->frame != (u32) sFrameCount) {
         s->frame = (u32) sFrameCount;
@@ -7947,7 +8232,7 @@ static NOINLINE s32 native_gpu_run(NMat *mat, s32 textured, const Gfx *dl, s32 r
     tris = count;
     res[0] = make[0] = NULL;
     if (resOn) {
-        res[0] = kart_res_look(mesh, vtx, total, &make[0]);
+        res[0] = kart_res_look(mesh, vtx, total, count, dl[1].words.w0 >> PORT_KART_STAMP_SHIFT, dl, &make[0]);
         kept = res[0] != NULL;
         anyMake = make[0] != NULL;
     }
@@ -7991,7 +8276,8 @@ static NOINLINE s32 native_gpu_run(NMat *mat, s32 textured, const Gfx *dl, s32 r
                 }
                 if (resOn) {
                     // Kept and not kept records aren't merged: a run is one OP_MESHES record or one model draw
-                    res[k] = kart_res_look(m, (const Vertex *) seg_addr(t[1].words.w0), nv, &make[k]);
+                    res[k] = kart_res_look(m, (const Vertex *) seg_addr(t[1].words.w0), nv, cnt,
+                                           flags >> PORT_KART_STAMP_SHIFT, t + 1, &make[k]);
                     if ((res[k] != NULL) != kept) {
                         break;
                     }
@@ -8064,7 +8350,11 @@ static NOINLINE s32 native_gpu_run(NMat *mat, s32 textured, const Gfx *dl, s32 r
         for (r = 0; r < k; r++) {
             const KartRes *kr = res[r];
             if (UNLIKELY(sKartResidentCheck)) {
-                kart_res_check(kr, rec[r].mesh, rec[r].vtx, rec[r].total, rec[r].count);
+                // (Not with stamps: a piece kept by its stamp had its vertices left unread, and the game may have
+                // written them since its record; DKR_KART_STAMP_CHECK checks those)
+                if (!sKartStamp) {
+                    kart_res_check(kr, rec[r].mesh, rec[r].vtx, rec[r].total, rec[r].count);
+                }
             }
             if (kr->n[0] > 0) {
                 parts[0][np[0]].mesh = kr->gpu;

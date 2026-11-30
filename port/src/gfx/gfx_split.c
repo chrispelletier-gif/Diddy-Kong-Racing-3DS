@@ -442,7 +442,9 @@ static void wait_for_room(unsigned int bytes) {
         plat_sem_post(sData); // Makes sure the backend thread looks at the flag after this
         {
             unsigned long long start = plat_time_ns();
+            int core = prof_walk_pause(); // P72 B: a sound callback while the walk waits is no kind's
             plat_sem_wait(sSpace);
+            prof_walk_resume(core);
             sWalkWaitNs += plat_time_ns() - start;
             sWalkWaitTotalNs = sWalkWaitNs + sWalkWaitTakenNs;
         }
@@ -951,7 +953,9 @@ int gfx_split_frame_start(int direct, int holdCores) {
     lines_frame_start();
     if (!plat_sem_try_wait(sFrameSlots)) {
         unsigned long long start = plat_time_ns();
+        int core = prof_walk_pause(); // (P72 B)
         plat_sem_wait(sFrameSlots);
+        prof_walk_resume(core);
         sWalkWaitNs += plat_time_ns() - start;
             sWalkWaitTotalNs = sWalkWaitNs + sWalkWaitTakenNs;
     }
