@@ -42,9 +42,9 @@
  *   DKR_AUTORUN_SWITCH_CONFIGS=n,...  The races' switch sets: 0 every switch at its usual setting, n switch n-1 of
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
- *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 the Confirm bench,
- *                                     3 to 14 Bench 1 to 12, 15 Bench 16, 16 Bench 17, 17 Bench 18, 18 Bench 19,
- *                                     19 Bench 21; New 3DS: 20 the 3D bench; the Test run menu's buttons start
+ *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 to 13 Bench 1 to
+ *                                     12, 14 Bench 16, 15 Bench 17, 16 Bench 18, 17 Bench 19, 18 Bench 21; New
+ *                                     3DS: 19 the 3D bench; the Test run menu's buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -216,7 +216,6 @@ typedef struct BenchSwitch {
 enum BenchBatch {
     BATCH_NONE,
     BATCH_UNISON, // P75 U0 + U1 (2026-11-30): every Old 3DS winner together with the idle map, the button run next
-    BATCH_CONFIRM, // The confirmation bench (2026-11-29): first, as the button the owner runs next
     BATCH_BASICS,
     BATCH_UNCAPPED,
     BATCH_3D,
@@ -246,7 +245,6 @@ static const struct {
 } sBatchInfo[BATCH_COUNT] = {
     { "", 0 },
     { "Bench 20: all winners", 0 },
-    { "Confirm bench", 0 }, // (2026-11-30: the new Old 3DS defaults, no shader rows)
     { "Bench 1: basics", 0 },
     { "Bench 2: uncapped", 0 },
     { "Bench 3: 3D at 30 fps", 0 },
@@ -698,16 +696,8 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // (never raced all together before), against remote vertex maths off with the queue helper still on (does NR3 still
     // win next to the helper, as both load the renderer's core?) and against the previous defaults (all three off).
     // Judge each row's mean of 3 against the usual races' mean of 3 on the same track (game core and renderer ms).
-    { "confirm: remote vertex maths off (NR 0, queue helper on)", { "DKR_NATIVE_REMOTE", NULL }, -1, 0, 1, 0,
-      BATCH_CONFIRM },
-    { "confirm: previous defaults (queue helper 0, NR 0, aux fast 0)",
-      { "DKR_FE_QUEUE_HELPER=0", "DKR_AUX_FAST=0", "DKR_NATIVE_REMOTE", NULL }, -1, 0, 1, 0, BATCH_CONFIRM },
-    // The frame parts check (P57 E) allows max(5% of the bucket, 0.06 ms a frame) now: in run 77 the queue helper shrank
-    // the frame start/end bucket to ~0.8 ms, where the records' fixed ~0.04 ms tripped 5% (a false WRONG in 18 races).
-    // Its usual races (queue helper on) must say "ok"; broken on purpose (rule K6: the largest part left out, 1 lap)
-    // it must still say WRONG (chk: 1 wrong).
-    { "frame parts check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_FRAME_PARTS_CHECK", NULL }, -1, 2, 1, 1,
-      BATCH_CONFIRM },
+    // 2026-11-30: the Confirm bench ran on 4808424 (run 81) and its rows went with its button; the frame parts
+    // check's K6 row went with them. Bench 20 races NR 0 against NR 3 with the sound on core 1 (its pinned base).
     // P71 candidate 1 (2026-11-29, proposals/3ds-shader-occlusion-lighting-p71.md, host count
     // proposals/3ds-p71-obj-view-host-count.md): scenery objects wholly off the screen are not drawn
     // (DKR_OBJ_VIEW_CULL, port/src/game/obj_view_cull.c; their animation and shading still run). The host count put
@@ -720,10 +710,8 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // wrong") and the same check with the spheres at half size (rule K6: chk must say wrong), one lap each.
     // 2026-11-30: the cull is the Old 3DS default since run 75 (#649), so the pair is now the usual settings (cull
     // on) against the cull rolled back (DKR_OBJ_VIEW_CULL=0).
-    { "uncapped (60 cap), object view cull off (rollback)", { "DKR_FPS_PIN", "DKR_OBJ_VIEW_CULL=0", NULL }, -1, 60, 1,
-      0, BATCH_OBJ_CULL },
-    { "uncapped (60 cap), usual (object view cull on, P71)", { "DKR_FPS_PIN", NULL, NULL }, -1, 60, 1, 0,
-      BATCH_OBJ_CULL },
+    // 2026-11-30: the off/on pair went (run 75 settled it; Bench 20 races the cull with every other winner); the
+    // self-check and its K6 break stay, one lap each.
     { "object view cull, self-check (1 lap, chk: 0 wrong)", { "DKR_OBJ_VIEW_CULL=1", "DKR_OBJ_VIEW_CULL_CHECK", NULL },
       0, 1, 1, 1, BATCH_OBJ_CULL },
     { "object view cull check broken on purpose (K6, 1 lap)",
@@ -905,7 +893,7 @@ static void batch_rows(s32 batch, s32 *rows, s32 *checks) {
 /* The tracks a batch races (Whale Bay, then Jungle Falls for its tunnel; the 1-lap checks race the first only), and
  * how many: one when every row is a check. */
 static const s8 sBatchTracks[] = { 8, 29 };
-/* The Confirm bench, Bench 16 (object cull, its gain near a race's noise) and Bench 18 (sound on core 1, the same):
+/* Bench 16 (object cull, its gain near a race's noise; checks only since 2026-11-30) and Bench 18 (sound on core 1):
  * each row three times on each track, the
  * tracks taking turns (a slow spell of the console's doesn't land on one row's races only); their 1-lap checks race the
  * first Whale Bay only. */
@@ -913,7 +901,7 @@ static const s8 sConfirmTracks[] = { 8, 29, 8, 29, 8, 29 };
 /* Bench 20 (P75 U0): three times on each of the plan's four track classes, Whale Bay, Jungle Falls, Windmill Plains and
  * EverFrost Peak, taking turns; its 1-lap check races the first Whale Bay only. */
 static const s8 sUnisonTracks[] = { 8, 29, 20, 13, 8, 29, 20, 13, 8, 29, 20, 13 };
-#define BATCH_THRICE(batch) ((batch) == BATCH_CONFIRM || (batch) == BATCH_OBJ_CULL || (batch) == BATCH_SOUND_CORE)
+#define BATCH_THRICE(batch) ((batch) == BATCH_OBJ_CULL || (batch) == BATCH_SOUND_CORE)
 /* The New 3DS's batches: the New 3DS switch bench's four tracks (build_short_list's sSwitchTracksNew3ds). */
 static const s8 sN3dsBatchTracks[] = { ASSET_LEVEL_HAUNTEDWOODS, ASSET_LEVEL_CRESCENTISLAND, ASSET_LEVEL_JUNGLEFALLS, 8 };
 static const s8 *batch_tracks(s32 batch) {
@@ -948,7 +936,7 @@ static s32 batch_race_count(void) {
     return races;
 }
 
-/* Test run menu: this console's bench batches (the Old 3DS's Confirm bench and Bench 1-19; the New 3DS's 3D bench),
+/* Test run menu: this console's bench batches (the Old 3DS's Bench 1-21; the New 3DS's 3D bench),
  * each one's button label, and its races and minutes (a full race about 2.5 minutes with the load and results, a 1-lap
  * race about 1.2). index counts from the console's first batch. */
 s32 port_autorun_batch_count(void) {
@@ -4903,7 +4891,7 @@ int port_autorun_override_check(char *report, int size) {
         }
     }
     {
-        // The bench batches (Test run > Confirm bench, Bench 1 to 19 on an Old 3DS; 3D bench on a New 3DS): every row
+        // The bench batches (Test run > Bench 1 to 21 on an Old 3DS; 3D bench on a New 3DS): every row
         // of the batch list in one of this console's batches, no batch empty, each batch's races as its button says,
         // and a planted row with no batch reported (rule K6).
         static const BenchSwitch sPlanted[] = {
