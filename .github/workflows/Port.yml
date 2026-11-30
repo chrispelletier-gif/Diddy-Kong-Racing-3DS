@@ -593,11 +593,13 @@ jobs:
         # must draw identical frames with its self-check on (DKR_SPLIT_REF_CHECK=2: every hand-off compared by the
         # backend with a queued copy, returned blocks filled with 0xA5), with the Old 3DS defaults, and report 0 differ.
         # Mode 3 is the check broken on purpose (rule K6: blocks returned one draw early) and must report differences.
+        # The buckets live on the renderer only with the remote vertex maths off, so DKR_NATIVE_REMOTE=0 (the Old 3DS
+        # default is 3 since Confirm bench run 77).
         run: |
-          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+          DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_SPLIT_REF_CHECK=2 \
             --out "$RUNNER_TEMP/split-ref" --max-images 0 --no-repeat-check --fail-on-diff
-          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+          DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --head-env DKR_SPLIT_REF_CHECK=3 --only levels \
             --out "$RUNNER_TEMP/split-ref-broken" --max-images 0 --no-repeat-check
           logs=$(find "$RUNNER_TEMP/split-ref/runs" -path "*/head/log.txt")
@@ -808,12 +810,13 @@ jobs:
         # path native_record_flat), which must draw frames identical to the record dispatcher's with the Old 3DS
         # defaults, its self-check on (DKR_FLAT_FRAME_CHECK=1) reporting 0 wrong. Mode 2 is the check broken on purpose
         # (rule K6: the kart counts turned on mid-frame, a path the flat record lacks) and must report wrong records.
+        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 3 is the Old 3DS default since run 77).
         run: |
-          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+          DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_FLAT_FRAME=1 \
             --head-env DKR_FLAT_FRAME_CHECK=1 --out "$RUNNER_TEMP/flat-frame" --max-images 0 --no-repeat-check \
             --fail-on-diff
-          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+          DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --head-env DKR_FLAT_FRAME=1 --head-env DKR_FLAT_FRAME_CHECK=2 --only levels \
             --out "$RUNNER_TEMP/flat-frame-broken" --max-images 0 --no-repeat-check
           logs=$(find "$RUNNER_TEMP/flat-frame/runs" -path "*/head/log.txt")
@@ -838,12 +841,13 @@ jobs:
         # 3DS defaults, its self-check on (DKR_FLAT_RES_CHECK=1: each handle against the tables' search, each reused
         # matrix against a new one) reporting 0 wrong. Mode 2 is the check broken on purpose (rule K6: each frame's
         # first comparison given a wrong value) and must report.
+        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 3 is the Old 3DS default since run 77).
         run: |
-          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+          DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_FLAT_FRAME=1 --head-env DKR_FLAT_RES=1 \
             --head-env DKR_FLAT_RES_CHECK=1 --out "$RUNNER_TEMP/flat-res" --max-images 0 --no-repeat-check \
             --fail-on-diff
-          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+          DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --head-env DKR_FLAT_FRAME=1 --head-env DKR_FLAT_RES=1 \
             --head-env DKR_FLAT_RES_CHECK=2 --only levels --out "$RUNNER_TEMP/flat-res-broken" --max-images 0 \
             --no-repeat-check
