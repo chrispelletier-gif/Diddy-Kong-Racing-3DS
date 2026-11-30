@@ -22,6 +22,7 @@
 #include "gfx_backend.h"
 #include "gfx_split.h"
 #include "gfx_frame_parts.h"
+#include "gfx_model_parts.h"
 #include "plat/profile.h"
 
 /* The queue's size, a power of two (the ring's offsets wrap with the unsigned counters): 2 MB on a New 3DS, 1 MB on
@@ -226,6 +227,7 @@ static const char *const sMsplitNames[GFXB_MSPLIT_COUNT] = { "drain", "state", "
 static unsigned long long sMsplitRead[2][GFXB_MSPLIT_COUNT];
 static unsigned int sMsplitReadDraws[2], sMsplitReadReads[2];
 static int sMixOn; // This frame is timed (decided at its OP_START)
+static int sMsplitScope; // DKR_MSPLIT_SCOPE (read at each frame's OP_START on the backend thread)
 
 static int mix_kind(unsigned int op, const void *p) {
     switch (op) {
@@ -254,9 +256,31 @@ static int mix_kind(unsigned int op, const void *p) {
     }
 }
 
+/*
+ * The model and mesh draws' parts since this reader last read (gfx_c3d.c's totals less the reader's marks), and the
+ * marks moved on. DKR_MSPLIT_FROM_HERE (default 1): the profiler's "from here" read at a race's start (size 0) moves
+ * the marks too; 0 is the old reader, which skipped them there, so a race's line held every model draw since the
+ * last race's line (its results, the menus, the load: 500-1,105 draws a frame on Whale Bay, 2026-11-29).
+ */
+static void msplit_take(int reader, unsigned long long delta[GFXB_MSPLIT_COUNT], unsigned int *draws,
+                        unsigned int *reads) {
+    unsigned long long ticks[GFXB_MSPLIT_COUNT];
+    unsigned int allDraws, allReads, k;
+    gfxb_model_split_totals(ticks, &allDraws, &allReads);
+    for (k = 0; k < GFXB_MSPLIT_COUNT; k++) {
+        delta[k] = ticks[k] - sMsplitRead[reader][k];
+        sMsplitRead[reader][k] = ticks[k];
+    }
+    *draws = allDraws - sMsplitReadDraws[reader];
+    *reads = allReads - sMsplitReadReads[reader];
+    sMsplitReadDraws[reader] = allDraws;
+    sMsplitReadReads[reader] = allReads;
+}
+
 int gfx_split_backend_mix(int reader, char *out, int size) {
     double perTick = 1e3 / (double) plat_ticks_per_second(), ms[MIX_COUNT];
     unsigned int frames = sMixFrames - sMixReadFrames[reader], k;
+    unsigned long long modelBucket = sMixTicks[MIX_MODELS] - sMixReadTicks[reader][MIX_MODELS];
     int at;
     for (k = 0; k < MIX_COUNT; k++) {
         unsigned long long now = sMixTicks[k];
@@ -265,6 +289,11 @@ int gfx_split_backend_mix(int reader, char *out, int size) {
     }
     sMixReadFrames[reader] += frames;
     if (frames == 0 || size <= 0) {
+        if (plat_switch("DKR_MSPLIT_FROM_HERE", 1) != 0) {
+            unsigned long long delta[GFXB_MSPLIT_COUNT];
+            unsigned int draws, reads;
+            msplit_take(reader, delta, &draws, &reads);
+        }
         if (size > 0) {
             out[0] = '\0';
         }
@@ -278,33 +307,52 @@ int gfx_split_backend_mix(int reader, char *out, int size) {
         at += plat_snprintf(out + at, size - at, " (%u frames timed)", frames);
     }
     {
-        // P61 M3: the model and mesh draws' parts (gfx_c3d.c), less the clock reads that timed them.
-        unsigned long long ticks[GFXB_MSPLIT_COUNT], readTicks;
+        // P61 M3: the model and mesh draws' parts (gfx_c3d.c), less the clock reads that timed them; and the
+        // self-check (gfx_model_parts.h, DKR_MSPLIT_CHECK: 1 on, 2 broken on purpose by leaving the reader's start
+        // marks out, which is the 2026-11-29 bug itself, rule K6; 0 off).
+        unsigned long long delta[GFXB_MSPLIT_COUNT], raw = 0, checked, readTicks;
         unsigned int draws, reads, k2;
-        double msplit[GFXB_MSPLIT_COUNT], all = 0.0;
-        gfxb_model_split_totals(ticks, &draws, &reads);
-        readTicks = (unsigned long long) (reads - sMsplitReadReads[reader]) * prof_clock_read_cost() / 256;
+        int check = plat_switch("DKR_MSPLIT_CHECK", 1);
+        double all;
+        msplit_take(reader, delta, &draws, &reads);
         for (k2 = 0; k2 < GFXB_MSPLIT_COUNT; k2++) {
-            msplit[k2] = (ticks[k2] - sMsplitRead[reader][k2]) * perTick;
-            all += msplit[k2];
-            sMsplitRead[reader][k2] = ticks[k2];
+            raw += delta[k2];
         }
-        if (draws != sMsplitReadDraws[reader] && at < size) {
+        checked = raw;
+        if (check == 2) {
+            // Broken on purpose: the parts since start-up, as if the reader's marks had never moved.
+            unsigned long long since[GFXB_MSPLIT_COUNT];
+            unsigned int allDraws, allReads;
+            gfxb_model_split_totals(since, &allDraws, &allReads);
+            for (k2 = 0, checked = 0; k2 < GFXB_MSPLIT_COUNT; k2++) {
+                checked += since[k2];
+            }
+        }
+        all = raw * perTick;
+        readTicks = (unsigned long long) reads * prof_clock_read_cost() / 256;
+        if ((draws != 0 || check != 0) && at < size) {
             // The clock reads' cost comes off each part by its share.
             double scale = all > 0.0 ? (all - readTicks * perTick) / all : 1.0;
             scale = scale > 0.0 ? scale : 0.0;
             at += plat_snprintf(out + at, size - at, "; backend model/mesh draws: %.1f a frame,",
-                                (double) (draws - sMsplitReadDraws[reader]) / frames);
+                                (double) draws / frames);
             for (k2 = 0; k2 < GFXB_MSPLIT_COUNT && at < size; k2++) {
                 at += plat_snprintf(out + at, size - at, "%s %s %.2f", k2 ? "," : "", sMsplitNames[k2],
-                                    msplit[k2] * scale / frames);
+                                    delta[k2] * perTick * scale / frames);
             }
             if (at < size) {
                 at += plat_snprintf(out + at, size - at, " ms");
             }
         }
-        sMsplitReadDraws[reader] = draws;
-        sMsplitReadReads[reader] = reads;
+        if (check != 0 && at < size) {
+            int agree = gfx_model_parts_agree(modelBucket, checked, frames, plat_ticks_per_second() / 1000);
+            if (reader == 1) {
+                plat_check_report("model parts", !agree); // Once a race (the core window): the results' chk columns
+            }
+            at += plat_snprintf(out + at, size - at, "; model parts check%s: parts %.2f of %.2f ms, %s",
+                                check == 2 ? " (broken on purpose)" : "", checked * perTick / frames,
+                                modelBucket * perTick / frames, agree ? "ok" : "WRONG");
+        }
     }
     return at < size ? at : size - 1;
 }
@@ -598,7 +646,12 @@ static void backend_thread(void *arg) {
             if (op == OP_START) {
                 sMixOn = plat_switch("DKR_BACKEND_MIX", 1) && prof_enabled() &&
                          (!plat_old_3ds() || ++sMixCount % 8 == 0);
-                gGfxbModelSplitOn = sMixOn; // P61 M3: the model draws' parts too
+                // P61 M3: the model draws' parts too. DKR_MSPLIT_SCOPE (default 1): only inside this frame's timed
+                // model/mesh records (set below, cleared after each record), so the parts can't hold a draw the
+                // model/mesh bucket never timed: a sprite table's model draws (an OP_CALL, "other"), or a direct
+                // frame's after this one (the flag was left on after a timed frame's end). 0: the old, whole frame.
+                sMsplitScope = plat_switch("DKR_MSPLIT_SCOPE", 1) != 0;
+                gGfxbModelSplitOn = sMsplitScope ? 0 : sMixOn;
                 gGfxbFramePartsOn = sMixOn; // P57 E: the frame start and end's parts
             }
             mixStart = sMixOn ? plat_ticks() : 0;
@@ -621,6 +674,9 @@ static void backend_thread(void *arg) {
             }
             if (mixStart != 0) {
                 mixKind = mix_kind(op, p); // (before the record runs: an OP_CALL's payload is the walk's after)
+            }
+            if (sMsplitScope) {
+                gGfxbModelSplitOn = mixKind == MIX_MODELS; // (MIX_OTHER on a frame not timed)
             }
             switch (op) {
                 case OP_START: {
@@ -735,6 +791,9 @@ static void backend_thread(void *arg) {
                     break;
                 default:
                     break;
+            }
+            if (sMsplitScope) {
+                gGfxbModelSplitOn = 0;
             }
             if (mixStart != 0) {
                 sMixTicks[mixKind] += plat_ticks() - mixStart;
