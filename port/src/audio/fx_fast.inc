@@ -17,8 +17,8 @@
  * port/tools/fx_fast_test.c. DKR_FX_FAST_CHECK (voices.c) and the test compare it with fx_process.
  */
 #if defined(__ARM_FEATURE_SAT) && __ARM_FEATURE_SAT
-#include <arm_acle.h>
-#define FXF_SAT16(v) __ssat((v), 16)
+// arm_acle.h's __ssat, without the header (the game's files are built without the C library's include path).
+#define FXF_SAT16(v) __builtin_arm_ssat((v), 16)
 #else
 #define FXF_SAT16(v) ((s32) clamp_s16(v))
 #endif
