@@ -367,8 +367,15 @@ static const BenchSwitch sSwitchesNative[] = {
       { "DKR_NATIVE_GPU", "DKR_NATIVE_TRACK", "DKR_FILL_WAIT", NULL }, 0, 2, 1, 0 },
     // P59 D: the profiler's page turned every 3 frames (DKR_PROF_PAGE_FLIP), to show the stress is harmless here.
     { "page flip stress (1 lap)", { "DKR_PROF_PAGE_FLIP", NULL, NULL }, 0, 3, 1, 1 },
-    // P55 S3 (gpu_raw.inc): GPU settings and draws as raw register words (see the Old 3DS list); renderer core ms.
-    { "GPU settings and draws as raw register words (S3)", { "DKR_RAW_REGS", NULL, NULL }, 0, 1, 1, 0 },
+    // P55 S3 (gpu_raw.inc): GPU settings and draws as raw register words (see the Old 3DS list). New 3DS run 33
+    // (#607, 41de820, 2026-11-24): renderer core -2.2 ms on every track (5.2 -> 3.0 Haunted Woods, 5.3 -> 3.6 Crescent
+    // Island, 4.6 -> 2.7 Jungle Falls, 6.9 -> 3.6 Whale Bay), GPU unchanged, so it is the New 3DS default too (P62 R,
+    // proposals/3ds-n3ds-gpu-census-607-results.md). The old way's cost row, and the self-check for one lap (chk 0
+    // wrong, the log's "raw GPU words: ..." lines end "0 differ"). Usual -1 (each console's own default), not 1: see
+    // the Old 3DS list's self-check row.
+    { "raw register words off (old)", { "DKR_RAW_REGS", NULL, NULL }, -1, 0, 1, 0 },
+    { "raw register words, self-check (1 lap, chk: 0 wrong)", { "DKR_RAW_REGS", "DKR_RAW_REGS_CHECK", NULL }, -1, 1, 1,
+      1 },
     // P62 M2 (2026-11-22, proposals/3ds-n3ds-gpu-headroom-plan.md): measurements for the New 3DS GPU headroom plan,
     // left out of the all-together race. 3D at 60 fps (DKR_STEREO3D=2 draws in 3D whatever the slider says; 3D has no
     // anti-aliasing, so two 400x240 eyes with every draw sent twice): the GPU time in 3D on today's build (last measured
