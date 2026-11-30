@@ -240,6 +240,10 @@ controls) work there, as do these renderer switches:
   compares it with the C). The checks count in the test run results' chk cells.
 - `DKR_RAW_REGS` is the New 3DS default too since New 3DS run 33 (#607, 2026-11-24: renderer core -2.2 ms on every
   track, GPU unchanged; roadmap P62 R). `DKR_RAW_REGS=0` for the old way.
+- 3D at 60 fps on the New 3DS (P76, 2026-11-30, default off until the New 3DS Test run > 3D bench): `DKR_TRIPLE_STEREO=1`
+  uses the third top screen buffer in 3D too (never on an Old 3DS; `DKR_TRIPLE_STEREO_CHECK=1` checks no buffer on
+  screen is drawn into, `=2` is that check broken on purpose); `DKR_RAW_STEREO=1` keeps raw register words on in 3D
+  (P62 R3D; not for stereo frames made once). `DKR_RAW_REGS_CHECK=2` is the raw check broken on purpose (rule K6).
 - `DKR_SPLIT_REF=1` (roadmap P63, off by default: the walk's opaque buckets go to the two-core renderer's backend by
   pointer instead of being copied into its queue; the bucket takes a fresh block from a pool of
   `DKR_SPLIT_REF_BLOCKS` (default 16, ~29 KB each) and gets the old one back once the backend has drawn it; with no

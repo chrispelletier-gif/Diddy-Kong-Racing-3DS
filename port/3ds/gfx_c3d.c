@@ -2128,6 +2128,18 @@ static u8 *sTriple[3];
 static int sTripleNext, sTripleShown = -1, sTripleMaybe = -1, sTriplePresented = -1, sTripleFail;
 static unsigned int sTripleId;
 static int sTripleSetNow = -1; // 0: the buffers are in main memory, 1: in VRAM (triple_use_set)
+/*
+ * P76 T3D (DKR_TRIPLE_STEREO, New 3DS only, default 0 until the 3D bench): the three buffers in stereo 3D too. They are
+ * sized for two eyes (TRIPLE_BYTES), __wrap_gfxGetFramebuffer hands out the right eye's half and triple_present_buf
+ * sets the 3D mode bit, so only triple_choose's gate changes. New 3DS run 33 (#607): in 3D the renderer core waited
+ * 6.1 ms a frame for the screen (double buffered), 2% of frames fell to 30 and a race had 168 pace changes.
+ * When the frame goes into or out of 3D, one frame is handed to libctru's buffers first (sTripleWasStereo), so no
+ * buffer of ours is presented in a mode it wasn't drawn for.
+ * DKR_TRIPLE_STEREO_CHECK=1 (not in release builds): each buffer presented in 3D must be neither the one on screen,
+ * nor one that may be, nor the one presented last (plat_check_report "triple stereo"). 2 breaks it on purpose (rule
+ * K6): triple_free may pick the buffer on screen or the one presented last, which the check must report.
+ */
+static int sTripleStereo, sTripleCheck, sTripleWasStereo = -1;
 
 u8 *__real_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height);
 __attribute__((used)) u8 *__wrap_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height) {
@@ -2160,6 +2172,11 @@ static void triple_present_buf(int buf, bool hasStereo) {
     } else if (!gfxIsWide()) {
         mode |= BIT(6);
     }
+#ifndef PORT_RELEASE
+    if (__builtin_expect(sTripleCheck, 0) && sStereo) {
+        plat_check_report("triple stereo", buf == sTripleShown || buf == sTripleMaybe || buf == sTriplePresented);
+    }
+#endif
     if (gspIsPresentPending(GSP_SCREEN_TOP)) {
         sTripleMaybe = sTriplePresented; // Replaced, unless the screen took it just now.
     } else {
@@ -2231,7 +2248,9 @@ static int triple_free(void) {
         sTripleMaybe = -1;
     }
     for (i = 0; i < 3; i++) {
-        if (i != sTripleShown && i != sTripleMaybe && i != sTriplePresented) {
+        // DKR_TRIPLE_STEREO_CHECK=2, broken on purpose (K6): the buffer on screen (and the one presented last, which
+        // the screen has usually taken by now at a steady 60) may be picked, which the check must report.
+        if (((i != sTripleShown && i != sTriplePresented) || sTripleCheck == 2) && i != sTripleMaybe) {
             return i;
         }
     }
@@ -2273,7 +2292,11 @@ static int triple_choose(void) {
         sTripleFail = 1;
     }
     sTripleFrame = 0;
-    if (!sTripleWanted || sStereo || sTripleFail || !triple_alloc()) {
+    if (sTripleStereo && sStereo != sTripleWasStereo) {
+        sTripleWasStereo = sStereo; // Into or out of 3D: this frame on libctru's buffers (see sTripleStereo)
+        return 0;
+    }
+    if (!sTripleWanted || (sStereo && !sTripleStereo) || sTripleFail || !triple_alloc()) {
         return 0;
     }
     i = triple_free();
@@ -2430,12 +2453,17 @@ static void find_recent_screen(void) {
     u16 w = 0, h = 0;
     GSPGPU_FramebufferFormat format = gfxGetScreenFormat(GFX_TOP);
     sRecentScreen = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
-    if (sTripleFrame) {
-        sRecentScreen = sTriple[sTripleNext]; // Ours (see triple_choose); sTripleGet isn't set yet. Never in 3D.
-    }
     sRecentScreenBpp = format == GSP_BGR8_OES ? 3 : format == GSP_RGB565_OES ? 2 : 0;
     sRecentScreenRows = (w == TOP_HEIGHT && sRecentScreenBpp != 0) ? h : 0;
     sRecentRight = sStereo && h == TOP_WIDTH ? gfxGetFramebuffer(GFX_TOP, GFX_RIGHT, NULL, NULL) : NULL;
+    if (sTripleFrame) {
+        // Ours (see triple_choose); sTripleGet isn't set yet. In 3D (DKR_TRIPLE_STEREO) the left eye is the first
+        // half and the right eye the second, as __wrap_gfxGetFramebuffer hands them out.
+        sRecentScreen = sTriple[sTripleNext];
+        if (sRecentRight != NULL) {
+            sRecentRight = sTriple[sTripleNext] + TRIPLE_BYTES / 2;
+        }
+    }
     // The other of the two screen buffers is the one on screen (once both have been seen).
     if (sRecentScreen != sScreenSeen[0] && sRecentScreen != sScreenSeen[1]) {
         sScreenSeen[1] = sScreenSeen[0];
@@ -3671,14 +3699,14 @@ static void __attribute__((noinline)) draw_prims_stereo(int vertex, int count, c
     bind_target(sTarget);
     write_eye(sEyeSep, -sEyeSep * sEyeConv);
     if (indices != NULL) {
-        C3D_DrawElements(GPU_TRIANGLES, count, C3D_UNSIGNED_SHORT, indices);
+        draw_elements(count, indices); // Raw words in 3D too with DKR_RAW_STEREO (gpu_raw.inc), else citro3d
     } else {
         C3D_DrawArrays(GPU_TRIANGLES, vertex, count);
     }
     bind_target(sTargetRight);
     write_eye(-sEyeSep, sEyeSep * sEyeConv);
     if (indices != NULL) {
-        C3D_DrawElements(GPU_TRIANGLES, count, C3D_UNSIGNED_SHORT, indices);
+        draw_elements(count, indices); // Raw words in 3D too with DKR_RAW_STEREO (gpu_raw.inc), else citro3d
     } else {
         C3D_DrawArrays(GPU_TRIANGLES, vertex, count);
     }
@@ -5144,6 +5172,10 @@ static void read_switches(void) {
     sFastClip = plat_switch("DKR_FAST_CLIP", 1) != 0;
     interp_read_switches(); // DKR_INTERP60 (gpu_interp.inc): needs the third top screen buffer and GPU vertex maths
     sTripleWanted = plat_switch("DKR_TRIPLE_BUFFER", !plat_old_3ds()) != 0 || sInterpWanted;
+    sTripleStereo = !plat_old_3ds() && plat_switch("DKR_TRIPLE_STEREO", 0) != 0; // P76 T3D: never on an Old 3DS
+#ifndef PORT_RELEASE
+    sTripleCheck = plat_switch("DKR_TRIPLE_STEREO_CHECK", 0);
+#endif
     // The lean draw (gfxb_draw_indexed): on by default on an Old 3DS only, until a New 3DS bench has measured it.
     sDrawLean = plat_switch("DKR_DRAW_LEAN", plat_old_3ds()) != 0;
     // Off on an Old 3DS: the five to seven clock reads a draw are system calls there (see the draws' parts below).
@@ -5196,8 +5228,10 @@ static void read_switches(void) {
     plat_log("switches: GPU vertex maths %s%s, stereo frames %s", sTransformWanted ? "on" : "off",
              sTransformHung ? " (but it hung before: left off)" : !sProgramTUsable ? " (shader not usable)" : "",
              sStereoOnce ? "made once, drawn twice" : "made for each eye");
-    plat_log("switches: adaptive anti-aliasing %s, top screen buffers %d, queue wake-ups %s, depth %s, sky %s",
-             sAdaptive ? "on" : "off", sTripleWanted ? 3 : 2,
+    plat_log("switches: adaptive anti-aliasing %s, top screen buffers %d (in 3D %d%s), queue wake-ups %s, depth %s, "
+             "sky %s",
+             sAdaptive ? "on" : "off", sTripleWanted ? 3 : 2, sTripleWanted && sTripleStereo ? 3 : 2,
+             sTripleCheck == 2 ? ", check broken on purpose" : sTripleCheck ? ", checked" : "",
              plat_switch("DKR_QUEUE_WAKE", !plat_old_3ds()) ? "per queue" : "all threads",
              plat_switch("DKR_DEPTH24", 0) ? "24-bit" : "24-bit + stencil",
              plat_switch("DKR_SKY_LAST", 0) ? "drawn last" : "drawn first");
