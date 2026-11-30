@@ -289,13 +289,24 @@ jobs:
             fi
           }
           DEBUG_NOTE="Debug build (profiler, test runs, bug reports, updates); install it from the game's Check for updates button."
-          publish 3ds-newest "3DS build: newest ($BRANCH, debug)" build/debug "$DEBUG_NOTE"
-          # The profile-guided builds of the same commit (own HOME menu titles), or none: never an older commit's.
-          pgo_files="dkr-pgo.3dsx dkr-pgo.cia dkr-pgo-train.3dsx dkr-pgo-train.cia"
-          if [ -f build/pgo/dkr-pgo.cia ] && [ -f build/pgo/dkr-pgo-train.cia ]; then
-            gh release upload 3ds-newest --clobber $(for f in $pgo_files; do echo "build/pgo/$f"; done)
+          # The newest pin (owner, 2026-11-29: "one unified build", not every branch overwriting newest): while the
+          # default branch has .github/newest-pin with a commit= line, only that commit's build goes to 3ds-newest.
+          # Every other branch (and master) still builds and publishes the rest; it skips 3ds-newest only. Read from
+          # the default branch at publish time, so a branch's own copy of the file doesn't matter. To move the pin,
+          # change the commit on master; to lift it, delete the file on master.
+          pin=$(gh api "repos/$GH_REPO/contents/.github/newest-pin?ref=$DEFAULT_BRANCH" -H "Accept: application/vnd.github.raw" 2>/dev/null |
+            sed -n 's/^commit=\([0-9a-f]\{7,40\}\).*/\1/p' | head -1) || pin=
+          if [ -n "$pin" ] && [ "${GITHUB_SHA#"$pin"}" = "$GITHUB_SHA" ]; then
+            echo "::notice::3ds-newest kept: it is pinned to $pin (.github/newest-pin on $DEFAULT_BRANCH); this build ($GITHUB_SHA) is not published there."
           else
-            for f in $pgo_files; do gh release delete-asset 3ds-newest "$f" --yes 2>/dev/null || true; done
+            publish 3ds-newest "3DS build: newest ($BRANCH, debug)" build/debug "$DEBUG_NOTE"
+            # The profile-guided builds of the same commit (own HOME menu titles), or none: never an older commit's.
+            pgo_files="dkr-pgo.3dsx dkr-pgo.cia dkr-pgo-train.3dsx dkr-pgo-train.cia"
+            if [ -f build/pgo/dkr-pgo.cia ] && [ -f build/pgo/dkr-pgo-train.cia ]; then
+              gh release upload 3ds-newest --clobber $(for f in $pgo_files; do echo "build/pgo/$f"; done)
+            else
+              for f in $pgo_files; do gh release delete-asset 3ds-newest "$f" --yes 2>/dev/null || true; done
+            fi
           fi
           if [ "$BRANCH" = "$DEFAULT_BRANCH" ]; then
             publish 3ds-master-debug "3DS build: master (debug)" build/debug "$DEBUG_NOTE"
