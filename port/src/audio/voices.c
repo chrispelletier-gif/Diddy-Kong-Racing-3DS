@@ -808,185 +808,16 @@ const char *pv_status(void) {
 
 /******************************** The N64 reverb on the aux returns ********************************/
 
-/*
- * alFxPull (reverb.c) as sample arithmetic instead of RSP commands, on the same ALFx delay line and sections that
- * alFxNew set up (their lengths scaled to the DSP's rate by port_fx_rate_scale). Each section reads the line at
- * two taps, feeds forward and back, optionally modulates (chorus) and low passes, and adds to the output; the
- * output goes to both returns. The RSP's saturating 16 bit arithmetic is kept so the sound matches.
- */
-#define FX_MAX 256
-
-static inline s16 mix_q15(s16 dst, s32 src, s16 gain) {
-    return clamp_s16(dst + ((src * gain) >> 15));
-}
-
-static s16 *ring_ptr(ALFx *r, s16 *ptr) {
-    if (ptr < r->base) {
-        ptr += r->length;
-    }
-    return ptr;
-}
-
-static void ring_load(ALFx *r, s16 *from, s16 *buf, s32 count) {
-    s16 *end = &r->base[r->length];
-    s32 i;
-    from = ring_ptr(r, from);
-    for (i = 0; i < count; i++) {
-        if (from >= end) {
-            from -= r->length;
-        }
-        buf[i] = *from++;
-    }
-}
-
-static void ring_save(ALFx *r, s16 *to, const s16 *buf, s32 count) {
-    s16 *end = &r->base[r->length];
-    s32 i;
-    to = ring_ptr(r, to);
-    for (i = 0; i < count; i++) {
-        if (to >= end) {
-            to -= r->length;
-        }
-        *to++ = buf[i];
-    }
-}
-
-/* reverb.c's _doModFunc: a triangle wave scaled by the chorus depth. rsinc is per sample at the game's rate. */
-static f32 mod_func(ALDelay *d, s32 count, f32 rateScale) {
-    f32 val;
-    d->rsval += d->rsinc * rateScale * count;
-    d->rsval = (d->rsval > 2.0f) ? d->rsval - 4.0f : d->rsval;
-    val = (d->rsval < 0) ? -d->rsval : d->rsval;
-    val -= 1.0f;
-    return d->rsgain * val;
-}
-
-static void load_output_buffer(ALFx *r, ALDelay *d, s16 *buf, s32 count, f32 rateScale) {
-    if (d->rs != NULL) {
-        s16 src[FX_MAX * 2 + 4];
-        s32 length = d->output - d->input;
-        f32 delta = mod_func(d, count, rateScale) / (f32) length;
-        f32 fratio, fincount, pos;
-        s32 n, i;
-        delta = (f32) ((s32) (delta * 32768.0f)) / 32768.0f;
-        fratio = 1.0f - delta;
-        fincount = d->rs->delta + fratio * (f32) count;
-        n = (s32) fincount;
-        d->rs->delta = fincount - (f32) n;
-        if (n > FX_MAX * 2) {
-            n = FX_MAX * 2;
-        }
-        ring_load(r, &r->input[-(d->output - d->rsdelta)], src, n + 2);
-        pos = 0;
-        for (i = 0; i < count; i++) {
-            s32 k = (s32) pos;
-            f32 frac = pos - (f32) k;
-            buf[i] = (s16) (src[k] + (src[k + 1] - src[k]) * frac);
-            pos += fratio;
-        }
-        d->rsdelta += n - count;
-    } else {
-        ring_load(r, &r->input[-d->output], buf, count);
-    }
-}
-
-/* A one pole low pass (aPoleFilter with the coefficients _init_lpfilter builds): y = (gain x + fc y') / 16384. */
-static void low_pass(ALLowPass *lp, s16 *buf, s32 count) {
-    s16 *state = (s16 *) lp->fstate;
-    s32 prev = lp->first ? 0 : state[3];
-    s32 fc = lp->fcvec.fccoef[8];
-    s32 i;
-    lp->first = 0;
-    for (i = 0; i < count; i++) {
-        prev = clamp_s16((buf[i] * lp->fgain + prev * fc) >> 14);
-        buf[i] = (s16) prev;
-    }
-    state[3] = (s16) prev;
-}
-
-extern u8 alFXEnabled;
-
-static void fx_process(ALFx *r, int *left, int *right, s32 count, f32 rateScale) {
-    s16 input[FX_MAX], output[FX_MAX], bufA[FX_MAX], bufB[FX_MAX];
-    s16 *buff1 = bufA, *buff2 = bufB;
-    s16 *prevOut = NULL;
-    s32 i, s;
-
-    if (!alFXEnabled) {
-        // As reverb.c does with the effect off, what the voices sent to it goes on to the main mix dry.
-        for (i = 0; i < count; i++) {
-            left[i] = clamp_s16(left[i]);
-            right[i] = clamp_s16(right[i]);
-        }
-        return;
-    }
-    if (r->section_count == 0 || r->length == 0) {
-        for (i = 0; i < count; i++) {
-            left[i] = right[i] = 0;
-        }
-        return;
-    }
-    // .707 L + .707 R into the delay line, as the RSP's two mixes (0xda83 then 0x5a82) do.
-    for (i = 0; i < count; i++) {
-        s16 l = clamp_s16(left[i]);
-        s16 rr = clamp_s16(right[i]);
-        input[i] = mix_q15(mix_q15(l, l, (s16) 0xDA83), rr, 0x5A82);
-        output[i] = 0;
-    }
-    ring_save(r, r->input, input, count);
-
-    for (s = 0; s < r->section_count; s++) {
-        ALDelay *d = &r->delay[s];
-        s16 *inPtr = &r->input[-(s32) d->input];
-        s16 *outPtr = &r->input[-(s32) d->output];
-        if (inPtr == prevOut) {
-            s16 *t = buff1;
-            buff1 = buff2;
-            buff2 = t;
-        } else {
-            ring_load(r, inPtr, buff1, count);
-        }
-        load_output_buffer(r, d, buff2, count, rateScale);
-        if (d->ffcoef) {
-            for (i = 0; i < count; i++) {
-                buff2[i] = mix_q15(buff2[i], buff1[i], d->ffcoef);
-            }
-            if (d->rs == NULL && d->lp == NULL) {
-                ring_save(r, outPtr, buff2, count);
-            }
-        }
-        if (d->fbcoef) {
-            for (i = 0; i < count; i++) {
-                buff1[i] = mix_q15(buff1[i], buff2[i], d->fbcoef);
-            }
-            ring_save(r, inPtr, buff1, count);
-        }
-        if (d->lp != NULL) {
-            low_pass(d->lp, buff2, count);
-        }
-        if (d->rs == NULL) {
-            ring_save(r, outPtr, buff2, count);
-        }
-        if (d->gain) {
-            for (i = 0; i < count; i++) {
-                output[i] = mix_q15(output[i], buff2[i], d->gain);
-            }
-        }
-        prevOut = &r->input[d->output];
-    }
-    r->input += count;
-    if (r->input > &r->base[r->length]) {
-        r->input -= r->length;
-    }
-    for (i = 0; i < count; i++) {
-        left[i] = right[i] = output[i];
-    }
-}
+#include "fx_ref.inc"
+#include "fx_fast.inc"
 
 /* Delay lengths in drvrnew.c are in samples at the game's rate; here the reverb runs at the DSP's. */
 f32 port_fx_rate_scale(void) {
     return pv_enabled() ? (f32) sSynthRate / PV_OUTPUT_RATE : gPortAudioRateScale;
 }
+
+/* Which reverb arithmetic pv_aux_process runs: fx_process_fast (DKR_FX_FAST, U2) or fx_process. Set by pv_aux_frame. */
+static s32 sFxFastNow;
 
 void pv_aux_process(int bus, int *left, int *right, int count) {
     ALSynth *drvr;
@@ -1013,7 +844,11 @@ void pv_aux_process(int bus, int *left, int *right, int count) {
     done = 0;
     while (done < count) {
         s32 n = (count - done > FX_MAX) ? FX_MAX : count - done;
-        fx_process(&drvr->auxBus[bus].fx[0], left + done, right + done, n, port_fx_rate_scale());
+        if (sFxFastNow) {
+            fx_process_fast(&drvr->auxBus[bus].fx[0], left + done, right + done, n, port_fx_rate_scale());
+        } else {
+            fx_process(&drvr->auxBus[bus].fx[0], left + done, right + done, n, port_fx_rate_scale());
+        }
         done += n;
     }
 }
@@ -1170,18 +1005,8 @@ static void aux_check(ALFx *r, int bus, int *in, int *out, int count, s32 broken
     }
 }
 
-void pv_aux_frame(int bus, int *in, int *out, int count) {
-    s32 check;
-    ALFx *r;
-    if (bus < 0 || bus > 1 || count > PV_FRAME_SAMPLES) {
-        aux_run_old(bus, in, out, count);
-        return;
-    }
-    check = plat_switch("DKR_AUX_FAST_CHECK", 0);
-    if (check != 0 && (sAuxCheckFrames[bus]++ % 64) == 0 && (r = aux_fx(bus)) != NULL) {
-        aux_check(r, bus, in, out, count, check == 2);
-        return;
-    }
+/* The bus the usual way: on the cached copy or in place (DKR_AUX_FAST), with the reverb arithmetic sFxFastNow says. */
+static void aux_run(int bus, int *in, int *out, int count) {
     // Old 3DS default 1 (Confirm bench run 77: sound callback -0.3 ms a frame in 6 of 6 races, check 0 wrong; the
     // same arithmetic, bit-identical). DKR_AUX_FAST=0 brings back the old way; the New 3DS keeps it.
     if (plat_switch("DKR_AUX_FAST", plat_old_3ds() ? 1 : 0) == 1) {
@@ -1189,6 +1014,74 @@ void pv_aux_frame(int bus, int *in, int *out, int count) {
     } else {
         aux_run_old(bus, in, out, count);
     }
+}
+
+/*
+ * DKR_FX_FAST_CHECK (U2): every 64th frame of a bus, the reverb with fx_process and with fx_process_fast from the same
+ * state on the same sends; the returns and the state after (aux_snap_differ: delay line, write position, each
+ * section's chorus, resampler and low pass state) must be identical. Counted in the race's checks (CSV "chk",
+ * "fx fast"), logged every 256 checks. Rule K6: DKR_FX_FAST_CHECK=2 leaves out the fast run's first feed back write
+ * to the delay line (sFxFastBreak), which must be reported as wrong whenever the reverb has sound in it.
+ */
+static u32 sFxCheckFrames[2], sFxChecks, sFxChecksWrong, sFxSamplesWrong;
+
+static void fx_check(ALFx *r, int bus, int *in, int *out, int count, s32 broken) {
+    static int sOrig[2 * PV_FRAME_SAMPLES], sRef[2 * PV_FRAME_SAMPLES];
+    u32 wrong = 0;
+    s32 i;
+
+    if (!aux_snap_save(r, bus, &sAuxSnap[0])) {
+        aux_run(bus, in, out, count);
+        return;
+    }
+    memcpy(sOrig, in, 2 * count * sizeof(int));
+    sFxFastNow = FALSE;
+    aux_run(bus, in, out, count);
+    memcpy(sRef, out, 2 * count * sizeof(int));
+    aux_snap_save(r, bus, &sAuxSnap[1]);
+    aux_snap_restore(r, bus, &sAuxSnap[0]);
+    memcpy(in, sOrig, 2 * count * sizeof(int));
+    sFxFastNow = TRUE;
+    sFxFastBreak = broken;
+    aux_run(bus, in, out, count);
+    sFxFastBreak = FALSE;
+    aux_snap_save(r, bus, &sAuxSnap[2]);
+    for (i = 0; i < 2 * count; i++) {
+        wrong += out[i] != sRef[i];
+    }
+    sFxSamplesWrong += wrong;
+    wrong += aux_snap_differ(r, &sAuxSnap[1], &sAuxSnap[2]);
+    sFxChecks++;
+    sFxChecksWrong += wrong != 0;
+    plat_check_report("fx fast", wrong != 0);
+    if ((sFxChecks % 256) == 1) {
+        plat_log("fx fast check%s: %u checks, %u wrong (%u return samples differ)",
+                 broken ? " (broken on purpose: first feed back write left out)" : "", (unsigned) sFxChecks,
+                 (unsigned) sFxChecksWrong, (unsigned) sFxSamplesWrong);
+    }
+}
+
+void pv_aux_frame(int bus, int *in, int *out, int count) {
+    s32 check;
+    ALFx *r;
+    // U2: the reverb arithmetic rewritten, same results (DKR_FX_FAST_CHECK proves it on the console). Off by default
+    // until its bench (Test run > Bench 21: reverb).
+    sFxFastNow = plat_switch("DKR_FX_FAST", 0) == 1;
+    if (bus < 0 || bus > 1 || count > PV_FRAME_SAMPLES) {
+        aux_run_old(bus, in, out, count);
+        return;
+    }
+    check = plat_switch("DKR_FX_FAST_CHECK", 0);
+    if (check != 0 && (sFxCheckFrames[bus]++ % 64) == 0 && (r = aux_fx(bus)) != NULL) {
+        fx_check(r, bus, in, out, count, check == 2);
+        return;
+    }
+    check = plat_switch("DKR_AUX_FAST_CHECK", 0);
+    if (check != 0 && (sAuxCheckFrames[bus]++ % 64) == 0 && (r = aux_fx(bus)) != NULL) {
+        aux_check(r, bus, in, out, count, check == 2);
+        return;
+    }
+    aux_run(bus, in, out, count);
 }
 
 /******************************** Start-up ********************************/

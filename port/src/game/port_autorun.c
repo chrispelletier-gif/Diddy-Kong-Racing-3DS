@@ -43,7 +43,7 @@
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 the Confirm bench, 2 to 13
- *                                     Bench 1 to 12, 14 Bench 16, 15 Bench 17, 16 Bench 18, 17 Bench 19; the Test run menu's buttons start
+ *                                     Bench 1 to 12, 14 Bench 16, 15 Bench 17, 16 Bench 18, 17 Bench 19, 18 Bench 21; the Test run menu's buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -231,6 +231,7 @@ enum BenchBatch {
     BATCH_RACER_COST, // P72 (2026-11-29): numbered after P71's Bench 16
     BATCH_SOUND_CORE, // P73 (2026-11-29): the sound callback on core 1
     BATCH_PROF_SPLITS, // P74 (2026-11-29): the late section's parts and the shadow counts
+    BATCH_REVERB, // U2 (2026-11-30): the reverb arithmetic rewritten (numbered after the plan's Bench 20)
     BATCH_COUNT
 };
 /* The Test run buttons' labels (at most 24 characters: the menu's row) and whether the batch has a shader that can
@@ -257,6 +258,7 @@ static const struct {
     { "Bench 17: racer cost", 0 },
     { "Bench 18: sound core 1", 0 },
     { "Bench 19: late, shadows", 0 },
+    { "Bench 21: reverb", 0 },
 };
 
 /* Command list splits (P19) are off by default (#153), early depth (P20) was dropped (#155), the white-line
@@ -697,6 +699,22 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       BATCH_PROF_SPLITS },
     { "late parts check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_LATE_PARTS=1", "DKR_LATE_PARTS_CHECK", NULL },
       -1, 2, 1, 1, BATCH_PROF_SPLITS },
+    // U2 (2026-11-30, proposals/3ds-old3ds-unified-pipeline-plan.md): the two N64 reverbs' arithmetic rewritten with
+    // the same results (DKR_FX_FAST, src/audio/fx_fast.inc: block copies at the delay line's wrap, each section's steps
+    // in one pass, SSAT); ARM11 instruction count 2.25x fewer for the reverb (qemu, port/tools/fx_fast_test.c), so the
+    // sound callback (sndcb, ~5.1 ms a 30 fps frame) should drop by ~2.5 ms. Read: sndcb and the game core ms against
+    // the usual race; the reverb-off row is how low sndcb can go (the rest is the voices). With the sound on core 1
+    // (P73's row, Bench 18): core 1's "busy with the sound callback" should drop the same. LISTEN: the reverb must
+    // sound exactly as before (it is the same numbers). The self-check (DKR_FX_FAST_CHECK 1: every 64th DSP frame of a
+    // bus the old and the new arithmetic from the same state, chk 0 wrong, log "fx fast check") and its break (K6: the
+    // first feed back write left out, must say WRONG) race one lap.
+    { "reverb arithmetic rewritten (U2)", { "DKR_FX_FAST", NULL, NULL }, -1, 1, 0, 0, BATCH_REVERB },
+    { "reverb rewritten, sound on core 1", { "DKR_NDSP_CORE", "DKR_FX_FAST=1", NULL }, 0, 1, 1, 0, BATCH_REVERB },
+    { "reverb off (how low the sound can go)", { "DKR_AUDIO_NOFX", NULL, NULL }, 0, 1, 1, 0, BATCH_REVERB },
+    { "reverb rewrite self-check (1 lap, chk: 0 wrong)", { "DKR_FX_FAST_CHECK", NULL, NULL }, 0, 1, 1, 1,
+      BATCH_REVERB },
+    { "reverb rewrite check broken on purpose (1 lap, K6)", { "DKR_FX_FAST_CHECK", NULL, NULL }, 0, 2, 1, 1,
+      BATCH_REVERB },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
