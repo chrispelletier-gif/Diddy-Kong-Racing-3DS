@@ -755,7 +755,7 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // bus the old and the new arithmetic from the same state, chk 0 wrong, log "fx fast check") and its break (K6: the
     // first feed back write left out, must say WRONG) race one lap.
     { "reverb arithmetic rewritten (U2)", { "DKR_FX_FAST", NULL, NULL }, -1, 1, 0, 0, BATCH_REVERB },
-    { "reverb rewritten, sound on core 1", { "DKR_NDSP_CORE", "DKR_FX_FAST=1", NULL }, 0, 1, 1, 0, BATCH_REVERB },
+    { "reverb rewritten, sound on core 1", { "DKR_NDSP_CORE=1", "DKR_FX_FAST=1", NULL }, -1, 1, 1, 0, BATCH_REVERB },
     { "reverb off (how low the sound can go)", { "DKR_AUDIO_NOFX", NULL, NULL }, 0, 1, 1, 0, BATCH_REVERB },
     { "reverb rewrite self-check (1 lap, chk: 0 wrong)", { "DKR_FX_FAST_CHECK", NULL, NULL }, 0, 1, 1, 1,
       BATCH_REVERB },
