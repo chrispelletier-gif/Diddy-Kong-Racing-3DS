@@ -73,6 +73,13 @@ void gfx_split_set_hooks(void (*closeFn)(void), void (*keepFn)(void *));
 unsigned long long gfx_split_walk_waited_ns(void);
 /* The backend's busy time since start-up, in ns (never reset; the profiler's per-frame core times read its changes). */
 unsigned long long gfx_split_backend_busy_ns(void);
+/* P75 U1 (the idle map): the backend's frame period in parts, totals never reset (ns into ns[GFX_SPLIT_UNI_COUNT]);
+ * returns the frames they cover. Own: its work (the GPU and screen waits at its frame end inside it); sound: the sound
+ * callback's time preempting it on core 1; record wait: waiting for the walk inside a frame; between: from a frame's
+ * end to the next frame's start. own + sound + record wait + between = period. */
+enum { GFX_SPLIT_UNI_PERIOD, GFX_SPLIT_UNI_OWN, GFX_SPLIT_UNI_SOUND, GFX_SPLIT_UNI_RECORD_WAIT, GFX_SPLIT_UNI_BETWEEN,
+       GFX_SPLIT_UNI_COUNT };
+unsigned int gfx_split_unison(unsigned long long *ns);
 /* P54 DKR_BACKEND_MIX: the backend's ms a timed frame by record type since this reader (0 the log, 1 the core window)
  * last asked, as one line; returns its length (0: no frame timed). */
 int gfx_split_backend_mix(int reader, char *out, int size);

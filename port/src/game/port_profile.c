@@ -2393,6 +2393,34 @@ static s32 sCoreOn;
 volatile unsigned long long gPortSoundCore1Ns;
 static unsigned long long sCoreSound1Last, sCore1SumUs;
 static u32 sCore1WorstUs, sCoreBackendWorstUs;
+/*
+ * P75 U1, the idle map (DKR_UNISON_MAP, proposals/3ds-old3ds-unified-pipeline-plan.md step U1): over the core window
+ * (a race), where each of core 0, core 1 and the GPU spends a frame period, busy or waiting.
+ *  - Core 0, the game thread's frame cut into parts that add up to its period (end mark to end mark): the build (logic
+ *    and scene, with the walk and the sound preempting it inside), the wait for a free frame slot (render ahead), the
+ *    retrace hold (the cap) and the loop's top (end mark to the next start). Busy: the game's own work plus the walk
+ *    and other threads on its core (the game core ms); idle the rest.
+ *  - Core 1 (the backend, gfx_split_unison): its own work, the sound callback preempting it, its waits for records
+ *    inside a frame and the time between frames, adding up to its frame period. Busy: own work plus all of the sound
+ *    callback's time on core 1 (inside the backend's frames or not); its GPU and screen waits at the frame end are
+ *    inside its own work and shown apart.
+ *  - The GPU: its draw time against the game's period.
+ * The self-check (DKR_UNISON_MAP_CHECK, 1 by default with the map; 2 broken on purpose, rule K6: each core's largest
+ * part left out) wants each core's parts to add up to its period within max(5%, 0.06 ms a frame).
+ */
+enum { UNI_PERIOD, UNI_BUILD, UNI_SLOT, UNI_HOLD, UNI_TOP, UNI_OWN, UNI_OTHER, UNI_GPU, UNI_COUNT };
+static unsigned long long sUniUs[UNI_COUNT];
+static u32 sUniFrames, sUniTopUs;
+static unsigned long long sUniBackendAt[GFX_SPLIT_UNI_COUNT], sUniSound1At;
+static unsigned int sUniBackendFramesAt;
+static unsigned long long sUniPartAt[2]; // PROF_PART_END_GPU_WAIT, PROF_PART_PRESENT_WAIT at the window's start
+static u32 sUniRenderedAt;
+static char sUniLine[640];
+
+static s32 unison_on(void) {
+    return plat_switch("DKR_UNISON_MAP", PLAT_DEBUG_TOOLS) != 0;
+}
+
 /* The window's start for the breakdown's parts. */
 static unsigned long long sCoreSecStart[PORT_SEC_COUNT], sCoreSecOtherStart[PORT_SEC_COUNT], sCorePartStart[PROF_PART_COUNT];
 static u32 sCoreSecFramesStart, sCoreRenderedStart;
@@ -2428,11 +2456,20 @@ void prof_core_window_start(void) {
     gfx_split_backend_mix(1, NULL, 0); // (from here)
     gfx_split_frame_parts(1, NULL, 0);
     gfx_split_frame_cuts(1, NULL, 0);
+    bzero(sUniUs, sizeof(sUniUs));
+    sUniFrames = 0;
+    sUniBackendFramesAt = gfx_split_unison(sUniBackendAt);
+    sUniSound1At = gPortSoundCore1Ns;
+    sUniPartAt[0] = sPartNs[PROF_PART_END_GPU_WAIT];
+    sUniPartAt[1] = sPartNs[PROF_PART_PRESENT_WAIT];
+    sUniRenderedAt = sRenderedFrames;
+    sUniLine[0] = '\0';
     sCoreOn = TRUE;
 }
 
 /* record_frame: one game frame's core times (us). */
-static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long now) {
+static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long now, u32 periodUs, u32 buildUs,
+                       u32 slotUs, u32 holdUs) {
     unsigned long long other = shared_core_now(now), backend = gfx_split_backend_busy_ns();
     u32 otherUs = other > sCoreOtherLast ? (u32) ((other - sCoreOtherLast) / 1000) : 0;
     u32 backendUs = backend > sCoreBackendLast ? (u32) ((backend - sCoreBackendLast) / 1000) : 0;
@@ -2457,6 +2494,17 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
     worst = t[limit];
     if (worst == 0) {
         return; // (a frame with nothing timed: a load)
+    }
+    if (periodUs != 0) { // U1, the idle map (cheap: sums of numbers the frame has anyway)
+        sUniUs[UNI_PERIOD] += periodUs;
+        sUniUs[UNI_BUILD] += buildUs;
+        sUniUs[UNI_SLOT] += slotUs;
+        sUniUs[UNI_HOLD] += holdUs;
+        sUniUs[UNI_TOP] += sUniTopUs;
+        sUniUs[UNI_OWN] += ownUs;
+        sUniUs[UNI_OTHER] += otherUs;
+        sUniUs[UNI_GPU] += gpuUs;
+        sUniFrames++;
     }
     for (i = 0; i < PROF_CORE_COUNT; i++) {
         sCoreSumUs[i] += t[i];
@@ -2499,6 +2547,93 @@ void prof_core_window_read(ProfCoreStats *out) {
         seen += sCoreBins[i];
     }
     out->ceilingPct60 = (int) (seen * 100ULL / sCoreFrames);
+}
+
+void prof_unison_map(char *cells, int size) {
+    static const char *const sGameNames[4] = { "build", "slot wait", "retrace hold", "loop top" };
+    static const char *const sBackNames[4] = { "own", "sound", "record wait", "between" };
+    unsigned long long back[GFX_SPLIT_UNI_COUNT], game[4], core1[4], sound1;
+    unsigned int backFrames;
+    u32 rendered = sRenderedFrames - sUniRenderedAt;
+    double n0, n1, period0, period1, busy0, busy1, gpuWait, screenWait, sound1Ms;
+    long long outside0, outside1;
+    s32 k, at = 0, check, drop0 = -1, drop1 = -1, agree0, agree1;
+    sUniLine[0] = '\0';
+    if (!unison_on() || sUniFrames == 0) {
+        plat_snprintf(cells, size, ",umap,-,-,-,-,-,-,-,-");
+        return;
+    }
+    backFrames = gfx_split_unison(back) - sUniBackendFramesAt;
+    for (k = 0; k < GFX_SPLIT_UNI_COUNT; k++) {
+        back[k] -= sUniBackendAt[k];
+    }
+    sound1 = gPortSoundCore1Ns - sUniSound1At;
+    n0 = sUniFrames;
+    n1 = backFrames;
+    period0 = sUniUs[UNI_PERIOD] / 1e3 / n0;
+    busy0 = (sUniUs[UNI_OWN] + sUniUs[UNI_OTHER]) / 1e3 / n0;
+    game[0] = sUniUs[UNI_BUILD];
+    game[1] = sUniUs[UNI_SLOT];
+    game[2] = sUniUs[UNI_HOLD];
+    game[3] = sUniUs[UNI_TOP];
+    at += plat_snprintf(sUniLine + at, sizeof(sUniLine) - at,
+                        "idle map (ms a frame): core 0 period %.2f, busy %.2f (game %.2f, walk and others %.2f), idle "
+                        "%.2f; game thread:",
+                        period0, busy0, sUniUs[UNI_OWN] / 1e3 / n0, sUniUs[UNI_OTHER] / 1e3 / n0,
+                        period0 > busy0 ? period0 - busy0 : 0.0);
+    for (k = 0; k < 4; k++) {
+        at += plat_snprintf(sUniLine + at, sizeof(sUniLine) - at, "%s %s %.2f", k ? "," : "", sGameNames[k],
+                            game[k] / 1e3 / n0);
+    }
+    gpuWait = rendered ? (sPartNs[PROF_PART_END_GPU_WAIT] - sUniPartAt[0]) / 1e6 / rendered : 0.0;
+    screenWait = rendered ? (sPartNs[PROF_PART_PRESENT_WAIT] - sUniPartAt[1]) / 1e6 / rendered : 0.0;
+    sound1Ms = sound1 / 1e6 / n0;
+    if (backFrames > 0) {
+        for (k = 0; k < 4; k++) {
+            core1[k] = back[GFX_SPLIT_UNI_OWN + k];
+        }
+        period1 = back[GFX_SPLIT_UNI_PERIOD] / 1e6 / n1;
+        busy1 = back[GFX_SPLIT_UNI_OWN] / 1e6 / n1 + sound1Ms;
+        at += plat_snprintf(sUniLine + at, sizeof(sUniLine) - at,
+                            "; core 1 period %.2f, busy %.2f (backend %.2f of which GPU wait %.2f and screen "
+                            "wait %.2f, sound callback %.2f), idle %.2f; backend:",
+                            period1, busy1, back[GFX_SPLIT_UNI_OWN] / 1e6 / n1, gpuWait, screenWait, sound1Ms,
+                            period1 > busy1 ? period1 - busy1 : 0.0);
+        for (k = 0; k < 4; k++) {
+            at += plat_snprintf(sUniLine + at, sizeof(sUniLine) - at, "%s %s %.2f", k ? "," : "", sBackNames[k],
+                                core1[k] / 1e6 / n1);
+        }
+    } else {
+        period1 = busy1 = 0.0;
+        at += plat_snprintf(sUniLine + at, sizeof(sUniLine) - at, "; core 1: no backend frames (one-core renderer)");
+    }
+    at += plat_snprintf(sUniLine + at, sizeof(sUniLine) - at, "; GPU busy %.2f, idle %.2f",
+                        sUniUs[UNI_GPU] / 1e3 / n0,
+                        period0 > sUniUs[UNI_GPU] / 1e3 / n0 ? period0 - sUniUs[UNI_GPU] / 1e3 / n0 : 0.0);
+    check = plat_switch("DKR_UNISON_MAP_CHECK", 1);
+    if (check != 0) {
+        if (check == 2) { // Broken on purpose (rule K6): each core's largest part left out
+            drop0 = gfx_frame_parts_largest(game, 4);
+            drop1 = gfx_frame_parts_largest(core1, 4);
+        }
+        agree0 = gfx_frame_parts_agree(sUniUs[UNI_PERIOD], game, 4, drop0,
+                                       (unsigned long long) GFX_FRAME_PARTS_FLOOR_US * sUniFrames, &outside0);
+        agree1 = backFrames == 0 ||
+                 gfx_frame_parts_agree(back[GFX_SPLIT_UNI_PERIOD], core1, 4, drop1,
+                                       (unsigned long long) GFX_FRAME_PARTS_FLOOR_US * 1000ULL * backFrames, &outside1);
+        if (backFrames == 0) {
+            outside1 = 0;
+        }
+        plat_check_report("idle map", !(agree0 && agree1)); // Once a race: the results' chk columns
+        at += plat_snprintf(sUniLine + at, sizeof(sUniLine) - at,
+                            "; check%s: core 0 %.3f, core 1 %.3f ms a frame outside the parts, %s",
+                            check == 2 ? " (broken on purpose)" : "", outside0 / 1e3 / n0,
+                            backFrames ? outside1 / 1e6 / n1 : 0.0, agree0 && agree1 ? "ok" : "WRONG");
+    }
+    plat_snprintf(cells, size, ",umap,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f", period0, busy0,
+                  period0 > busy0 ? period0 - busy0 : 0.0, busy1, period1 > busy1 ? period1 - busy1 : 0.0,
+                  backFrames ? back[GFX_SPLIT_UNI_RECORD_WAIT] / 1e6 / n1 : 0.0, sUniUs[UNI_GPU] / 1e3 / n0,
+                  period0 > sUniUs[UNI_GPU] / 1e3 / n0 ? period0 - sUniUs[UNI_GPU] / 1e3 / n0 : 0.0);
 }
 
 int prof_core_breakdown(char *out, int size) {
@@ -2632,6 +2767,11 @@ int prof_core_breakdown(char *out, int size) {
             length += (s32) strlen(out + length);
         }
     }
+    if (length < size - 2 && sUniLine[0] != '\0') {
+        /* P75 U1: the idle map (prof_unison_map, made at the race's end before its checks were taken) */
+        length += plat_snprintf(out + length, size - length, "; %s", sUniLine);
+        sUniLine[0] = '\0';
+    }
     if (length < size - 2) {
         /* P57 E step 2: the frame start/end cuts and their checks (DKR_FE_*), when one is on */
         s32 at = length;
@@ -2689,7 +2829,8 @@ static void record_frame(u32 periodUs, u32 buildUs, int updateRate, unsigned lon
         sDetailOther = other > sDetailOtherLast ? other - sDetailOtherLast : 0;
         sDetailOtherLast = other;
     }
-    core_frame(row.logicUs + row.sceneUs, row.rdpUs + row.texUs, row.gpuUs, now);
+    core_frame(row.logicUs + row.sceneUs, row.rdpUs + row.texUs, row.gpuUs, now, periodUs, buildUs, row.renderWaitUs,
+               row.vsyncUs);
     rec_game_frame(&row);
     {
         static u32 sFlipFrames;
@@ -2835,6 +2976,10 @@ void prof_game_mark(int mark, int updateRate) {
             break;
         case PROF_MARK_END: {
             u32 periodUs = sLastFrameEndNs ? (u32) ((now - sLastFrameEndNs) / 1000) : 0;
+            // U1: the loop's top, from the last frame's end mark to this frame's start
+            sUniTopUs = sLastFrameEndNs && sMarkNs[PROF_MARK_LOOP_START] > sLastFrameEndNs
+                            ? (u32) ((sMarkNs[PROF_MARK_LOOP_START] - sLastFrameEndNs) / 1000)
+                            : 0;
             prof_add(PROF_VSYNC, now - sMarkNs[PROF_MARK_WAITED]);
             port_game_section(PORT_SEC_END_LOD);
             sLastFrameEndNs = now;

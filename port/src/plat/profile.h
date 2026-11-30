@@ -182,6 +182,11 @@ void prof_core_window_read(ProfCoreStats *out);
 /* The window's breakdown for cutting core time, as one line: the game core's sections (and the walk and sound inside
  * each), the walk's parts and the draws' parts (each only when timed: DKR_WALK_PARTS, DKR_DRAW_PARTS). */
 int prof_core_breakdown(char *out, int size);
+/* P75 U1 (DKR_UNISON_MAP, 1 by default in builds with the debug tools): the idle map of the core window so far, for the
+ * race that just ended. Reports its self-check (DKR_UNISON_MAP_CHECK) to plat_check_report, so call it before the
+ * race's checks are taken; writes the results line's cells (",umap,..." with "-" when off, no newline) into cells and
+ * keeps its autorun_cores.txt text for the next prof_core_breakdown. */
+void prof_unison_map(char *cells, int size);
 
 /* Extra text shown under the profiler on the bottom screen (the unattended run's progress). NULL clears it. */
 void prof_set_status(const char *text);
