@@ -292,7 +292,7 @@ controls) work there, as do these renderer switches:
   wrong`); `=2` is broken on purpose (one callback left in its kind) and must report wrong. The walk steps
   (`DKR_WALK_STEPS`) are split by kind (racers / track / objects / see-through / effects / all) in the log and in
   `autorun_cores.txt`.
-- `DKR_OBJ_VIEW_CULL=1` (roadmap P71 candidate 1, off by default; `src/game/obj_view_cull.c`): scenery objects (3D
+- `DKR_OBJ_VIEW_CULL=1` (roadmap P71 candidate 1, on by default on an Old 3DS since Bench 16 run 75, off on a New 3DS; `=0` rolls it back; `src/game/obj_view_cull.c`): scenery objects (3D
   models, not racers, not objects with attach points) wholly outside the view are not drawn. A late cull:
   `render_3d_model` runs its animation, shading and texture animation as before and stops before the matrix push, so
   only the matrix, display list and walk work are saved. Sphere = the widest vertex of the buffer drawn this frame x

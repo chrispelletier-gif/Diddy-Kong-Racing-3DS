@@ -663,8 +663,11 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // picture must not change (nothing culled can reach the screen). Then the self-check (every culled object drawn
     // anyway and each vertex put through the walk's matrix: chk 0 wrong, the log's "object view cull check: ... 0
     // wrong") and the same check with the spheres at half size (rule K6: chk must say wrong), one lap each.
-    { "uncapped (60 cap), usual (object cull's base)", { "DKR_FPS_PIN", NULL, NULL }, -1, 60, 1, 0, BATCH_OBJ_CULL },
-    { "uncapped (60 cap), object view cull (P71)", { "DKR_FPS_PIN", "DKR_OBJ_VIEW_CULL=1", NULL }, -1, 60, 1, 0,
+    // 2026-11-30: the cull is the Old 3DS default since run 75 (#649), so the pair is now the usual settings (cull
+    // on) against the cull rolled back (DKR_OBJ_VIEW_CULL=0).
+    { "uncapped (60 cap), object view cull off (rollback)", { "DKR_FPS_PIN", "DKR_OBJ_VIEW_CULL=0", NULL }, -1, 60, 1,
+      0, BATCH_OBJ_CULL },
+    { "uncapped (60 cap), usual (object view cull on, P71)", { "DKR_FPS_PIN", NULL, NULL }, -1, 60, 1, 0,
       BATCH_OBJ_CULL },
     { "object view cull, self-check (1 lap, chk: 0 wrong)", { "DKR_OBJ_VIEW_CULL=1", "DKR_OBJ_VIEW_CULL_CHECK", NULL },
       0, 1, 1, 1, BATCH_OBJ_CULL },
