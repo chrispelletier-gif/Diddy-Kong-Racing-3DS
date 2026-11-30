@@ -42,8 +42,9 @@
  *   DKR_AUTORUN_SWITCH_CONFIGS=n,...  The races' switch sets: 0 every switch at its usual setting, n switch n-1 of
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
- *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 the Confirm bench, 2 to 13
- *                                     Bench 1 to 12, 14 Bench 16, 15 Bench 17, 16 Bench 18, 17 Bench 19, 18 Bench 21; the Test run menu's buttons start
+ *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 the Confirm bench,
+ *                                     3 to 14 Bench 1 to 12, 15 Bench 16, 16 Bench 17, 17 Bench 18, 18 Bench 19,
+ *                                     19 Bench 21; the Test run menu's buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -214,6 +215,7 @@ typedef struct BenchSwitch {
  */
 enum BenchBatch {
     BATCH_NONE,
+    BATCH_UNISON, // P75 U0 + U1 (2026-11-30): every Old 3DS winner together with the idle map, the button run next
     BATCH_CONFIRM, // The confirmation bench (2026-11-29): first, as the button the owner runs next
     BATCH_BASICS,
     BATCH_UNCAPPED,
@@ -241,6 +243,7 @@ static const struct {
     s8 shader;
 } sBatchInfo[BATCH_COUNT] = {
     { "", 0 },
+    { "Bench 20: all winners", 0 },
     { "Confirm bench", 0 }, // (2026-11-30: the new Old 3DS defaults, no shader rows)
     { "Bench 1: basics", 0 },
     { "Bench 2: uncapped", 0 },
@@ -689,7 +692,9 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // Bench upkeep (2026-11-30, combined PR): DKR_AUX_FAST 1 is the Old 3DS default now (run 77), so the "reverb on a
     // cached copy alone" row was the usual race and "core 1 + reverb cached copy" was the core 1 row; both went. The
     // usual races (aux fast on) are the base for the core 1 row.
-    { "sound callback on core 1 (P73)", { "DKR_NDSP_CORE", NULL, NULL }, 0, 1, 1, 0, BATCH_SOUND_CORE },
+    // (2026-11-30: written "DKR_NDSP_CORE=1", usual -1 = the switch's own default, still 0, as Bench 20's rows put it
+    // back to 0 the same way; a plain usual 0 here would be a conflict in the whole switch bench.)
+    { "sound callback on core 1 (P73)", { "DKR_NDSP_CORE=1", NULL, NULL }, -1, 1, 1, 0, BATCH_SOUND_CORE },
     // P74 (2026-11-29, same thread; breakdown item 8 and the shadow question): profiler splits, measurements only.
     // The game core's "late" section in parts (DKR_LATE_PARTS: see-through track, waves drawn, set-up, the pass's own
     // loop, particles, see-through objects, their shadows and water effects, shields/magnets, end), Whale Bay 1.07 ms
@@ -718,6 +723,27 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       BATCH_REVERB },
     { "reverb rewrite check broken on purpose (1 lap, K6)", { "DKR_FX_FAST_CHECK", NULL, NULL }, 0, 2, 1, 1,
       BATCH_REVERB },
+    // Bench 20 (P75 U0 + U1, 2026-11-30, proposals/3ds-old3ds-unified-pipeline-plan.md section 8): every Old 3DS winner
+    // together, never raced all at once before. Its usual races have the new defaults (queue helper above the game,
+    // NATIVE_REMOTE 3, aux fast) plus the two winners not yet default everywhere, pinned for the whole batch
+    // (sUnisonBase): the object view cull (Bench 16, PR #658 makes it the default) and the sound callback on core 1
+    // (Bench 18), and the idle map on (DKR_UNISON_MAP: autorun_cores.txt "idle map", the results' umap columns). The
+    // rows race the same at the 60 cap (uncapped: the ceiling), with the remote vertex maths off (NR 0) and with the
+    // sound back on core 0, each capped and uncapped. Three races on each of Whale Bay, Jungle Falls, Windmill Plains
+    // and EverFrost Peak (sUnisonTracks). Read each row's mean of 3 against the usual races' on the same track: game
+    // core and core 1 ms, the idle map's busy/idle for both cores and the GPU, the ceiling and its 1% low, hitches, and
+    // the sound line (DSP dropped frames must stay 0; listen for clicks). Stop line (plan section 8): if all winners
+    // together lose to the best two, drop the worst. The idle map's self-check rides in every race (chk: 0 wrong, the
+    // log's "idle map ... check: ... ok"); the 1-lap row breaks it on purpose (rule K6: each core's largest part left
+    // out): its chk must say 1 wrong and "check (broken on purpose): ... WRONG".
+    { "all winners, uncapped (60 cap)", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_UNISON },
+    { "all winners, remote vertex maths off (NR 0)", { "DKR_NATIVE_REMOTE=0", NULL }, -1, 1, 1, 0, BATCH_UNISON },
+    { "all winners, NR 0, uncapped", { "DKR_NATIVE_REMOTE=0", "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_UNISON },
+    { "all winners, sound on core 0", { "DKR_NDSP_CORE=0", NULL }, -1, 1, 1, 0, BATCH_UNISON },
+    { "all winners, sound on core 0, uncapped", { "DKR_NDSP_CORE=0", "DKR_FPS_PIN", NULL }, -1, 60, 1, 0,
+      BATCH_UNISON },
+    { "idle map check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_UNISON_MAP_CHECK", NULL }, -1, 2, 1, 1,
+      BATCH_UNISON },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -825,15 +851,19 @@ static const s8 sBatchTracks[] = { 8, 29 };
  * tracks taking turns (a slow spell of the console's doesn't land on one row's races only); their 1-lap checks race the
  * first Whale Bay only. */
 static const s8 sConfirmTracks[] = { 8, 29, 8, 29, 8, 29 };
+/* Bench 20 (P75 U0): three times on each of the plan's four track classes, Whale Bay, Jungle Falls, Windmill Plains and
+ * EverFrost Peak, taking turns; its 1-lap check races the first Whale Bay only. */
+static const s8 sUnisonTracks[] = { 8, 29, 20, 13, 8, 29, 20, 13, 8, 29, 20, 13 };
 #define BATCH_THRICE(batch) ((batch) == BATCH_CONFIRM || (batch) == BATCH_OBJ_CULL || (batch) == BATCH_SOUND_CORE)
 static const s8 *batch_tracks(s32 batch) {
-    return BATCH_THRICE(batch) ? sConfirmTracks : sBatchTracks;
+    return batch == BATCH_UNISON ? sUnisonTracks : BATCH_THRICE(batch) ? sConfirmTracks : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
     s32 rows, checks;
     batch_rows(batch, &rows, &checks);
-    return rows > checks ? (BATCH_THRICE(batch) ? (s32) ARRAY_COUNT(sConfirmTracks)
-                                                                       : (s32) ARRAY_COUNT(sBatchTracks))
+    return rows > checks ? (batch == BATCH_UNISON  ? (s32) ARRAY_COUNT(sUnisonTracks)
+                            : BATCH_THRICE(batch) ? (s32) ARRAY_COUNT(sConfirmTracks)
+                                                  : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }
 
@@ -968,6 +998,11 @@ static const BenchPin sBenchRenderBoth[] = {
 static const BenchPin sBenchRenderNew3ds[] = {
     { "BENCH_WIDE800", 1 }, { "BENCH_COLOUR", 1 }, { "BENCH_AA", PLAT_AA_4X },
 };
+// Bench 20 (P75 U0): every race of the batch, the usual ones too, with the winners not yet the default everywhere and
+// the idle map; set after the rows' usual settings, before their test settings (a row may put one back).
+static const BenchPin sUnisonBase[] = {
+    { "DKR_OBJ_VIEW_CULL", 1 }, { "DKR_NDSP_CORE", 1 }, { "DKR_UNISON_MAP", 1 },
+};
 
 static s32 config_count(void);
 static const char *config_name(s32 config);
@@ -1009,6 +1044,11 @@ static void apply_config(s32 config) {
                 s32 fixed;
                 const char *name = bench_var(sSwitches[i].env[k], &fixed);
                 plat_override_switch(name, fixed != BENCH_VAR_PLAIN ? -1 : sSwitches[i].usual);
+            }
+        }
+        if (BENCH_BATCH && sBatch == BATCH_UNISON) {
+            for (i = 0; i < (s32) ARRAY_COUNT(sUnisonBase); i++) {
+                plat_override_switch(sUnisonBase[i].name, sUnisonBase[i].value);
             }
         }
         // The bench's own frame rate cap, after the usual settings (the uncapped rows share its variable), so that only
@@ -2302,6 +2342,7 @@ void port_autorun_result_cells(char *out, int size) {
 static void record_result(const char *outcome, s32 position, const ProfStats *stats) {
     static char header[1536];
     static char line[1536];
+    static char umap[160];
     ProfCoreStats cores;
     Race *race = &sRaces[sNext];
     ProfStats empty;
@@ -2320,7 +2361,9 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
                   "start_worst_ms,pmu_mark,game_mcycles,game_ifstall_pct,game_pmn1_k,render_mcycles,render_ifstall_pct,"
                   "render_pmn1_k,pmn1_kind,shown_mark,replaced,longest_shown_gap_ms,sndcb_mark,sound_callback_ms,"
                   "clk_mark,clock_reads,wv_mark,walk_draws,walk_left,walk_noroom,scr_mark,screen_lock_wait_ms,"
-                  "screen_lock_wait_max_ms,screen_ms_area,chk_mark,checks_run,checks_wrong,first_wrong_check\n",
+                  "screen_lock_wait_max_ms,screen_ms_area,chk_mark,checks_run,checks_wrong,first_wrong_check,"
+                  "umap_mark,frame_ms,core0_busy_ms,core0_idle_ms,core1_busy_ms,core1_idle_ms,core1_record_wait_ms,"
+                  "gpu_busy_ms,gpu_idle_ms\n",
                   sModes[sMode].extraColumn ? "," : "", sModes[sMode].extraColumn ? sModes[sMode].extraColumn : "");
     if (stats == NULL) {
         bzero(&empty, sizeof(empty));
@@ -2421,7 +2464,20 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
     // time, other threads' turns included), the page flip stress rows' lag measure. Then (P59 E) the self-checks
     // (*_CHECK switches, plat_check_report) made in the race and how many went wrong, with the first one's name,
     // after the "chk" mark: log.txt keeps only its first 200 lines, so their "N differ" lines can be lost.
+    // (P75 U1: the idle map first, as its self-check goes into these cells; its own cells come after them)
+    if (stats != &empty) {
+        prof_unison_map(umap, (s32) sizeof(umap));
+    } else {
+        plat_snprintf(umap, sizeof(umap), ",umap,-,-,-,-,-,-,-,-");
+    }
     screen_check_cells(line + length, sizeof(line) - length, stats == &empty ? NULL : stats);
+    // Then (2026-11-30, P75 U1) the idle map, after the "umap" mark: the game's frame period, core 0 busy and idle,
+    // core 1 busy and idle, core 1's waits for records, the GPU busy and idle, ms a frame ("-": DKR_UNISON_MAP off).
+    length = strlen(line);
+    if (length > 0 && line[length - 1] == '\n') {
+        length--;
+    }
+    plat_snprintf(line + length, sizeof(line) - length, "%s\n", umap);
     append_file(results_file(), line, header);
     if (stats != &empty && cores.frames > 0) {
         record_cores(outcome, &cores, stats);
