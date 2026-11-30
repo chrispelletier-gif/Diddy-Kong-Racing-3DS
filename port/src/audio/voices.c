@@ -1182,7 +1182,9 @@ void pv_aux_frame(int bus, int *in, int *out, int count) {
         aux_check(r, bus, in, out, count, check == 2);
         return;
     }
-    if (plat_switch("DKR_AUX_FAST", 0) == 1) {
+    // Old 3DS default 1 (Confirm bench run 77: sound callback -0.3 ms a frame in 6 of 6 races, check 0 wrong; the
+    // same arithmetic, bit-identical). DKR_AUX_FAST=0 brings back the old way; the New 3DS keeps it.
+    if (plat_switch("DKR_AUX_FAST", plat_old_3ds() ? 1 : 0) == 1) {
         aux_run_fast(bus, in, out, count);
     } else {
         aux_run_old(bus, in, out, count);

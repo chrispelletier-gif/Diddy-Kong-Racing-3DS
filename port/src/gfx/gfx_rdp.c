@@ -3085,7 +3085,10 @@ static COLD void read_switches_now(void) {
     // 3DS too. With the game core no longer the limit, it moved ~7 ms a frame off the renderer's core for ~3 ms on the
     // game's (Whale Bay 21.4 / 17.5 ms), raised the ceiling ~6 fps and doubled its 1% low, at 30 fps. 3 (the old Old
     // 3DS default, v28) and 1 stay for the bench and rollback.
-    sNativeRemote = plat_switch("DKR_NATIVE_REMOTE", 0);
+    // 2026-11-30 (Confirm bench run 77 on 5972fdd): with the queue helper taking ~3 ms off the renderer's core, 3 is
+    // the Old 3DS default again (Whale Bay game core -2.8 ms, Jungle Falls tie, renderer +0.7). Its Confirm bench row
+    // with the queue helper confirms the pair; DKR_NATIVE_REMOTE=0 rolls it back. The New 3DS keeps 0.
+    sNativeRemote = plat_switch("DKR_NATIVE_REMOTE", plat_old_3ds() ? 3 : 0);
     // P63: opaque buckets handed to the backend by pointer (see split_ref_handoff). Off until the Old 3DS bench.
 #if PLAT_DEBUG_TOOLS
     sSplitRefCheck = plat_switch("DKR_SPLIT_REF_CHECK", 0);

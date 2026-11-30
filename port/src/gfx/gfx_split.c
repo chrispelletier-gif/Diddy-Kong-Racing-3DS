@@ -358,7 +358,9 @@ int gfx_split_frame_parts(int reader, char *out, int size) {
         if (check == 2) {
             drop = gfx_frame_parts_largest(delta, GFXB_FPART_COUNT); // Broken on purpose (rule K6)
         }
-        agree = gfx_frame_parts_agree(bucket, delta, GFXB_FPART_COUNT, drop, &outside);
+        agree = gfx_frame_parts_agree(bucket, delta, GFXB_FPART_COUNT, drop,
+                                      plat_ticks_per_second() * GFX_FRAME_PARTS_FLOOR_US / 1000000ULL * frames,
+                                      &outside);
         if (reader == 1) {
             plat_check_report("frame parts", !agree); // Once a race (the core window): the results' chk columns
         }

@@ -9,9 +9,13 @@
  * out), and parts larger than the bucket mean one counted twice.
  * drop >= 0 leaves that part out of the sum (the check broken on purpose, rule K6). Returns TRUE if they agree;
  * *outside gets the bucket's ticks less the parts' (negative: the parts are larger).
+ * The allowance is 5% of the bucket or floorTicks, whichever is larger. The records' own lines cost a fixed ~0.04 ms a
+ * frame, so once the queue helper (DKR_FE_QUEUE_HELPER) shrank the bucket from ~4 ms to ~0.8 ms, 5% alone said WRONG
+ * on rows with nothing missing (Old 3DS run 77, 18 races). Callers pass 0.06 ms a frame (GFX_FRAME_PARTS_FLOOR_US).
  */
+#define GFX_FRAME_PARTS_FLOOR_US 60
 static inline int gfx_frame_parts_agree(unsigned long long bucket, const unsigned long long *parts, int count, int drop,
-                                        long long *outside) {
+                                        unsigned long long floorTicks, long long *outside) {
     unsigned long long sum = 0;
     long long gap, size;
     int k;
@@ -23,7 +27,8 @@ static inline int gfx_frame_parts_agree(unsigned long long bucket, const unsigne
     gap = (long long) bucket - (long long) sum;
     *outside = gap;
     size = gap < 0 ? -gap : gap;
-    return (unsigned long long) size <= bucket / 20; // Within 5% of the bucket (the records' own lines)
+    // Within max(5% of the bucket, the floor): the records' own lines
+    return (unsigned long long) size <= (bucket / 20 > floorTicks ? bucket / 20 : floorTicks);
 }
 
 /* The largest part (where the check's break leaves one out, so the break always shows). */
