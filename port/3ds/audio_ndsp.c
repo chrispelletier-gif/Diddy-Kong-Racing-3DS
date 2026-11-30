@@ -408,6 +408,7 @@ static void voices_apply_interp(void) {
  * the APT thread before the DSP is back, so it only leaves a note for the frame callback.
  */
 static volatile int sVoiceResumePending;
+static volatile u32 sCbOnCore[2]; // P73 (DKR_NDSP_CORE, below): DSP frames run on core 0 and core 1
 
 static void voices_apt_hook(APT_HookType hook, void *param) {
     (void) param;
@@ -426,6 +427,7 @@ static void voices_frame_run(void *arg) {
         return;
     }
     sLastFrameId = ndspFrameId;
+    sCbOnCore[svcGetProcessorID() == 1]++; // P73: DSP frames run, by core (the skipped calls aren't counted)
     if (sVoiceResumePending) {
         // Every channel is set up again from scratch (ndspChnReset sends the DSP its init-params flag too) rather
         // than merged with whatever the firmware restored, and the aux buses re-enabled (libctru does not resend
@@ -462,20 +464,141 @@ static void voices_frame_run(void *arg) {
     sVoiceFrames++;
 }
 
-/* The DSP frame callback, on libctru's ndsp thread (priority 0x18, the application's core: the game's). P56 K8: timed
- * whole in debug builds (PROF_SOUND_CALLBACK; one clock read pair a call, ~200 calls a second). */
-static void voices_frame(void *arg) {
+/*
+ * P73 (DKR_NDSP_CORE, Old 3DS only, 2026-11-29; proposals/3ds-old3ds-untried-gains-p70.md A and 2.3,
+ * proposals/3ds-old3ds-core-usage-breakdown.md): the callback's work (the voices' tick and both N64 reverb buses,
+ * 5.3-5.5 ms of the game core a 30 fps frame before DKR_AUX_FAST) on the system core instead of the game's.
+ *
+ * libctru's ndsp thread (priority 0x18, created by ndspInit on the application's core) runs ndspSync, the callback,
+ * then hands the DSP the frame (ndsp.c ndspThreadMain), so the callback's returns must be written before it returns.
+ * A 3DS thread can't change core once created, and the bench needs the switch per race, so the thread stays where it
+ * is: with DKR_NDSP_CORE=1 the callback wakes a helper on core 1 (same priority 0x18: above the renderer's backend,
+ * the sound players and the GSP's work there) and sleeps until it is done, leaving core 0 to the game meanwhile. Only
+ * two thread switches a DSP frame stay on core 0. The voices' state is the callback's alone (sVoices, the reverbs'
+ * delay lines), the sound thread's events reach it through a cross-core lock (voices.c sLock, a LightSemaphore), the
+ * reverb settings never change after alInit, and libctru's channel calls take their own locks, so running the same
+ * code on the other core changes nothing it reads; only one of the two ever runs it (the ndsp thread waits).
+ *
+ * The risk is the deadline: the system core gives an application at most its share (80% with the two-core renderer)
+ * in OS time slices, so a callback there can be held up. Counted per race (autorun_cores.txt "sound callback"): the
+ * callbacks by core, the hand-over's mean and worst wall time (from the wake to done, as the ndsp thread sees it),
+ * hand-overs over 3 ms (a DSP frame is 4.9 ms), the DSP's dropped frames (libctru ndspGetDroppedFrames: audio gaps),
+ * and core 1's busy time with the callback added (mean and worst frame). The helper is only used while the system
+ * core lends us 30% or more (the two-core renderer's share, plat_split_render_cores); otherwise, and on a New 3DS,
+ * the callback runs where it always did. 0 (default) = today's.
+ */
+int plat_3ds_syscore_share(void);
+#define NDSP_HELPER_MIN_SHARE 30
+#define NDSP_HANDOFF_LATE_NS 3000000ULL
+static LightSemaphore sCbGo, sCbDone;
+static volatile int sCbHelper; // 0 not started, 1 running, -1 couldn't be created
+static void *sCbArg;
+static volatile u32 sCbHandoffs, sCbHandoffsLate;
+static volatile unsigned long long sCbHandoffNs, sCbHandoffWorstNs;
+extern volatile unsigned long long gPortSoundCore1Ns; // The callback's own time on core 1 (port_profile.c)
+
+/* The callback's work, timed (debug builds: PROF_SOUND_CALLBACK, ~200 calls a second). P56 K8, P72 B. */
+static void voices_frame_timed(void *arg) {
 #if PLAT_DEBUG_TOOLS
     unsigned long long start = plat_time_ns();
     unsigned long long ns;
+    int core = svcGetProcessorID();
     voices_frame_run(arg);
     ns = plat_time_ns() - start;
     prof_add(PROF_SOUND_CALLBACK, ns);
     prof_count(PROF_SOUND_CALLBACKS, 1);
-    prof_sound_in_walk(ns); // P72 B: taken out of the kind the walk was on, when it preempted it
+    prof_sound_in_walk(ns); // P72 B: taken out of the kind the walk was on, when it preempted it (its core only)
+    if (core == 1) {
+        gPortSoundCore1Ns += ns;
+    }
 #else
     voices_frame_run(arg);
 #endif
+}
+
+static void ndsp_cb_helper(void *unused) {
+    (void) unused;
+    for (;;) {
+        LightSemaphore_Acquire(&sCbGo, 1);
+        voices_frame_timed(sCbArg);
+        LightSemaphore_Release(&sCbDone, 1);
+    }
+}
+
+/* Whether this DSP frame's callback goes to the helper on core 1 (starting it the first time). */
+static int ndsp_cb_on_core1(void) {
+    if (!plat_old_3ds() || plat_switch("DKR_NDSP_CORE", 0) != 1 || sCbHelper < 0 ||
+        plat_3ds_syscore_share() < NDSP_HELPER_MIN_SHARE) {
+        return 0;
+    }
+    if (sCbHelper == 0) {
+        LightSemaphore_Init(&sCbGo, 0, 1);
+        LightSemaphore_Init(&sCbDone, 0, 1);
+        // 0x18: the ndsp thread's own priority, above everything else of ours on that core.
+        sCbHelper = threadCreate(ndsp_cb_helper, NULL, 16 * 1024, 0x18, 1, true) != NULL ? 1 : -1;
+        plat_log("sound callback on the system core (DKR_NDSP_CORE 1): helper %s",
+                 sCbHelper > 0 ? "started (priority 0x18, core 1)" : "NOT started: the callback stays on core 0");
+    }
+    return sCbHelper > 0;
+}
+
+/* The DSP frame callback, on libctru's ndsp thread (priority 0x18, the application's core: the game's). */
+static void voices_frame(void *arg) {
+    static u16 sSeenFrameId = 0xFFFF;
+    unsigned long long start, ns;
+    if (ndspFrameId == sSeenFrameId || !ndsp_cb_on_core1()) {
+        // (Not a new DSP frame: voices_frame_run skips it, cheaply, here as before.)
+        sSeenFrameId = ndspFrameId;
+        voices_frame_timed(arg);
+        return;
+    }
+    sSeenFrameId = ndspFrameId;
+    start = plat_time_ns();
+    sCbArg = arg;
+    LightSemaphore_Release(&sCbGo, 1);
+    LightSemaphore_Acquire(&sCbDone, 1);
+    ns = plat_time_ns() - start;
+    sCbHandoffs++;
+    sCbHandoffNs += ns;
+    if (ns > sCbHandoffWorstNs) {
+        sCbHandoffWorstNs = ns;
+    }
+    if (ns > NDSP_HANDOFF_LATE_NS) {
+        sCbHandoffsLate++;
+    }
+}
+
+/* The per-race line (port_profile.c prof_core_breakdown; reset 1 starts the window): "" when no callback ran. */
+int plat_audio_callback_line(int reset, char *out, int size) {
+    static u32 sCore0At, sCore1At, sHandoffsAt, sLateAt, sDroppedAt;
+    static unsigned long long sHandoffNsAt;
+    u32 dropped = sDspAvailable ? ndspGetDroppedFrames() : 0;
+    u32 core0 = sCbOnCore[0] - sCore0At, core1 = sCbOnCore[1] - sCore1At, handoffs = sCbHandoffs - sHandoffsAt;
+    int n = 0;
+    if (reset) {
+        sCore0At = sCbOnCore[0];
+        sCore1At = sCbOnCore[1];
+        sHandoffsAt = sCbHandoffs;
+        sLateAt = sCbHandoffsLate;
+        sHandoffNsAt = sCbHandoffNs;
+        sCbHandoffWorstNs = 0;
+        sDroppedAt = dropped;
+        return 0;
+    }
+    if (size > 0) {
+        out[0] = '\0';
+    }
+    if (core0 + core1 == 0 || size <= 0) {
+        return 0;
+    }
+    n = snprintf(out, size,
+                 "sound callback (DKR_NDSP_CORE %d): %lu on core 0, %lu on core 1; hand-overs %lu, mean %.2f worst %.2f "
+                 "ms, over 3 ms %lu; DSP dropped frames %lu",
+                 plat_switch("DKR_NDSP_CORE", 0), (unsigned long) core0, (unsigned long) core1,
+                 (unsigned long) handoffs, handoffs ? (sCbHandoffNs - sHandoffNsAt) / 1e6 / handoffs : 0.0,
+                 sCbHandoffWorstNs / 1e6, (unsigned long) (sCbHandoffsLate - sLateAt),
+                 (unsigned long) (dropped - sDroppedAt));
+    return n < size ? n : size - 1;
 }
 
 int pv_backend_init(unsigned synthRate) {

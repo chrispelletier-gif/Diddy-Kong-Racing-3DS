@@ -233,6 +233,12 @@ void plat_split_render_cores(int on) {
     }
 }
 
+/* P73 (DKR_NDSP_CORE, audio_ndsp.c): the system core's share the application has now (percent; 0 when none was
+ * asked for), which the sound callback's helper there needs. */
+int plat_3ds_syscore_share(void) {
+    return sSyscoreShare;
+}
+
 /* The Sound page's results label (audio_ndsp.c). */
 int plat_3ds_audio_on_system_core(void) {
     return sAudioCore == 1;
