@@ -238,6 +238,8 @@ controls) work there, as do these renderer switches:
   `DKR_RAW_REGS_CHECK=1` compares every reuse with citro3d), `DKR_NATIVE_GPU` (1: the karts' vertex maths on the GPU;
   2 adds the objects) and `DKR_VERTEX_ASM` (the native draws' vertex passes as one VFP loop; `DKR_VERTEX_ASM_CHECK=1`
   compares it with the C). The checks count in the test run results' chk cells.
+- `DKR_RAW_REGS` is the New 3DS default too since New 3DS run 33 (#607, 2026-11-24: renderer core -2.2 ms on every
+  track, GPU unchanged; roadmap P62 R). `DKR_RAW_REGS=0` for the old way.
 - `DKR_SPLIT_REF=1` (roadmap P63, off by default: the walk's opaque buckets go to the two-core renderer's backend by
   pointer instead of being copied into its queue; the bucket takes a fresh block from a pool of
   `DKR_SPLIT_REF_BLOCKS` (default 16, ~29 KB each) and gets the old one back once the backend has drawn it; with no

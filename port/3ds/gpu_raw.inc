@@ -1,6 +1,6 @@
 /*
- * Raw GPU register words (roadmap P55 S3 / P60 F, DKR_RAW_REGS, off by default). Included by gfx_c3d.c after
- * write_settings_twice; the few hooks it needs in gfx_c3d.c are marked "DKR_RAW_REGS".
+ * Raw GPU register words (roadmap P55 S3 / P60 F, DKR_RAW_REGS, on by default on both consoles). Included by
+ * gfx_c3d.c after write_settings_twice; the few hooks it needs in gfx_c3d.c are marked "DKR_RAW_REGS".
  *
  * Through citro3d a draw costs the renderer core the setters (C3D_AlphaBlend, C3D_TexBind, C3D_SetTexEnv...), then
  * C3Di_UpdateContext encoding every group they marked and scanning all 2 x 96 float uniforms, 2 x 4 integer ones and
@@ -145,8 +145,9 @@ static void PLAT_COLD raw_build_draw_words(void) {
 /* Read with the other switches (read_switches): whether raw words are wanted, and the check. */
 static void PLAT_COLD raw_read_switches(void) {
     // On by default on an Old 3DS (bench run 50 on 62ac36e: renderer core -4.3 ms on every track; with the karts'
-    // vertex maths on the GPU, DKR_NATIVE_GPU 1, game core -4.3 ms and renderer core -3.6 ms). Off in stereo 3D.
-    sRawWanted = plat_switch("DKR_RAW_REGS", plat_old_3ds()) != 0;
+    // vertex maths on the GPU, DKR_NATIVE_GPU 1, game core -4.3 ms and renderer core -3.6 ms) and, since New 3DS run
+    // 33 (#607: renderer core -2.2 ms on every track, GPU unchanged; P62 R), on a New 3DS too. Off in stereo 3D.
+    sRawWanted = plat_switch("DKR_RAW_REGS", 1) != 0;
 #ifndef PORT_RELEASE
     sRawCheck = plat_switch("DKR_RAW_REGS_CHECK", 0) != 0;
 #endif
