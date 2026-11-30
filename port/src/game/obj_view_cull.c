@@ -1,6 +1,8 @@
 /*
  * DKR_OBJ_VIEW_CULL (P71 candidate 1, proposals/3ds-shader-occlusion-lighting-p71.md; host count in
- * proposals/3ds-p71-obj-view-host-count.md): scenery objects wholly off the screen are not drawn. Off by default.
+ * proposals/3ds-p71-obj-view-host-count.md): scenery objects wholly off the screen are not drawn. On by default on
+ * an Old 3DS since Bench 16 (run 75, issue #649: Whale Bay game core -0.3..-0.4 ms, renderer -0.2 ms, Jungle Falls ~0,
+ * self-check 0 wrong); off on a New 3DS (not benched there). DKR_OBJ_VIEW_CULL=0 rolls it back.
  *
  * DKR never tests an object against the view: render_level_geometry_and_objects (tracks.c) draws every object in a
  * visible segment and inside its draw distance, and the walk then throws away the ones that land off the screen. The
@@ -83,7 +85,7 @@ static unsigned int sAllChecked, sAllWrong;
 
 static void read_switches(void) {
     sEpoch = gPlatSwitchEpoch;
-    sMode = plat_switch("DKR_OBJ_VIEW_CULL", 0);
+    sMode = plat_switch("DKR_OBJ_VIEW_CULL", plat_old_3ds() ? 1 : 0); // Old 3DS default: Bench 16 (run 75)
     sCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_OBJ_VIEW_CULL_CHECK", 0) : 0;
     sHalf = sMode == 2 || sCheck == 2;
     sInterp = plat_switch("DKR_INTERP60", 0);
