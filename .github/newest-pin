@@ -1,0 +1,4 @@
+# 3ds-newest holds only this commit's build (Port.yml "Publish the releases"; owner 2026-11-29: one unified build).
+# The unified Old 3DS test build: Confirm bench, Bench 16 object cull, Bench 17 racer cost (branch
+# claude/project-thread-kgpcr7). Change the commit to move the pin; delete this file to lift it.
+commit=5972fdd65c6905f708921a5d20e15a535f19a626
