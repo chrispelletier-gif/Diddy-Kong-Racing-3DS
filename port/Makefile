@@ -207,6 +207,9 @@ ifneq ($(TARGET),3ds)
   # The off-screen object count (port/src/game/obj_view_count.c, DKR_OBJ_VIEW_COUNT, P71): host only.
   GAME_DEFINES += -DPORT_OBJ_VIEW_COUNT=1
   SYS_CFLAGS += -DPORT_OBJ_VIEW_COUNT=1
+  # The track tiles count (port/host/track_tiles.c, DKR_TRACK_TILES_COUNT, Whale Bay cost finder step C): host only.
+  GAME_DEFINES += -DPORT_TRACK_TILES_COUNT=1
+  SYS_CFLAGS += -DPORT_TRACK_TILES_COUNT=1
 endif
 
 GAME_CFLAGS := $(ARCH) $(GAME_ARCH_FLAGS) $(OPT_FLAGS) $(PGO_FLAGS) $(COMMON_FLAGS) -std=gnu99 $(GAME_SYSINC) $(GAME_INCLUDES) $(GAME_DEFINES) \

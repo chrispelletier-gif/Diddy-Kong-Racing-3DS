@@ -2283,7 +2283,7 @@ static void show_overlay(void) {
                          s.renderedFrames ? s.counters[PROF_DRAWS] / s.renderedFrames : 0);
             }
             {
-                char mix[1024];
+                char mix[2048]; // (walk steps + the waits by kind)
                 if (gfx_split_backend_mix(0, mix, sizeof(mix)) > 0) {
                     port_log("%s", mix); // P54 2b-A (DKR_BACKEND_MIX)
                 }

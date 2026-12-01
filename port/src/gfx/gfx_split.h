@@ -91,6 +91,11 @@ int gfx_split_frame_cuts(int reader, char *out, int size); // P57 E step 2 (DKR_
 /* P61 M2 DKR_WALK_STEPS (gfx_rdp.c): the walk's ms a timed frame by step since this reader (0 the log: racers / track /
  * objects / all kinds; 1 the core window: all kinds) last asked, as one line; returns its length (0: none timed). */
 int gfx_walk_steps(int reader, char *out, int size);
+/* The draw kind the walk is in (port_drawtag.h PORT_DRAW_*), for the walk's waits by kind. */
+unsigned int gfx_walk_kind(void);
+/* Whale Bay cost finder step B: the walk's drains and ring waits by kind since this reader last asked, appended to the
+ * walk steps line (size 0: only starts the reader's window); returns its length. */
+int gfx_split_wait_kinds(int reader, char *out, int size);
 /* P75 U3 (gfx_governor.inc): the frame governor's per-race line (reset 1 starts the window; "" when off) and the
  * results' gov cells. */
 int gfx_governor_line(int reset, char *out, int size);

@@ -421,6 +421,10 @@ static COLD void walk_steps_end(void) {
     sWalkStepFrames++;
 }
 
+unsigned int gfx_walk_kind(void) {
+    return sDrawKind;
+}
+
 COLD int gfx_walk_steps(int reader, char *out, int size) {
     unsigned long long now[WSG_COUNT][WS_COUNT];
     double perTick = 1e3 / (double) plat_ticks_per_second(), ms[WSG_COUNT][WS_COUNT], all = 0.0;
@@ -458,6 +462,7 @@ COLD int gfx_walk_steps(int reader, char *out, int size) {
         if (size > 0) {
             out[0] = '\0';
         }
+        gfx_split_wait_kinds(reader, NULL, 0); // (the waits' window starts with the steps')
         return 0;
     }
     for (k = 0; k < WS_COUNT; k++) {
@@ -475,7 +480,10 @@ COLD int gfx_walk_steps(int reader, char *out, int size) {
                             ms[WSG_EFFECTS][k], ms[WSG_ALL][k]);
     }
     if (at < size) {
-        at += plat_snprintf(out + at, size - at, " %lu frames timed", (unsigned long) frames);
+        at += plat_snprintf(out + at, size - at, " %lu frames timed;", (unsigned long) frames);
+    }
+    if (at < size - 1) {
+        at += gfx_split_wait_kinds(reader, out + at, size - at); // (Whale Bay cost finder step B)
     }
     return at < size ? at : size - 1;
 }
@@ -4713,6 +4721,18 @@ static inline void res_params_matrix(float (*m)[4], GfxModelParams *params) {
  * The PORT_TRACK_TAG at dl[-1]: draws the track batch whose vertex load and triangles follow and returns how many
  * commands it used, or 0 to leave them to the walk.
  */
+#ifdef PORT_TRACK_TILES_COUNT
+/* DKR_TRACK_TILES_COUNT (host only, port/host/track_tiles.c): the native track's batches cut into tiles, counted. */
+void port_ttc_frame(unsigned int levelLoads);
+void port_ttc_batch(int seeThrough, const void *tris, int numTris, const void *verts, int numVerts, const float m[4][4],
+                    const short boxMin[3], const short boxMax[3]);
+void port_ttc_walk_kept(int seeThrough, int numTris);
+#define TTC_BATCH(...) port_ttc_batch(__VA_ARGS__)
+#define TTC_WALK_KEPT(...) port_ttc_walk_kept(__VA_ARGS__)
+#else
+#define TTC_BATCH(...) ((void) 0)
+#define TTC_WALK_KEPT(...) ((void) 0)
+#endif
 static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
     u32 w0, w1;
     s32 numVerts, count, textured, verdict, i;
@@ -4750,6 +4770,9 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
         e = track_find(tris, count, src, numVerts);
     }
     if (e == NULL) {
+        if (sDrawKind == PORT_DRAW_TRACK || sDrawKind == PORT_DRAW_SEE_THROUGH) {
+            TTC_WALK_KEPT(sDrawKind == PORT_DRAW_SEE_THROUGH, count);
+        }
         // A track batch the walk draws itself (scrolled in place, too big, a flat matrix...): like the CPU verdict
         // below, it must not come before the sorted triangles it may lie on.
         if (sTrackPending) {
@@ -4763,6 +4786,9 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
         model_params_matrix(m, &params);
     }
     verdict = gfxb_model_check(params.mtx, e->boxMin, e->boxMax);
+    if (sDrawKind == PORT_DRAW_TRACK || sDrawKind == PORT_DRAW_SEE_THROUGH) {
+        TTC_BATCH(sDrawKind == PORT_DRAW_SEE_THROUGH, tris, count, src, numVerts, params.mtx, e->boxMin, e->boxMax);
+    }
     if (verdict == GFX_MODEL_CPU) {
         sTrackStats[2]++;
         if (sTrackPending) {
@@ -4993,6 +5019,9 @@ static COLD void frame_env_switches(void) {
 
 static void track_frame_start(void) {
     u32 baked = sTrackBakedLoads == gPortLevelLoads; // track_bake made this level's table during its load
+#ifdef PORT_TRACK_TILES_COUNT
+    port_ttc_frame(gPortLevelLoads);
+#endif
     sNativeTrack = sNativeTrackSwitch && sGpuTransform;
     if (sTrackMeshCount > 0 && (!sNativeTrack || (sTrackLoads != gPortLevelLoads && !baked))) {
         gfx_split_drain(); // Frees go through the backend's frame slot, which the second renderer thread may be using

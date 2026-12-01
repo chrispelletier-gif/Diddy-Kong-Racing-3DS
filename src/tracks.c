@@ -435,17 +435,34 @@ void render_scene(Gfx **dList, Mtx **mtx, Vertex **vtx, Triangle **tris, s32 upd
         // Show weather effects in single player.
         if (gCurrentLevelHeader2->weatherEnable > 0 && numViewports < 2
 #ifdef TARGET_PORT
-            && !port_portrait_active()
+            && !port_portrait_active() && !port_skip_game_kind(PORT_DRAW_EFFECTS) // (cost rows: weather is an effect)
 #endif
         ) {
             weather_update(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, &gTrackTriPtr, tempUpdateRate);
         }
         lensflare_override(cam_get_active_camera());
+#ifdef TARGET_PORT
+        if (!port_skip_game_kind(PORT_DRAW_EFFECTS))
+#endif
         lensflare_render(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, cam_get_active_camera());
         port_draw_tag(gTrackDL++, PORT_DRAW_HUD);
         port_game_section(PORT_SEC_HUD);
 #ifdef TARGET_PORT
-        if (!port_portrait_active())
+        if (port_skip_game_kind(PORT_DRAW_HUD)) {
+            // DKR_SKIP_GAME_KINDS bit 8 (switch bench cost row): the HUD's draws, not its logic. The HUD runs (it starts
+            // the race: race_starting), and what it wrote is dropped, so the renderer never sees it: the most a cached
+            // HUD command list could save on the walk and core 1 (its build time is the "hud" game core section).
+            Gfx *hudDL = gTrackDL;
+            Mtx *hudMtx = gTrackMtxPtr;
+            Vertex *hudVtx = gTrackVtxPtr;
+            if (!port_portrait_active()) {
+                hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr,
+                                  get_racer_object_by_port(gSceneCurrentPlayerID), updateRate);
+            }
+            gTrackDL = hudDL;
+            gTrackMtxPtr = hudMtx;
+            gTrackVtxPtr = hudVtx;
+        } else if (!port_portrait_active())
 #endif
         hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, get_racer_object_by_port(gSceneCurrentPlayerID),
                           updateRate);
@@ -1945,6 +1962,12 @@ void render_level_geometry_and_objects(void) {
                      objCount - sp160);
 #endif
 
+#ifdef PORT_TRACK_TILES_COUNT
+    {
+        extern volatile int gPortTtcLevel; // DKR_TRACK_TILES_COUNT (port/host/track_tiles.c): the course, for its lines
+        gPortTtcLevel = get_settings()->courseId;
+    }
+#endif
 #ifdef PORT_OCCL_COUNT
     // DKR_OCCL_COUNT (host only, port/host/occl_count.c): counts the track batches hidden behind the track.
     port_occl_frame(&gViewProjMatrixF[0][0], gSceneActiveCamera->cameraSegmentID, gCurrentLevelModel,
@@ -2089,7 +2112,11 @@ void render_level_geometry_and_objects(void) {
     }
 
     PORT_LATE_PART(portLate, PORT_LATE_WAVES);
-    if (gWaveBlockCount != 0) {
+    if (gWaveBlockCount != 0
+#ifdef TARGET_PORT
+        && !port_skip_game_kind(PORT_DRAW_SEE_THROUGH) // (cost rows: the waves are drawn as see-through)
+#endif
+    ) {
         port_draw_tag(gTrackDL++, PORT_DRAW_SEE_THROUGH);
         waves_render(&gTrackDL, &gTrackMtxPtr, get_current_viewport());
     }
@@ -2146,8 +2173,13 @@ void render_level_geometry_and_objects(void) {
                 PORT_LATE_PART(portLate, PORT_LATE_SHIELDS);
                 OVC_TAG(obj, OVC_RACER_PARTS);
                 port_draw_tag(gTrackDL++, PORT_DRAW_EFFECTS);
-                render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
-                render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+#ifdef TARGET_PORT
+                if (!port_skip_game_kind(PORT_DRAW_EFFECTS)) // (cost rows)
+#endif
+                {
+                    render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                    render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                }
                 OVC_END();
             }
             PORT_LATE_PART(portLate, PORT_LATE_LOOP); // (Back to the pass's own work)

@@ -3803,7 +3803,12 @@ void render_object(Gfx **dList, Mtx **mtx, Vertex **verts, Object *obj) {
     if (obj->objectID == ASSET_OBJECT_ID_N64LOGO) {
         return;
     }
-    if (obj->behaviorId == BHV_RACER && port_skip_game_kind(PORT_DRAW_RACERS)) {
+    // DKR_SKIP_GAME_KINDS (switch bench cost rows): racers, effects (particles) and other objects by their draw kind,
+    // as tagged below; the sky dome only with the sky's bit. Their logic still runs.
+    if (port_skip_game_kind(obj == gSkydomeSegment               ? PORT_DRAW_SKY
+                            : obj->behaviorId == BHV_RACER          ? PORT_DRAW_RACERS
+                            : (obj->trans.flags & OBJ_FLAGS_PARTICLE) ? PORT_DRAW_EFFECTS
+                                                                      : PORT_DRAW_OBJECTS)) {
         return;
     }
 #endif

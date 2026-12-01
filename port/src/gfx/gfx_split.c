@@ -483,6 +483,52 @@ static inline void wake_backend(unsigned int op) {
     }
 }
 
+/*
+ * Whale Bay cost finder (2026-12-01, proposals/3ds-whale-bay-cost-finder-plan.md step B): the walk's waits for core 1
+ * by the draw kind being walked when each began (gfx_walk_kind): drains (gfx_split_drain, a wait until the queue is
+ * empty) apart from the other waits for ring room. The per-kind rdp times already leave these waits out
+ * (kind_switch_timed takes gfx_split_walk_waited_ns off), so this says where they fall, not what a kind costs. Debug
+ * builds only; printed after the walk steps line (gfx_walk_steps -> gfx_split_wait_kinds). Sum check (chk cell "wait
+ * kinds", read with DKR_WALK_STEPS on): each reader's per-kind sums since it last read must equal the totals within
+ * 0.05 ms. DKR_WALK_STEPS=2 breaks it on purpose (rule K6): once per check epoch the first wait counted is left out
+ * of its kind.
+ */
+#define WAIT_KINDS 16 // PORT_DRAW_KINDS rounded up (port_drawtag.h, up to 16 kinds)
+typedef struct {
+    unsigned long long drainNs[WAIT_KINDS], roomNs[WAIT_KINDS], drainTotalNs, roomTotalNs;
+    unsigned int drains[WAIT_KINDS], rooms[WAIT_KINDS], frames;
+} WaitKinds;
+static WaitKinds sWaitKinds, sWaitKindsRead[2];
+static volatile unsigned int sWaitKindsSeq; // Odd while the walk updates sWaitKinds (a reader skips the check then)
+static int sInDrain, sWaitKindsBreak;
+static unsigned int sWaitKindsBreakEpoch = ~0u;
+
+static void wait_kinds_add(int drain, unsigned long long ns) {
+    unsigned int kind;
+    int leaveOut;
+    if (!PLAT_DEBUG_TOOLS) {
+        return;
+    }
+    kind = gfx_walk_kind() & (WAIT_KINDS - 1);
+    leaveOut = sWaitKindsBreak && ns > 0 && sWaitKindsBreakEpoch != plat_checks_epoch();
+    if (leaveOut) {
+        sWaitKindsBreakEpoch = plat_checks_epoch(); // K6: in the total, not in its kind (once an epoch)
+    }
+    sWaitKindsSeq++;
+    __sync_synchronize();
+    if (drain) {
+        sWaitKinds.drains[kind]++;
+        sWaitKinds.drainNs[kind] += leaveOut ? 0 : ns;
+        sWaitKinds.drainTotalNs += ns;
+    } else {
+        sWaitKinds.rooms[kind]++;
+        sWaitKinds.roomNs[kind] += leaveOut ? 0 : ns;
+        sWaitKinds.roomTotalNs += ns;
+    }
+    __sync_synchronize();
+    sWaitKindsSeq++;
+}
+
 /* Waits until the ring has room for bytes more (SPLIT_RING_BYTES: until it is empty). */
 static void wait_for_room(unsigned int bytes) {
     if (sLines && SPLIT_RING_BYTES - (sWalk.head - sWalk.cachedTail) >= bytes) {
@@ -510,8 +556,14 @@ static void wait_for_room(unsigned int bytes) {
             int core = prof_walk_pause(); // P72 B: a sound callback while the walk waits is no kind's
             plat_sem_wait(sSpace);
             prof_walk_resume(core);
-            sWalkWaitNs += plat_time_ns() - start;
-            sWalkWaitTotalNs = sWalkWaitNs + sWalkWaitTakenNs;
+            {
+                unsigned long long ns = plat_time_ns() - start;
+                sWalkWaitNs += ns;
+                sWalkWaitTotalNs = sWalkWaitNs + sWalkWaitTakenNs;
+                if (!sInDrain) {
+                    wait_kinds_add(FALSE, ns); // (A drain's wait is counted whole, as the drain's)
+                }
+            }
         }
     }
     sWalk.cachedTail = sTail;
@@ -956,10 +1008,78 @@ void gfx_split_drain(void) {
     }
     sDrains++;
     if (sStarted && sWalk.head != sTail) {
-        unsigned long long start = plat_time_ns();
+        unsigned long long start = plat_time_ns(), ns;
+        sInDrain = TRUE;
         wait_for_room(SPLIT_RING_BYTES);
-        sDrainNs += plat_time_ns() - start;
+        sInDrain = FALSE;
+        ns = plat_time_ns() - start;
+        sDrainNs += ns;
+        wait_kinds_add(TRUE, ns);
     }
+}
+
+/* The walk's waits by kind since this reader last asked (see wait_kinds_add), appended as " walk waits by kind ...";
+ * size 0 only starts the reader's window. Returns the length written. */
+int gfx_split_wait_kinds(int reader, char *out, int size) {
+    static const char *const names[] = { "other", "track", "racers", "objects", "sky", "see-through", "effects",
+                                         "shadows", "HUD" };
+    WaitKinds now, *last = &sWaitKindsRead[reader & 1];
+    unsigned int seq = sWaitKindsSeq, frames, k;
+    unsigned long long drainSum = 0, roomSum = 0, drainAll, roomAll;
+    int at = 0, settled, wrong;
+    if (!PLAT_DEBUG_TOOLS) {
+        return 0;
+    }
+    __sync_synchronize();
+    now = sWaitKinds;
+    __sync_synchronize();
+    settled = (seq & 1) == 0 && seq == sWaitKindsSeq;
+    frames = now.frames - last->frames;
+    for (k = 0; k < WAIT_KINDS; k++) {
+        drainSum += now.drainNs[k] - last->drainNs[k];
+        roomSum += now.roomNs[k] - last->roomNs[k];
+    }
+    drainAll = now.drainTotalNs - last->drainTotalNs;
+    roomAll = now.roomTotalNs - last->roomTotalNs;
+    if (size <= 0) {
+        *last = now;
+        return 0;
+    }
+    out[0] = '\0';
+    if (!settled) {
+        return 0; // Caught mid-update: the window carries on to the next read
+    }
+    wrong = (drainAll > drainSum ? drainAll - drainSum : drainSum - drainAll) > 50000ULL ||
+            (roomAll > roomSum ? roomAll - roomSum : roomSum - roomAll) > 50000ULL;
+    if (plat_switch("DKR_WALK_STEPS", 0) != 0) {
+        plat_check_report("wait kinds", wrong);
+    }
+    if (frames == 0) {
+        frames = 1;
+    }
+    at = plat_snprintf(out, size, " walk waits by kind (ms a frame, %u frames; drains %.3f, ring waits %.3f):", frames,
+                       drainAll / 1e6 / frames, roomAll / 1e6 / frames);
+    for (k = 0; k < WAIT_KINDS && at < size; k++) {
+        unsigned int d = now.drains[k] - last->drains[k], r = now.rooms[k] - last->rooms[k];
+        if (d == 0 && r == 0) {
+            continue;
+        }
+        at += plat_snprintf(out + at, size - at, " %s drains %u/%.3f ring %u/%.3f,",
+                            k < sizeof(names) / sizeof(names[0]) ? names[k] : "?", d,
+                            (now.drainNs[k] - last->drainNs[k]) / 1e6 / frames, r,
+                            (now.roomNs[k] - last->roomNs[k]) / 1e6 / frames);
+    }
+    if (at < size) {
+        at += plat_snprintf(out + at, size - at, " sum check %s%s", wrong ? "WRONG" : "ok",
+                            sWaitKindsBreak ? " (broken on purpose, DKR_WALK_STEPS=2)" : "");
+    }
+    if (wrong) {
+        plat_log("wait kinds check: WRONG, drains by kind %.3f ms against %.3f, ring waits %.3f against %.3f%s",
+                 drainSum / 1e6, drainAll / 1e6, roomSum / 1e6, roomAll / 1e6,
+                 sWaitKindsBreak ? " (broken on purpose, DKR_WALK_STEPS=2)" : "");
+    }
+    *last = now;
+    return at < size ? at : size - 1;
 }
 
 /* P53: between frames (a level load's texture uploads), wakes an idle backend thread for what is queued, which
@@ -1050,6 +1170,12 @@ int gfx_split_frame_start(int direct, int holdCores) {
     }
     sActive = TRUE;
     sCoresHeld = FALSE;
+    if (PLAT_DEBUG_TOOLS) {
+        sWaitKindsBreak = plat_switch("DKR_WALK_STEPS", 0) == 2; // (the wait kinds' K6 break)
+        sWaitKindsSeq++;
+        sWaitKinds.frames++;
+        sWaitKindsSeq++;
+    }
     choose_backend();
     plat_split_backend_priority();
     sWakeBytes = (unsigned int) plat_switch("DKR_SPLIT_WAKE_KB", 16) * 1024u;
