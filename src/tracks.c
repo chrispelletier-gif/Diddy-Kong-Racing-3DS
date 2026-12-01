@@ -2234,7 +2234,7 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
     s32 textureFlags;
 #ifdef TARGET_PORT
     s32 nativeTrack;
-    s32 nativeDraw, anyNative = FALSE;
+    s32 nativeDraw, anyNative = FALSE, trackNmat;
     if (port_portrait_active()) {
         return; // The portrait camera shows the model alone.
     }
@@ -2243,6 +2243,7 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
     }
     nativeTrack = port_native_track();
     nativeDraw = port_native_draw();
+    trackNmat = (nativeTrack && nativeDraw) ? port_track_nmat() : 0;
 #endif
     port_draw_tag(gTrackDL++, nonOpaque ? PORT_DRAW_SEE_THROUGH : PORT_DRAW_TRACK);
     //! @bug: batchInfo is uninitalized
@@ -2354,6 +2355,25 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
             gDPSetPrimColor(gTrackDL++, 0, 0, 255, 255, 255, 255);
         } else {
 #ifdef PICA_ALL
+            if (trackNmat) {
+                // P79 L1 (DKR_TRACK_NMAT, port_drawtag.h PORT_NTRACK_TAG): the material by id; its lists only when
+                // captured (with the self-check, every time as before, so the renderer can compare).
+                int capture;
+                s32 id = port_nmat_key(texture, batchFlags, texOffset, &capture);
+                if (capture) {
+                    gForceFlags = TRUE;
+                    gCurrentTextureHeader = NULL;
+                    material_set(&gTrackDL, texture, batchFlags, texOffset);
+                    gDPNoOpTag(gTrackDL++, PORT_NMAT_TAG | id);
+                } else if (trackNmat == 2) {
+                    material_set(&gTrackDL, texture, batchFlags, texOffset);
+                }
+                gDPNoOpTag(gTrackDL++, PORT_NTRACK_TAG | id);
+                gSPVertexDKR(gTrackDL++, OS_K0_TO_PHYSICAL(vertices), numberVertices, 0);
+                gSPPolygon(gTrackDL++, OS_K0_TO_PHYSICAL(triangles), numberTriangles, texture != NULL);
+                anyNative = TRUE;
+                continue;
+            }
             // With the native track (NR4, DKR_NATIVE_TRACK) the batch goes to gfx_rdp.c native_track instead, which
             // draws it from a GPU copy with the GPU's vertex maths (T1, 2026-11-14: the records left it unused).
             if (nativeDraw && !nativeTrack) {

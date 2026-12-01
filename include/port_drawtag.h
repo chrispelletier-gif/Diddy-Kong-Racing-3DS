@@ -188,6 +188,24 @@ int port_native_mesh_for(int isRacer);
  */
 #define PORT_TRACK_TAG 0x50540000 /* "PT" */
 int port_native_track(void);
+/*
+ * P79 L1 (DKR_TRACK_NMAT, default 0, needs the native track and native draws): render_level_segment keys each track
+ * batch by its material (port_nmat_key) and puts PORT_NTRACK_TAG | material before the batch's vertex load and
+ * triangles instead of the material's texture and settings lists (they go in only when the material is captured:
+ * its commands in full, then PORT_NMAT_TAG | material). The renderer (gfx_rdp.c native_track) then draws the batch
+ * with the material's state instead of rebuilding it from what the lists left; a batch it can't take from its GPU copy
+ * is drawn the way a record is (native_record_slots), never by the walk with stale state.
+ * port_track_nmat: 0 off, 1 on, 2 the self-check (DKR_TRACK_NMAT_CHECK, test builds): the lists go in as well, so the
+ * renderer can compare the state they leave with the material's.
+ */
+#define PORT_NTRACK_TAG 0x50510000 /* "PQ" */
+int port_track_nmat(void);
+/* P79 L2 (DKR_SNOW_PACK, default 0, needs native draws): snow_render draws 16 snowflakes a record instead of one (the
+ * same vertices, triangles and order). */
+int port_snow_pack(void);
+/* P79 L3 (DKR_WAVE_PACK, default 0, needs native draws, not with DKR_WAVE_SHADER): waves_render draws as many rows of a
+ * wave tile's strips as fit 64 vertices as one record (each shared row of vertices made once) instead of one a row. */
+int port_wave_pack(void);
 int port_shadows_first(void); // DKR_SHADOWS_FIRST: solid objects' shadows drawn together first (tracks.c)
 /* DKR_OBJ_VIEW_CULL (P71, port/src/game/obj_view_cull.c): scenery objects wholly off the screen are not drawn. tracks.c
  * brackets its object loops with port_ovcull_scene / _scene_end; render_3d_model asks port_ovcull_skip after its state

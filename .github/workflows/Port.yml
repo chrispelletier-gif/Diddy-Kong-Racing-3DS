@@ -1023,6 +1023,61 @@ jobs:
             echo "::error::The kart two-matrix check broken on purpose (DKR_KART_MTX2_CHECK=2) reported nothing."
             exit 1
           fi
+      - name: Leftover records check (P79)
+        # P79 (proposals/3ds-leftover-records-p79-plan.md): L1 track batches by material id (DKR_TRACK_NMAT, with its
+        # self-check DKR_TRACK_NMAT_CHECK=1 comparing each batch's material with what its lists set, and the material key
+        # hash fix it turns on), L2 snowflakes 16 a record (DKR_SNOW_PACK) and L3 wave rows packed (DKR_WAVE_PACK) must
+        # draw identical frames with the Old 3DS defaults, on the levels scenario and the leftover tracks (waves, snow),
+        # and the check must say 0 wrong. L4 (DKR_GPU_LEFTOVERS, GPU vertex maths: rounds differently, so not compared)
+        # with its self-check (DKR_GPU_LEFTOVERS_CHECK=1: every corner the CPU path's way too) must say 0 wrong.
+        # Rule K6: each check broken on purpose (=2) must report WRONG, and the L2 and L3 breaks (=2: a flake or a wave
+        # row left out of each record) must change frames.
+        run: |
+          rom="$RUNNER_TEMP/rom/baserom.z64"
+          o="$RUNNER_TEMP/p79"
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --base port/build/host/dkr --head-env DKR_TRACK_NMAT=1 --head-env DKR_TRACK_NMAT_CHECK=1 \
+            --head-env DKR_SNOW_PACK=1 --head-env DKR_WAVE_PACK=1 --only levels,leftover-tracks --out "$o/same" \
+            --max-images 0 --no-repeat-check --fail-on-diff &
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --head-env DKR_TRACK_NMAT_CHECK=2 --head-env DKR_GPU_LEFTOVERS_CHECK=2 --only levels \
+            --out "$o/broken" --max-images 0 --no-repeat-check > /dev/null &
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --head-env DKR_GPU_LEFTOVERS_CHECK=1 --only leftover-tracks --out "$o/gpu" --max-images 0 \
+            --no-repeat-check > /dev/null &
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --base port/build/host/dkr --head-env DKR_SNOW_PACK=2 --head-env DKR_WAVE_PACK=2 --only leftover-tracks \
+            --out "$o/pack-broken" --max-images 0 --no-repeat-check > "$o-pack-broken.txt" &
+          fail=0
+          for job in $(jobs -p); do wait $job || fail=1; done
+          same=$(find "$o/same/runs" -path "*/head/log.txt")
+          broken=$(find "$o/broken/runs" -path "*/head/log.txt")
+          gpu=$(find "$o/gpu/runs" -path "*/head/log.txt")
+          grep -h "track nmat\|gpu leftovers" $same $broken $gpu | tail -n 6
+          if [ $fail -ne 0 ]; then
+            echo "::error::A leftover records switch changed frames or a run failed (see the frame regression above)."
+            exit 1
+          fi
+          if grep -q "track nmat check: a batch" $same || ! grep -q "track nmat check: [1-9][0-9]* checked, 0 wrong" $same; then
+            echo "::error::The track material check found a wrong material or never ran (DKR_TRACK_NMAT_CHECK=1)."
+            exit 1
+          fi
+          if grep -q "gpu leftovers check: a " $gpu || ! grep -q "gpu leftovers check: [1-9][0-9]* draws compared, 0 wrong" $gpu; then
+            echo "::error::The GPU leftovers check found a wrong corner or never ran (DKR_GPU_LEFTOVERS_CHECK=1)."
+            exit 1
+          fi
+          if ! grep -q "track nmat check: .* (WRONG)" $broken; then
+            echo "::error::The track material check broken on purpose (DKR_TRACK_NMAT_CHECK=2) reported nothing."
+            exit 1
+          fi
+          if ! grep -q "gpu leftovers check: .* (WRONG)" $broken; then
+            echo "::error::The GPU leftovers check broken on purpose (DKR_GPU_LEFTOVERS_CHECK=2) reported nothing."
+            exit 1
+          fi
+          if grep -Eq "\| leftover-tracks \| [0-9]+ \| 0 \|" "$o-pack-broken.txt"; then
+            echo "::error::Snow and waves packed with a flake and a row left out (=2) changed no frame: the frame test can't see them."
+            exit 1
+          fi
       # P56 D: the 3DS backend (port/3ds/gfx_c3d.c) on the PC through the real citro3d, fed the draws the host build
       # records in the frame regression scenarios. Fails when this commit changes the backend's command words
       # (unless the commit message says "backend-change: expected") or when the state cache leaves a GPU register

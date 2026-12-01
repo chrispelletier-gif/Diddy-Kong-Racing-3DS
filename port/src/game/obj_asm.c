@@ -175,6 +175,9 @@ static NMatKey sNMatKeys[NMAT_KEYS];
 static u32 sNMatCount;
 static unsigned int sNMatLevel = 0xFFFFFFFFu;
 static int sNativeDraw, sNativeLeftovers;
+static int sNMatHashHi; // P79 DKR_NMAT_HASH: port_nmat_key takes the hash's high bits
+static int sSnowPack, sWavePack; // P79 L2 (DKR_SNOW_PACK), L3 (DKR_WAVE_PACK)
+static int sTrackNmat; // P79 L1 (DKR_TRACK_NMAT): 1 on, 2 with its self-check's lists (port_track_nmat)
 static int sKartStamp; // P72 A (DKR_KART_STAMP)
 static int sKartStampCheckGame; // DKR_KART_STAMP_CHECK's game side (port_kart_stamp_bump)
 static int sKartKit;      // P77 (DKR_KART_KIT): 1 a racer's opaque pass as one record, 3 also K5 (port_kit_shade_*)
@@ -202,6 +205,15 @@ static void nmat_level_reset(void) {
         sKartStamp = sNativeDraw && (plat_switch("DKR_KART_STAMP", 0) != 0 || sKartStampCheckGame);
         // P53: the native frame stream's game side, on by default on an Old 3DS (gfx_rdp.c read_switches).
         sNativeLeftovers = sNativeDraw && plat_switch("DKR_NATIVE_LEFTOVERS", plat_old_3ds()) != 0;
+        // P79 L1: track batches by material id (default off; the renderer reads DKR_TRACK_NMAT_CHECK itself)
+        sTrackNmat = sNativeDraw && plat_switch("DKR_TRACK_NMAT", 0) != 0 ? 1 : 0;
+        if (PLAT_DEBUG_TOOLS && sNativeDraw && plat_switch("DKR_TRACK_NMAT_CHECK", 0) != 0) {
+            sTrackNmat = 2;
+        }
+        sNMatHashHi = plat_switch("DKR_NMAT_HASH", sTrackNmat != 0) != 0;
+        // L2 and L3: 2 is the host frame test's break (rule K6: a snowflake / a wave row left out of each record)
+        sSnowPack = sNativeDraw ? plat_switch("DKR_SNOW_PACK", 0) : 0;
+        sWavePack = sNativeDraw ? plat_switch("DKR_WAVE_PACK", 0) : 0;
 #ifdef PORT_NATIVE_OPS
         // The game's draw-state calls write native ops with native draws (include/port_nops.h; DKR_NATIVE_OPS=0: N64
         // commands with native draws still on).
@@ -519,6 +531,21 @@ int port_native_particles(void) {
     return sNativeParticles;
 }
 
+int port_snow_pack(void) {
+    nmat_level_check();
+    return sSnowPack;
+}
+
+int port_wave_pack(void) {
+    nmat_level_check();
+    return sWavePack;
+}
+
+int port_track_nmat(void) {
+    nmat_level_check();
+    return sTrackNmat;
+}
+
 int port_native_leftovers(void) {
     nmat_level_check();
     return sNativeLeftovers;
@@ -542,8 +569,14 @@ void port_nmat_texture_freed(const void *start, const void *end) {
 
 int port_nmat_key(const void *texture, int flags, int texOffset, int *capture) {
     u32 h = (u32) ((((size_t) texture >> 3) ^ (u32) flags * 31u ^ (u32) texOffset * 131u ^
-                    (u32) gBlockedRenderFlags * 7u ^ (u32) gUseDirectionalLighting) * 2654435761u) % NMAT_KEYS, i;
+                    (u32) gBlockedRenderFlags * 7u ^ (u32) gUseDirectionalLighting) * 2654435761u), i;
     nmat_level_check();
+    // P79: the track's keys (animated textures: a key per frame of the texture, texOffset in bits 14 and up) all
+    // fell on a few slots with the product's low bits (texOffset * 131 has none below bit 14), so the 16 probes ran out
+    // and the table was emptied and every material captured again: on Whale Bay about every 20 frames with L1 on, and
+    // 18 times in 1100 frames even without it (host, 2026-12-01).
+    // DKR_NMAT_HASH (on with DKR_TRACK_NMAT unless set): the product's high bits (Knuth) for every key.
+    h = sNMatHashHi ? (h >> 22) % NMAT_KEYS : h % NMAT_KEYS;
     for (i = 0; i < 16; i++) {
         u32 id = (h + i) % NMAT_KEYS;
         NMatKey *k = &sNMatKeys[id];

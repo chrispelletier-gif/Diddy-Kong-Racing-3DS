@@ -60,6 +60,16 @@ SCENARIOS = [
         "optional": True,
         "env": {"DKR_WARP": "8,29,20,13", "DKR_WARP_SECONDS": "10"},
     },
+    {
+        # P79 (leftover records): the tracks with the most of them, 300 race frames each. Only with --only.
+        "name": "leftover-tracks",
+        "about": "Whale Bay and Pirate Lagoon (waves), Walrus Cove and Everfrost Peak (snow), Jungle Falls, "
+                 "Spaceport Alpha, 10 s of AI racing each",
+        "frames": 450 + (10 * 30 + 30) * 6,
+        "every": 15,
+        "optional": True,
+        "env": {"DKR_WARP": "8,4,6,13,29,15", "DKR_WARP_SECONDS": "10"},
+    },
 ]
 
 # Levels for the "levels" scenario (ASSET_LEVEL_* ids).

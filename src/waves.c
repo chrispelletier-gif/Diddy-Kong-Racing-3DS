@@ -36,6 +36,17 @@ f32 *D_800E304C[9] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 
 Vertex *gWaveVertices[FRAME_BUFFERS * 2];
 Triangle *gWaveTriangles[FRAME_BUFFERS * 2];
+#ifdef TARGET_PORT
+/*
+ * P79 L3 (DKR_WAVE_PACK, port_drawtag.h port_wave_pack): a tile's strip rows drawn as one record per group of rows
+ * (as many as fit 64 vertices) instead of one record a row. Row j's triangles are gWaveTriangles' with each vertex
+ * index moved by (j % rows a group) rows of vertices, so a group's record reads its vertices from its first row's.
+ * Made again whenever waves_update writes a buffer's texture coordinates (gWavePackedOk: made since).
+ */
+static Triangle *gWavePacked[FRAME_BUFFERS * 2];
+static u8 gWavePackedOk[FRAME_BUFFERS * 2];
+
+#endif
 Triangle D_800E3090[FRAME_BUFFERS * 2] = {
     { { { BACKFACE_DRAW, 0, 2, 1 } }, { { { 0, 0 } } }, { { { 0, 0 } } }, { { { 0, 0 } } } },
     { { { BACKFACE_DRAW, 1, 2, 3 } }, { { { 0, 0 } } }, { { { 0, 0 } } }, { { { 0, 0 } } } },
@@ -151,6 +162,49 @@ s32 gWavePowerDivisor;
  * Free all Wavegen data from memory.
  * Has safety checks to ensure what it's freeing exists, first.
  */
+#ifdef TARGET_PORT
+static s32 wave_pack_group(void) {
+    s32 rows = 64 / (gWaveController.subdivisions + 1) - 1;
+    return rows > gWaveController.subdivisions ? gWaveController.subdivisions : rows;
+}
+
+static void wave_pack_build(s32 buf) {
+    s32 sub = gWaveController.subdivisions, group = wave_pack_group(), j, t, n = sub << 1;
+    Triangle *dst = gWavePacked[buf];
+    const Triangle *src = gWaveTriangles[buf];
+    if (dst == NULL || group < 1) {
+        return;
+    }
+    for (j = 0; j < sub; j++) {
+        s32 add = (j % group) * (sub + 1);
+        for (t = 0; t < n; t++) {
+            Triangle *d = &dst[j * n + t];
+            *d = src[j * n + t];
+            d->vi0 += add;
+            d->vi1 += add;
+            d->vi2 += add;
+        }
+    }
+    gWavePackedOk[buf] = TRUE;
+}
+
+/* A tile's strips (its vertices from vtx) as records of a group of rows each. FALSE: not packed, draw them row by row. */
+static s32 wave_pack_draw(s32 buf, s32 waveMat, Vertex *vtx) {
+    s32 sub = gWaveController.subdivisions, group = wave_pack_group(), j;
+    if (waveMat < 0 || group < 1 || !gWavePackedOk[buf] || !port_wave_pack()) {
+        return FALSE;
+    }
+    for (j = 0; j < sub; j += group) {
+        s32 rows = (sub - j) < group ? (sub - j) : group;
+        // (DKR_WAVE_PACK=2: each record's last row left out, rule K6's break for the host frame test)
+        s32 drawn = (port_wave_pack() == 2 && rows > 1) ? rows - 1 : rows;
+        port_native_record(&gWaveDL, waveMat, &vtx[j * (sub + 1)], (rows + 1) * (sub + 1),
+                           &gWavePacked[buf][j * (sub << 1)], drawn * (sub << 1), 1, 1);
+    }
+    return TRUE;
+}
+#endif
+
 void waves_free(void) {
     TextureHeader *tempTex;
     s32 *tempMem;
@@ -160,6 +214,11 @@ void waves_free(void) {
     FREE_MEM(D_800E304C[0]);
     FREE_MEM(gWaveVertices[0]);
     FREE_MEM(gWaveTriangles[0]);
+#ifdef TARGET_PORT
+    FREE_MEM(gWavePacked[0]);
+    __builtin_memset(gWavePacked, 0, sizeof(gWavePacked));
+    __builtin_memset(gWavePackedOk, 0, sizeof(gWavePackedOk));
+#endif
     FREE_TEX(gWaveTextureHeader);
     FREE_MEM(D_800E30D4);
     FREE_MEM(gWaveModel);
@@ -208,6 +267,13 @@ void waves_alloc(void) {
     for (i = 1; i < temp; i++) {
         gWaveTriangles[i] = (Triangle *) (((u32) gWaveTriangles[0]) + allocSize * i);
     }
+#ifdef TARGET_PORT
+    gWavePacked[0] = (Triangle *) mempool_alloc_big(allocSize * temp, COLOUR_TAG_CYAN);
+    for (i = 0; i < FRAME_BUFFERS * 2; i++) {
+        gWavePacked[i] = i < temp ? (Triangle *) (((u32) gWavePacked[0]) + allocSize * i) : NULL;
+        gWavePackedOk[i] = FALSE;
+    }
+#endif
     gWaveTextureHeader = load_texture(gWaveController.textureId);
 }
 
@@ -1038,6 +1104,11 @@ void waves_update(s32 updateRate) {
         var_t5++;
         var_ra++;
     }
+#ifdef TARGET_PORT
+    for (k = 0; k < var_t2; k++) {
+        wave_pack_build(gWaveVertexFlip + k * FRAME_BUFFERS); // P79 L3: this buffer's texture coordinates changed
+    }
+#endif
 
     D_800E3090[2 * gWaveVertexFlip].uv0.u = gWaveUVTable[0].u;
     D_800E3090[2 * gWaveVertexFlip].uv0.v = gWaveUVTable[0].v;
@@ -1282,6 +1353,11 @@ void waves_render(Gfx **dList, Mtx **mtx, s32 viewportID) {
 #ifdef TARGET_PORT
                             waveTag = sPortWavesFrame ? port_wave_tag(gWaveBlockIDs[i], sp11C * 2 + var_fp, viewportID,
                                 &gWaveVertices[gWaveVertexFlip + (viewportID >> 1) * FRAME_BUFFERS][var_t0]) : NULL;
+                            if (!sPortWavesFrame &&
+                                wave_pack_draw(gWaveVertexFlip + (viewportID >> 1) * FRAME_BUFFERS, waveMat,
+                                               &gWaveVertices[gWaveVertexFlip + (viewportID >> 1) * FRAME_BUFFERS][var_t0])) {
+                                j = gWaveController.subdivisions; // P79 L3: drawn by groups of rows
+                            } else
 #endif
                             for (j = 0; j < gWaveController.subdivisions; j++) {
                                 vtx = &gWaveVertices[gWaveVertexFlip + (viewportID >> 1) * FRAME_BUFFERS][var_t0];
@@ -1328,6 +1404,11 @@ void waves_render(Gfx **dList, Mtx **mtx, s32 viewportID) {
 #ifdef TARGET_PORT
                 waveTag = sPortWavesFrame ? port_wave_tag(gWaveBlockIDs[i], 0, viewportID,
                     &gWaveVertices[gWaveVertexFlip + (viewportID >> 1) * FRAME_BUFFERS][var_t0]) : NULL;
+                if (!sPortWavesFrame &&
+                    wave_pack_draw(gWaveVertexFlip + (viewportID >> 1) * FRAME_BUFFERS, waveMat,
+                                   &gWaveVertices[gWaveVertexFlip + (viewportID >> 1) * FRAME_BUFFERS][var_t0])) {
+                    j = gWaveController.subdivisions; // P79 L3: drawn by groups of rows
+                } else
 #endif
                 for (j = 0; j < gWaveController.subdivisions; j++) {
                     vtx = &gWaveVertices[gWaveVertexFlip + (viewportID >> 1) * FRAME_BUFFERS][var_t0];

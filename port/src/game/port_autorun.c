@@ -44,7 +44,8 @@
  *                                     them flipped together (default all).
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
  *                                     23 (stamp and rdp sound checks), 4 Bench 24 (kart kit), 5 Bench 25 (cost
- *                                     finder)); New 3DS: 6 the 3D bench, 7 the Intro line check; the Test run menu's
+ *                                     finder), 6 Bench 26 (leftover draws)); New 3DS: 7 the 3D bench, 8 the Intro line
+ *                                     check; the Test run menu's
  *                                     buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
@@ -224,6 +225,7 @@ enum BenchBatch {
     BATCH_K6_RECHECK, // 2026-12-01, Bench 23: the kart stamp and rdp sound checks again, their K6 breaks re-armed each race
     BATCH_KART_KIT, // P77 (2026-12-01): Bench 24, the kart kit (DKR_KART_KIT) and K5's skipped shades
     BATCH_COST, // 2026-12-01, Bench 25: Whale Bay cost finder (walk steps by kind, four kinds skipped; Bench 24 is P77's)
+    BATCH_LEFTOVER, // 2026-12-01, Bench 26: P79 leftover records (track materials, snow, waves, GPU leftovers)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -241,6 +243,7 @@ static const struct {
     { "Bench 23: stamp+rdp chk", 0 },
     { "Bench 24: kart kit", 1 }, // (the two-matrix shader draws the kit's heads)
     { "Bench 25: cost finder", 0 },
+    { "Bench 26: leftover draws", 0 },
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
 };
@@ -490,6 +493,37 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "effects skipped (measurement, looks wrong)", { "DKR_SKIP_GAME_KINDS=64", NULL }, -1, 1, 1, 0, BATCH_COST },
     { "objects skipped (measurement, looks wrong)", { "DKR_SKIP_GAME_KINDS=8", NULL }, -1, 1, 1, 0, BATCH_COST },
     { "HUD draws dropped (logic runs; measurement, looks wrong)", { "DKR_SKIP_GAME_KINDS=256", NULL }, -1, 1, 1, 0, BATCH_COST },
+    // Bench 26 (P79, 2026-12-01, proposals/3ds-leftover-records-p79-plan.md section 4): the last N64-shaped records on
+    // the game core. Whale Bay twice, Jungle Falls, EverFrost Peak (snow; sLeftoverTracks), full laps, today's defaults.
+    // L1 track batches by material id (DKR_TRACK_NMAT; no texture or settings lists a batch, no state rebuilt), the
+    // material key hash fix alone (DKR_NMAT_HASH: today the key table empties itself every ~60 frames on Whale Bay and
+    // every material is captured again; L1 turns it on with itself), L2 snowflakes 16 to a record (DKR_SNOW_PACK:
+    // EverFrost only, 0 elsewhere), L3 wave rows packed per tile (DKR_WAVE_PACK), and L4 the sky and the packed leftovers
+    // on the GPU's vertex maths (DKR_GPU_LEFTOVERS bits: 1 sky, 2 waves, 4 snow and line particles, 8 shadows; the
+    // karts' transform program, no new one). Read game core and core 1 ms against the usual races on each track, the
+    // log's "track nmat", "gpu leftovers" and the backend's program switch lines. Gates: a step becomes the Old 3DS
+    // default when it saves >= 0.3 ms game core on its tracks (all samples agree) and core 1 rises <= 1 ms; L4 bits only
+    // while core 1 stays under its frame. Checks race Whale Bay once, one lap: chk 0 wrong; each break (rule K6) chk 1
+    // wrong or more, with "WRONG" in the log.
+    { "L1 track batches by material id", { "DKR_TRACK_NMAT=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
+    { "material key hash fix alone", { "DKR_NMAT_HASH=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
+    { "L2 snowflakes 16 a record (EverFrost)", { "DKR_SNOW_PACK=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
+    { "L3 wave rows packed", { "DKR_WAVE_PACK=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
+    { "L1+L2+L3", { "DKR_TRACK_NMAT=1", "DKR_SNOW_PACK=1", "DKR_WAVE_PACK=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
+    { "L1+L2+L3 + sky on GPU maths (L4 1)",
+      { "DKR_TRACK_NMAT=1", "DKR_SNOW_PACK=1", "DKR_WAVE_PACK=1", "DKR_GPU_LEFTOVERS=1", NULL }, -1, 1, 1, 0,
+      BATCH_LEFTOVER },
+    { "L1+L2+L3 + all leftovers on GPU maths (L4 15)",
+      { "DKR_TRACK_NMAT=1", "DKR_SNOW_PACK=1", "DKR_WAVE_PACK=1", "DKR_GPU_LEFTOVERS=15", NULL }, -1, 1, 1, 0,
+      BATCH_LEFTOVER },
+    { "L1 track material self-check (1 lap, chk: 0 wrong)", { "DKR_TRACK_NMAT=1", "DKR_TRACK_NMAT_CHECK", NULL }, 0, 1,
+      1, 1, BATCH_LEFTOVER },
+    { "L1 track material check broken on purpose (K6, 1 lap, chk: 1 wrong)",
+      { "DKR_TRACK_NMAT=1", "DKR_TRACK_NMAT_CHECK", NULL }, 0, 2, 1, 1, BATCH_LEFTOVER },
+    { "L4 GPU leftovers self-check (1 lap, chk: 0 wrong)",
+      { "DKR_GPU_LEFTOVERS=15", "DKR_GPU_LEFTOVERS_CHECK", NULL }, 0, 1, 1, 1, BATCH_LEFTOVER },
+    { "L4 GPU leftovers check broken on purpose (K6, 1 lap, chk: 1 wrong)",
+      { "DKR_GPU_LEFTOVERS=15", "DKR_GPU_LEFTOVERS_CHECK", NULL }, 0, 2, 1, 1, BATCH_LEFTOVER },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -612,12 +646,15 @@ static const s8 sN3dsBatchTracks[] = { ASSET_LEVEL_HAUNTEDWOODS, ASSET_LEVEL_CRE
 static const s8 sCostTracks[] = { 8, 29, 8 };
 /* The Intro line check: Jungle Falls only (every row is a 1-lap check, so one track). */
 static const s8 sIntroLineTracks[] = { ASSET_LEVEL_JUNGLEFALLS };
+/* Bench 26 (P79 leftover records): Whale Bay twice, Jungle Falls, EverFrost Peak (the snow). */
+static const s8 sLeftoverTracks[] = { 8, 29, 13, 8 };
 static const s8 *batch_tracks(s32 batch) {
     return batch == BATCH_N3DS_INTRO_LINE ? sIntroLineTracks
            : batch >= BATCH_O3DS_END ? sN3dsBatchTracks
            : batch == BATCH_UNISON || batch == BATCH_BALANCE ? sUnisonTracks
            : batch == BATCH_KART_KIT                         ? sKitTracks
            : batch == BATCH_COST                             ? sCostTracks
+           : batch == BATCH_LEFTOVER                         ? sLeftoverTracks
                                                              : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
@@ -627,6 +664,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_UNISON || batch == BATCH_BALANCE ? (s32) ARRAY_COUNT(sUnisonTracks)
                             : batch == BATCH_KART_KIT                         ? (s32) ARRAY_COUNT(sKitTracks)
                             : batch == BATCH_COST                             ? (s32) ARRAY_COUNT(sCostTracks)
+                            : batch == BATCH_LEFTOVER                         ? (s32) ARRAY_COUNT(sLeftoverTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }

@@ -2901,12 +2901,18 @@ static s32 sNativeRecords; // DKR_NATIVE_RECORDS (R2): sprite, billboard and fla
 static s32 sWalkReject; // DKR_WALK_REJECT: a triangle command wholly off the screen is dropped before its set-up
 static u32 sWalkRejected, sWalkRejectedTris; // Commands and triangles dropped so (profiler)
 static s32 sNativeTrackSwitch; // DKR_NATIVE_TRACK (NR4), see native_track
+static s32 sTrackNmatCheck;    // DKR_TRACK_NMAT_CHECK (P79 L1, test builds): 1 the self-check, 2 broken on purpose (K6)
+static u32 sTrackNmatStats[5]; // L1: drawn by material, drawn as records (not from the GPU copy), dropped, checked, wrong
 static s32 sWaveSwitch;        // DKR_WAVE_SHADER (P65 rank 3), see native_wave
 static s32 sWaveCheck;         // DKR_WAVE_SHADER_CHECK: 1 compares the wave meshes with the game's sums, 2 breaks it (K6)
 static s32 sTrackBakeSwitch;  // DKR_TRACK_BAKE (P55 S1), see track_bake
 static s32 sTrackBakeCheck;   // DKR_TRACK_BAKE_CHECK: 1 the self-check, 2 the check broken on purpose (rule K6)
 static s32 sNativeGpuSwitch;   // DKR_NATIVE_GPU (core balance 2b-B): native kart (1) and object (2) draws, GPU maths
 static u32 sNGpuStats[3];      // native_gpu_draw's draws by the GPU, left out, left to the CPU
+static s32 sGpuLeftovers;      // DKR_GPU_LEFTOVERS (P79 L4, bits): 1 sky, 2 dynamic see-through, 4 dynamic effects, 8 shadows
+static s32 sGpuLeftoversCheck; // DKR_GPU_LEFTOVERS_CHECK (test builds): 1 the corner check, 2 broken on purpose (K6)
+static u32 sGpuLeftStats[4][3]; // L4 by bit: drawn by the GPU, left out, left to the CPU
+static u32 sGpuLeftChecks[2];  // L4 check: draws compared, wrong
 static s32 sKartCounts;        // DKR_KART_COUNTS (P65 rank 2): the native kart batches counted (kart_count)
 static s32 sKartBatch;         // DKR_KART_BATCH (P68): 1 same-material runs as one draw, 2 slim records (native_gpu_run)
 static s32 sKartBatchCheck;    // DKR_KART_BATCH_CHECK (test builds): 1 the check, 2-4 broken on purpose (rule K6)
@@ -3078,6 +3084,15 @@ static COLD void read_switches_now(void) {
     if (!sKartResident) {
         kart_res_drop_all(); // (a bench race before had them: their arena room goes back)
     }
+    // P79 L4: the sky and the packed leftovers (waves, snow, line particles, shadows) with the GPU's vertex maths,
+    // through the karts' native_gpu_draw (transform.v.pica, no new program). Bits, default 0: the bench decides each.
+    sGpuLeftovers = plat_switch("DKR_GPU_LEFTOVERS", 0) & 15;
+#if PLAT_DEBUG_TOOLS
+    sGpuLeftoversCheck = plat_switch("DKR_GPU_LEFTOVERS_CHECK", 0); // 2: broken on purpose (gpu_leftover_check)
+    if (sGpuLeftoversCheck != 0 && sGpuLeftovers == 0) {
+        sGpuLeftovers = 15;
+    }
+#endif
     // P68 step 5: kart batches of two vertex loads (two matrices) drawn by transform2.v.pica instead of the CPU path.
     sKartMtx2 = plat_switch("DKR_KART_MTX2", 0) != 0;
 #if PLAT_DEBUG_TOOLS
@@ -3117,6 +3132,9 @@ static COLD void read_switches_now(void) {
     // proposals/3ds-switch-bench-b2096b8-o3ds-results.md). The frame's fills are waited for with it (DKR_FILL_WAIT,
     // gfx_c3d.c), the Jungle Falls tunnel fix (T1). Off on a New 3DS, which is GPU-bound.
     sNativeTrackSwitch = plat_switch("DKR_NATIVE_TRACK", plat_old_3ds()) != 0;
+#if PLAT_DEBUG_TOOLS
+    sTrackNmatCheck = plat_switch("DKR_TRACK_NMAT_CHECK", 0); // P79 L1 (native_track_check); 2: broken on purpose
+#endif
     // P55 S1 (track_bake): the native track's meshes made during the level load, not the first time each is seen.
     sTrackBakeSwitch = plat_switch("DKR_TRACK_BAKE", 0) != 0;
     sTrackBakeCheck = plat_switch("DKR_TRACK_BAKE_CHECK", 0);
@@ -4757,7 +4775,11 @@ void port_ttc_walk_kept(int seeThrough, int numTris);
 #define TTC_BATCH(...) ((void) 0)
 #define TTC_WALK_KEPT(...) ((void) 0)
 #endif
-static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
+struct NMat;
+static s32 native_track_mat_ok(struct NMat *mat, u32 id);
+static s32 native_track_records(const Gfx *dl, s32 remaining, struct NMat *mat);
+static void native_track_state(struct NMat *mat, s32 textured, GfxDrawState *state, GfxModelParams *params);
+static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat) {
     u32 w0, w1;
     s32 numVerts, count, textured, verdict, i;
     const Vertex *src;
@@ -4770,17 +4792,17 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
 
     if (!sNativeTrack || remaining < 2 || g.billboard || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame) ||
         UNLIKELY(gGfxSweep) || REF_ACTIVE()) {
-        return 0;
+        return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
     }
     {
         PortCmd c;
         if (port_cmd(dl[0].words.w0, dl[0].words.w1, &c) != PCMD_VTX || c.flag) {
-            return 0;
+            return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
         }
         numVerts = c.count;
         src = (const Vertex *) seg_addr(c.addr);
         if (port_cmd(dl[1].words.w0, dl[1].words.w1, &c) != PCMD_TRI) {
-            return 0;
+            return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
         }
         tris = (const Triangle *) seg_addr(c.addr);
         count = c.count;
@@ -4802,7 +4824,7 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
         if (sTrackPending) {
             track_flush();
         }
-        return 0;
+        return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
     }
     if (sFlatNow && sFlatRes) {
         res_params_matrix(m, &params); // P55 S4 stage 2
@@ -4819,7 +4841,7 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
             // Whatever the walk draws next for the track must not come before what sorted triangles it may lie on.
             track_flush();
         }
-        return 0;
+        return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
     }
     // The vertex slots this load would have filled: no longer what they held.
     if (sAnyPending) {
@@ -4833,17 +4855,23 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
         sTrackStats[1]++;
         return 2;
     }
-    if (!sTriStateValid) {
-        build_draw_state(&sTriState, FALSE);
-        sTriStateValid = TRUE;
+    if (mat != NULL) {
+        // P79 L1: the material's state, tiles and fog bit (the lists that would have set them didn't run)
+        native_track_state(mat, textured, &state, &params);
+        sTrackNmatStats[0]++;
+    } else {
+        if (!sTriStateValid) {
+            build_draw_state(&sTriState, FALSE);
+            sTriStateValid = TRUE;
+        }
+        state = sTriState;
+        if (!textured) {
+            state.textures[0] = NULL;
+            state.textures[1] = NULL;
+        }
+        state.flat = 0;
+        model_params_rest(&state, g.fogMul, g.fogOffset, &params);
     }
-    state = sTriState;
-    if (!textured) {
-        state.textures[0] = NULL;
-        state.textures[1] = NULL;
-    }
-    state.flat = 0;
-    model_params_rest(&state, g.fogMul, g.fogOffset, &params);
     params.pad[1] = GFX_MODEL_PROG_TRACK; // P65 5b: the backend may draw it with the slim track shader (DKR_TRACK_SLIM)
     for (i = 0; i < e->numRuns; i++) {
         state.cullMode = e->runs[i].doubleSided ? 0 : frontCull;
@@ -4960,6 +4988,16 @@ static COLD void frame_logs_600(void) {
                  (unsigned) sTrackStats[4]);
         __builtin_memset(sTrackStats, 0, sizeof(sTrackStats));
     }
+    if ((sTrackNmatStats[0] | sTrackNmatStats[1] | sTrackNmatStats[2] | sTrackNmatStats[3]) != 0) {
+        // P79 L1 (DKR_TRACK_NMAT): CI and the bench read this line
+        plat_log("track nmat: %u drawn by material, %u as records, %u dropped (material gone)",
+                 (unsigned) sTrackNmatStats[0], (unsigned) sTrackNmatStats[1], (unsigned) sTrackNmatStats[2]);
+        if (sTrackNmatCheck) {
+            plat_log("track nmat check: %u checked, %u wrong%s", (unsigned) sTrackNmatStats[3],
+                     (unsigned) sTrackNmatStats[4], sTrackNmatStats[4] ? " (WRONG)" : "");
+        }
+        __builtin_memset(sTrackNmatStats, 0, sizeof(sTrackNmatStats));
+    }
     if (sSpriteGs) {
         plat_log("sprite points (DKR_SPRITE_GS %d): %lu points in %lu draws, %lu sprite tiles left as triangles (%lu "
                  "opaque, %lu flat, %lu other)", (int) sSpriteGs, sSprStats[0], sSprStats[2], sSprStats[1],
@@ -4983,6 +5021,21 @@ static COLD void frame_logs_600(void) {
         }
 #endif
         __builtin_memset(sTabStats, 0, sizeof(sTabStats));
+    }
+    if (sGpuLeftovers) {
+        // P79 L4: per bit, draws by the GPU / left out / left to the CPU
+        plat_log("gpu leftovers (DKR_GPU_LEFTOVERS %d): sky %u/%u/%u, see-through %u/%u/%u, effects %u/%u/%u, shadows "
+                 "%u/%u/%u (GPU / left out / CPU)", (int) sGpuLeftovers,
+                 (unsigned) sGpuLeftStats[0][0], (unsigned) sGpuLeftStats[0][1], (unsigned) sGpuLeftStats[0][2],
+                 (unsigned) sGpuLeftStats[1][0], (unsigned) sGpuLeftStats[1][1], (unsigned) sGpuLeftStats[1][2],
+                 (unsigned) sGpuLeftStats[2][0], (unsigned) sGpuLeftStats[2][1], (unsigned) sGpuLeftStats[2][2],
+                 (unsigned) sGpuLeftStats[3][0], (unsigned) sGpuLeftStats[3][1], (unsigned) sGpuLeftStats[3][2]);
+        if (sGpuLeftoversCheck) {
+            plat_log("gpu leftovers check: %u draws compared, %u wrong%s", (unsigned) sGpuLeftChecks[0],
+                     (unsigned) sGpuLeftChecks[1], sGpuLeftChecks[1] ? " (WRONG)" : "");
+        }
+        __builtin_memset(sGpuLeftStats, 0, sizeof(sGpuLeftStats));
+        __builtin_memset(sGpuLeftChecks, 0, sizeof(sGpuLeftChecks));
     }
     if (sNativeGpuSwitch) {
         plat_log("native GPU maths: %u draws by the GPU, %u left out, %u left to the CPU (GPU maths %s)",
@@ -6289,6 +6342,132 @@ static NOINLINE void native_record_slots(NMat *mat, const Vertex *vtx, s32 numVe
     sTriStateValid = FALSE;
 }
 
+/*
+ * P79 L1 (DKR_TRACK_NMAT, port_drawtag.h PORT_NTRACK_TAG): a track batch whose material is named by id. The material
+ * must still be good (the same rule as every record: else it is dropped this frame and captured again next frame);
+ * the batch is then drawn by native_track from its GPU copy with the material's state, or, where native_track would
+ * have left it to the walk, as a record (native_track_records): the walk's state is not the material's, as its lists
+ * didn't run.
+ */
+static NOINLINE s32 native_track_mat_ok(NMat *mat, u32 id) {
+    if (mat->valid && nmat_textures_ok(mat)) {
+        return TRUE;
+    }
+    mat->valid = FALSE;
+    gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
+    sNDrawStats[2]++;
+    sTrackNmatStats[2]++;
+    return FALSE;
+}
+
+static void native_track_state(NMat *mat, s32 textured, GfxDrawState *state, GfxModelParams *params) {
+    nmat_state(mat, state, textured);
+    state->flat = 0;
+    model_params_tiles(state, mat->tiles, mat->fog, g.fogMul, g.fogOffset, params);
+}
+
+static NOINLINE s32 native_track_records(const Gfx *dl, s32 remaining, NMat *mat) {
+    PortCmd c;
+    const Vertex *src;
+    s32 numVerts;
+    if (remaining < 2 || port_cmd(dl[0].words.w0, dl[0].words.w1, &c) != PCMD_VTX || c.flag) {
+        return 0; // (Not what render_level_segment writes)
+    }
+    numVerts = c.count;
+    src = (const Vertex *) seg_addr(c.addr);
+    if (port_cmd(dl[1].words.w0, dl[1].words.w1, &c) != PCMD_TRI || numVerts <= 0 || numVerts > MAX_VERTICES) {
+        return 0;
+    }
+    if (sAnyPending) {
+        forget_slots(0, numVerts);
+    }
+    native_record_slots(mat, src, numVerts, numVerts, (const Triangle *) seg_addr(c.addr), c.count, c.flag);
+    sTrackNmatStats[1]++;
+    sNDrawStats[0]++;
+    return 2;
+}
+
+/* Two tiles the same in what a draw reads from them */
+static s32 track_tile_same(const Tile *a, const Tile *b) {
+    return a->fmt == b->fmt && a->siz == b->siz && a->line == b->line && a->tmem == b->tmem &&
+           a->palette == b->palette && a->cms == b->cms && a->cmt == b->cmt && a->masks == b->masks &&
+           a->maskt == b->maskt && a->shifts == b->shifts && a->shiftt == b->shiftt && a->uls == b->uls &&
+           a->ult == b->ult && a->lrs == b->lrs && a->lrt == b->lrt;
+}
+
+/*
+ * DKR_TRACK_NMAT_CHECK (test builds): the game put the material's lists in as well, so g holds what they set. The
+ * state they leave (build_draw_state, the tiles, the fog bit) is compared with the material's. Rule K6: =2 drops the
+ * first texture of the first compared textured batch in each race (plat_checks_epoch), which must be reported.
+ */
+static u32 sTrackNmatBreakEpoch = ~0u;
+static u32 sTrackNmatShown;
+
+static NOINLINE COLD void native_track_check(NMat *mat, s32 textured) {
+    GfxDrawState ref, got;
+    s32 k, wrong = 0;
+    const char *what = NULL;
+    build_draw_state(&ref, FALSE);
+    if (!textured) {
+        ref.textures[0] = NULL;
+        ref.textures[1] = NULL;
+    }
+    nmat_state(mat, &got, textured);
+    if (sTrackNmatCheck == 2 && got.textures[0] != NULL && sTrackNmatBreakEpoch != plat_checks_epoch()) {
+        sTrackNmatBreakEpoch = plat_checks_epoch();
+        got.textures[0] = NULL; // Rule K6: broken on purpose
+    }
+    for (k = 0; k < 2; k++) {
+        if (ref.textures[k] != got.textures[k] &&
+            (ref.textures[k] == NULL || got.textures[k] == NULL || !same_cache_texture(ref.textures[k], got.textures[k]))) {
+            wrong = 1, what = k == 0 ? "texture 0" : "texture 1";
+        }
+        if ((ref.textures[k] != NULL || got.textures[k] != NULL) && !track_tile_same(&g.tiles[k], &mat->tiles[k])) {
+            wrong = 1, what = k == 0 ? "tile 0" : "tile 1";
+        }
+    }
+    if (__builtin_memcmp(&ref.combiner, &got.combiner, sizeof(ref.combiner)) != 0) {
+        wrong = 1, what = "combiner";
+    }
+    if (ref.blend != got.blend || ref.alphaTest != got.alphaTest || ref.alphaRef != got.alphaRef) {
+        wrong = 1, what = "blend or alpha test";
+    }
+    if (ref.depthTest != got.depthTest || ref.depthWrite != got.depthWrite || ref.decal != got.decal) {
+        wrong = 1, what = "depth";
+    }
+    if (ref.cullMode != got.cullMode) {
+        wrong = 1, what = "cull";
+    }
+    if (ref.fogEnabled != got.fogEnabled || ((g.geometryMode & G_FOG) != 0) != (mat->fog != 0)) {
+        wrong = 1, what = "fog";
+    }
+    sTrackNmatStats[3]++;
+    sTrackNmatStats[4] += (u32) wrong;
+    plat_check_report("track material", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sTrackNmatShown < 5) {
+        sTrackNmatShown++;
+        plat_log("track nmat check: a batch's material differs from what its lists set (%s), frame %d", what,
+                 (int) sFrameCount);
+    }
+}
+
+/* The PORT_NTRACK_TAG | id at dl[-1] */
+static NOINLINE s32 native_track_tag(const Gfx *dl, s32 remaining, u32 id) {
+    NMat *mat = &sNMats[id & (NMAT_MAX - 1)];
+    s32 used;
+    if (!native_track_mat_ok(mat, id)) {
+        return remaining >= 2 ? 2 : 0; // Dropped this frame (its vertex load and triangles with it)
+    }
+    if (UNLIKELY(sTrackNmatCheck) && remaining >= 2) {
+        PortCmd c;
+        if (port_cmd(dl[1].words.w0, dl[1].words.w1, &c) == PCMD_TRI) {
+            native_track_check(mat, c.flag);
+        }
+    }
+    used = native_track(dl, remaining, mat);
+    return used;
+}
+
 /* A sprite tile (port_native_sprite): its vertices, if any, go where the frame's appending load would have put them
  * (after a billboard's anchor, or after the slots loaded so far), and its two triangles use them. */
 static NOINLINE HOT void native_record_append(NMat *mat, const Vertex *vtx, s32 numVerts, const Triangle *tris,
@@ -7539,6 +7718,72 @@ static inline __attribute__((always_inline)) void native_gpu_corner(GfxModelVert
     v->a = src->a;
 }
 
+/*
+ * DKR_GPU_LEFTOVERS_CHECK (P79 L4, test builds): each leftover drawn by the GPU has its corners made the CPU path's
+ * way too (transform_vertices with the walk's matrix, then the screen mapping and fog_factor the record path uses) and
+ * compared with what the GPU's maths give for them (gfx_model_to_vertex, what the backend's shader works out): the
+ * position within a part in a thousand of w (the two round differently), the colour exactly and the fog factor within
+ * 1. Rule K6: =2 puts one corner's red one off once in each race (plat_checks_epoch), which must be reported.
+ */
+static u32 sGpuLeftBreakEpoch = ~0u;
+static u32 sGpuLeftShown;
+
+static NOINLINE COLD void gpu_leftover_check(const GfxModelParams *params, const Vertex *vtx, const NativeMesh *mesh,
+                                              s32 matrix) {
+    Viewport vp;
+    s32 i, wrong = 0;
+    const char *what = NULL;
+    viewport_init(&vp);
+    for (i = 0; i < (s32) mesh->numCorners; i++) {
+        const Vertex *src = &vtx[mesh->cornerVertex[i]];
+        RspVertex cpu;
+        GfxVertex gpu;
+        float sx, sy, tol;
+        GfxModelVertex mv = sNGpuVerts[i];
+        if (sGpuLeftoversCheck == 2 && sGpuLeftBreakEpoch != plat_checks_epoch()) {
+            sGpuLeftBreakEpoch = plat_checks_epoch();
+            mv.r ^= 1; // Rule K6: broken on purpose
+        }
+        transform_vertices(src, 1, &cpu, g.matrices[matrix]);
+        sx = cpu.x * vp.scaleX + cpu.w * vp.transX;
+        sy = cpu.y * vp.scaleY + cpu.w * vp.transY;
+        gfx_model_to_vertex(&gpu, &mv, params);
+        tol = 1e-3f * (cpu.w < 0.0f ? -cpu.w : cpu.w) + 1e-3f;
+        if (__builtin_fabsf(gpu.x - sx) > tol || __builtin_fabsf(gpu.y - sy) > tol ||
+            __builtin_fabsf(gpu.z - cpu.z) > tol || __builtin_fabsf(gpu.w - cpu.w) > tol) {
+            wrong = 1, what = "position";
+        }
+        if (!params->pad[0] && (gpu.r != src->r || gpu.g != src->g || gpu.b != src->b)) {
+            wrong = 1, what = "colour";
+        }
+        if (params->fog) {
+            s32 f = fog_factor(&cpu, params->fogMul, params->fogOffset);
+            if (f - (s32) gpu.a > 1 || (s32) gpu.a - f > 1) {
+                wrong = 1, what = "fog";
+            }
+        } else if (gpu.a != src->a) {
+            wrong = 1, what = "alpha";
+        }
+    }
+    sGpuLeftChecks[0]++;
+    sGpuLeftChecks[1] += (u32) wrong;
+    plat_check_report("gpu leftovers", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sGpuLeftShown < 5) {
+        sGpuLeftShown++;
+        plat_log("gpu leftovers check: a %s draw's corners differ from the CPU path's (%s), frame %d",
+                 sDrawKind == PORT_DRAW_SKY ? "sky" : sDrawKind == PORT_DRAW_SEE_THROUGH ? "see-through"
+                 : sDrawKind == PORT_DRAW_EFFECTS ? "effects" : "shadow", what, (int) sFrameCount);
+    }
+}
+
+/* P79 L4: the DKR_GPU_LEFTOVERS bit (0-3) a record of this kind falls under, or -1 */
+static inline s32 gpu_leftover_bit(s32 dynamic) {
+    s32 b = sDrawKind == PORT_DRAW_SKY && !dynamic ? 0
+          : !dynamic ? -1
+          : sDrawKind == PORT_DRAW_SEE_THROUGH ? 1 : sDrawKind == PORT_DRAW_EFFECTS ? 2 : sDrawKind == PORT_DRAW_SHADOWS ? 3 : -1;
+    return (b >= 0 && ((sGpuLeftovers >> b) & 1)) ? b : -1;
+}
+
 static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, s32 total, s32 count,
                                     const NativeMesh *mesh, s32 matrix, u8 frontCull) {
     GfxDrawState state;
@@ -7600,8 +7845,12 @@ static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, 
     if (sBatchCount > 0 || sModelCount > 0 || sMeshPartCount > 0) {
         flush_batch(); // What the CPU path left waiting came first
     }
-    if (!opaque_sortable(&state)) {
-        OPAQUE_FLUSH(); // Its order matters: after the held opaque draws, as the CPU path would be
+    if (!opaque_sortable(&state) || sDrawKind == PORT_DRAW_SKY) {
+        // Its order matters: after the held opaque draws, as the CPU path would be (the sky never joins them, P79 L4)
+        OPAQUE_FLUSH();
+    }
+    if (UNLIKELY(sGpuLeftoversCheck) && sDrawKind != PORT_DRAW_RACERS && sDrawKind != PORT_DRAW_OBJECTS) {
+        gpu_leftover_check(&params, vtx, mesh, matrix);
     }
     for (k = 0; k < 2; k++) {
         if (n[k] > 0) {
@@ -9126,6 +9375,26 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
         sObjTris[sDrawObj] += count;
         sNDrawStats[0]++;
         return 2;
+    }
+    if (UNLIKELY(sGpuLeftovers) && sGpuTransform && numLoads == 1 && !g.billboard && !REF_ACTIVE() &&
+        !UNLIKELY(sTracing)) {
+        // P79 L4 (DKR_GPU_LEFTOVERS): the sky and the dynamic see-through, effects and shadow records (a perspective
+        // matrix: native_dynamic_ok above) with the GPU's vertex maths, the karts' way.
+        s32 bit = gpu_leftover_bit(dynamic);
+        if (bit >= 0) {
+            u32 hidden = sNGpuStats[1];
+            if (native_gpu_draw(mat, textured, vtx, total, count, mesh, loads[0].matrix, frontCull)) {
+                sGpuLeftStats[bit][sNGpuStats[1] != hidden ? 1 : 0]++;
+                g.curMatrix = cur;
+                g.vertexIndex = 0;
+                g.flatVerts &= ~(((total >= 64) ? ~0ULL : ((1ULL << total) - 1)));
+                sMix.kinds[sDrawKind].verts += (unsigned long) total;
+                sObjTris[sDrawObj] += count;
+                sNDrawStats[0]++;
+                return 2;
+            }
+            sGpuLeftStats[bit][2]++;
+        }
     }
     if (UNLIKELY(sKartMtx2) && sNativeGpuSwitch && sGpuTransform && numLoads == 2 && !dynamic && !g.billboard &&
         sDrawKind == PORT_DRAW_RACERS && !REF_ACTIVE() && !UNLIKELY(sTracing) &&
@@ -10938,7 +11207,7 @@ static NOINLINE COLD void census_command(const Gfx *at, u32 w0, u32 w1, s32 dept
             census_add(at, depth, CENSUS_STATE, CENSUS_OP_KIND_TAG, NULL);
         } else if (w1 == PORT_NATIVE_TAG) {
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_MESH, NULL);
-        } else if (w1 == PORT_TRACK_TAG) {
+        } else if (w1 == PORT_TRACK_TAG || (w1 & 0xFFFF0000) == PORT_NTRACK_TAG) {
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL);
         } else if (w1 == PORT_WAVE_TAG) {
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL); // P65 rank 3: a wave tile
@@ -11255,7 +11524,10 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         s32 used = native_mesh(dl, remaining);
         dl += used;
     } else if (w1 == PORT_TRACK_TAG) {
-        s32 used = native_track(dl, remaining);
+        s32 used = native_track(dl, remaining, NULL);
+        dl += used;
+    } else if ((w1 & 0xFFFF0000) == PORT_NTRACK_TAG) {
+        s32 used = native_track_tag(dl, remaining, w1 & 0xFFFF); // P79 L1 (DKR_TRACK_NMAT)
         dl += used;
     } else if (w1 == PORT_WAVE_TAG) {
         s32 used = native_wave(dl, remaining);
