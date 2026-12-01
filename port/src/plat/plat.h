@@ -124,6 +124,9 @@ void plat_screen_hang_info(char *out, int size);
  */
 void plat_check_report(const char *name, int wrong);
 void plat_checks_take(unsigned *run, unsigned *wrong, const char **firstWrong);
+/* How many times plat_checks_take has started the totals again (each race's start and end): a check broken on purpose
+ * once (rule K6) fires again when this changes, so a race always counts its break, wherever an earlier one fired. */
+unsigned plat_checks_epoch(void);
 
 /* Monotonic time. */
 unsigned long long plat_time_ns(void);

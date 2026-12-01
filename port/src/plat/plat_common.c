@@ -827,6 +827,11 @@ void plat_trace(const char *name, const char *fmt, ...) {
 /* P59 E: the self-checks' totals (plat.h plat_check_report) */
 static unsigned sChecksRun, sChecksWrong;
 static const char *volatile sFirstWrong;
+static volatile unsigned sChecksEpoch;
+
+unsigned plat_checks_epoch(void) {
+    return sChecksEpoch;
+}
 
 void plat_check_report(const char *name, int wrong) {
     __atomic_fetch_add(&sChecksRun, 1, __ATOMIC_RELAXED);
@@ -843,4 +848,5 @@ void plat_checks_take(unsigned *run, unsigned *wrong, const char **firstWrong) {
     *wrong = __atomic_exchange_n(&sChecksWrong, 0, __ATOMIC_RELAXED);
     *firstWrong = sFirstWrong != NULL ? sFirstWrong : "";
     sFirstWrong = NULL;
+    sChecksEpoch++;
 }

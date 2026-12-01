@@ -42,8 +42,9 @@
  *   DKR_AUTORUN_SWITCH_CONFIGS=n,...  The races' switch sets: 0 every switch at its usual setting, n switch n-1 of
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
- *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22); New
- *                                     3DS: 3 the 3D bench; the Test run menu's buttons start
+ *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
+ *                                     23 (stamp and rdp sound checks)); New 3DS: 4 the 3D bench; the Test run menu's
+ *                                     buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -219,6 +220,7 @@ enum BenchBatch {
     BATCH_NONE,
     BATCH_UNISON, // P75 U0 + U1 (2026-11-30): every Old 3DS winner together with the idle map, the button run next
     BATCH_BALANCE, // P75 U3 + U4 (2026-12-01): Bench 22, core balance (the frame governor's two levers)
+    BATCH_K6_RECHECK, // 2026-12-01, Bench 23: the kart stamp and rdp sound checks again, their K6 breaks re-armed each race
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_COUNT
@@ -232,6 +234,7 @@ static const struct {
     { "", 0 },
     { "Bench 20: all winners", 0 },
     { "Bench 22: core balance", 0 },
+    { "Bench 23: stamp+rdp chk", 0 },
     { "3D bench", 0 }, // New 3DS
 };
 
@@ -419,6 +422,15 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       BATCH_BALANCE },
     { "sound core check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_NDSP_CORE=2", "DKR_NDSP_CORE_CHECK", NULL },
       0, 2, 1, 1, BATCH_BALANCE },
+    // Check re-run (2026-12-01): in Bench 17 (run 80) the kart stamp and rdp sound checks' K6 breaks said 0 wrong. Each
+    // break fired once from start-up, in the countdown's frames before the race's check totals start
+    // (plat_checks_take), so the race never counted it. They now fire once in each race's counted part
+    // (plat_checks_epoch). One lap each on Whale Bay: the checks must say 0 wrong (chk), the K6 rows 1 wrong or more and
+    // the log's "(broken on purpose)" line. DKR_KART_STAMP_CHECK 3 is the check with DKR_KART_STAMP 2; 2 is its break.
+    { "kart stamps, self-check (1 lap, chk: 0 wrong)", { "DKR_KART_STAMP_CHECK", NULL, NULL }, 0, 3, 1, 1, BATCH_K6_RECHECK },
+    { "kart stamp check broken on purpose (1 lap, K6)", { "DKR_KART_STAMP_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_K6_RECHECK },
+    { "rdp sound self-check (1 lap, chk: 0 wrong)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 1, 1, 1, BATCH_K6_RECHECK },
+    { "rdp sound check broken on purpose (1 lap, K6)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_K6_RECHECK },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*

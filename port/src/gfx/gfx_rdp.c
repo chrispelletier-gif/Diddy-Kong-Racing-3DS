@@ -2050,7 +2050,7 @@ static s32 sKindTimed;  // This frame times each kind (kind_frame_start)
  */
 static s32 sRdpNoSound;      // DKR_RDP_NO_SOUND
 static s32 sRdpSoundCheck;   // DKR_RDP_SOUND_CHECK
-static s32 sRdpBreakArmed = TRUE;
+static u32 sRdpBreakEpoch = ~0u; // plat_checks_epoch when the K6 break last fired: once in each race
 static unsigned long long sKindSoundTicks[PROF_KINDS];
 static unsigned long long sKindSound;  // gProfSoundInWalkNs at the last tag
 static unsigned long long sKindFrameStart, sKindFrameKinds, sKindFrameSound, sKindFrameWait; // (the check's sums)
@@ -2137,13 +2137,16 @@ static COLD void kind_switch_timed(void) {
         sKindSound = sound;
     }
     taken = soundTicks < spent ? soundTicks : spent;
-    if (PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && sRdpBreakArmed && taken == 0 && spent > 0) {
+    // (Armed once per check epoch, not once from start-up: run 80's break fired in the countdown, before the race's
+    // check totals began, so the race's chk said 0 wrong.)
+    s32 breakArmed = PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && sRdpBreakEpoch != plat_checks_epoch();
+    if (breakArmed && taken == 0 && spent > 0) {
         taken = 1; // (No callback may land in a walk at all, as on a fast PC: the break must not depend on one)
     }
     sKindFrameSound += taken;
     sKindFrameWait += waitTicks;
-    if (PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && taken > 0 && sRdpBreakArmed) {
-        sRdpBreakArmed = FALSE; // Rule K6's break: counted as taken out, but left in the kind, once
+    if (breakArmed && taken > 0) {
+        sRdpBreakEpoch = plat_checks_epoch(); // Rule K6's break: counted as taken out, but left in the kind, once
     } else {
         spent -= taken;
     }
@@ -2911,7 +2914,7 @@ static s32 sKartStampCheck;    // DKR_KART_STAMP_CHECK (test builds): 1 the chec
 enum { KST_HIT, KST_KEEP, KST_SAME, KST_CHANGED, KST_NONE, KST_KINDS };
 static u32 sKartStampRecs[KST_KINDS], sKartStampTris[KST_KINDS], sKartStampChecks, sKartStampWrong;
 static u32 sKartStampCheckShown, sKartStampLate, sKartStampUnknown;
-static s32 sKartStampBreakArmed = TRUE; // DKR_KART_STAMP_CHECK 2 breaks once (its own: not the resident check's)
+static u32 sKartStampBreakEpoch = ~0u; // DKR_KART_STAMP_CHECK 2 breaks once a race (plat_checks_epoch; its own)
 static void kart_stamp_log(void);
 static void kart_res_drop_all(void);
 static s32 sKartMtx2;          // DKR_KART_MTX2 (P68 step 5): two-load kart batches by the two-matrix shader
@@ -8006,9 +8009,11 @@ static NOINLINE KartRes *kart_res_look_body(NativeMesh *m, const Vertex *vtx, s3
         // construction, so its vertices aren't read. Anything else goes to the compare below, as before.
         same = stamp != 0 && stamp == s->stamp && vtx == s->stampVtx && (u32) sFrameCount - s->seen <= 2;
         s32 planted = FALSE;
-        if (PLAT_DEBUG_TOOLS && sKartStampCheck == 2 && !same && sKartStampBreakArmed && s->gpu != NULL &&
+        if (PLAT_DEBUG_TOOLS && sKartStampCheck == 2 && !same && sKartStampBreakEpoch != plat_checks_epoch() &&
+            s->gpu != NULL &&
             stamp != 0 && __builtin_memcmp(s->shadow, vtx, (u32) total * sizeof(Vertex)) != 0) {
-            sKartStampBreakArmed = FALSE; // Rule K6's break: a changed record taken as stamped unchanged, once
+            sKartStampBreakEpoch = plat_checks_epoch(); // Rule K6's break: a changed record taken as stamped unchanged,
+                                                         // once a race (run 80's fired in the countdown, uncounted)
             same = planted = TRUE;
         }
         if (!same) {
