@@ -316,6 +316,14 @@ static const BenchSwitch sSwitchesNative[] = {
     // other rows with raw words off when a usual 0 put the switch back for every race.
     { "raw register words, self-check (1 lap, chk: 0 wrong)", { "DKR_RAW_REGS", "DKR_RAW_REGS_CHECK", NULL }, -1, 1, 1,
       1 },
+    // Hovercraft at 60 fps (2026-12-01, 0.4 TODO "turns faster than the N64"): it floated twice as high in water as at
+    // 30 fps, fixed by DKR_HOVER_LIFT (default on, port_rate.c). Only Whale Bay races a hovercraft, so only its races
+    // count: the self-check must say 0 wrong there (log "hover float ... ok", depth about 1.6), and the break (the old
+    // half lift, rule K6) 1 wrong (depth about 0.85). The other tracks' races of these rows report nothing (chk 0 0).
+    { "hovercraft float depth, self-check (1 lap, Whale Bay chk: 0 wrong)", { "DKR_HOVER_LIFT_CHECK", NULL, NULL }, 0,
+      1, 1, 1 },
+    { "hovercraft float check broken on purpose (K6, 1 lap, Whale Bay chk: 1 wrong)",
+      { "DKR_HOVER_LIFT_CHECK", "DKR_HOVER_LIFT=0", NULL }, 0, 1, 1, 1 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 #define sSwitchesNew3ds sSwitchesNative
@@ -4050,6 +4058,7 @@ s32 port_autorun_quit_race(void) {
 
 static void end_race(const char *outcome, s32 position) {
     prof_window_read(PROF_WINDOW_SESSION, &sRaceStats);
+    port_hover_float_report(); /* (its check goes in this race's chk cells) */
     sOutcome = outcome;
     record_result(outcome, position, sPhase == PHASE_RACING ? &sRaceStats : NULL);
     record_hitches(outcome);
@@ -4299,6 +4308,7 @@ void port_autorun_frame(s32 updateRate) {
                     const char *first;
                     plat_checks_take(&run, &wrong, &first); /* the race's checks from here on */
                 }
+                port_hover_float_start();
                 {
                     char none[8];
                     rec_slow_take(none, sizeof(none)); // The slowest frames are listed from here, as worst_frame_ms
