@@ -224,11 +224,19 @@ void plat_split_render_cores(int on) {
         if (R_SUCCEEDED(res)) {
             sRaised = 1;
             sSyscoreShare = share;
+            sSyscoreAway = 0; // F1: the sound callback's helper may run there again
         } else {
             sFailedShare = share;
         }
     } else if (!on && sRaised) {
-        Result res = APT_SetAppCpuTimeLimit(sBefore >= 5 ? sBefore : 5);
+        Result res;
+        // F1 (proposals/3ds-multicore-checklist-audit.md): as in plat_3ds_quit_point, the sound callback's helper
+        // (DKR_NDSP_CORE) stops before the share drops, and a DSP frame already handed over finishes at the full share.
+        sSyscoreAway = 1;
+        if (plat_switch("DKR_NDSP_CORE", 1) != 0) {
+            svcSleepThread(10 * 1000 * 1000);
+        }
+        res = APT_SetAppCpuTimeLimit(sBefore >= 5 ? sBefore : 5);
         plat_log("system core time limit back to %lu%%: %s (0x%08lX)", (unsigned long) (sBefore >= 5 ? sBefore : 5),
                  R_SUCCEEDED(res) ? "ok" : "failed", (unsigned long) res);
         sRaised = 0;
