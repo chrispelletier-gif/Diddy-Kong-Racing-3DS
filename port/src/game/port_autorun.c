@@ -44,8 +44,8 @@
  *                                     them flipped together (default all).
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
  *                                     23 (stamp, rdp sound and material send checks), 4 Bench 24 (kart kit), 5 Bench
- *                                     25 (cost finder), 6 Bench 26 (leftover draws)); New 3DS: 7 the 3D bench, 8 the
- *                                     Intro line check; the Test run menu's
+ *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD));
+ *                                     New 3DS: 8 the 3D bench, 9 the Intro line check; the Test run menu's
  *                                     buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
@@ -227,6 +227,7 @@ enum BenchBatch {
     BATCH_KART_KIT, // P77 (2026-12-01): Bench 24, the kart kit (DKR_KART_KIT) and K5's skipped shades
     BATCH_COST, // 2026-12-01, Bench 25: Whale Bay cost finder (walk steps by kind, four kinds skipped; Bench 24 is P77's)
     BATCH_LEFTOVER, // 2026-12-01, Bench 26: P79 leftover records (track materials, snow, waves, GPU leftovers)
+    BATCH_SPRITE_HUD, // 2026-12-01, Bench 27: P80 HUD and sprite batching (DKR_HUD_BATCH, DKR_SPRITE_BATCH, _RUN)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -245,6 +246,7 @@ static const struct {
     { "Bench 24: kart kit", 1 }, // (the two-matrix shader draws the kit's heads)
     { "Bench 25: cost finder", 0 },
     { "Bench 26: leftover draws", 0 },
+    { "Bench 27: sprites + HUD", 0 },
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
 };
@@ -533,6 +535,37 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       { "DKR_GPU_LEFTOVERS=15", "DKR_GPU_LEFTOVERS_CHECK", NULL }, 0, 1, 1, 1, BATCH_LEFTOVER },
     { "L4 GPU leftovers check broken on purpose (K6, 1 lap, chk: 1 wrong)",
       { "DKR_GPU_LEFTOVERS=15", "DKR_GPU_LEFTOVERS_CHECK", NULL }, 0, 2, 1, 1, BATCH_LEFTOVER },
+    // Bench 27 (P80, 2026-12-01, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 9): the HUD's rectangles and the
+    // objects' and effects' sprite tiles batched. Whale Bay twice and Jungle Falls (sSpriteHudTracks), full laps, today's
+    // defaults. H (DKR_HUD_BATCH): the HUD's textures in pinned atlas pages and its colours in the corners, ~19 HUD draws
+    // to a few. The old atlas for effects and objects alone (a measurement: their sprite textures are mostly not powers
+    // of two, which it never takes). E (DKR_SPRITE_BATCH): sprite tiles from pinned pages, a particle's primitive colour
+    // in its corners. S (DKR_SPRITE_RUN, with E): one record and one draw a sprite. Read game core and core 1 ms against
+    // the usual races (racer-draws fit, as Bench 25), the drawmix HUD/effects/objects draws and rdp, and the log's "hud
+    // batch", "sprite batch" and "sprite run" lines. Gates (each): >= 0.3 ms game core or >= 0.5 ms core 1 saved on the
+    // Whale Bay samples (all agree in sign), neither core up by more than 0.3 ms, checks 0 wrong, the K6 rows WRONG, and
+    // no visible change (the owner's eye on the HUD and sprites: no blur or seams). Checks race Whale Bay once, one lap.
+    { "H HUD batched", { "DKR_HUD_BATCH=1", NULL }, -1, 1, 1, 0, BATCH_SPRITE_HUD },
+    { "H HUD batch self-check (1 lap, chk: 0 wrong)", { "DKR_HUD_BATCH=1", "DKR_HUD_BATCH_CHECK", NULL }, 0, 1, 1, 1,
+      BATCH_SPRITE_HUD },
+    { "H HUD batch check broken on purpose (K6, 1 lap, chk: 1 wrong)",
+      { "DKR_HUD_BATCH=1", "DKR_HUD_BATCH_CHECK", NULL }, 0, 2, 1, 1, BATCH_SPRITE_HUD },
+    { "old atlas, effects + objects (measurement)", { "DKR_TEX_ATLAS=1", "DKR_TEX_ATLAS_KINDS=72", NULL }, -1, 1, 1, 0,
+      BATCH_SPRITE_HUD },
+    { "E sprite tiles batched", { "DKR_SPRITE_BATCH=1", NULL }, -1, 1, 1, 0, BATCH_SPRITE_HUD },
+    { "E sprite batch self-check (1 lap, chk: 0 wrong)", { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_BATCH_CHECK", NULL }, 0, 1,
+      1, 1, BATCH_SPRITE_HUD },
+    { "E sprite batch check broken on purpose (K6, 1 lap, chk: 1 wrong)",
+      { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_BATCH_CHECK", NULL }, 0, 2, 1, 1, BATCH_SPRITE_HUD },
+    { "S one draw a sprite (with E)", { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", NULL }, -1, 1, 1, 0,
+      BATCH_SPRITE_HUD },
+    { "S sprite run self-check (1 lap, chk: 0 wrong)",
+      { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", "DKR_SPRITE_RUN_CHECK", NULL }, 0, 1, 1, 1, BATCH_SPRITE_HUD },
+    { "S sprite run check broken on purpose (K6, 1 lap, chk: 1 wrong)",
+      { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", "DKR_SPRITE_RUN_CHECK", NULL }, 0, 2, 1, 1, BATCH_SPRITE_HUD },
+    { "H+E+S", { "DKR_HUD_BATCH=1", "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", NULL }, -1, 1, 1, 0, BATCH_SPRITE_HUD },
+    { "H+E+S, second sample", { "DKR_HUD_BATCH=1", "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", NULL }, -1, 1, 1, 0,
+      BATCH_SPRITE_HUD },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -657,6 +690,8 @@ static const s8 sCostTracks[] = { 8, 29, 8 };
 static const s8 sIntroLineTracks[] = { ASSET_LEVEL_JUNGLEFALLS };
 /* Bench 26 (P79 leftover records): Whale Bay twice, Jungle Falls, EverFrost Peak (the snow). */
 static const s8 sLeftoverTracks[] = { 8, 29, 13, 8 };
+/* Bench 27 (P80 sprites and HUD): Whale Bay, Jungle Falls, Whale Bay again. */
+static const s8 sSpriteHudTracks[] = { 8, 29, 8 };
 static const s8 *batch_tracks(s32 batch) {
     return batch == BATCH_N3DS_INTRO_LINE ? sIntroLineTracks
            : batch >= BATCH_O3DS_END ? sN3dsBatchTracks
@@ -664,6 +699,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_KART_KIT                         ? sKitTracks
            : batch == BATCH_COST                             ? sCostTracks
            : batch == BATCH_LEFTOVER                         ? sLeftoverTracks
+           : batch == BATCH_SPRITE_HUD                       ? sSpriteHudTracks
                                                              : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
@@ -674,6 +710,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_KART_KIT                         ? (s32) ARRAY_COUNT(sKitTracks)
                             : batch == BATCH_COST                             ? (s32) ARRAY_COUNT(sCostTracks)
                             : batch == BATCH_LEFTOVER                         ? (s32) ARRAY_COUNT(sLeftoverTracks)
+                            : batch == BATCH_SPRITE_HUD                       ? (s32) ARRAY_COUNT(sSpriteHudTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }
