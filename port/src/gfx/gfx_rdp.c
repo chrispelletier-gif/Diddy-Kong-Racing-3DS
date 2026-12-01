@@ -7524,7 +7524,7 @@ static NOINLINE s32 sprite_run_draw(const Gfx *dl, u32 n, s32 breakIt) {
     GfxDrawState st0, st;
     GfxTexture *page = NULL;
     u8 slotOf[MAX_VERTICES];
-    s32 i, k, tris = 0, next = 1, fog;
+    s32 i, k, tris = 0, next = 1, fog, slotsEnd = 1;
     u32 geometry = g.geometryMode, flatBits, f, ws;
     Tile t0 = g.tiles[0], t1 = g.tiles[1];
 
@@ -7560,15 +7560,15 @@ static NOINLINE s32 sprite_run_draw(const Gfx *dl, u32 n, s32 breakIt) {
         const GfxTexture *tex;
         nmat_state(mats[i], &st, TRUE);
         tex = st.textures[0];
+        // The tile's axes from its own texture, before the state takes the first tile's for the compare: a material
+        // whose axes aren't kept yet (axReady) works them out from st's texture, and keeps them for later draws.
+        nmat_axes(mats[i], &st, TRUE, ax);
         if (i > 0) {
             st.textures[0] = st0.textures[0];
             if (!draw_states_equal(&st, &st0)) {
                 return FALSE;
             }
         }
-        nmat_axes(mats[i], &st, TRUE, ax);
-        ax[0] = mats[i]->axes[0];
-        ax[1] = mats[i]->axes[1];
         for (q = 0; q < count; q++) {
             const TexCoords *c = &tt[q].uv0;
             for (k = 0; k < 3; k++) {
@@ -7616,6 +7616,7 @@ static NOINLINE s32 sprite_run_draw(const Gfx *dl, u32 n, s32 breakIt) {
                 slotOf[1 + k] = (u8) (next + k);
             }
             next += made;
+            slotsEnd = 1 + numVerts > slotsEnd ? 1 + numVerts : slotsEnd;
         }
         for (q = 0; q < count; q++) {
             Triangle *r = &sRunTris[tris];
@@ -7635,6 +7636,9 @@ static NOINLINE s32 sprite_run_draw(const Gfx *dl, u32 n, s32 breakIt) {
         }
     }
     walk_step(ws);
+    if (sAnyPending) {
+        forget_slots(1, slotsEnd); // As each tile's own draw does (native_sprite_free): its loads replace the slots'
+    }
     if (breakIt) {
         sRunAxes[3].offset -= 1.0f / ATLAS_SIZE; // Rule K6: the second tile's v a texel off
     }
