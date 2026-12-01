@@ -1535,6 +1535,9 @@ static inline float tex_axis_coord(const TexAxis *a, s32 coord) {
 #define ATLAS_MAX_TEX 64
 #define ATLAS_PAGES_PER_KIND 2
 #define ATLAS_KINDS 8 // Texture format (4) x filter (2)
+// P80 H/E (DKR_HUD_BATCH, DKR_SPRITE_BATCH): a second set of pages for each kind, pinned: never reset in a race (a
+// texture that doesn't fit is drawn the old way), emptied only when another level loads (atlas_pinned_frame).
+#define ATLAS_SETS (ATLAS_KINDS * 2)
 #define ATLAS_RESET_FRAMES 120
 enum { ATLAS_UNKNOWN, ATLAS_NEVER, ATLAS_UNPLACED, ATLAS_PAGE0 };
 
@@ -1545,11 +1548,15 @@ typedef struct AtlasPage {
     u8 dirty, used;
 } AtlasPage;
 
-static AtlasPage sAtlas[ATLAS_KINDS * ATLAS_PAGES_PER_KIND];
-static s32 sAtlasLastReset[ATLAS_KINDS];
+static AtlasPage sAtlas[ATLAS_SETS * ATLAS_PAGES_PER_KIND];
+static s32 sAtlasLastReset[ATLAS_SETS];
+static u32 sAtlasPinnedLoads = ~0u; // The gPortLevelLoads the pinned pages hold textures of
 static s32 sAtlasOn;
 static u32 sAtlasKinds = 0xFFFFFFFFu; // DKR_TEX_ATLAS_KINDS (read_switches): the kinds (port_drawtag.h, a bit each) the atlas takes
 static unsigned long sAtlasStats[3]; // Commands drawn from a page, textures placed, sets reset (the profiler's log)
+static unsigned long sAtlasPinnedStats[2]; // P80: draws from a pinned page, textures that found no room there
+static s32 sHudBatch;       // P80 H: DKR_HUD_BATCH (draw_rect, hud_batch_rect)
+static s32 sHudBatchCheck;  // DKR_HUD_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
 
 int gfx_atlas_take(unsigned long out[3]) {
     __builtin_memcpy(out, sAtlasStats, sizeof(sAtlasStats));
@@ -1614,7 +1621,7 @@ static void atlas_reset_kind(s32 kind) {
 /* Starts every page set again and forgets which textures may go in (after DKR_TEX_ATLAS changes). */
 static void atlas_forget_all(void) {
     s32 kind, i;
-    for (kind = 0; kind < ATLAS_KINDS; kind++) {
+    for (kind = 0; kind < ATLAS_SETS; kind++) {
         atlas_reset_kind(kind);
         sAtlasLastReset[kind] = -ATLAS_RESET_FRAMES;
     }
@@ -1623,9 +1630,21 @@ static void atlas_forget_all(void) {
     }
 }
 
-/* Copies the texture (with its border) into a page of its kind; FALSE if there's no room or memory. */
-static NOINLINE s32 atlas_place(TexCacheEntry *e, const GfxTexture *tex, s32 f) {
-    s32 kind = tex->format * 2 + tex->filter, p, attempt;
+/* Once a frame while pinned pages are in use: another level's textures start them again. */
+static void atlas_pinned_frame(void) {
+    if (sAtlasPinnedLoads != gPortLevelLoads) {
+        s32 kind;
+        sAtlasPinnedLoads = gPortLevelLoads;
+        for (kind = ATLAS_KINDS; kind < ATLAS_SETS; kind++) {
+            atlas_reset_kind(kind);
+        }
+    }
+}
+
+/* Copies the texture (with its border) into a page of its kind (pinned: of its kind's pinned set, which is never
+ * reset to make room); FALSE if there's no room or memory. */
+static NOINLINE s32 atlas_place(TexCacheEntry *e, const GfxTexture *tex, s32 f, s32 pinned) {
+    s32 kind = tex->format * 2 + tex->filter + (pinned ? ATLAS_KINDS : 0), p, attempt;
     u32 w = tex->width + 2, h = tex->height + 2, x, y;
     for (attempt = 0; attempt < 2; attempt++) {
         for (p = kind * ATLAS_PAGES_PER_KIND; p < (kind + 1) * ATLAS_PAGES_PER_KIND; p++) {
@@ -1673,7 +1692,7 @@ static NOINLINE s32 atlas_place(TexCacheEntry *e, const GfxTexture *tex, s32 f) 
             sAtlasStats[1]++;
             return TRUE;
         }
-        if (attempt > 0 || sFrameCount - sAtlasLastReset[kind] < ATLAS_RESET_FRAMES) {
+        if (attempt > 0 || pinned || sFrameCount - sAtlasLastReset[kind] < ATLAS_RESET_FRAMES) {
             return FALSE;
         }
         atlas_reset_kind(kind);
@@ -1688,10 +1707,41 @@ static unsigned long sBcAtlasNever, sBcAtlasOutside, sBcAtlasNoRoom, sBcAtlasUpl
 #define BC_ATLAS(x) ((void) 0)
 #endif
 
+/* A texture's place in a pinned page (P80 H/E), placing it there on first use: the entry and filter, or NULL. Never
+ * a texture with mipmaps, whatever DKR_TEX_ATLAS says; sizes that are not powers of two are taken. */
+static NOINLINE TexCacheEntry *atlas_pinned_place(const GfxTexture *tex, s32 *fOut) {
+    TexCacheEntry *e = atlas_entry_of(tex);
+    s32 f;
+    if (e == NULL || tex->atlas) {
+        return NULL;
+    }
+    f = tex == &e->tex ? 0 : 1;
+    *fOut = f;
+    if (e->atlasState[f] == ATLAS_UNKNOWN || e->atlasState[f] == ATLAS_NEVER) {
+        // (ATLAS_NEVER from DKR_TEX_ATLAS's own test, which may have run with another setting: asked again)
+        // Any size up to ATLAS_MAX_TEX (the sprites' textures are mostly not powers of two: 16x29, 16x30...): a page
+        // is, and the coordinates move there exactly (atlas_page_for, hud_batch_rect).
+        e->atlasState[f] = tex->width <= ATLAS_MAX_TEX && tex->height <= ATLAS_MAX_TEX && !gfx_wants_mipmaps(tex)
+                               ? ATLAS_UNPLACED
+                               : ATLAS_NEVER;
+    }
+    if (e->atlasState[f] == ATLAS_NEVER) {
+        BC_ATLAS(sBcAtlasNever++);
+        return NULL;
+    }
+    if (e->atlasState[f] == ATLAS_UNPLACED && !atlas_place(e, tex, f, TRUE)) {
+        BC_ATLAS(sBcAtlasNoRoom++);
+        sAtlasPinnedStats[1]++;
+        return NULL;
+    }
+    return e;
+}
+
 /* The page a command's texture can be drawn from, moving its coordinate axes there; NULL to draw it as it is. The
- * command's texture coordinates, minU..maxU and minV..maxV, must stay inside the texture. */
+ * command's texture coordinates, minU..maxU and minV..maxV, must stay inside the texture. pinned: in a pinned page
+ * (P80 E, the sprite kinds with DKR_SPRITE_BATCH). */
 static NOINLINE GfxTexture *atlas_page_for(const GfxTexture *tex, TexAxis *u, TexAxis *v, s32 minU, s32 maxU,
-                                          s32 minV, s32 maxV) {
+                                          s32 minV, s32 maxV, s32 pinned) {
     TexCacheEntry *e = atlas_entry_of(tex);
     s32 f;
     float k, du, dv;
@@ -1699,12 +1749,14 @@ static NOINLINE GfxTexture *atlas_page_for(const GfxTexture *tex, TexAxis *u, Te
         return NULL;
     }
     f = tex == &e->tex ? 0 : 1;
-    if (e->atlasState[f] == ATLAS_UNKNOWN) {
-        e->atlasState[f] = atlas_eligible(tex) ? ATLAS_UNPLACED : ATLAS_NEVER;
-    }
-    if (e->atlasState[f] == ATLAS_NEVER) {
-        BC_ATLAS(sBcAtlasNever++);
-        return NULL;
+    if (!pinned) {
+        if (e->atlasState[f] == ATLAS_UNKNOWN) {
+            e->atlasState[f] = atlas_eligible(tex) ? ATLAS_UNPLACED : ATLAS_NEVER;
+        }
+        if (e->atlasState[f] == ATLAS_NEVER) {
+            BC_ATLAS(sBcAtlasNever++);
+            return NULL;
+        }
     }
     // Filtering reads at most half a texel past c * size - 1/2 (bilinear) or floor(c * size) (point), so with the
     // border coordinates up to half a texel outside the texture read only it and the border.
@@ -1712,24 +1764,31 @@ static NOINLINE GfxTexture *atlas_page_for(const GfxTexture *tex, TexAxis *u, Te
     dv = 0.5f / tex->height;
     // DKR_TEX_ATLAS=3, a measurement only: coordinates past the texture are taken too (clamped to it in the page,
     // so what they tile is drawn wrong), to learn what batching every racer piece would save on the Old 3DS.
-    if (sAtlasOn != 3 && (tex_axis_coord(u, minU) < -du || tex_axis_coord(u, maxU) > 1.0f + du ||
-                          tex_axis_coord(v, minV) < -dv || tex_axis_coord(v, maxV) > 1.0f + dv)) {
+    if ((sAtlasOn != 3 || pinned) && (tex_axis_coord(u, minU) < -du || tex_axis_coord(u, maxU) > 1.0f + du ||
+                                      tex_axis_coord(v, minV) < -dv || tex_axis_coord(v, maxV) > 1.0f + dv)) {
         BC_ATLAS(sBcAtlasOutside++);
         return NULL;
     }
-    if (e->atlasState[f] == ATLAS_UNPLACED && !atlas_place(e, tex, f)) {
+    if (pinned) {
+        if (atlas_pinned_place(tex, &f) == NULL) {
+            return NULL;
+        }
+        sAtlasPinnedStats[0]++;
+    } else if (e->atlasState[f] == ATLAS_UNPLACED && !atlas_place(e, tex, f, FALSE)) {
         BC_ATLAS(sBcAtlasNoRoom++);
         return NULL;
     }
     BC_ATLAS(sBcAtlasDrawn++);
-    // c' = (c * size + at) / ATLAS_SIZE, all powers of two: exact.
-    k = (float) tex->width / ATLAS_SIZE;
+    // c' = (c * size + at) / ATLAS_SIZE, all powers of two: exact. An axis that divides by its size (a pinned page's
+    // texture that isn't a power of two) gives texels before the divide: c' = (c + at) / ATLAS_SIZE, exact too.
+    k = u->divide ? 1.0f / ATLAS_SIZE : (float) tex->width / ATLAS_SIZE;
     u->scale *= k;
     u->offset = u->offset * k - (float) e->atlasX[f] / ATLAS_SIZE;
-    k = (float) tex->height / ATLAS_SIZE;
+    k = v->divide ? 1.0f / ATLAS_SIZE : (float) tex->height / ATLAS_SIZE;
     v->scale *= k;
     v->offset = v->offset * k - (float) e->atlasY[f] / ATLAS_SIZE;
     u->size = v->size = ATLAS_SIZE;
+    u->divide = v->divide = FALSE;
     sAtlasStats[0]++;
     return &sAtlas[e->atlasState[f] - ATLAS_PAGE0].tex;
 }
@@ -3040,6 +3099,15 @@ static COLD void read_switches_now(void) {
             sAtlasOn = atlas;
         }
     }
+    // P80 H: the HUD's rectangles batched (pinned atlas pages, colours in the corners). Off until an Old 3DS bench
+    // (Bench 27) has raced it; the picture is the same.
+    sHudBatch = plat_switch("DKR_HUD_BATCH", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sHudBatchCheck = plat_switch("DKR_HUD_BATCH_CHECK", 0); // 2: broken on purpose (hud_batch_check)
+    if (sHudBatchCheck != 0) {
+        sHudBatch = 1;
+    }
+#endif
     // Old 3DS work (roadmap O9): the walk skips what it can show it doesn't need (draw_dkr_triangles): the per
     // triangle flatness checks while no loaded vertex is flat, and zeroing the second texture's coordinates in draws
     // that have none. The frames are the same either way.
@@ -5207,6 +5275,85 @@ void gfx_walk_reject_take(unsigned long *commands, unsigned long *tris) {
     sWalkRejectedTris = 0;
 }
 
+/*
+ * P80 H and E: a draw whose combiner reads no shade (no SHADE or SHADE_ALPHA in either cycle) leaves its corners'
+ * colours unread, so the primitive colour (or, when it reads no primitive colour, the environment colour) can be put
+ * in them instead: every PRIM input becomes SHADE and PRIM_ALPHA becomes SHADE_ALPHA, and the state's colour is
+ * zeroed, so draws that differ only in that colour batch together. With fog on the corners' alpha holds the fog
+ * factor, so then only the colour's RGB goes in them (PRIM in the colour equations), its alpha staying in the state
+ * when something reads it. Never both colours. Returns FALSE (nothing folded), or TRUE with the colour as the corners'
+ * RGBA (in memory order) in *rgbaOut and *keepAlpha set when only its RGB is to be written.
+ */
+static s32 cc_reads(const GfxCombiner *cc, u32 inputs) {
+    const u8 *in = (const u8 *) cc; // rgb[2] then alpha[2], each a, b, c, d
+    s32 i;
+    for (i = 0; i < 16; i++) {
+        if ((inputs >> in[i]) & 1) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static NOINLINE s32 fold_colour(GfxDrawState *st, s32 fog, u32 *rgbaOut, s32 *keepAlpha) {
+    GfxCombiner *cc = &st->combiner;
+    u8 *in = (u8 *) cc, *colour;
+    u32 col, from, fromAlpha;
+    s32 i, alphaRead, rgbRead;
+    _Static_assert(offsetof(GfxCombiner, alpha) == 8 && sizeof(GfxCCEquation) == 4, "combiner layout");
+    if (cc_reads(cc, 1u << GFX_CC_SHADE | 1u << GFX_CC_SHADE_ALPHA)) {
+        return FALSE;
+    }
+    if (cc_reads(cc, 1u << GFX_CC_PRIM | 1u << GFX_CC_PRIM_ALPHA)) {
+        from = GFX_CC_PRIM, fromAlpha = GFX_CC_PRIM_ALPHA, colour = st->prim;
+    } else if (cc_reads(cc, 1u << GFX_CC_ENV | 1u << GFX_CC_ENV_ALPHA)) {
+        from = GFX_CC_ENV, fromAlpha = GFX_CC_ENV_ALPHA, colour = st->env;
+    } else {
+        return FALSE;
+    }
+    // In the colour equations (bytes 0-7) PRIM is its RGB and PRIM_ALPHA its alpha; in the alpha ones PRIM its alpha
+    alphaRead = FALSE;
+    rgbRead = FALSE;
+    for (i = 0; i < 16; i++) {
+        alphaRead |= in[i] == fromAlpha || (i >= 8 && in[i] == from);
+        rgbRead |= i < 8 && in[i] == from;
+    }
+    __builtin_memcpy(&col, colour, 4);
+    if (fog && alphaRead) {
+        // The corners' alpha holds the fog factor: only the RGB goes in them, the alpha stays in the state (sprites:
+        // their combiner multiplies the texel's alpha by the primitive colour's, which varies far less than its RGB).
+        if (!rgbRead) {
+            return FALSE;
+        }
+        for (i = 0; i < 8; i++) {
+            if (in[i] == from) {
+                in[i] = GFX_CC_SHADE;
+            }
+        }
+        __builtin_memset(colour, 0, 3);
+        *keepAlpha = TRUE;
+        *rgbaOut = col & 0x00FFFFFFu;
+        return TRUE;
+    }
+    for (i = 0; i < 16; i++) {
+        if (in[i] == from) {
+            in[i] = GFX_CC_SHADE;
+        } else if (in[i] == fromAlpha) {
+            in[i] = GFX_CC_SHADE_ALPHA;
+        }
+    }
+    __builtin_memset(colour, 0, 4);
+    *keepAlpha = fog; // With fog on nothing reads the colour's alpha here: the corners keep the fog factor
+    *rgbaOut = fog ? col & 0x00FFFFFFu : col;
+    return TRUE;
+}
+
+/* A texel of the texture at normalised coordinates (read as the wrap reads past its edge). */
+static unsigned int tex_texel_at(const GfxTexture *tex, float u, float v) {
+    s32 x = (s32) __builtin_floorf(u * tex->width), y = (s32) __builtin_floorf(v * tex->height);
+    return tex->pixels[atlas_wrap(y, tex->height, tex->wrapT) * tex->width + atlas_wrap(x, tex->width, tex->wrapS)];
+}
+
 /* Set by native_record_append around its draw_dkr_triangles call (the material's axes ready). */
 static const TexAxis *sPresetAxes;
 
@@ -5304,7 +5451,7 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
                 maxV = c[k].v > maxV ? c[k].v : maxV;
             }
         }
-        page = atlas_page_for(state.textures[0], &u0, &v0, minU, maxU, minV, maxV);
+        page = atlas_page_for(state.textures[0], &u0, &v0, minU, maxU, minV, maxV, FALSE);
         if (page != NULL) {
             state.textures[0] = page;
         }
@@ -6035,7 +6182,8 @@ static NOINLINE HOT_WALK s32 native_mesh(const Gfx *dl, s32 remaining) {
         tex_axis_init(&u1, tile1->shifts, tile1->uls, tex->width, shift);
         tex_axis_init(&v1, tile1->shiftt, tile1->ult, tex->height, shift);
     } else if (tex0 && sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1) && !u0.divide && !v0.divide) {
-        GfxTexture *page = atlas_page_for(state.textures[0], &u0, &v0, mesh->minU, mesh->maxU, mesh->minV, mesh->maxV);
+        GfxTexture *page = atlas_page_for(state.textures[0], &u0, &v0, mesh->minU, mesh->maxU, mesh->minV, mesh->maxV,
+                                          FALSE);
         if (page != NULL) {
             state.textures[0] = page;
         }
@@ -9467,7 +9615,7 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
                 // racers: their 23-35 pieces each, one per small texture, then share a page's buckets). The page
                 // is uploaded (after the buckets holding draws from it) before a draw that needs what was added.
                 GfxTexture *page = atlas_page_for(state.textures[0], &ax[0], &ax[1], mesh->minU, mesh->maxU,
-                                                  mesh->minV, mesh->maxV);
+                                                  mesh->minV, mesh->maxV, FALSE);
                 if (page != NULL) {
                     atlas_upload(page);
                     state.textures[0] = page;
@@ -10059,6 +10207,120 @@ static void screen_to_clip(GfxVertex *v, float sx, float sy) {
     v->w = 1.0f;
 }
 
+/*
+ * P80 H (DKR_HUD_BATCH, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 3): the HUD's texture rectangles
+ * batched. Each rectangle has its own small texture (a digit, an icon) and coloured text its own primitive colour, so
+ * each was a draw of two triangles. A HUD rectangle's texture goes in a pinned atlas page (never reset in a race; one
+ * that doesn't fit is drawn the old way) and its corners' coordinates are moved there, and its colour goes in its
+ * corners (fold_colour): the HUD's rectangles then share one state. The rectangles keep their order in the batch.
+ * DKR_HUD_BATCH_CHECK=1 (test builds): each atlas rectangle's four corner texels and centre texel are read from the
+ * page at the new coordinates and from the texture at the old ones and compared, and a folded rectangle's corners
+ * against the colour they replaced; "hud batch" chk cell, a log line every 600 frames. =2 (rule K6): one placement is
+ * read a texel to the right in the compare, once in each race (kept armed until a compare differs).
+ */
+static unsigned long sHudStats[5]; // Rectangles drawn from a page, declined, colours folded, checks, wrong
+static u32 sHudBreakEpoch = ~0u;
+static u32 sHudShown;
+
+static NOINLINE COLD void hud_batch_check(const GfxTexture *tex, const GfxTexture *page, const GfxVertex *before,
+                                          const GfxVertex *after, s32 folded, u32 rgba, s32 keepAlpha) {
+    static const float kAt[5][2] = { { 0.02f, 0.02f }, { 0.98f, 0.02f }, { 0.02f, 0.98f }, { 0.98f, 0.98f },
+                                     { 0.5f, 0.5f } };
+    s32 i, wrong = 0, breakIt = sHudBatchCheck == 2 && sHudBreakEpoch != plat_checks_epoch();
+    const char *what = NULL;
+    if (page != NULL) {
+        // Points just inside the rectangle (its corners and centre), as bilinear weights of the four corners
+        for (i = 0; i < 5; i++) {
+            float a = kAt[i][0], b = kAt[i][1];
+            float ou = (1 - a) * (1 - b) * before[0].u0 + a * (1 - b) * before[1].u0 + (1 - a) * b * before[2].u0 +
+                       a * b * before[3].u0;
+            float ov = (1 - a) * (1 - b) * before[0].v0 + a * (1 - b) * before[1].v0 + (1 - a) * b * before[2].v0 +
+                       a * b * before[3].v0;
+            float nu = (1 - a) * (1 - b) * after[0].u0 + a * (1 - b) * after[1].u0 + (1 - a) * b * after[2].u0 +
+                       a * b * after[3].u0;
+            float nv = (1 - a) * (1 - b) * after[0].v0 + a * (1 - b) * after[1].v0 + (1 - a) * b * after[2].v0 +
+                       a * b * after[3].v0;
+            if (breakIt) {
+                nu += 1.0f / ATLAS_SIZE; // Rule K6: one texel to the right
+            }
+            if (tex_texel_at(tex, ou, ov) != tex_texel_at(page, nu, nv)) {
+                wrong = 1, what = "texel";
+            }
+        }
+        if (breakIt && wrong) {
+            sHudBreakEpoch = plat_checks_epoch();
+        }
+    }
+    if (folded) {
+        for (i = 0; i < 4; i++) {
+            u32 c;
+            __builtin_memcpy(&c, &after[i].r, 4);
+            if ((keepAlpha ? (c & 0x00FFFFFFu) : c) != rgba) {
+                wrong = 1, what = "colour";
+            }
+        }
+    }
+    sHudStats[3]++;
+    sHudStats[4] += (unsigned long) wrong;
+    plat_check_report("hud batch", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sHudShown < 5 && !breakIt) {
+        sHudShown++;
+        plat_log("hud batch check: a rectangle's %s differs from the old way's, frame %d", what, (int) sFrameCount);
+    }
+}
+
+/* draw_rect's HUD rectangle (its state and corners made the old way) moved to a pinned page and its colour folded. */
+static NOINLINE void hud_batch_rect(GfxDrawState *state, GfxVertex corners[4]) {
+    GfxTexture *tex = state->textures[0], *page = NULL;
+    GfxVertex before[4];
+    u32 rgba = 0;
+    s32 i, f, folded = FALSE, keepAlpha = FALSE;
+    if (UNLIKELY(sHudBatchCheck)) {
+        __builtin_memcpy(before, corners, sizeof(before));
+    }
+    if (tex != NULL && state->textures[1] == NULL) {
+        float du = 0.5f / tex->width, dv = 0.5f / tex->height;
+        TexCacheEntry *e;
+        s32 inside = TRUE;
+        for (i = 0; i < 4; i++) {
+            inside &= corners[i].u0 >= -du && corners[i].u0 <= 1.0f + du && corners[i].v0 >= -dv &&
+                      corners[i].v0 <= 1.0f + dv;
+        }
+        if (inside && (e = atlas_pinned_place(tex, &f)) != NULL) {
+            float kx = (float) tex->width / ATLAS_SIZE, ky = (float) tex->height / ATLAS_SIZE;
+            float ox = (float) e->atlasX[f] / ATLAS_SIZE, oy = (float) e->atlasY[f] / ATLAS_SIZE;
+            page = &sAtlas[e->atlasState[f] - ATLAS_PAGE0].tex;
+            for (i = 0; i < 4; i++) {
+                corners[i].u0 = corners[i].u0 * kx + ox;
+                corners[i].v0 = corners[i].v0 * ky + oy;
+            }
+            state->textures[0] = page;
+            sHudStats[0]++;
+            sAtlasPinnedStats[0]++;
+        } else {
+            sHudStats[1]++;
+        }
+    }
+    if (!state->fogEnabled && fold_colour(state, FALSE, &rgba, &keepAlpha)) {
+        for (i = 0; i < 4; i++) {
+            __builtin_memcpy(&corners[i].r, &rgba, 4);
+        }
+        folded = TRUE;
+        sHudStats[2]++;
+    }
+    if (UNLIKELY(sHudBatchCheck) && (page != NULL || folded)) {
+        hud_batch_check(tex, page, before, corners, folded, rgba, keepAlpha);
+    }
+}
+
+/* The HUD batch's log line, every 600 frames while it is on. */
+static COLD void hud_batch_log(void) {
+    plat_log("hud batch: %lu rectangles from a pinned page, %lu declined, %lu colours folded; %lu textures found no "
+             "room in a pinned page; checks %lu, wrong %lu",
+             sHudStats[0], sHudStats[1], sHudStats[2], sAtlasPinnedStats[1], sHudStats[3], sHudStats[4]);
+    __builtin_memset(sHudStats, 0, sizeof(sHudStats));
+}
+
 static HOT void draw_rect(float x0, float y0, float x1, float y1, float s0, float t0, float s1, float t1, s32 flip,
                       s32 textured) {
     GfxDrawState state;
@@ -10109,6 +10371,9 @@ static HOT void draw_rect(float x0, float y0, float x1, float y1, float s0, floa
         corners[i].r = corners[i].g = corners[i].b = corners[i].a = 255;
     }
     state.cullMode = 0;
+    if (UNLIKELY(sHudBatch) && sDrawKind == PORT_DRAW_HUD && !UNLIKELY(sTracing)) {
+        hud_batch_rect(&state, corners);
+    }
     batch_reserve(&state, 2, 4);
     for (i = 0; i < 4; i++) {
         GfxVertex *v;
@@ -12539,6 +12804,12 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
         bc_frame();
     }
 #endif
+    if (UNLIKELY(sHudBatch)) {
+        atlas_pinned_frame();
+        if (sFrameCount % 600 == 0) {
+            hud_batch_log();
+        }
+    }
 #ifdef PORT_GFX_REFERENCE
     sRefActive = (sDiffEvery > 0 && sFrameCount % sDiffEvery == 0);
 #endif
