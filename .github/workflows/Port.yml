@@ -837,7 +837,7 @@ jobs:
         # path native_record_flat), which must draw frames identical to the record dispatcher's with the Old 3DS
         # defaults, its self-check on (DKR_FLAT_FRAME_CHECK=1) reporting 0 wrong. Mode 2 is the check broken on purpose
         # (rule K6: the kart counts turned on mid-frame, a path the flat record lacks) and must report wrong records.
-        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 3 is the Old 3DS default since run 77).
+        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 0 is the Old 3DS default again since Bench 20, run 84).
         run: |
           DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_FLAT_FRAME=1 \
@@ -868,7 +868,7 @@ jobs:
         # 3DS defaults, its self-check on (DKR_FLAT_RES_CHECK=1: each handle against the tables' search, each reused
         # matrix against a new one) reporting 0 wrong. Mode 2 is the check broken on purpose (rule K6: each frame's
         # first comparison given a wrong value) and must report.
-        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 3 is the Old 3DS default since run 77).
+        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 0 is the Old 3DS default again since Bench 20, run 84).
         run: |
           DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_FLAT_FRAME=1 --head-env DKR_FLAT_RES=1 \

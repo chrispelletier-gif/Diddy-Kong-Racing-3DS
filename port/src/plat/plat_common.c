@@ -363,6 +363,9 @@ typedef struct {
 } SwitchDefault;
 static const SwitchDefault s60Defaults[] = {
     // (Speed pieces go here: { "DKR_...", 1 },)
+    // The sound callback stays on the game core at 60: core 1's 80% share is ~13 ms a 60 fps frame and the callback
+    // alone takes ~2 ms of it (Bench 18 run 78: DKR_NDSP_CORE 1 is the Old 3DS default for the 30 fps mode only).
+    { "DKR_NDSP_CORE", 0 },
     { NULL, 0 },
 };
 /* DKR_O3DS_60_LOD (needs the owner's OK to ship): the other karts at 4-player model distances, not "always the best

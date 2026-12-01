@@ -3108,7 +3108,11 @@ static COLD void read_switches_now(void) {
     // 2026-11-30 (Confirm bench run 77 on 5972fdd): with the queue helper taking ~3 ms off the renderer's core, 3 is
     // the Old 3DS default again (Whale Bay game core -2.8 ms, Jungle Falls tie, renderer +0.7). Its Confirm bench row
     // with the queue helper confirms the pair; DKR_NATIVE_REMOTE=0 rolls it back. The New 3DS keeps 0.
-    sNativeRemote = plat_switch("DKR_NATIVE_REMOTE", plat_old_3ds() ? 3 : 0);
+    // 2026-12-01 (Bench 20, run 84 on 7ce7ebd, 3ds/3ds-switch-bench-7ce7ebd-bench20-21-o3ds-results.md): with the sound
+    // callback on core 1 (DKR_NDSP_CORE 1, now the Old 3DS default) core 1 is the busier core, and NR 3 adds 1.2-4.5 ms
+    // there for -0.1..-0.8 ms of game core; NR 0 gives the shorter longest core on all four tracks, so 0 is the Old 3DS
+    // default again. The core balancer (U3) picks NR 3 per frame where it pays; DKR_NATIVE_REMOTE=3 forces it.
+    sNativeRemote = plat_switch("DKR_NATIVE_REMOTE", 0);
     // P63: opaque buckets handed to the backend by pointer (see split_ref_handoff). Off until the Old 3DS bench.
 #if PLAT_DEBUG_TOOLS
     sSplitRefCheck = plat_switch("DKR_SPLIT_REF_CHECK", 0);

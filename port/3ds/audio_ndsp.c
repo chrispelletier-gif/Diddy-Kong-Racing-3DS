@@ -485,7 +485,8 @@ static void voices_frame_run(void *arg) {
  * hand-overs over 3 ms (a DSP frame is 4.9 ms), the DSP's dropped frames (libctru ndspGetDroppedFrames: audio gaps),
  * and core 1's busy time with the callback added (mean and worst frame). The helper is only used while the system
  * core lends us 30% or more (the two-core renderer's share, plat_split_render_cores); otherwise, and on a New 3DS,
- * the callback runs where it always did. 0 (default) = today's.
+ * the callback runs where it always did. 1 is the Old 3DS default since Bench 20 (run 84, 2026-12-01) in the 30 fps
+ * mode; the 60 fps mode keeps 0 (plat_common.c s60Defaults); 0 = the callback on core 0 as before.
  */
 int plat_3ds_syscore_share(void);
 #define NDSP_HELPER_MIN_SHARE 30
@@ -534,7 +535,7 @@ static void ndsp_cb_helper(void *unused) {
 
 /* Whether this DSP frame's callback goes to the helper on core 1 (starting it the first time). */
 static int ndsp_cb_on_core1(void) {
-    if (!plat_old_3ds() || plat_switch("DKR_NDSP_CORE", 0) != 1 || sCbHelper < 0 ||
+    if (!plat_old_3ds() || plat_switch("DKR_NDSP_CORE", 1) != 1 || sCbHelper < 0 ||
         plat_3ds_syscore_share() < NDSP_HELPER_MIN_SHARE) {
         return 0;
     }
@@ -601,7 +602,7 @@ int plat_audio_callback_line(int reset, char *out, int size) {
     n = snprintf(out, size,
                  "sound callback (DKR_NDSP_CORE %d): %lu on core 0, %lu on core 1; hand-overs %lu, mean %.2f worst %.2f "
                  "ms, over 3 ms %lu; DSP dropped frames %lu",
-                 plat_switch("DKR_NDSP_CORE", 0), (unsigned long) core0, (unsigned long) core1,
+                 plat_switch("DKR_NDSP_CORE", 1), (unsigned long) core0, (unsigned long) core1,
                  (unsigned long) handoffs, handoffs ? (sCbHandoffNs - sHandoffNsAt) / 1e6 / handoffs : 0.0,
                  sCbHandoffWorstNs / 1e6, (unsigned long) (sCbHandoffsLate - sLateAt),
                  (unsigned long) (dropped - sDroppedAt));
