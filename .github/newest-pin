@@ -1,5 +1,5 @@
 # 3ds-newest holds only this commit's build (Port.yml "Publish the releases"; owner 2026-11-29: one unified build).
-# The unified build for both consoles: combined PR (#658 object cull default, #659 reverb rewrite + Bench 21, #660
-# Bench 20 + idle map, New 3DS raw words default, P76 3D bench), branch claude/project-thread-4gv8hg. Change the commit
-# to move the pin; delete this file to lift it.
-commit=7ce7ebde1ebee422c3858409bfa664bba426ad44
+# The unified build for both consoles: bench cleanup + new Old 3DS defaults, P75 U3/U4 frame governor (Bench 22),
+# kart stamp / rdp sound K6 fix (Bench 23), branch claude/project-thread-4gv8hg. Change the commit to move the pin;
+# delete this file to lift it.
+commit=722cc892190ceaeb1b8ce74adb57675e5f61ff59
