@@ -1681,6 +1681,13 @@ static NOINLINE s32 atlas_place(TexCacheEntry *e, const GfxTexture *tex, s32 f) 
     return FALSE;
 }
 
+#ifdef PORT_BREAK_COUNT
+static unsigned long sBcAtlasNever, sBcAtlasOutside, sBcAtlasNoRoom, sBcAtlasUploads, sBcAtlasDrawn; // P80 X0
+#define BC_ATLAS(x) (x)
+#else
+#define BC_ATLAS(x) ((void) 0)
+#endif
+
 /* The page a command's texture can be drawn from, moving its coordinate axes there; NULL to draw it as it is. The
  * command's texture coordinates, minU..maxU and minV..maxV, must stay inside the texture. */
 static NOINLINE GfxTexture *atlas_page_for(const GfxTexture *tex, TexAxis *u, TexAxis *v, s32 minU, s32 maxU,
@@ -1696,6 +1703,7 @@ static NOINLINE GfxTexture *atlas_page_for(const GfxTexture *tex, TexAxis *u, Te
         e->atlasState[f] = atlas_eligible(tex) ? ATLAS_UNPLACED : ATLAS_NEVER;
     }
     if (e->atlasState[f] == ATLAS_NEVER) {
+        BC_ATLAS(sBcAtlasNever++);
         return NULL;
     }
     // Filtering reads at most half a texel past c * size - 1/2 (bilinear) or floor(c * size) (point), so with the
@@ -1706,11 +1714,14 @@ static NOINLINE GfxTexture *atlas_page_for(const GfxTexture *tex, TexAxis *u, Te
     // so what they tile is drawn wrong), to learn what batching every racer piece would save on the Old 3DS.
     if (sAtlasOn != 3 && (tex_axis_coord(u, minU) < -du || tex_axis_coord(u, maxU) > 1.0f + du ||
                           tex_axis_coord(v, minV) < -dv || tex_axis_coord(v, maxV) > 1.0f + dv)) {
+        BC_ATLAS(sBcAtlasOutside++);
         return NULL;
     }
     if (e->atlasState[f] == ATLAS_UNPLACED && !atlas_place(e, tex, f)) {
+        BC_ATLAS(sBcAtlasNoRoom++);
         return NULL;
     }
+    BC_ATLAS(sBcAtlasDrawn++);
     // c' = (c * size + at) / ATLAS_SIZE, all powers of two: exact.
     k = (float) tex->width / ATLAS_SIZE;
     u->scale *= k;
@@ -1728,10 +1739,14 @@ static inline void atlas_upload(GfxTexture *tex) {
     AtlasPage *page = (AtlasPage *) tex; // tex is a page's first member
     if (page->dirty) {
         page->dirty = FALSE;
+        BC_ATLAS(sBcAtlasUploads++);
         OPAQUE_FLUSH();
         gfx_split_texture_upload(tex);
     }
 }
+
+static ProfDrawMix sMix; // (defined with the draw mix, below)
+#include "gfx_break_count.inc" // P80 X0 (DKR_BREAK_COUNT, host only)
 
 /******************************** Combiner and blender ********************************/
 
@@ -2740,6 +2755,8 @@ static HOT void batch_reserve(const GfxDrawState *state, s32 triangles, s32 vert
     }
     if (sBatchCount > 0 && (sBatchCount + triangles > MAX_BATCH_TRIANGLES ||
                             sBatchVertices + vertices > MAX_BATCH_VERTICES || !draw_states_equal(state, &sBatchState))) {
+        BC(bc_break(&sBatchState, state, sBatchCount + triangles > MAX_BATCH_TRIANGLES ||
+                                             sBatchVertices + vertices > MAX_BATCH_VERTICES));
         flush_batch();
     }
     if (sBatchCount == 0) {
@@ -7123,6 +7140,7 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
     }
     nmat_state(mat, &sTriState, textured);
     sTriStateValid = TRUE;
+    BC(bc_sprite_tile(&sTriState, tris, count, textured));
     native_preset_axes(mat, textured);
     ws = walk_step(WS_SPR_TRIS);
     if (sTabLoadNoted && sprite_table_try(tris, count, textured)) {
@@ -11398,6 +11416,7 @@ static COLD void setup_end(void) {
  * billboard mode on. The end: the matrix index, billboard mode off and the colours set back where the game did.
  */
 static NOINLINE void native_particle_begin(const Gfx *dl) {
+    BC(bc_sprite_start());
     sTriStateValid = FALSE;
     unpack_rgba(dl[1].words.w0, g.env);
     unpack_rgba(dl[1].words.w1, g.prim);
@@ -11570,6 +11589,7 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         load_vertices_now((const Vertex *) seg_addr(dl->words.w0), 1, 0, g.matrices[g.curMatrix],
                           (g.geometryMode & G_FOG) != 0, g.billboard);
         g.vertexIndex = 1;
+        BC(bc_sprite_start());
         dl++;
     } else if ((w1 & 0xFFFF0000) == PORT_PART_TAG) {
         // P54 2b-D (DKR_NATIVE_PARTICLES): a sprite particle's commands as two records (port_drawtag.h).
@@ -12514,6 +12534,11 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
         fog_skip_log_600();
     }
     kind_frame_start(sFrameCount);
+#ifdef PORT_BREAK_COUNT
+    if (bc_on()) {
+        bc_frame();
+    }
+#endif
 #ifdef PORT_GFX_REFERENCE
     sRefActive = (sDiffEvery > 0 && sFrameCount % sDiffEvery == 0);
 #endif
