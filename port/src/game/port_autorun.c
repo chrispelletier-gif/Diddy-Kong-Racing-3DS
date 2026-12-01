@@ -44,7 +44,7 @@
  *                                     them flipped together (default all).
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
  *                                     23 (stamp and rdp sound checks), 4 Bench 24 (kart kit), 5 Bench 25 (cost
- *                                     finder)); New 3DS: 6 the 3D bench; the Test run menu's
+ *                                     finder)); New 3DS: 6 the 3D bench, 7 the Intro line check; the Test run menu's
  *                                     buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
@@ -226,6 +226,7 @@ enum BenchBatch {
     BATCH_COST, // 2026-12-01, Bench 25: Whale Bay cost finder (walk steps by kind, four kinds skipped; Bench 24 is P77's)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
+    BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
     BATCH_COUNT
 };
 /* The Test run buttons' labels (at most 24 characters: the menu's row) and whether the batch has a shader that can
@@ -241,6 +242,7 @@ static const struct {
     { "Bench 24: kart kit", 1 }, // (the two-matrix shader draws the kit's heads)
     { "Bench 25: cost finder", 0 },
     { "3D bench", 0 }, // New 3DS
+    { "Intro line check", 0 }, // New 3DS
 };
 
 /* Command list splits (P19) are off by default (#153), early depth (P20) was dropped (#155), the white-line
@@ -311,7 +313,8 @@ static const BenchSwitch sSwitchesNative[] = {
     // proposals/3ds-n3ds-gpu-census-607-results.md), and went: R2 native records (-0.13 ms renderer) and G2 HUD/menu
     // sprites and lights (-0.23) are small CPU wins that wait on the owner's look at the sprites, HUD, minimap and
     // lights in play, not on more races; N1 animation (slight loss), textures by handle (+30 ms race start), the native
-    // frame stream and its walked twin, the native track, the fill wait and the karts/objects on the GPU (renderer
+    // frame stream and its walked twin, the native track, the fill wait (default on both consoles since 2026-12-01: the
+    // Intro line check button) and the karts/objects on the GPU (renderer
     // +0.5..+3 ms, no GPU change), the page flip stress (clean), raw words off (raw words are the New 3DS default since
     // 7ce7ebd, renderer -2.2 ms) and the 400 px floor (GPU 4.4-6.2 ms) are settled or measured; the switches stay.
     // Raw register words' self-check stays one more build: the New 3DS default since 7ce7ebd, not yet self-checked in
@@ -371,6 +374,15 @@ static const BenchSwitch sSwitchesNew3dsBatches[] = {
       { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_RAW_STEREO=1", "DKR_RAW_REGS_CHECK=2", "DKR_STEREO_ONCE=0",
         "DKR_STEREO_CULL=0" },
       0, 2, 1, 1, BATCH_N3DS_3D },
+    // Intro line check (2026-12-01, thread "Code intro line fix for New 3DS", proposals/3ds-intro-line-fill-race-plan.md):
+    // the frame's memory fills (colour P44 and depth P18) raced the first draws, the line flashing at the left of the
+    // title intro's Banjo flyby; DKR_FILL_WAIT is now the default on both consoles. 1-lap checks on Jungle Falls (whose
+    // tunnel flashes were this race's first report). The fill race counter (DKR_FILL_RACE) is the self-check: the old
+    // way (the wait off) is its K6 break and must count raced frames (chk wrong > 0); the fix must count 0.
+    { "fills raced (old, K6: must count races)", { "DKR_FILL_WAIT", "DKR_FILL_RACE=1", NULL }, -1, 0, 1, 1,
+      BATCH_N3DS_INTRO_LINE },
+    { "fills finished first (fix, chk: 0 raced)", { "DKR_FILL_WAIT", "DKR_FILL_RACE=1", NULL }, -1, 1, 1, 1,
+      BATCH_N3DS_INTRO_LINE },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -598,8 +610,11 @@ static const s8 sKitTracks[] = { 8, 29, 8, 29 };
 static const s8 sN3dsBatchTracks[] = { ASSET_LEVEL_HAUNTEDWOODS, ASSET_LEVEL_CRESCENTISLAND, ASSET_LEVEL_JUNGLEFALLS, 8 };
 /* Bench 25 (cost finder): Whale Bay, Jungle Falls (the control), Whale Bay again. */
 static const s8 sCostTracks[] = { 8, 29, 8 };
+/* The Intro line check: Jungle Falls only (every row is a 1-lap check, so one track). */
+static const s8 sIntroLineTracks[] = { ASSET_LEVEL_JUNGLEFALLS };
 static const s8 *batch_tracks(s32 batch) {
-    return batch >= BATCH_O3DS_END ? sN3dsBatchTracks
+    return batch == BATCH_N3DS_INTRO_LINE ? sIntroLineTracks
+           : batch >= BATCH_O3DS_END ? sN3dsBatchTracks
            : batch == BATCH_UNISON || batch == BATCH_BALANCE ? sUnisonTracks
            : batch == BATCH_KART_KIT                         ? sKitTracks
            : batch == BATCH_COST                             ? sCostTracks
@@ -634,7 +649,7 @@ static s32 batch_race_count(void) {
     return races;
 }
 
-/* Test run menu: this console's bench batches (the Old 3DS's Bench 1-21; the New 3DS's 3D bench),
+/* Test run menu: this console's bench batches (the Old 3DS's Bench 1-21; the New 3DS's 3D bench and Intro line check),
  * each one's button label, and its races and minutes (a full race about 2.5 minutes with the load and results, a 1-lap
  * race about 1.2). index counts from the console's first batch. */
 s32 port_autorun_batch_count(void) {
@@ -4510,10 +4525,11 @@ int port_autorun_override_check(char *report, int size) {
     s32 savedMode = sMode, pass, rows = 0, races = 0;
     sMode = MODE_SWITCH;
     // An Old 3DS's two lists: the switch bench's, then the 60 fps bench's (sShort; the Shelved switches button). A New
-    // 3DS's: the switch bench's, then its 3D bench (the batch's rows, which the Switch bench doesn't race).
-    for (pass = 0; pass < 2; pass++) {
+    // 3DS's: the switch bench's, then its 3D bench and its Intro line check (the batches' rows, which the Switch bench
+    // doesn't race).
+    for (pass = 0; pass < (plat_old_3ds() ? 2 : 3); pass++) {
         sShort = plat_old_3ds() ? pass : 0;
-        batch_select(!plat_old_3ds() && pass == 1 ? BATCH_N3DS_3D : 0);
+        batch_select(plat_old_3ds() || pass == 0 ? 0 : pass == 1 ? BATCH_N3DS_3D : BATCH_N3DS_INTRO_LINE);
         configs = config_count();
         rows += SWITCH_CONFIGS - 1;
         races += configs;
@@ -4606,7 +4622,7 @@ int port_autorun_override_check(char *report, int size) {
         }
     }
     {
-        // The bench batches (Test run > Bench 1 to 21 on an Old 3DS; 3D bench on a New 3DS): every row
+        // The bench batches (Test run > Bench 1 to 21 on an Old 3DS; 3D bench and Intro line check on a New 3DS): every row
         // of the batch list in one of this console's batches, no batch empty, each batch's races as its button says,
         // and a planted row with no batch reported (rule K6).
         static const BenchSwitch sPlanted[] = {

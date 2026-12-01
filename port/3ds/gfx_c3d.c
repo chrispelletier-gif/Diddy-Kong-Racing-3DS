@@ -5160,9 +5160,12 @@ static void read_switches(void) {
     // Off on an Old 3DS: switch bench run 22 (v46) counted no Jungle Falls tunnel flashes in two races with the depth
     // clear drawn, 5-11 in every other pair (#306: walls and ceiling missing for a frame or two).
     sDepthFill = plat_switch("DKR_DEPTH_FILL", !plat_old_3ds()) != 0;
-    // On by default on an Old 3DS, where the native track is (gfx_rdp.c; run 54: with it, -0.7 ms game core and -1.0 ms
-    // renderer core against the usual races, the best of the native track rows).
-    sFillWait = plat_switch("DKR_FILL_WAIT", plat_old_3ds()) != 0;
+    // On by default on both consoles. The Old 3DS since run 54 (with the native track: -0.7 ms game core and -1.0 ms
+    // renderer core against the usual races, the best of the native track rows); the New 3DS since 2026-12-01 (thread
+    // "Code intro line fix for New 3DS": the line flashing at the left of the title intro's Banjo flyby is the fill
+    // race below fill_wait; bench #570 found the wait cheap there). DKR_FILL_WAIT=0 is the old way.
+    sFillWait = plat_switch("DKR_FILL_WAIT", 1) != 0;
+    sFillRace = plat_switch("DKR_FILL_RACE", 1) != 0; // gpu_cuts.inc: the frames that still race (fill_race_take)
     sCheckBandSafe = plat_switch("DKR_CHECK_BAND", 1) != 0;
     sBackendLoadMs = plat_switch("DKR_BACKEND_LOAD", 0);
     sFastState = plat_switch("DKR_FAST_STATE", 1) != 0;
@@ -5499,6 +5502,13 @@ PLAT_COLD static void draw_test_pattern(void) {
  * go on the Old 3DS (bench run 22). DKR_FILL_WAIT=1 runs the queue with only the fills in it and waits for them
  * (the GPU is idle here, and a fill takes well under a millisecond), so the command list starts on a cleared buffer.
  * The citro3d frame stays open; the queue is left stopped and empty, as C3D_FrameBegin left it.
+ * The New 3DS too (2026-12-01, thread "Code intro line fix for New 3DS", proposals/3ds-intro-line-fill-race-plan.md):
+ * there the colour clear is a memory fill as well (P44, DKR_COLOUR_FILL), and as it sweeps the buffer in address order
+ * it paints over what the first draws (the sky, the first track buckets) had put where it had not reached yet: a dark
+ * strip with a sharp edge at one side of the screen for one frame, the line flashing at the left of the top screen as
+ * Banjo's plane passes the cave in the title intro (Wide, 800 pixels). It looked bigger once raw words (7ce7ebd) made
+ * the renderer reach its first draws sooner. So the wait is the default on both consoles; DKR_FILL_RACE (gpu_cuts.inc,
+ * fill_race_take) counts the frames that still race, and Test run > Intro line check races the old way (K6) and this.
  */
 static unsigned long long sFillWaitTicks;
 static u32 sFillWaits;
@@ -5510,10 +5520,14 @@ static u32 sFillWaitTimeouts;
 static void fill_wait(void) {
     gxCmdQueue_s *queue = &__C3D_Context.gxQueue;
     unsigned long long t0;
+    u32 events, jobs;
+    int i;
     if (!sFillWait) {
         return;
     }
     t0 = svcGetSystemTick();
+    events = sFillEvents;
+    jobs = queue->numEntries;
     gxCmdQueueRun(queue);
     if (!gxCmdQueueWait(queue, FILL_WAIT_TIMEOUT_NS)) {
         if (sFillWaitTimeouts++ < 8) {
@@ -5523,6 +5537,11 @@ static void fill_wait(void) {
     }
     gxCmdQueueStop(queue);
     gxCmdQueueClear(queue);
+    // DKR_FILL_RACE: libctru's queue is told a job ended before the GSP thread runs that job's event callback (see
+    // timeline_take), so wait (at most 1 ms) for the fills' own events: their end is then kept before the list starts.
+    for (i = 0; sFillRace && i < 20 && sFillEvents - events < jobs; i++) {
+        svcSleepThread(50 * 1000);
+    }
     sFillWaitTicks += svcGetSystemTick() - t0;
     if (++sFillWaits == 600) {
         plat_log("fill wait: %.3f ms a frame before the command list", sFillWaitTicks * 1000.0 / SYSCLOCK_ARM11 / 600.0);
@@ -5745,6 +5764,7 @@ void gfxb_end_frame(void) {
         fpart(GFXB_FPART_END_WAIT);
         if (colour_fill_queue()) {
             // The colour clear's fill, with the depth clear's if it is one too (gpu_cuts.inc).
+            fill_race_queued();
             fill_wait();
         } else if (sDepthFillPending) {
             // With the GPU idle: the fill runs before the frame's command list in the GPU queue.
@@ -5752,6 +5772,7 @@ void gfxb_end_frame(void) {
             if (sStereo) {
                 C3D_RenderTargetClear(sTargetRight, C3D_CLEAR_DEPTH, 0, 0);
             }
+            fill_race_queued();
             fill_wait();
         }
         if (!sFull && sFlushTest == 1) {
@@ -5805,6 +5826,7 @@ void gfxb_end_frame(void) {
         watch_for_line();
         sTripleGet = sTripleFrame; // citro3d's display transfer goes to our buffer (see sTripleFrame)
         timeline_arm();
+        fill_race_arm(); // DKR_FILL_RACE (gpu_cuts.inc)
         fpart(GFXB_FPART_SCREEN);
         sFeProbeSwaps = sSwapCount; // (present_probe: this frame's swap is the next)
         if (full_flush()) {
