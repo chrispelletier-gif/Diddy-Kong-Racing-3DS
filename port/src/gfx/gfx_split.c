@@ -207,6 +207,7 @@ static unsigned long long sWalkWaitTotalNs, sWalkWaitTakenNs; // Never reset, fo
 static unsigned long long sWalkWaitNs, sBackendBusyNs, sBackendFrameStart, sBackendWaitNs;
 static unsigned int sBackendFrames, sBackendWakes;
 static volatile unsigned long long sBackendBusyTotalNs; // Never reset (gfx_split_backend_busy_ns, the uncapped bench)
+static volatile unsigned int sBackendFramesTotal; // Never reset (gfx_split_backend_frames, P75 U3's governor)
 /*
  * P75 U1 (the idle map, DKR_UNISON_MAP; read by port_profile.c through gfx_split_unison): the backend's frames cut into
  * parts that add up to its frame period (frame start to the next frame start): its own work, the sound callback's time
@@ -751,6 +752,7 @@ static void backend_thread(void *arg) {
                     sBackendBusyNs += now - sBackendFrameStart - sBackendWaitNs;
                     sBackendBusyTotalNs += now - sBackendFrameStart - sBackendWaitNs;
                     sBackendFrames++;
+                    sBackendFramesTotal++;
                     break;
                 }
                 case OP_CLEAR_COLOR: {
@@ -1108,6 +1110,11 @@ unsigned int gfx_split_unison(unsigned long long *ns) {
 
 unsigned long long gfx_split_backend_busy_ns(void) {
     return sBackendBusyTotalNs;
+}
+
+/* P75 U3: the backend's frames finished, never reset (with gfx_split_backend_busy_ns: core 1's busy time a frame). */
+unsigned int gfx_split_backend_frames(void) {
+    return sBackendFramesTotal;
 }
 
 unsigned long long gfx_split_walk_waited_ns(void) {

@@ -408,6 +408,30 @@ int plat_renderer_syscore_share(void);
 /* P73 (DKR_NDSP_CORE): the sound callback's per-race line (which core ran it, the hand-overs to the system core, the
  * DSP's dropped frames) since the last call with reset 1; "" (0) where there is none (host, no callback). */
 int plat_audio_callback_line(int reset, char *out, int size);
+/* P75 U3 (DKR_NDSP_CORE 2, DKR_REMOTE_AUTO; proposals/3ds-old3ds-core-balance-u3-plan.md): the four sound callback
+ * reasons' counts (core 1 idle, core 0 idle, both busy to core 1, both busy to core 0) and the helper-off fallbacks
+ * since the per-race window's start (plat_audio_callback_line with reset 1); zeros where there is none (host). */
+void plat_audio_callback_reasons(unsigned int out[5]);
+
+/*
+ * P75 U3: core 0's state, for the sound callback's core (DKR_NDSP_CORE 2) and the frame governor (gfx_rdp.c). One word,
+ * changed only with atomic ops (plat_core0_set): PLAT_C0_GAME_WAITING while the game thread is blocked in its two
+ * waits (frames.c: the frame slot and the retrace), PLAT_C0_WALK_WORKING while the walk runs a frame (port_gfx_run_frame).
+ * Core 0 is idle when the game waits and the walk doesn't (plat_core0_idle: one volatile load, so the ndsp thread,
+ * which preempts both, reads the state it interrupted). gPlatCore0IdleNs adds up that idle time: the thread whose
+ * change starts an idle spell takes the clock off it, the one whose change ends it adds the clock back, so it is the
+ * total only while core 0 is not idle (the walk reads it mid-frame, with its own bit set). Real in release builds.
+ * gPlatSoundBias8: the governor's share (0..8 of 8) of the sound callbacks that find both cores busy which go to core 0.
+ */
+#define PLAT_C0_GAME_WAITING 1
+#define PLAT_C0_WALK_WORKING 2
+extern volatile int gPlatCore0State;
+extern volatile long long gPlatCore0IdleNs;
+extern volatile int gPlatSoundBias8;
+void plat_core0_set(int bit, int on);
+static inline int plat_core0_idle(void) {
+    return gPlatCore0State == PLAT_C0_GAME_WAITING;
+}
 
 /*
  * Progress counters, for diagnosing hangs: on the 3DS a watchdog shows them on the bottom screen, so the one that

@@ -73,6 +73,7 @@ void gfx_split_set_hooks(void (*closeFn)(void), void (*keepFn)(void *));
 unsigned long long gfx_split_walk_waited_ns(void);
 /* The backend's busy time since start-up, in ns (never reset; the profiler's per-frame core times read its changes). */
 unsigned long long gfx_split_backend_busy_ns(void);
+unsigned int gfx_split_backend_frames(void);
 /* P75 U1 (the idle map): the backend's frame period in parts, totals never reset (ns into ns[GFX_SPLIT_UNI_COUNT]);
  * returns the frames they cover. Own: its work (the GPU and screen waits at its frame end inside it); sound: the sound
  * callback's time preempting it on core 1; record wait: waiting for the walk inside a frame; between: from a frame's
@@ -90,6 +91,10 @@ int gfx_split_frame_cuts(int reader, char *out, int size); // P57 E step 2 (DKR_
 /* P61 M2 DKR_WALK_STEPS (gfx_rdp.c): the walk's ms a timed frame by step since this reader (0 the log: racers / track /
  * objects / all kinds; 1 the core window: all kinds) last asked, as one line; returns its length (0: none timed). */
 int gfx_walk_steps(int reader, char *out, int size);
+/* P75 U3 (gfx_governor.inc): the frame governor's per-race line (reset 1 starts the window; "" when off) and the
+ * results' gov cells. */
+int gfx_governor_line(int reset, char *out, int size);
+int gfx_governor_cells(char *out, int size);
 void gfx_split_take_times(unsigned long long *walkWaitNs, unsigned long long *backendBusyNs,
                           unsigned int *backendFrames, unsigned int *backendWakes);
 

@@ -42,9 +42,8 @@
  *   DKR_AUTORUN_SWITCH_CONFIGS=n,...  The races' switch sets: 0 every switch at its usual setting, n switch n-1 of
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
- *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 to 13 Bench 1 to
- *                                     12, 14 Bench 16, 15 Bench 17, 16 Bench 18, 17 Bench 19, 18 Bench 21; New
- *                                     3DS: 19 the 3D bench; the Test run menu's buttons start
+ *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22); New
+ *                                     3DS: 3 the 3D bench; the Test run menu's buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -201,6 +200,7 @@ typedef struct BenchSwitch {
     s8 check; // Checks a bug fix, not performance: raced for one lap (user rule 2026-11-01). When every row is one,
               // the usual races are one lap too.
     s8 batch; // The Old 3DS bench batch (enum BenchBatch) the row is raced in; 0 in the other lists.
+    s8 twice; // Bench 22 (P75 U3): raced in the first two of the batch's three rounds of tracks only.
 } BenchSwitch;
 
 /*
@@ -218,6 +218,7 @@ typedef struct BenchSwitch {
 enum BenchBatch {
     BATCH_NONE,
     BATCH_UNISON, // P75 U0 + U1 (2026-11-30): every Old 3DS winner together with the idle map, the button run next
+    BATCH_BALANCE, // P75 U3 + U4 (2026-12-01): Bench 22, core balance (the frame governor's two levers)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_COUNT
@@ -230,6 +231,7 @@ static const struct {
 } sBatchInfo[BATCH_COUNT] = {
     { "", 0 },
     { "Bench 20: all winners", 0 },
+    { "Bench 22: core balance", 0 },
     { "3D bench", 0 }, // New 3DS
 };
 
@@ -387,6 +389,36 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "all defaults, uncapped (60 cap)", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_UNISON },
     { "remote vertex maths on (NR 3)", { "DKR_NATIVE_REMOTE=3", NULL }, -1, 1, 1, 0, BATCH_UNISON },
     { "NR 3, uncapped", { "DKR_NATIVE_REMOTE=3", "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_UNISON },
+    // Bench 22 (P75 U3 + U4, 2026-12-01, proposals/3ds-old3ds-core-balance-u3-plan.md section 4): the frame governor's
+    // two levers (gfx/gfx_governor.inc): the remote vertex maths' share per record (DKR_REMOTE_SHARE fixed, or
+    // DKR_REMOTE_AUTO chosen each frame; both need NR 3, the buckets on the backend) and the sound callback's core per
+    // DSP frame (DKR_NDSP_CORE 2). Bench 20's tracks (sUnisonTracks, three rounds) and pins (sUnisonBase); the "twice"
+    // rows race the first two rounds only (92 races) and the checks Whale Bay once, one lap. Usual = today's defaults
+    // (NR 0, sound on core 1, reverb rewrite). Read per track the longer of game core and core 1 (draw-adjusted, as
+    // Bench 20), then hitches, 1% low, uncapped fps; DSP dropped frames and audio gaps must stay 0 (listen for clicks).
+    // The governor's per-race line ("governor: ..." in autorun_cores.txt) and the results' gov columns say what it
+    // chose. Decision rules: plan section 4 (with NR 0 now the default, "row 2" there is the usual races here). Checks:
+    // chk 0 wrong; each break (rule K6) chk 1 wrong, with "WRONG" / "first wrong" in the log.
+    { "NR 3 (remote vertex maths on)", { "DKR_NATIVE_REMOTE=3", NULL }, -1, 1, 1, 0, BATCH_BALANCE },
+    { "remote share 0 (NR 3, buckets still on core 1)", { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_SHARE=0", NULL }, -1, 1, 1,
+      0, BATCH_BALANCE, 1 },
+    { "remote share chosen each frame (NR 3)", { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", NULL }, -1, 1, 1, 0,
+      BATCH_BALANCE },
+    { "sound core chosen each callback (NR 0)", { "DKR_NDSP_CORE=2", NULL }, -1, 1, 1, 0, BATCH_BALANCE },
+    { "full governor (share + sound core)", { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", "DKR_NDSP_CORE=2", NULL }, -1,
+      1, 1, 0, BATCH_BALANCE },
+    { "usual, uncapped (60 cap)", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_BALANCE, 1 },
+    { "NR 3, uncapped", { "DKR_NATIVE_REMOTE=3", "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_BALANCE, 1 },
+    { "full governor, uncapped", { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", "DKR_NDSP_CORE=2", "DKR_FPS_PIN", NULL },
+      -1, 60, 1, 0, BATCH_BALANCE, 1 },
+    { "remote share self-check (1 lap, chk: 0 wrong)",
+      { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", "DKR_REMOTE_AUTO_CHECK", NULL }, 0, 1, 1, 1, BATCH_BALANCE },
+    { "remote share check broken on purpose (K6, 1 lap, chk: 1 wrong)",
+      { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", "DKR_REMOTE_AUTO_CHECK", NULL }, 0, 2, 1, 1, BATCH_BALANCE },
+    { "sound core self-check (1 lap, chk: 0 wrong)", { "DKR_NDSP_CORE=2", "DKR_NDSP_CORE_CHECK", NULL }, 0, 1, 1, 1,
+      BATCH_BALANCE },
+    { "sound core check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_NDSP_CORE=2", "DKR_NDSP_CORE_CHECK", NULL },
+      0, 2, 1, 1, BATCH_BALANCE },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -505,21 +537,23 @@ static const s8 sUnisonTracks[] = { 8, 29, 20, 13, 8, 29, 20, 13, 8, 29, 20, 13 
 static const s8 sN3dsBatchTracks[] = { ASSET_LEVEL_HAUNTEDWOODS, ASSET_LEVEL_CRESCENTISLAND, ASSET_LEVEL_JUNGLEFALLS, 8 };
 static const s8 *batch_tracks(s32 batch) {
     return batch >= BATCH_O3DS_END ? sN3dsBatchTracks
-           : batch == BATCH_UNISON ? sUnisonTracks
+           : batch == BATCH_UNISON || batch == BATCH_BALANCE ? sUnisonTracks
                                    : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
     s32 rows, checks;
     batch_rows(batch, &rows, &checks);
     return rows > checks ? (batch >= BATCH_O3DS_END ? (s32) ARRAY_COUNT(sN3dsBatchTracks)
-                            : batch == BATCH_UNISON  ? (s32) ARRAY_COUNT(sUnisonTracks)
+                            : batch == BATCH_UNISON || batch == BATCH_BALANCE ? (s32) ARRAY_COUNT(sUnisonTracks)
                                                      : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }
 
 /* Whether a bench batch leaves out config (a race's settings) on its track t: its 1-lap checks race the first only. */
 static s32 batch_skips(s32 t, s32 config) {
-    return BENCH_BATCH && t > 0 && config >= 1 && config < SWITCH_CONFIGS && sSwitches[config - 1].check;
+    return BENCH_BATCH && t > 0 && config >= 1 && config < SWITCH_CONFIGS &&
+           (sSwitches[config - 1].check ||
+            (sSwitches[config - 1].twice && t >= batch_track_count(sBatch) * 2 / 3)); // (Bench 22's "twice" rows)
 }
 
 /* The races of the batch picked (batch_select) as build_short_list lays them out with the default tracks. */
@@ -553,6 +587,13 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
     batch_rows(batch, &rows, &checks);
     tracks = batch_track_count(batch);
     full = rows > checks ? (rows - checks + 1) * tracks : 0; // Performance rows and the usual races
+    {
+        const BenchSwitch *list = BATCH_SOURCE;
+        s32 i;
+        for (i = 0; list[i].name != NULL; i++) {
+            full -= list[i].batch == batch && list[i].twice && !list[i].check ? tracks - tracks * 2 / 3 : 0;
+        }
+    }
     ones = checks + (rows > checks ? 0 : 1);                  // Checks (and an all-check batch's usual race)
     *races = full + ones;
     *minutes = (full * 25 + ones * 12 + 9) / 10;
@@ -653,7 +694,7 @@ static const BenchPin sBenchRenderNew3ds[] = {
 // the idle map; set after the rows' usual settings, before their test settings (a row may put one back).
 static const BenchPin sUnisonBase[] = {
     { "DKR_OBJ_VIEW_CULL", 1 }, { "DKR_NDSP_CORE", 1 }, { "DKR_UNISON_MAP", 1 },
-};
+};  // (Bench 22, P75 U3, pins these too)
 
 static s32 config_count(void);
 static const char *config_name(s32 config);
@@ -697,7 +738,7 @@ static void apply_config(s32 config) {
                 plat_override_switch(name, fixed != BENCH_VAR_PLAIN ? -1 : sSwitches[i].usual);
             }
         }
-        if (BENCH_BATCH && sBatch == BATCH_UNISON) {
+        if (BENCH_BATCH && (sBatch == BATCH_UNISON || sBatch == BATCH_BALANCE)) {
             for (i = 0; i < (s32) ARRAY_COUNT(sUnisonBase); i++) {
                 plat_override_switch(sUnisonBase[i].name, sUnisonBase[i].value);
             }
@@ -2014,7 +2055,8 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
                   "clk_mark,clock_reads,wv_mark,walk_draws,walk_left,walk_noroom,scr_mark,screen_lock_wait_ms,"
                   "screen_lock_wait_max_ms,screen_ms_area,chk_mark,checks_run,checks_wrong,first_wrong_check,"
                   "umap_mark,frame_ms,core0_busy_ms,core0_idle_ms,core1_busy_ms,core1_idle_ms,core1_record_wait_ms,"
-                  "gpu_busy_ms,gpu_idle_ms\n",
+                  "gpu_busy_ms,gpu_idle_ms,gov_mark,remote_share_pct,sound_bias8,cb_core1_idle,cb_core0_idle,"
+                  "cb_busy_core1,cb_busy_core0\n",
                   sModes[sMode].extraColumn ? "," : "", sModes[sMode].extraColumn ? sModes[sMode].extraColumn : "");
     if (stats == NULL) {
         bzero(&empty, sizeof(empty));
@@ -2128,7 +2170,14 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
     if (length > 0 && line[length - 1] == '\n') {
         length--;
     }
-    plat_snprintf(line + length, sizeof(line) - length, "%s\n", umap);
+    plat_snprintf(line + length, sizeof(line) - length, "%s", umap);
+    // Then (2026-12-01, P75 U3) the frame governor, after the "gov" mark: the remote share's mean (%), the sound bias's
+    // mean (of 8) and the sound callbacks by reason (DKR_NDSP_CORE 2: core 1 idle, core 0 idle, both busy to core 1, to
+    // core 0); "-" for a race with the governor off.
+    length = strlen(line);
+    gfx_governor_cells(line + length, (s32) sizeof(line) - length);
+    length = strlen(line);
+    plat_snprintf(line + length, sizeof(line) - length, "\n");
     append_file(results_file(), line, header);
     if (stats != &empty && cores.frames > 0) {
         record_cores(outcome, &cores, stats);

@@ -480,6 +480,11 @@ jobs:
         run: |
           DKR_BENCH_OVERRIDE_CHECK=1 port/build/host/dkr
           DKR_BENCH_OVERRIDE_CHECK=1 DKR_HOST_OLD3DS=1 port/build/host/dkr
+      - name: Sound core per callback check
+        # P75 U3/U4 (rule K6): DKR_NDSP_CORE 2's choice of core per DSP frame (port/src/audio/sound_core.h) follows its
+        # rules on a simulated race and its self-check says ok; one reason left out (DKR_NDSP_CORE_CHECK 2) and a frame
+        # run on the other core must each report WRONG
+        run: gcc -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/sound_core_test" port/tools/sound_core_test.c && "$RUNNER_TEMP/sound_core_test"
       - name: Frame start/end parts check
         # P57 E (rule K6): the 3DS backend's frame start/end parts must add up to the mix's bucket; parts that add up
         # pass, the check broken on purpose (the largest part left out) and a part counted twice must fail
@@ -644,6 +649,51 @@ jobs:
             echo "::error::The split ref check broken on purpose (DKR_SPLIT_REF_CHECK=3) reported nothing."
             exit 1
           fi
+
+      - name: Remote share check
+        # P75 U3 (port/src/gfx/gfx_governor.inc): the remote vertex maths' share per record changes only which core makes
+        # a draw's vertices, so with the buckets on the backend (DKR_NATIVE_REMOTE=3) every frame must match NR 3's with
+        # the share at 0, 77 and 128, a new random share every frame (-1) and the governor choosing it (DKR_REMOTE_AUTO),
+        # and the self-check (DKR_REMOTE_AUTO_CHECK=1: no remote send with the walk's batch waiting, sent/all on the
+        # share) must say 0 wrong. Rule K6: the check broken on purpose (=2: once a frame the flush before a remote send
+        # skipped) must report wrong and change frames (2026-12-01: 19 of 112 frames, 1657 wrong).
+        run: |
+          rom="$RUNNER_TEMP/rom/baserom.z64"
+          o="$RUNNER_TEMP/rshare"
+          run() { n=$1; shift; DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=3 python3 port/tools/frame_regression.py --rom "$rom" \
+            --head port/build/host/dkr --base port/build/host/dkr "$@" --only levels --out "$o/$n" --max-images 0 \
+            --no-repeat-check > "$o-$n.txt" 2>&1; }
+          mkdir -p "$o"
+          run s0 --head-env DKR_REMOTE_SHARE=0 --head-env DKR_REMOTE_AUTO_CHECK=1 &
+          run s77 --head-env DKR_REMOTE_SHARE=77 &
+          run s128 --head-env DKR_REMOTE_SHARE=128 --head-env DKR_REMOTE_AUTO_CHECK=1 &
+          run rand --head-env DKR_REMOTE_SHARE=-1 --head-env DKR_REMOTE_AUTO_CHECK=1 &
+          wait
+          run auto --head-env DKR_REMOTE_AUTO=1 --head-env DKR_REMOTE_AUTO_CHECK=1 &
+          run broken --head-env DKR_REMOTE_SHARE=128 --head-env DKR_REMOTE_AUTO_CHECK=2 &
+          wait
+          logs() { find "$o/$1/runs" -path "*/head/log.txt"; }
+          fail=0
+          for n in s0 s77 s128 rand auto; do
+            grep "| levels |" "$o-$n.txt"
+            if ! grep -Eq "\| levels \| [1-9][0-9]* \| 0 \|" "$o-$n.txt"; then
+              echo "::error::The remote share run $n changed a frame (or failed; see $o-$n.txt)."; fail=1
+            fi
+          done
+          for n in s0 s128 rand auto; do
+            grep -h "remote share check" $(logs $n) | tail -n 1
+            if ! grep "remote share check:" $(logs $n) | tail -n 1 | grep -Eq "[1-9][0-9]* frames checked, 0 wrong"; then
+              echo "::error::The remote share self-check ($n) found a wrong frame or never ran (the share never engaged)."; fail=1
+            fi
+          done
+          grep -h "remote share check" $(logs broken) | tail -n 1
+          if ! grep -q "remote share check: first wrong" $(logs broken); then
+            echo "::error::The remote share check broken on purpose (DKR_REMOTE_AUTO_CHECK=2) reported nothing."; fail=1
+          fi
+          if grep -Eq "\| levels \| [0-9]+ \| 0 \|" "$o-broken.txt"; then
+            echo "::error::The remote send with its flush skipped (DKR_REMOTE_AUTO_CHECK=2) changed no frame: the frame test can't see it."; fail=1
+          fi
+          exit $fail
 
       - name: Split lines check
         # P66: DKR_SPLIT_LINES hands the split ring's head and tail over in batches, so the same build must draw

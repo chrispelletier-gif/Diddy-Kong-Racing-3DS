@@ -2437,6 +2437,7 @@ void prof_core_window_start(void) {
     sCore1SumUs = 0;
     sCore1WorstUs = sCoreBackendWorstUs = 0;
     plat_audio_callback_line(1, NULL, 0);
+    gfx_governor_line(1, NULL, 0); // P75 U3
     late_parts_window(1, NULL, 0);
     shadow_count_window(1, NULL, 0);
     sCoreOtherLast = shared_core_now(plat_time_ns());
@@ -2739,6 +2740,17 @@ int prof_core_breakdown(char *out, int size) {
         s32 at = length;
         length += plat_snprintf(out + length, size - length, "; ");
         if (plat_audio_callback_line(0, out + length, size - length) == 0) {
+            length = at;
+            out[length] = '\0';
+        } else {
+            length += (s32) strlen(out + length);
+        }
+    }
+    if (length < size - 2) {
+        /* P75 U3: the frame governor (remote share, sound bias) and the sound callback's reasons (DKR_NDSP_CORE 2) */
+        s32 at = length;
+        length += plat_snprintf(out + length, size - length, "; ");
+        if (gfx_governor_line(0, out + length, size - length) == 0) {
             length = at;
             out[length] = '\0';
         } else {

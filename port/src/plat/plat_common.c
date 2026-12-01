@@ -350,6 +350,21 @@ static volatile struct {
 } sSwitchOverrides[MAX_SWITCH_OVERRIDES];
 volatile int gPlatSwitchEpoch;
 
+/* P75 U3: core 0's state and idle time (plat.h plat_core0_set). */
+volatile int gPlatCore0State;
+volatile long long gPlatCore0IdleNs;
+volatile int gPlatSoundBias8;
+
+void plat_core0_set(int bit, int on) {
+    int old = on ? __sync_fetch_and_or(&gPlatCore0State, bit) : __sync_fetch_and_and(&gPlatCore0State, ~bit);
+    int now = on ? (old | bit) : (old & ~bit);
+    int wasIdle = old == PLAT_C0_GAME_WAITING, isIdle = now == PLAT_C0_GAME_WAITING;
+    if (wasIdle != isIdle) {
+        long long t = (long long) plat_time_ns();
+        __sync_fetch_and_add(&gPlatCore0IdleNs, isIdle ? -t : t);
+    }
+}
+
 /*
  * The Old 3DS 60 fps mode's defaults (P55, proposals/3ds-old3ds-60-mode-integration.md section 1): while DKR_O3DS_60
  * is on, a switch with no bench override and no env.txt line takes its value here instead of its code's fallback, so

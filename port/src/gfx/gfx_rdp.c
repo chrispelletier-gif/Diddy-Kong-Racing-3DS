@@ -7301,6 +7301,8 @@ static inline s32 ordered_remote_ok(const GfxDrawState *st) {
            (st->textures[0] == NULL || !st->textures[0]->atlas);
 }
 
+#include "gfx_governor.inc" // P75 U3: the remote share and the frame governor (DKR_REMOTE_AUTO, DKR_NDSP_CORE 2)
+
 /* Counts the backend's native draws' triangles and rejects with the walk's (the profiler's), a frame late. */
 static void native_remote_take(void) {
     s32 k;
@@ -9061,15 +9063,19 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
         state.flat = 0;
         direct = opaque_direct_ok(&state); // Always the backend's with its buckets
         ordered = !direct && (sNativeRemote & 2) && ordered_remote_ok(&state);
-        if (direct || ordered) {
+        // P75 U3: only the remote share's part of these (remote_share_take; NR 3 as before at share 256). The rest
+        // are made by the walk below, whose finished vertices still go to the backend's buckets (direct) or, for a
+        // draw whose order matters, into the walk's batch.
+        if ((direct || ordered) && remote_share_take(total)) {
             TexAxis ax[4];
             s32 matrices[2] = {loads[0].matrix, numLoads > 1 ? loads[1].matrix : 0};
             if (sBatchCount > 0) {
                 // The walk's waiting batch is drawn first, in order, rather than the walk
                 // making this draw's vertices itself to learn whether it is off the screen (it then splits a batch
                 // that would have gone on: the same picture).
-                flush_cpu_batch();
+                remote_share_flush(); // (flush_cpu_batch; DKR_REMOTE_AUTO_CHECK 2 skips one, rule K6)
             }
+            remote_share_sent();
             nmat_axes(mat, &state, textured, ax);
             if (direct && sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1) && state.textures[0] != NULL &&
                 state.textures[1] == NULL && !ax[0].divide && !ax[1].divide) {
@@ -12126,6 +12132,7 @@ void port_gfx_run_task(void *taskPtr) {
 /* NOINLINE (P57 D): kept out of frame_thread, which LTO otherwise grows by this whole function. */
 NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     int snapshot;
+    plat_core0_set(PLAT_C0_WALK_WORKING, 1); // P75 U3: core 0 busy with the walk (until the frame is handed over)
     port_gfx_init();
     plat_vfp_frame("walk"); // P60 A2: logs the VFP mode once; DKR_VFP_RUNFAST
     sFrameCount++;
@@ -12171,6 +12178,7 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
             sRemote = remote;
         }
         native_remote_take();
+        gfx_governor_frame(); // P75 U3 (gfx_governor.inc)
     }
     if (UNLIKELY(sSplitRef)) {
         split_ref_frame(sFrameCount);
@@ -12259,6 +12267,7 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     gfx_split_frame_end();
     walk_steps_end();
     walk_end();
+    plat_core0_set(PLAT_C0_WALK_WORKING, 0);
     STALL_MARK(NULL, 0, 0); // Not timed until the next frame starts
 #ifdef PORT_GFX_REFERENCE
     if (UNLIKELY(sRefActive)) {
