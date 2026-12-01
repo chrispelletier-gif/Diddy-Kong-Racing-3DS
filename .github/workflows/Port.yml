@@ -480,6 +480,11 @@ jobs:
         run: |
           DKR_BENCH_OVERRIDE_CHECK=1 port/build/host/dkr
           DKR_BENCH_OVERRIDE_CHECK=1 DKR_HOST_OLD3DS=1 port/build/host/dkr
+      - name: Frame governor rule check
+        # P75 U3 (rule K6, planner review 2026-12-01): the governor's core 0 sample and rule (port/src/gfx/
+        # gfx_governor_rule.h) on made-up frames: core 1 the limit with the walk blocked 6 ms must lower the remote share,
+        # and the sample with the walk's waits left out (the break) must raise it; bad samples are skipped
+        run: gcc -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/governor_test" port/tools/governor_test.c && "$RUNNER_TEMP/governor_test"
       - name: Sound core per callback check
         # P75 U3/U4 (rule K6): DKR_NDSP_CORE 2's choice of core per DSP frame (port/src/audio/sound_core.h) follows its
         # rules on a simulated race and its self-check says ok; one reason left out (DKR_NDSP_CORE_CHECK 2) and a frame
@@ -656,12 +661,15 @@ jobs:
         # the share at 0, 77 and 128, a new random share every frame (-1) and the governor choosing it (DKR_REMOTE_AUTO),
         # and the self-check (DKR_REMOTE_AUTO_CHECK=1: no remote send with the walk's batch waiting, sent/all on the
         # share) must say 0 wrong. Rule K6: the check broken on purpose (=2: once a frame the flush before a remote send
-        # skipped) must report wrong and change frames (2026-12-01: 19 of 112 frames, 1657 wrong).
+        # skipped) must report wrong and change frames (2026-12-01: 19 of 112 frames, 1657 wrong). The random share and the
+        # governor also race the Old 3DS bench's four tracks for 300 race frames each (bench-tracks), where the share must
+        # have kept order-dependent records on the walk and sent some (both counts over 0, or that path never ran).
         run: |
           rom="$RUNNER_TEMP/rom/baserom.z64"
           o="$RUNNER_TEMP/rshare"
-          run() { n=$1; shift; DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=3 python3 port/tools/frame_regression.py --rom "$rom" \
-            --head port/build/host/dkr --base port/build/host/dkr "$@" --only levels --out "$o/$n" --max-images 0 \
+          run() { n=$1; shift; only="--only levels"; case "$*" in *--only*) only="";; esac
+            DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=3 python3 port/tools/frame_regression.py --rom "$rom" \
+            --head port/build/host/dkr --base port/build/host/dkr "$@" $only --out "$o/$n" --max-images 0 \
             --no-repeat-check > "$o-$n.txt" 2>&1; }
           mkdir -p "$o"
           run s0 --head-env DKR_REMOTE_SHARE=0 --head-env DKR_REMOTE_AUTO_CHECK=1 &
@@ -672,15 +680,23 @@ jobs:
           run auto --head-env DKR_REMOTE_AUTO=1 --head-env DKR_REMOTE_AUTO_CHECK=1 &
           run broken --head-env DKR_REMOTE_SHARE=128 --head-env DKR_REMOTE_AUTO_CHECK=2 &
           wait
+          run trand --head-env DKR_REMOTE_SHARE=-1 --head-env DKR_REMOTE_AUTO_CHECK=1 --only bench-tracks &
+          run tauto --head-env DKR_REMOTE_AUTO=1 --head-env DKR_REMOTE_AUTO_CHECK=1 --only bench-tracks &
+          wait
           logs() { find "$o/$1/runs" -path "*/head/log.txt"; }
           fail=0
-          for n in s0 s77 s128 rand auto; do
-            grep "| levels |" "$o-$n.txt"
-            if ! grep -Eq "\| levels \| [1-9][0-9]* \| 0 \|" "$o-$n.txt"; then
+          for n in s0 s77 s128 rand auto trand tauto; do
+            grep "| levels |\|| bench-tracks |" "$o-$n.txt"
+            if ! grep -Eq "\| (levels|bench-tracks) \| [1-9][0-9]* \| 0 \|" "$o-$n.txt"; then
               echo "::error::The remote share run $n changed a frame (or failed; see $o-$n.txt)."; fail=1
             fi
           done
-          for n in s0 s128 rand auto; do
+          for n in trand tauto; do
+            if ! grep "remote share check:" $(logs $n) | tail -n 1 | grep -Eq "records [1-9][0-9]* kept on the walk, [1-9][0-9]* sent"; then
+              echo "::error::The remote share ($n) never kept or never sent an order-dependent record: that path was not exercised."; fail=1
+            fi
+          done
+          for n in s0 s128 rand auto trand tauto; do
             grep -h "remote share check" $(logs $n) | tail -n 1
             if ! grep "remote share check:" $(logs $n) | tail -n 1 | grep -Eq "[1-9][0-9]* frames checked, 0 wrong"; then
               echo "::error::The remote share self-check ($n) found a wrong frame or never ran (the share never engaged)."; fail=1

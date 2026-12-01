@@ -7301,6 +7301,7 @@ static inline s32 ordered_remote_ok(const GfxDrawState *st) {
            (st->textures[0] == NULL || !st->textures[0]->atlas);
 }
 
+#include "gfx_governor_rule.h"
 #include "gfx_governor.inc" // P75 U3: the remote share and the frame governor (DKR_REMOTE_AUTO, DKR_NDSP_CORE 2)
 
 /* Counts the backend's native draws' triangles and rejects with the walk's (the profiler's), a frame late. */
@@ -9066,7 +9067,7 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
         // P75 U3: only the remote share's part of these (remote_share_take; NR 3 as before at share 256). The rest
         // are made by the walk below, whose finished vertices still go to the backend's buckets (direct) or, for a
         // draw whose order matters, into the walk's batch.
-        if ((direct || ordered) && remote_share_take(total)) {
+        if ((direct || ordered) && remote_share_take(total, ordered)) {
             TexAxis ax[4];
             s32 matrices[2] = {loads[0].matrix, numLoads > 1 ? loads[1].matrix : 0};
             if (sBatchCount > 0) {

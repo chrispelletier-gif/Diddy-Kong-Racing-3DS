@@ -34,14 +34,16 @@ static s32 sGovEpoch = -1;
 static s32 sShareBreakArmed;       // K6: this frame's flush before a send not yet skipped
 static unsigned int sShareFlushWrong, sShareFramesWrong, sShareFramesChecked, sShareWrongSeen, sShareLogFrame;
 static unsigned int sGovRand = 12345u;
-static unsigned long long sGovLastNs, sGovLastBusyNs;
+static unsigned long long sGovLastNs, sGovLastBusyNs, sGovLastWalkWaitNs;
 static long long sGovLastIdleNs;
 static unsigned int sGovLastFrames, sGovC0, sGovC1, sGovBiasWait;
 /* The per-race window (gfx_governor_line reset 1) */
+static unsigned int sGovSkips; // c0 samples skipped (gov_c0_sample: idle growth < 0 or > wall)
+static unsigned int sShareOrderedKept, sShareOrderedSent; // DKR_REMOTE_AUTO_CHECK: order-dependent records by path
 static unsigned int sGovFrames, sGovShareSum, sGovShareMin = 256, sGovShareMax, sGovShareChanges, sGovBiasSum;
 static unsigned long long sGovC0Sum, sGovC1Sum;
 
-static inline s32 remote_share_take(s32 total) {
+static inline s32 remote_share_take(s32 total, s32 ordered) {
     s32 take;
     if (sShare256 >= 256 && !sRemoteAutoCheck) {
         return TRUE; // NR 3 as before
@@ -53,6 +55,10 @@ static inline s32 remote_share_take(s32 total) {
     take = sShareSent * 256u < sShare256 * sShareAll; // Keeps sent/all at the share, spread through the frame
     if (take) {
         sShareSent += (unsigned int) total;
+    }
+    if (UNLIKELY(sRemoteAutoCheck) && ordered) {
+        sShareOrderedSent += take != 0;
+        sShareOrderedKept += take == 0;
     }
     return take;
 }
@@ -93,38 +99,23 @@ static NOINLINE COLD void remote_share_check_frame(void) {
     if (sShareFramesChecked - sShareLogFrame >= 600) {
         sShareLogFrame = sShareFramesChecked;
         plat_log("remote share check: %u frames checked, %u wrong (%u sends with a batch waiting, %u frames off the "
-                 "share)%s",
-                 sShareFramesChecked, sShareFramesWrong + wrong, wrong, sShareFramesWrong,
+                 "share); order-dependent records %u kept on the walk, %u sent%s",
+                 sShareFramesChecked, sShareFramesWrong + wrong, wrong, sShareFramesWrong, sShareOrderedKept,
+                 sShareOrderedSent,
                  sRemoteAutoCheck >= 2 ? " (broken on purpose)" : "");
     }
 }
 
 static NOINLINE COLD void governor_rule(void) {
-    s32 d = (s32) sGovC0 - (s32) sGovC1;
-    s32 shareOn = sRemoteAuto && sRemote, biasOk = sSoundAuto && sGovBiasWait == 0;
-    s32 bias = gPlatSoundBias8, biasNew = bias;
-    if (d > 1000) { // Core 0 is the longer core by more than 1 ms: give core 1 more
-        if (bias > 0) {
-            biasNew = biasOk ? bias - 1 : bias; // First the sound back off core 0
-        } else if (shareOn && sShare256 < 256) {
-            sShare256 = sShare256 + 26 > 256 ? 256 : sShare256 + 26;
-        }
-    } else if (d < 0) { // Core 1 is the longer core: take work back
-        if (shareOn && sShare256 > 0) {
-            sShare256 = sShare256 > 26 ? sShare256 - 26 : 0;
-        } else if (d < -1000 && bias < 8 && biasOk) {
-            biasNew = bias + 1; // The remote share used up: move sound, slowly
-        }
-    }
-    if (biasNew != bias) {
-        gPlatSoundBias8 = biasNew;
-        sGovBiasWait = 8;
-    }
+    int bias = gPlatSoundBias8, wait = (int) sGovBiasWait;
+    gov_rule(sGovC0, sGovC1, sRemoteAuto && sRemote, sSoundAuto, &sShare256, &bias, &wait);
+    gPlatSoundBias8 = bias;
+    sGovBiasWait = (unsigned int) wait;
 }
 
 /* Once a frame, on the walk's thread, after native_remote_take (sRemote is this frame's). */
 static NOINLINE COLD void gfx_governor_frame(void) { // (Out of port_gfx_run_frame: the hot walk set)
-    unsigned long long now, busy;
+    unsigned long long now, busy, walkWait;
     long long idle;
     unsigned int frames, prevShare = sShare256;
     if (sGovEpoch != gPlatSwitchEpoch) {
@@ -162,13 +153,16 @@ static NOINLINE COLD void gfx_governor_frame(void) { // (Out of port_gfx_run_fra
     idle = gPlatCore0IdleNs;
     busy = gfx_split_backend_busy_ns();
     frames = gfx_split_backend_frames();
+    walkWait = gfx_split_walk_waited_ns();
     if (sGovLastNs != 0 && now - sGovLastNs < 200000000ULL) { // (Not across a load)
-        unsigned long long wall = now - sGovLastNs, idleNs = idle > sGovLastIdleNs ? (unsigned long long) (idle - sGovLastIdleNs) : 0;
-        unsigned int c0 = (unsigned int) ((wall > idleNs ? wall - idleNs : 0) / 1000);
-        sGovC0 = sGovC0 == 0 ? c0 : (3u * sGovC0 + c0) / 4u;
+        unsigned int c0;
+        if (gov_c0_sample(now - sGovLastNs, idle - sGovLastIdleNs, walkWait - sGovLastWalkWaitNs, &c0)) {
+            sGovC0 = gov_smooth(sGovC0, c0);
+        } else {
+            sGovSkips++;
+        }
         if (frames != sGovLastFrames) {
-            unsigned int c1 = (unsigned int) ((busy - sGovLastBusyNs) / 1000 / (frames - sGovLastFrames));
-            sGovC1 = sGovC1 == 0 ? c1 : (3u * sGovC1 + c1) / 4u;
+            sGovC1 = gov_smooth(sGovC1, (unsigned int) ((busy - sGovLastBusyNs) / 1000 / (frames - sGovLastFrames)));
         }
         if (sGovBiasWait > 0) {
             sGovBiasWait--;
@@ -182,6 +176,7 @@ static NOINLINE COLD void gfx_governor_frame(void) { // (Out of port_gfx_run_fra
     sGovLastNs = now;
     sGovLastIdleNs = idle;
     sGovLastBusyNs = busy;
+    sGovLastWalkWaitNs = walkWait;
     sGovLastFrames = frames;
 stats:
     sGovFrames++;
@@ -197,7 +192,7 @@ int gfx_governor_line(int reset, char *out, int size) {
     unsigned int cb[5];
     int n;
     if (reset) {
-        sGovFrames = sGovShareSum = sGovShareMax = sGovShareChanges = sGovBiasSum = 0;
+        sGovFrames = sGovShareSum = sGovShareMax = sGovShareChanges = sGovBiasSum = sGovSkips = 0;
         sGovShareMin = 256;
         sGovC0Sum = sGovC1Sum = 0;
         return 0;
@@ -212,11 +207,11 @@ int gfx_governor_line(int reset, char *out, int size) {
     n = plat_snprintf(out, size,
                       "governor (DKR_REMOTE_AUTO %d, DKR_REMOTE_SHARE %d, DKR_NDSP_CORE %d): remote share mean %.0f%% "
                       "(min %u, max %u of 256, changes %u), sound bias mean %.2f/8, core 0 / core 1 mean %.2f / %.2f "
-                      "ms; callbacks: core 1 idle %u, core 0 idle %u, both busy to core 1 %u, to core 0 %u, helper off %u",
+                      "ms, core 0 samples skipped %u; callbacks: core 1 idle %u, core 0 idle %u, both busy to core 1 %u, to core 0 %u, helper off %u",
                       (int) sRemoteAuto, (int) sShareFixed, sSoundAuto ? 2 : (int) plat_switch("DKR_NDSP_CORE", 1),
                       sGovShareSum * 100.0 / 256.0 / sGovFrames, sGovShareMin, sGovShareMax, sGovShareChanges,
                       (double) sGovBiasSum / sGovFrames, sGovC0Sum / 1000.0 / sGovFrames,
-                      sGovC1Sum / 1000.0 / sGovFrames, cb[0], cb[1], cb[2], cb[3], cb[4]);
+                      sGovC1Sum / 1000.0 / sGovFrames, sGovSkips, cb[0], cb[1], cb[2], cb[3], cb[4]);
     return n < size ? n : size - 1;
 }
 
