@@ -9517,11 +9517,45 @@ GfxModelVertex *gfxb_mesh_vertices(void *mesh) {
     return &sMeshArena[((const C3DMesh *) mesh)->base];
 }
 
+/* P77 kart kit: the arena ranges the walk wrote this frame, flushed together by gfxb_kit_flush (one system call a
+ * range, not a GSP IPC call a kart). Neighbouring ranges merge; with the list full the last one grows to cover. */
+#define KIT_DIRTY_MAX 16
+static u32 sKitDirty[KIT_DIRTY_MAX][2], sKitDirtyN;
+
 void gfxb_mesh_written(void *mesh, int first, int count) {
     const C3DMesh *m = mesh;
-    if (count > 0) {
-        gpu_flush(&sMeshArena[m->base + (u32) first], (u32) count * sizeof(GfxModelVertex));
+    u32 lo, hi, i;
+    if (count <= 0) {
+        return;
     }
+    lo = (u32) &sMeshArena[m->base + (u32) first];
+    hi = lo + (u32) count * sizeof(GfxModelVertex);
+    for (i = 0; i < sKitDirtyN; i++) {
+        if (lo <= sKitDirty[i][1] + 32 && hi + 32 >= sKitDirty[i][0]) {
+            sKitDirty[i][0] = lo < sKitDirty[i][0] ? lo : sKitDirty[i][0];
+            sKitDirty[i][1] = hi > sKitDirty[i][1] ? hi : sKitDirty[i][1];
+            return;
+        }
+    }
+    if (sKitDirtyN < KIT_DIRTY_MAX) {
+        sKitDirty[sKitDirtyN][0] = lo;
+        sKitDirty[sKitDirtyN][1] = hi;
+        sKitDirtyN++;
+        return;
+    }
+    i = KIT_DIRTY_MAX - 1;
+    sKitDirty[i][0] = lo < sKitDirty[i][0] ? lo : sKitDirty[i][0];
+    sKitDirty[i][1] = hi > sKitDirty[i][1] ? hi : sKitDirty[i][1];
+}
+
+void gfxb_kit_flush(void) {
+    u32 i;
+    for (i = 0; i < sKitDirtyN; i++) {
+        sLastFlushData = (const void *) sKitDirty[i][0]; // (gpu_hang.txt's last range, as gpu_flush)
+        sLastFlushSize = sKitDirty[i][1] - sKitDirty[i][0];
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, sKitDirty[i][0], sKitDirty[i][1] - sKitDirty[i][0]);
+    }
+    sKitDirtyN = 0;
 }
 
 /* The GPU may still draw the mesh in the frames it was handed: deleted once it has (process_pending_frees). */

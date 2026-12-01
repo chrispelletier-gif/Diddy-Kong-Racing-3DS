@@ -96,7 +96,8 @@ enum {
     KIT_PLAN,    // ... no plan (tables, too many corners, no room)
     KIT_MTX2,    // ... a head that two-matrix draws decline (lit, 60 Hz picture)
     KIT_MAT,     // ... a material not captured or its texture gone
-    KIT_SLOT,    // ... no slot free (the GPU hasn't finished with them) or no room in the mesh arena
+    KIT_SLOT,    // ... no room in the mesh arena (or no instance entry)
+    KIT_BUSY,    // ... no slot free: the GPU hasn't finished the frames that drew all three (raise KIT_DEPTH if many)
     KIT_BAND,    // ... past the guard band
     KIT_BAD,     // Records that don't add up (left out)
     KIT_PLANS_MADE, KIT_UV, KIT_LAYOUT, KIT_CHECKS, KIT_WRONG,
@@ -652,6 +653,9 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
                     const u16 *ids) {
     u32 start = info & 0xFF, n = (info >> 8) & 0xFF, override = (info >> 16) & 1, lit = (info >> 17) & 1;
     u32 stamp = port_kart_stamp_now(inst, vtx); // (the buffer as the walk reads it now, as the old records did)
+    // The count is read before the vertices (the game writes them, then bumps it): a torn read is rewritten next walk.
+    // Kept in that order when LTO inlines the read (the ARM11 runs in order: no hardware barrier needed).
+    __asm__ volatile("" ::: "memory");
     u64 hidden = 0;
     KitPlan *p;
     KitInst *e;
@@ -705,7 +709,7 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
     s = kit_slot(e, p, vtx, stamp, &written, &broken, &whyRoom);
     if (s == NULL) {
         walk_step(ws);
-        return KIT_SLOT;
+        return whyRoom ? KIT_SLOT : KIT_BUSY;
     }
     if (UNLIKELY(sKartKitCheck)) {
         kit_check(p, s, vtx, broken);
@@ -937,12 +941,13 @@ static COLD void kit_log(void) {
         return;
     }
     plat_log("kart kit (DKR_KART_KIT %d): %u karts drawn by the kit (%u slot writes, %u off the screen), %u the old way "
-             "(%u kit off, %u state, %u no plan, %u two-matrix declined, %u material, %u no slot, %u guard band); "
+             "(%u kit off, %u state, %u no plan, %u two-matrix declined, %u material, %u no room, %u no slot free, "
+             "%u guard band); "
              "%u plans made, %u texture coordinate updates, %u layouts; %u KB of plans; %u bad records",
              (int) sKartKit, (unsigned) karts, (unsigned) sKitStats[KIT_WRITES], (unsigned) sKitStats[KIT_HIDDEN],
              (unsigned) old, (unsigned) sKitStats[KIT_OFF], (unsigned) sKitStats[KIT_STATE],
              (unsigned) sKitStats[KIT_PLAN], (unsigned) sKitStats[KIT_MTX2], (unsigned) sKitStats[KIT_MAT],
-             (unsigned) sKitStats[KIT_SLOT], (unsigned) sKitStats[KIT_BAND], (unsigned) sKitStats[KIT_PLANS_MADE],
+             (unsigned) sKitStats[KIT_SLOT], (unsigned) sKitStats[KIT_BUSY], (unsigned) sKitStats[KIT_BAND], (unsigned) sKitStats[KIT_PLANS_MADE],
              (unsigned) sKitStats[KIT_UV], (unsigned) sKitStats[KIT_LAYOUT], (unsigned) (sKitPoolUsed / 1024),
              (unsigned) sKitStats[KIT_BAD]);
     if (sKartKitCheck) {

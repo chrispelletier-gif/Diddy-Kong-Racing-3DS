@@ -12351,6 +12351,9 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     if (UNLIKELY(sIkeyOn)) {
         ikey_frame_end(); // DKR_INTERP60: the frame's verdict (gfx_interp.inc)
     }
+    if (sKartKit) {
+        gfxb_kit_flush(); // P77: the kit's slots written this frame, one cache flush (before the backend can submit)
+    }
     STALL_MARK("backend frame end", 0, 0);
     gfx_split_frame_end();
     walk_steps_end();

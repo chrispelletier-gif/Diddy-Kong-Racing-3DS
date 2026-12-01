@@ -498,6 +498,7 @@ void gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *params, c
 GfxModelVertex *gfxb_mesh_vertices(void *mesh);
 void gfxb_mesh_written(void *mesh, int first, int count);
 void gfxb_kit_fence_call(void *payload);
+void gfxb_kit_flush(void); /* the slots written this frame out of the CPU cache, once (before the frame end) */
 unsigned int gfxb_kit_done(void);
 
 /*

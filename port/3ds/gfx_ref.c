@@ -24,6 +24,7 @@
 #define gfxb_mesh_written refb_mesh_written
 #define gfxb_kit_fence_call refb_kit_fence_call
 #define gfxb_kit_done refb_kit_done
+#define gfxb_kit_flush refb_kit_flush
 #define gfxb_soft_save_png refb_save_png
 #define gfxb_gpu_kinds_frame refb_gpu_kinds_frame
 #define gfxb_gpu_kind refb_gpu_kind

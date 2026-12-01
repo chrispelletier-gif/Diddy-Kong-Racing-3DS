@@ -1212,6 +1212,9 @@ void gfxb_kit_fence_call(void *payload) {
     }
 }
 
+void gfxb_kit_flush(void) {
+}
+
 unsigned int gfxb_kit_done(void) {
     unsigned int done = sKitDone;
     __sync_synchronize();
