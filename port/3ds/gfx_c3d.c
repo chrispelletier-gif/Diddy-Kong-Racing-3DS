@@ -4583,10 +4583,17 @@ static void transform_frame_drawn(int frame) {
  * Each mode has its own marker files (track_slim_m1.txt ...), so a freeze in one mode leaves the others to be tried.
  * The marker is written at the start of a frame that wants the shader (before any draw) or once a frame is done, never
  * from the middle of building a frame's command list.
+ * The default is 1 (2026-12-01): Old 3DS Bench 24 (run 87, c92e9ab) froze the console at its two-matrix row, the first
+ * two-matrix race ever run with mode 0 (Bench 13 and the Confirm bench, which it passed, both set mode 1). Mode 0 froze
+ * the slim track (race 19) and the sprite GS (run 50) before; mode 1 passed every time it ran. DKR_PROG_SWITCH=0 is the
+ * old way, to be raced only on purpose.
  */
+#define PROG_SWITCH_DEFAULT 1
 #define SLIM_TEST_VERSION 1
 #define WAVE_TEST_VERSION 1
-#define MTX2_TEST_VERSION 1
+// 2: the "hung" Bench 24 left on the Old 3DS (mode 0, run 87) goes stale, so the kart kit draws again with no file to
+// delete; a real two-matrix hang in the first 30 frames is caught again.
+#define MTX2_TEST_VERSION 2
 enum { PROG_T, PROG_K, PROG_W, PROG_2 };
 typedef struct ShaderTest {
     const char *file[3], *what; // file: the marker for each DKR_PROG_SWITCH mode (0 keeps the name it always had)
@@ -4827,9 +4834,9 @@ static void PLAT_COLD init_model_programs(void) {
     }
     plat_log("slim shaders: track %s, waves %s, two matrices %s (stab row %d)", sProgramKUsable ? "found" : "NOT usable",
              sProgramWUsable ? "found" : "NOT usable", sProgram2Usable ? "found" : "NOT usable", sMtx2Loc);
-    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", 0);
+    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", PROG_SWITCH_DEFAULT);
     if (sProgSwitchMode < 0 || sProgSwitchMode > 2) {
-        sProgSwitchMode = 0;
+        sProgSwitchMode = PROG_SWITCH_DEFAULT;
     }
     shader_test_read(&sSlimTest, sProgSwitchMode);
     shader_test_read(&sWaveTest, sProgSwitchMode);
@@ -5226,9 +5233,10 @@ static void read_switches(void) {
                        plat_switch("DKR_WAVE_SHADER", 0) != 0; // P65 rank 3: wave tiles need it too
     sUnifTwice = plat_switch("DKR_UNIF_TWICE", 1) != 0;
     sSlimWanted = plat_switch("DKR_TRACK_SLIM", 0) != 0; // P65 5b: the native track's slim shader (model_program_for)
-    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", 0); // How a program switch is written (model_program)
+    // How a program switch is written (model_program)
+    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", PROG_SWITCH_DEFAULT);
     if (sProgSwitchMode < 0 || sProgSwitchMode > 2) {
-        sProgSwitchMode = 0;
+        sProgSwitchMode = PROG_SWITCH_DEFAULT;
     }
     sWaveSwitchOn = plat_switch("DKR_WAVE_SHADER", 0) != 0;
     sMtx2SwitchOn = plat_switch("DKR_KART_MTX2", 0) != 0 || plat_switch("DKR_KART_MTX2_CHECK", 0) != 0 ||

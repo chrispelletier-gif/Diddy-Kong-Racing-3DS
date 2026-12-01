@@ -353,7 +353,8 @@ controls) work there, as do these renderer switches:
   `slim shaders: N program switches, N slim track draws ...` every 600 frames; `track_slim.txt` on the SD card holds
   its hang marker (`testing` until 30 frames drew, then `passed`; a start that finds `testing` leaves it off))
 - `DKR_PROG_SWITCH` (2026-11-24, Old 3DS switch bench race 19 froze with `DKR_TRACK_SLIM`;
-  proposals/3ds-race19-slim-freeze-plan.md; off by default): how a mid-frame switch between the model programs
+  proposals/3ds-race19-slim-freeze-plan.md; `1` by default since 2026-12-01, after Old 3DS Bench 24 froze at its
+  two-matrix row with `0`): how a mid-frame switch between the model programs
   (transform, slim track, waves, two-matrix; and the sprite table's) is written. `0` as before, citro3d's whole program
   set-up right after the previous draw; `1` light: only the entry point, constants and bool uniforms (the programs
   share one DVLP and their outputs, checked at start-up: log `program switch: light for track 1, ...`); `2` the command
