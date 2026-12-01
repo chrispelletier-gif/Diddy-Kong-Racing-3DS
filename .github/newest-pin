@@ -1,5 +1,5 @@
 # 3ds-newest holds only this commit's build (Port.yml "Publish the releases"; owner 2026-11-29: one unified build).
 # The unified build for both consoles: PR #668 (governor, Bench 22-26, send freeze + F1 sound guards, kart kit,
-# cost finder, hover lift, intro line fill wait, P79 leftover records), branch claude/project-thread-4gv8hg. Change the
+# cost finder, hover lift, intro line fill wait, P79 leftover records, pause letters fix, Bench 24 freeze fix), branch claude/project-thread-4gv8hg. Change the
 # commit to move the pin; delete this file to lift it.
-commit=fd6f1bdb3994834c2bc8f482c8049ca5bad2e8b7
+commit=c213705bf004d043149bae3d34d3141a6b5a0ffc
