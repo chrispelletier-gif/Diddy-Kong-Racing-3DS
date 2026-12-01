@@ -2,4 +2,4 @@
 # The unified build for both consoles: PR #668 (governor, Bench 22-26, send freeze + F1 sound guards, kart kit,
 # cost finder, hover lift, intro line fill wait, P79 leftover records), branch claude/project-thread-4gv8hg. Change the
 # commit to move the pin; delete this file to lift it.
-commit=c92e9abea558c9c393d4fe0a72c4fa1dbd714391
+commit=fd6f1bdb3994834c2bc8f482c8049ca5bad2e8b7
