@@ -487,6 +487,18 @@ void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned
 void gfxb_mesh_free(void *mesh);
 void gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *params, const GfxMeshPart *parts,
                       int numParts);
+/*
+ * P77 kart kit (DKR_KART_KIT, proposals/3ds-kart-kit-p77-plan.md): a mesh whose vertices are written again in place.
+ * gfxb_mesh_vertices is where they live (memory the GPU reads); after changing some, gfxb_mesh_written(mesh, first,
+ * count) makes the GPU see them (a data cache flush on the 3DS). A mesh may only be written while no frame still to be
+ * drawn uses it: the walk queues gfxb_kit_fence_call (its payload one unsigned int, the walk's frame number, never 0)
+ * after a frame's draws from such meshes, and gfxb_kit_done is the highest of those numbers whose frame the GPU has
+ * finished drawing (0 before any). Called from the walk's thread (gfxb_kit_done from any).
+ */
+GfxModelVertex *gfxb_mesh_vertices(void *mesh);
+void gfxb_mesh_written(void *mesh, int first, int count);
+void gfxb_kit_fence_call(void *payload);
+unsigned int gfxb_kit_done(void);
 
 /*
  * Wave tiles drawn by waves.v.pica (P65 rank 3, DKR_WAVE_SHADER; gfx_waves.h): a draw whose GfxModelParams.pad[1] is

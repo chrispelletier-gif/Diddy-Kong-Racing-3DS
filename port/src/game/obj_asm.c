@@ -15,6 +15,7 @@
 #include "port.h"
 #include "plat/plat.h"
 #include "port_drawtag.h"
+#include "textures_sprites.h"
 #undef port_native_batch /* The walk census's wrappers (port_drawtag.h) */
 #undef port_native_batch_xlu
 #undef port_native_sprite
@@ -176,6 +177,8 @@ static unsigned int sNMatLevel = 0xFFFFFFFFu;
 static int sNativeDraw, sNativeLeftovers;
 static int sKartStamp; // P72 A (DKR_KART_STAMP)
 static int sKartStampCheckGame; // DKR_KART_STAMP_CHECK's game side (port_kart_stamp_bump)
+static int sKartKit;      // P77 (DKR_KART_KIT): 1 a racer's opaque pass as one record, 3 also K5 (port_kit_shade_*)
+static int sKartKitCheck; // DKR_KART_KIT_CHECK's game side: K5's skips checked (3: one broken on purpose, rule K6)
 static int sNativeCamera; // DKR_NATIVE_CAMERA (G3)
 static int sNativeParticles; // DKR_NATIVE_PARTICLES (P54 2b-D)
 volatile unsigned char gPortNMatBad[NMAT_KEYS];
@@ -188,6 +191,14 @@ static void nmat_level_reset(void) {
         sNativeDraw = plat_switch("DKR_NATIVE_DRAW", 0) != 0 && !plat_switch("DKR_OLD_RENDERER", 0);
         // P72 A: racers' draw records carry their vertex buffer's stamp (the renderer's switch, gfx_rdp.c)
         sKartStampCheckGame = PLAT_DEBUG_TOOLS && plat_switch("DKR_KART_STAMP_CHECK", 0) != 0;
+        // P77: the kart kit's record (render_mesh) and K5 (port_kit_shade_*). Its check (DKR_KART_KIT_CHECK) turns the
+        // kit on; 3 also K5.
+        sKartKitCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KART_KIT_CHECK", 0) : 0;
+        sKartKit = sNativeDraw ? plat_switch("DKR_KART_KIT", 0) : 0;
+        if (sKartKitCheck != 0 && sKartKit == 0) {
+            sKartKit = sKartKitCheck == 3 ? 3 : 1;
+        }
+        sKartKit = sKartKit == 0 ? 0 : (sKartKit & 2) ? 3 : 1;
         sKartStamp = sNativeDraw && (plat_switch("DKR_KART_STAMP", 0) != 0 || sKartStampCheckGame);
         // P53: the native frame stream's game side, on by default on an Old 3DS (gfx_rdp.c read_switches).
         sNativeLeftovers = sNativeDraw && plat_switch("DKR_NATIVE_LEFTOVERS", plat_old_3ds()) != 0;
@@ -298,6 +309,199 @@ unsigned int port_kart_stamp_bits(const Object *obj) {
         return 0; // (A basic model draws the model's own vertices: no stamp)
     }
     return kart_stamp_bits_of(inst->portVertStamp[t]);
+}
+
+/* P77 kart kit (port_drawtag.h PORT_KART_TAG): the game's copy of the switch, read with each level. */
+int port_kart_kit(void) {
+    nmat_level_check();
+    return sKartKit;
+}
+
+unsigned int port_kart_stamp_now(const void *instance, const void *vtx) {
+    const ModelInstance *inst = (const ModelInstance *) instance;
+    if (inst == NULL || inst->modelType == MODELTYPE_BASIC) {
+        return 0;
+    }
+    if (vtx == inst->vertices[0]) {
+        return (unsigned int) inst->portVertStamp[0] + 1u;
+    }
+    if (vtx == inst->vertices[1]) {
+        return (unsigned int) inst->portVertStamp[1] + 1u;
+    }
+    return 0;
+}
+
+int port_kart_kit_describe(const void *mdl, int startIndex, int count, int override, PortKitBatch *out) {
+    const ObjectModel *model = (const ObjectModel *) mdl;
+    s32 i;
+    if (startIndex < 0 || count < 0 || startIndex + count > model->numberOfBatches) {
+        return FALSE;
+    }
+    for (i = 0; i < count; i++) {
+        const TriangleBatchInfo *b = &model->batches[startIndex + i];
+        s32 nv = b[1].verticesOffset - b->verticesOffset;
+        // render_mesh's own sums (numVertices, offsetStartVertex: the record's byte, clamped as the walk clamps it)
+        s32 start = override ? (s32) (u8) b->vertOverride : nv;
+        out[i].tris = &model->triangles[b->facesOffset];
+        out[i].vtxOffset = (u16) b->verticesOffset;
+        out[i].numVerts = (u16) nv;
+        out[i].start = (u16) (start > nv ? nv : start);
+        out[i].numTris = (u16) (b[1].facesOffset - b->facesOffset);
+        out[i].hidden = (b->flags & RENDER_HIDDEN) != 0;
+        out[i].textured = b->textureIndex != 0xFF;
+        out[i].vtxCol = b->miscData == BATCH_VTX_COL;
+        out[i].pad = 0;
+    }
+    return TRUE;
+}
+
+/*
+ * P77 K5 (DKR_KART_KIT=3, racers): a shade whose result the buffer already holds is skipped, and the buffer's stamp
+ * isn't bumped, so the kit's slot for it isn't written again. The shade's colours are a function of the model (its
+ * normals and batches), the routine and the numbers it starts from (direction, base or ambient and diffuse); a memo per
+ * (instance, buffer) keeps the last ones the buffer was shaded with. obj_animate writes positions only, into the other
+ * buffer: an animated update always shades. A routine without a memo (calc_dynamic_lighting_for_object_1, GPU vertex
+ * lighting's normals) forgets the buffer's memo. DKR_KART_KIT_CHECK: every skip is made anyway and the colours compared
+ * with what the buffer held ("kart kit shade" check); 3 is broken on purpose (rule K6): once a race, a shade whose
+ * numbers changed is taken as a skip, which the compare must report.
+ */
+#define KIT_MEMOS 48
+#define KIT_MEMO_KEY 7
+typedef struct ShadeMemo {
+    const ModelInstance *inst;
+    const Vertex *buf;
+    u32 level;
+    s32 key[KIT_MEMO_KEY];
+} ShadeMemo;
+static ShadeMemo sShadeMemo[KIT_MEMOS];
+static u32 sShadeMemoNext;
+static struct {
+    const Object *obj;
+    const ModelInstance *inst;
+    s32 on, animated, shadeRuns, hooked, skipped, verify, broken;
+} sK5;
+static u8 sK5Saved[4 * 1024];
+static u32 sK5BreakEpoch = ~0u;
+static u32 sK5Stats[5]; // Updates, skipped, verified, wrong, bumps
+static u32 sK5Shown, sK5LogFrame;
+
+void port_kit_shade_begin(const Object *obj, const ModelInstance *inst, int racer, int animated, int shadeRuns) {
+    nmat_level_check();
+    sK5.on = (sKartKit & 2) && racer && inst != NULL;
+    sK5.obj = obj;
+    sK5.inst = inst;
+    sK5.animated = animated != 0;
+    sK5.shadeRuns = shadeRuns != 0;
+    sK5.hooked = sK5.skipped = sK5.verify = sK5.broken = FALSE;
+}
+
+static ShadeMemo *shade_memo(const Object *obj, s32 make) {
+    s32 i;
+    for (i = 0; i < KIT_MEMOS; i++) {
+        ShadeMemo *m = &sShadeMemo[i];
+        if (m->inst == sK5.inst && m->buf == obj->curVertData && m->level == gPortLevelLoads) {
+            return m;
+        }
+    }
+    if (!make) {
+        return NULL;
+    }
+    for (i = 0; i < KIT_MEMOS; i++) {
+        if (sShadeMemo[i].level != gPortLevelLoads || sShadeMemo[i].inst == NULL) {
+            break;
+        }
+    }
+    if (i == KIT_MEMOS) {
+        i = (s32) (sShadeMemoNext++ % KIT_MEMOS);
+    }
+    sShadeMemo[i].inst = sK5.inst;
+    sShadeMemo[i].buf = obj->curVertData;
+    sShadeMemo[i].level = gPortLevelLoads;
+    sShadeMemo[i].key[0] = 0; // (no shade known)
+    return &sShadeMemo[i];
+}
+
+/* The shade routines' hook, once their numbers are known: TRUE to skip the shade (the buffer holds it already). kind 0
+ * is a routine without a memo (forgets the buffer's). */
+static int k5_shade_skip(const Object *obj, s32 kind, s32 a, s32 b, s32 c, s32 d, s32 e) {
+    ShadeMemo *m;
+    s32 key[KIT_MEMO_KEY], same, hit, n;
+    if (!sK5.on || obj != sK5.obj) {
+        return FALSE;
+    }
+    sK5.hooked = TRUE;
+    m = shade_memo(obj, kind != 0);
+    if (kind == 0) {
+        if (m != NULL) {
+            m->key[0] = 0;
+        }
+        return FALSE;
+    }
+    key[0] = kind;
+    key[1] = a, key[2] = b, key[3] = c, key[4] = d, key[5] = e;
+    key[6] = native_anim_on();
+    same = m->key[0] != 0 && __builtin_memcmp(m->key, key, sizeof(key)) == 0;
+    hit = same && !sK5.animated;
+    if (PLAT_DEBUG_TOOLS && sKartKitCheck == 3 && !hit && !sK5.animated && m->key[0] != 0 &&
+        sK5BreakEpoch != plat_checks_epoch()) {
+        sK5BreakEpoch = plat_checks_epoch(); // Rule K6's break: a shade with new numbers taken as a skip, once a race
+        hit = TRUE;
+        sK5.broken = TRUE;
+    }
+    __builtin_memcpy(m->key, key, sizeof(key)); // What the buffer holds after this update
+    if (!hit) {
+        return FALSE;
+    }
+    sK5.skipped = TRUE;
+    n = sK5.inst->objModel->numberOfVertices;
+    if (PLAT_DEBUG_TOOLS && sKartKitCheck != 0 && n > 0 && n * 4 <= (s32) sizeof(sK5Saved)) {
+        // The check: the shade is made anyway, and the colours it writes compared with the ones the buffer held.
+        s32 i;
+        for (i = 0; i < n; i++) {
+            __builtin_memcpy(&sK5Saved[i * 4], &obj->curVertData[i].r, 4);
+        }
+        sK5.verify = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+int port_kit_shade_end(void) {
+    if (!sK5.on) {
+        return TRUE;
+    }
+    if (sK5.shadeRuns && !sK5.hooked) {
+        k5_shade_skip(sK5.obj, 0, 0, 0, 0, 0, 0); // A routine without a memo wrote the colours
+    }
+    sK5Stats[0]++;
+    sK5Stats[1] += (u32) sK5.skipped;
+    if (PLAT_DEBUG_TOOLS && sK5.verify) {
+        const Vertex *v = sK5.obj->curVertData;
+        s32 i, n = sK5.inst->objModel->numberOfVertices, wrong = FALSE;
+        for (i = 0; i < n; i++) {
+            wrong |= __builtin_memcmp(&sK5Saved[i * 4], &v[i].r, 4) != 0;
+        }
+        sK5Stats[2]++;
+        sK5Stats[3] += (u32) wrong;
+        plat_check_report("kart kit shade", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+        if (wrong && sK5Shown < 5) {
+            sK5Shown++;
+            plat_log("kart kit shade check: a skipped shade (K5) would have changed the colours%s",
+                     sK5.broken ? " (broken on purpose, DKR_KART_KIT_CHECK=3)" : "");
+        }
+    }
+    {
+        s32 bump = sK5.animated || (sK5.shadeRuns && !sK5.skipped);
+        sK5Stats[4] += (u32) bump;
+        if (sK5Stats[0] - sK5LogFrame >= 600) {
+            sK5LogFrame = sK5Stats[0];
+            plat_log("kart kit K5 (since start-up): %u racer updates, %u shades skipped, %u stamps bumped; check %u skips compared, %u "
+                     "wrong", (unsigned) sK5Stats[0], (unsigned) sK5Stats[1], (unsigned) sK5Stats[4],
+                     (unsigned) sK5Stats[2], (unsigned) sK5Stats[3]);
+        }
+        sK5.on = FALSE; // (the routines are called elsewhere too: only this update's are hooked)
+        return bump;
+    }
 }
 
 /* G3 (DKR_NATIVE_CAMERA, default on on an Old 3DS (P53), else 0, read at each level load): billboard anchors and the weather's projection matrix
@@ -902,9 +1106,13 @@ void obj_shade_fast(ObjectModel *model, Object *obj, f32 intensity) {
         GpuLight *gl = gpu_light_take(obj, model);
         if (gl != NULL) {
             // value = base + (n . dir) * base / 2^27
+            k5_shade_skip(obj, 0, 0, 0, 0, 0, 0); // (normals, not this memo's colours)
             gpu_light_set(model, obj, gl, dirX, dirY, dirZ, (float) base / 134217728.0f, (float) base);
             return;
         }
+    }
+    if (k5_shade_skip(obj, 1, base, dirX, dirY, dirZ, 0)) {
+        return; // P77 K5: the buffer holds this shade already
     }
     normals = model->normals;
     verts = obj->curVertData;
@@ -984,9 +1192,13 @@ void calc_dynamic_lighting_for_object_2(Object *obj, ObjectModel *model, s16 use
         GpuLight *gl = gpu_light_take(obj, model);
         if (gl != NULL) {
             // value = ambient + (n . dir) * diffuse / 2^28
+            k5_shade_skip(obj, 0, 0, 0, 0, 0, 0); // (normals, not this memo's colours)
             gpu_light_set(model, obj, gl, dirX, dirY, dirZ, (float) diffuse / 268435456.0f, (float) ambient);
             return;
         }
+    }
+    if (k5_shade_skip(obj, 2, ambient, diffuse, dirX, dirY, dirZ)) {
+        return; // P77 K5: the buffer holds this shade already
     }
     normals = model->normals;
     verts = obj->curVertData;

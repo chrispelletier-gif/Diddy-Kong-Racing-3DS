@@ -43,7 +43,8 @@
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
- *                                     23 (stamp and rdp sound checks)); New 3DS: 4 the 3D bench; the Test run menu's
+ *                                     23 (stamp and rdp sound checks), 4 Bench 24 (kart kit), 5 Bench 25 (cost
+ *                                     finder)); New 3DS: 6 the 3D bench; the Test run menu's
  *                                     buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
@@ -221,6 +222,7 @@ enum BenchBatch {
     BATCH_UNISON, // P75 U0 + U1 (2026-11-30): every Old 3DS winner together with the idle map, the button run next
     BATCH_BALANCE, // P75 U3 + U4 (2026-12-01): Bench 22, core balance (the frame governor's two levers)
     BATCH_K6_RECHECK, // 2026-12-01, Bench 23: the kart stamp and rdp sound checks again, their K6 breaks re-armed each race
+    BATCH_KART_KIT, // P77 (2026-12-01): Bench 24, the kart kit (DKR_KART_KIT) and K5's skipped shades
     BATCH_COST, // 2026-12-01, Bench 25: Whale Bay cost finder (walk steps by kind, four kinds skipped; Bench 24 is P77's)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
@@ -236,6 +238,7 @@ static const struct {
     { "Bench 20: all winners", 0 },
     { "Bench 22: core balance", 0 },
     { "Bench 23: stamp+rdp chk", 0 },
+    { "Bench 24: kart kit", 1 }, // (the two-matrix shader draws the kit's heads)
     { "Bench 25: cost finder", 0 },
     { "3D bench", 0 }, // New 3DS
 };
@@ -441,6 +444,24 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "kart stamp check broken on purpose (1 lap, K6)", { "DKR_KART_STAMP_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_K6_RECHECK },
     { "rdp sound self-check (1 lap, chk: 0 wrong)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 1, 1, 1, BATCH_K6_RECHECK },
     { "rdp sound check broken on purpose (1 lap, K6)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_K6_RECHECK },
+    // Bench 24 (P77, proposals/3ds-kart-kit-p77-plan.md section 4 step 5): the kart kit, one record a racer drawn from
+    // kept GPU slots rewritten only when the racer's vertices changed (DKR_KART_KIT 1), and with K5 (3: a racer's shade
+    // skipped when its light and animation didn't change). The kit draws heads with the two-matrix shader, so the
+    // two-matrix row alone tells the kit's own gain from that one's. Whale Bay and Jungle Falls twice each
+    // (sKitTracks); the checks Whale Bay once, one lap. Verdict: racer rdp us a racer triangle and racer rdp ms (P72's
+    // steady measure), then core 1 model/mesh ms and game core ms; the log's "kart kit (...)" line says how many karts
+    // went the old way and why, and "kart kit K5" how many shades were skipped. Checks: chk 0 wrong; each break (rule
+    // K6) chk 1 wrong or more, with "(broken on purpose)" in the log.
+    { "two-matrix kart heads only", { "DKR_KART_MTX2", NULL }, 0, 1, 1, 0, BATCH_KART_KIT },
+    { "kart kit", { "DKR_KART_KIT", NULL }, -1, 1, 1, 0, BATCH_KART_KIT },
+    { "kart kit + K5 (shades skipped)", { "DKR_KART_KIT", NULL }, -1, 3, 1, 0, BATCH_KART_KIT },
+    { "kart kit self-check (1 lap, chk: 0 wrong)", { "DKR_KART_KIT_CHECK", NULL }, 0, 1, 1, 1, BATCH_KART_KIT },
+    { "K5 self-check (1 lap, chk: 0 wrong)", { "DKR_KART_KIT=3", "DKR_KART_KIT_CHECK", NULL }, 0, 1, 1, 1,
+      BATCH_KART_KIT },
+    { "kart kit check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_KART_KIT_CHECK", NULL }, 0, 2, 1, 1,
+      BATCH_KART_KIT },
+    { "K5 check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_KART_KIT_CHECK", NULL }, 0, 3, 1, 1,
+      BATCH_KART_KIT },
     // Bench 25 (2026-12-01, proposals/3ds-whale-bay-cost-finder-plan.md): where Whale Bay's see-through, effects,
     // objects and track time goes on the game core. Whale Bay twice, Jungle Falls once (the control: almost no see-through
     // and no effects; sCostTracks), full laps, today's defaults. Row 1 times the walk's steps by kind (autorun_cores.txt
@@ -571,6 +592,8 @@ static const s8 sBatchTracks[] = { 8, 29 };
 /* Bench 20 (P75 U0): three times on each of the plan's four track classes, Whale Bay, Jungle Falls, Windmill Plains and
  * EverFrost Peak, taking turns; its 1-lap check races the first Whale Bay only. */
 static const s8 sUnisonTracks[] = { 8, 29, 20, 13, 8, 29, 20, 13, 8, 29, 20, 13 };
+/* Bench 24 (P77): Whale Bay and Jungle Falls twice each, the kit's gain being about 1 ms. */
+static const s8 sKitTracks[] = { 8, 29, 8, 29 };
 /* The New 3DS's batches: the New 3DS switch bench's four tracks (build_short_list's sSwitchTracksNew3ds). */
 static const s8 sN3dsBatchTracks[] = { ASSET_LEVEL_HAUNTEDWOODS, ASSET_LEVEL_CRESCENTISLAND, ASSET_LEVEL_JUNGLEFALLS, 8 };
 /* Bench 25 (cost finder): Whale Bay, Jungle Falls (the control), Whale Bay again. */
@@ -578,16 +601,18 @@ static const s8 sCostTracks[] = { 8, 29, 8 };
 static const s8 *batch_tracks(s32 batch) {
     return batch >= BATCH_O3DS_END ? sN3dsBatchTracks
            : batch == BATCH_UNISON || batch == BATCH_BALANCE ? sUnisonTracks
+           : batch == BATCH_KART_KIT                         ? sKitTracks
            : batch == BATCH_COST                             ? sCostTracks
-                                   : sBatchTracks;
+                                                             : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
     s32 rows, checks;
     batch_rows(batch, &rows, &checks);
     return rows > checks ? (batch >= BATCH_O3DS_END ? (s32) ARRAY_COUNT(sN3dsBatchTracks)
                             : batch == BATCH_UNISON || batch == BATCH_BALANCE ? (s32) ARRAY_COUNT(sUnisonTracks)
+                            : batch == BATCH_KART_KIT                         ? (s32) ARRAY_COUNT(sKitTracks)
                             : batch == BATCH_COST                             ? (s32) ARRAY_COUNT(sCostTracks)
-                                                     : (s32) ARRAY_COUNT(sBatchTracks))
+                                                                              : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }
 

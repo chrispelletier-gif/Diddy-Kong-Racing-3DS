@@ -2925,6 +2925,10 @@ static u32 sKartStampCheckShown, sKartStampLate, sKartStampUnknown;
 static u32 sKartStampBreakEpoch = ~0u; // DKR_KART_STAMP_CHECK 2 breaks once a race (plat_checks_epoch; its own)
 static void kart_stamp_log(void);
 static void kart_res_drop_all(void);
+static s32 sKartKit;           // DKR_KART_KIT (P77): racers' opaque passes as one record, drawn from kept slots
+static s32 sKartKitCheck;      // DKR_KART_KIT_CHECK (test builds): 1 the check, 2 broken on purpose (K6), 3 K5's break
+static void kit_drop_all(void);
+static void kit_log(void);
 static s32 sKartMtx2;          // DKR_KART_MTX2 (P68 step 5): two-load kart batches by the two-matrix shader
 static s32 sKartMtx2Check;     // DKR_KART_MTX2_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
 static u32 sKartMtx2Stats[6];  // Drawn, left out, left to the CPU (box past the band), declined (lit, 60 Hz), checked, wrong
@@ -3082,6 +3086,26 @@ static COLD void read_switches_now(void) {
         sKartMtx2 = 1;
     }
 #endif
+    // P77 kart kit (gfx_kart_kit.inc): a racer's opaque pass as one record, drawn from vertex slots kept in the GPU's
+    // memory and written only when the game changed them. 3: also K5 (the game's side). Off until an Old 3DS bench has
+    // raced it; the picture is the same either way. Its heads go by the two-matrix program, and so do the ones it
+    // leaves to the old way (DKR_KART_MTX2 on with it); it replaces the kept pieces and their stamps (P68 step 4, P72 A).
+    sKartKit = plat_switch("DKR_KART_KIT", 0);
+#if PLAT_DEBUG_TOOLS
+    sKartKitCheck = plat_switch("DKR_KART_KIT_CHECK", 0); // 2: broken on purpose (kit_slot); 3: K5's (obj_asm.c)
+    if (sKartKitCheck != 0 && sKartKit == 0) {
+        sKartKit = sKartKitCheck == 3 ? 3 : 1;
+    }
+#endif
+    if (sKartKit) {
+        sKartMtx2 = 1;
+        sKartResident = 0;
+        sKartStamp = 0;
+        sKartBatch = 0;
+        kart_res_drop_all();
+    } else {
+        kit_drop_all(); // (a bench race before had them: their arena room goes back)
+    }
     // The GPU vertex maths' meshes (P31 track, P34 models): Settings > Picture > GPU vertex maths (off by default).
     sTrackMeshSwitch = plat_switch("DKR_TRACK_MESH", plat_gpu_maths_setting() >= 2) != 0;
     sGpuKinds = (u32) plat_switch("DKR_GPU_TRANSFORM_KINDS", 0xFFFF);
@@ -5003,6 +5027,7 @@ static COLD void frame_logs_600(void) {
     if (UNLIKELY(sKartCounts)) {
         kart_counts_log();
     }
+    kit_log();
 #ifdef PORT_KART_KIT_COUNT
     port_kkc_log(600);
 #endif
@@ -9722,6 +9747,8 @@ static NOINLINE HOT s32 native_record_flat(const Gfx *dl, s32 remaining, u32 id)
     return native_record_body(dl, remaining, id, 1);
 }
 
+#include "gfx_kart_kit.inc" // P77 kart kit (DKR_KART_KIT): a racer's opaque pass as one record (PORT_KART_TAG)
+
 /******************************** RDP rectangles ********************************/
 
 static void screen_to_clip(GfxVertex *v, float sx, float sy) {
@@ -11238,6 +11265,9 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         dl += used;
     } else if ((w1 & 0xFFFF0000) == PORT_NMAT_TAG) {
         nmat_capture(w1 & 0xFFFF);
+    } else if (UNLIKELY((w1 & 0xFFFF0000) == PORT_KART_TAG)) { // (a few a frame: kept out of the walk's hot code)
+        s32 used = kart_kit_record(dl, remaining, w1 & 0xFFFF, flat);
+        dl += used;
     } else if ((w1 & 0xFFFF0000) == PORT_NTEX_TAG && remaining >= 1) {
         native_texture(dl->words.w1, (s32) (w1 & 0xFF), dl - 1, depth);
         dl++;

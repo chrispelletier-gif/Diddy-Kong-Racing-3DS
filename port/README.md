@@ -320,6 +320,24 @@ controls) work there, as do these renderer switches:
   1 pixel in 2 of 112 frames differs from the CPU path (rounding). `DKR_KART_MTX2_CHECK=1` (test builds; turns it on)
   makes every corner again with its own load's matrix and compares (chk cells; log `kart two-matrix check: N draws
   compared, M wrong`); `=2` (rule K6) puts one corner on the other matrix once and must report 1 wrong
+- `DKR_KART_KIT=1` (roadmap P77, off by default; proposals/3ds-kart-kit-p77-plan.md, step 0 results in
+  3ds-kart-kit-p77-step0-results.md): the kart kit. A racer's opaque pass (render_mesh) is one record
+  (`PORT_KART_TAG`: the model, its vertex buffer, start, override, light and each batch's material id) instead of a
+  record a batch. The walk keeps, per racer model, a plan (corners and index lists laid out part by part, parts =
+  neighbouring batches of one material) and, per racer, three backend meshes as GPU-resident vertex slots
+  (`gfxb_mesh_vertices` / `gfxb_mesh_written`). A slot is rewritten only when the racer's vertices changed (live write
+  count, `port_kart_stamp_now`) and only after the GPU finished the frame that last drew it (`gfxb_kit_fence_call` /
+  `gfxb_kit_done`); unchanged karts skip the ring copy and the gathered vertex reads. Heads go by the two-matrix program
+  (it turns `DKR_KART_MTX2` on, and kart batching, kept pieces and kart stamps off). A kart past the guard band, with a
+  material not yet captured, or without a free slot is drawn the old way that frame. `=3` adds K5: a racer's shade is
+  skipped when its animation didn't move and its light inputs are the same as last time. Host: pixel-identical to
+  `DKR_KART_MTX2=1` on Whale Bay, Jungle Falls, Windmill Plains and EverFrost Peak (kit 1 and 3). Logs `kart kit
+  (DKR_KART_KIT n): ...` every 600 frames (karts drawn, slot writes, the old way and why) and `kart kit K5 ...`. Plans
+  take ~75 KB and the slots' plan pool 160 KB from the heap only with the kit on. `DKR_KART_KIT_CHECK=1` (test builds;
+  turns the kit on) compares every kit kart's slot with corners made the old way and the plan's lists with the tables
+  (chk "kart kit"); with `DKR_KART_KIT=3` it also runs each skipped shade and compares the colours (chk "kart kit
+  shade"). `=2` (rule K6) draws one changed kart a race from its old slot (must report 1 wrong); `=3` takes one shade
+  with changed inputs as a skip a race (must report "kart kit shade" wrong). Test run > Bench 24: kart kit.
 - `DKR_SPLIT_LINES=1` (roadmap P66, off by default: the two-core renderer's queue hands its head to the backend every
   `DKR_SPLIT_PUBLISH_KB` (default 2; 0 = every record, as before) instead of after every record, the walk reads the
   backend's tail only when its copy says the queue is short of room, and the backend reads the head only when it has

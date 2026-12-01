@@ -20,6 +20,10 @@
 #define gfxb_mesh_create refb_mesh_create
 #define gfxb_mesh_free refb_mesh_free
 #define gfxb_draw_meshes refb_draw_meshes
+#define gfxb_mesh_vertices refb_mesh_vertices
+#define gfxb_mesh_written refb_mesh_written
+#define gfxb_kit_fence_call refb_kit_fence_call
+#define gfxb_kit_done refb_kit_done
 #define gfxb_soft_save_png refb_save_png
 #define gfxb_gpu_kinds_frame refb_gpu_kinds_frame
 #define gfxb_gpu_kind refb_gpu_kind

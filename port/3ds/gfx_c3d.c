@@ -3444,6 +3444,7 @@ typedef struct FrameSlot {
     u32 *eyeCmd;         // EYE_CMD_WORDS: the two eyes' short command lists of a stereo frame made once
     void **meshFrees;    // Meshes freed while the frame was built (gfxb_mesh_free)
     int numMeshFrees, meshFreesCapacity;
+    u32 kitFence;        // P77: the highest walk frame whose kart kit draws went into this frame (gfxb_kit_fence_call)
     int adaptAa;         // Adaptive anti-aliasing: 0 not in use, 1 drawn anti-aliased, 2 at the low resolution
 } FrameSlot;
 static FrameSlot sSlots[2];
@@ -3983,6 +3984,39 @@ void gfxb_3ds_shutdown(void) {
 
 static void delete_mesh(void *mesh);
 
+/*
+ * P77 kart kit (gfx_backend.h gfxb_kit_fence_call / gfxb_kit_done): the walk rewrites a kart's vertex slot (a mesh in
+ * the arena) only once the GPU has drawn every frame that drew from it. Each frame slot keeps the highest walk frame
+ * number fenced while it was built; once the GPU has finished that frame (process_pending_frees, after wait_for_gpu,
+ * the same point that deletes the meshes freed in it), the number is published for the walk's core. Frames are built
+ * and drawn in order, so the published number only goes up.
+ */
+static volatile u32 sKitDone;
+
+static void kit_frame_drawn(FrameSlot *slot) {
+    if (slot->kitFence != 0) {
+        if (slot->kitFence > sKitDone) {
+            __sync_synchronize(); // (the GPU's work, waited for above, before the number the walk reads)
+            sKitDone = slot->kitFence;
+        }
+        slot->kitFence = 0;
+    }
+}
+
+void gfxb_kit_fence_call(void *payload) {
+    u32 w;
+    memcpy(&w, payload, sizeof(w));
+    if (w > sSlots[sRec].kitFence) {
+        sSlots[sRec].kitFence = w;
+    }
+}
+
+unsigned int gfxb_kit_done(void) {
+    u32 done = sKitDone;
+    __sync_synchronize(); // (the number before the walk's writes to the slots it frees)
+    return done;
+}
+
 /* Deletes the textures (and meshes) freed while the slot's frame was built, once the GPU has drawn it. */
 static void process_pending_frees(FrameSlot *slot) {
     int i;
@@ -3998,6 +4032,7 @@ static void process_pending_frees(FrameSlot *slot) {
         delete_mesh(slot->meshFrees[i]);
     }
     slot->numMeshFrees = 0;
+    kit_frame_drawn(slot);
 }
 
 static int overlap_setting(void) {
@@ -5193,7 +5228,9 @@ static void read_switches(void) {
         sProgSwitchMode = 0;
     }
     sWaveSwitchOn = plat_switch("DKR_WAVE_SHADER", 0) != 0;
-    sMtx2SwitchOn = plat_switch("DKR_KART_MTX2", 0) != 0 || plat_switch("DKR_KART_MTX2_CHECK", 0) != 0;
+    sMtx2SwitchOn = plat_switch("DKR_KART_MTX2", 0) != 0 || plat_switch("DKR_KART_MTX2_CHECK", 0) != 0 ||
+                    plat_switch("DKR_KART_KIT", 0) != 0 || plat_switch("DKR_KART_KIT_CHECK", 0) != 0; // (P77: the kit
+                    // draws its heads with the two-matrix program, so its hang test is armed as with DKR_KART_MTX2)
     raw_read_switches(); // DKR_RAW_REGS, DKR_RAW_REGS_CHECK
     sStereoOnce = plat_switch("DKR_STEREO_ONCE", plat_stereo_once_setting()) != 0;
 #ifdef PICA_ALL
@@ -9472,6 +9509,19 @@ void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned
     }
     gpu_flush(&arena[m->base], numVerts * sizeof(GfxModelVertex));
     return m;
+}
+
+/* P77 kart kit: a mesh's vertices in the arena, rewritten in place by the walk (gfx_backend.h). The arena stays where
+ * it is while any mesh is in it. */
+GfxModelVertex *gfxb_mesh_vertices(void *mesh) {
+    return &sMeshArena[((const C3DMesh *) mesh)->base];
+}
+
+void gfxb_mesh_written(void *mesh, int first, int count) {
+    const C3DMesh *m = mesh;
+    if (count > 0) {
+        gpu_flush(&sMeshArena[m->base + (u32) first], (u32) count * sizeof(GfxModelVertex));
+    }
 }
 
 /* The GPU may still draw the mesh in the frames it was handed: deleted once it has (process_pending_frees). */

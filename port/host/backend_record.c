@@ -291,6 +291,30 @@ void *__wrap_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const u
     return mesh;
 }
 
+/* P77 kart kit: a mesh rewritten in place is recorded as the old one freed and a new one made with what it holds now
+ * (the draws after it name the new one), so the replay needs nothing new. */
+void gfx_soft_mesh_data(void *mesh, const GfxModelVertex **verts, int *numVerts, const unsigned short **indices,
+                        int *numIndices);
+void __real_gfxb_mesh_written(void *mesh, int first, int count);
+void __wrap_gfxb_mesh_written(void *mesh, int first, int count) {
+    __real_gfxb_mesh_written(mesh, first, count);
+    if (on() && mesh != NULL && map_get(mesh) != 0) {
+        const GfxModelVertex *verts;
+        const unsigned short *indices;
+        int numVerts, numIndices;
+        gfx_soft_mesh_data(mesh, &verts, &numVerts, &indices, &numIndices);
+        put_op(REC_MESH_FREE);
+        put_s32((int) map_get(mesh));
+        map_remove(mesh);
+        put_op(REC_MESH_CREATE);
+        put_s32((int) map_new(mesh));
+        put_s32(numVerts);
+        put(verts, sizeof(GfxModelVertex) * (size_t) numVerts);
+        put_s32(numIndices);
+        put(indices, 2 * (size_t) numIndices);
+    }
+}
+
 void __real_gfxb_mesh_free(void *mesh);
 void __wrap_gfxb_mesh_free(void *mesh) {
     if (on() && mesh != NULL) {

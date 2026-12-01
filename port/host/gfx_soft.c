@@ -1166,7 +1166,7 @@ void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, co
 typedef struct SoftMesh {
     GfxModelVertex *verts;
     unsigned short *indices;
-    int numVerts;
+    int numVerts, numIndices;
 } SoftMesh;
 
 void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices, int numIndices) {
@@ -1185,7 +1185,47 @@ void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned
     memcpy(m->verts, verts, numVerts * sizeof(GfxModelVertex));
     memcpy(m->indices, indices, numIndices * sizeof(unsigned short));
     m->numVerts = numVerts;
+    m->numIndices = numIndices;
     return m;
+}
+
+/* P77 kart kit (gfx_backend.h): the walk rewrites a mesh's vertices in place. Draws here are made when their record
+ * runs, so a frame's fence is done as soon as it is run. */
+static volatile unsigned int sKitDone;
+
+GfxModelVertex *gfxb_mesh_vertices(void *mesh) {
+    return ((SoftMesh *) mesh)->verts;
+}
+
+void gfxb_mesh_written(void *mesh, int first, int count) {
+    (void) mesh;
+    (void) first;
+    (void) count;
+}
+
+void gfxb_kit_fence_call(void *payload) {
+    unsigned int w;
+    memcpy(&w, payload, sizeof(w));
+    __sync_synchronize(); // (the draws before it, made on this thread)
+    if (w > sKitDone) {
+        sKitDone = w;
+    }
+}
+
+unsigned int gfxb_kit_done(void) {
+    unsigned int done = sKitDone;
+    __sync_synchronize();
+    return done;
+}
+
+/* The backend recorder's view of a mesh (backend_record.c, which re-records a mesh rewritten in place). */
+void gfx_soft_mesh_data(void *mesh, const GfxModelVertex **verts, int *numVerts, const unsigned short **indices,
+                        int *numIndices) {
+    const SoftMesh *m = mesh;
+    *verts = m->verts;
+    *numVerts = m->numVerts;
+    *indices = m->indices;
+    *numIndices = m->numIndices;
 }
 
 void gfxb_mesh_free(void *mesh) {

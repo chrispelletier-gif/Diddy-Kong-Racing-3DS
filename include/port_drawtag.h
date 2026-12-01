@@ -292,6 +292,51 @@ unsigned int port_kart_stamp_bits(const struct Object *obj);
 /* DKR_KART_STAMP_CHECK (test builds): the latest stamp (bits, unshifted) the game gave the buffer holding vtx, 0 if
  * none */
 unsigned int port_kart_stamp_latest(const void *vtx);
+/*
+ * P77 kart kit (DKR_KART_KIT, default 0, needs native draws; proposals/3ds-kart-kit-p77-plan.md). A racer's opaque pass
+ * (render_mesh, flags without RENDER_SEMI_TRANSPARENT) is one record instead of a record a batch:
+ *   PORT_KART_TAG | n, then n words (Gfx), n = 2 + (lit ? 2 : 0) + ceil(batches / 4):
+ *     w0 the model (ObjectModel *), w1 the vertices drawn (obj->curVertData)
+ *     w0 startIndex | batches << 8 | override << 16 | lit << 17 | stamp bits (PORT_KART_STAMP_SHIFT and up), w1 the
+ *        ModelInstance
+ *     when lit: the light's four floats (x and y, then z and ambient), as PORT_LIGHT_TAG would give them
+ *     the batches' material ids (port_nmat_key) from startIndex on, four to a word (w0 low, w0 high, w1 low, w1 high),
+ *        0xFFFF for a hidden batch; `batches` is how many render_mesh's loop would look at (up to the first see-through
+ *        batch, at most PORT_KART_MAX_BATCHES)
+ * Materials that still need their capture are captured just before the record, in batch order (their commands, then
+ * PORT_NMAT_TAG). The renderer (gfx_rdp.c, gfx_kart_kit.inc) reads the batches' fixed data itself through
+ * port_kart_kit_describe, and whether the buffer changed through port_kart_stamp_now (the record's stamp bits are the
+ * ones DKR_KART_STAMP gives the batch records, 0 without it).
+ * Bit 2 of the switch (DKR_KART_KIT=3, K5): a racer's shade is skipped when its buffer already holds that shade (same
+ * buffer, not animated since, same light), and then the buffer's stamp isn't bumped (port_kit_shade_*).
+ */
+#define PORT_KART_TAG 0x50590000 /* "PY" */
+#define PORT_KART_MAX_BATCHES 64
+typedef struct PortKitBatch {
+    const void *tris;  /* The batch's triangles */
+    u16 vtxOffset;     /* Its first vertex in the buffer */
+    u16 numVerts;      /* render_mesh's numVertices */
+    u16 start;         /* offsetStartVertex: numVerts with one load, else where the second (matrix 2) load starts */
+    u16 numTris;
+    u8 hidden;         /* RENDER_HIDDEN */
+    u8 textured;       /* texEnabled */
+    u8 vtxCol;         /* miscData == BATCH_VTX_COL: never lit */
+    u8 pad;
+} PortKitBatch;
+int port_kart_kit(void); /* The game's copy of DKR_KART_KIT (0 off, 1 the record, 3 also K5), read at each level */
+/* The write count (P72 stamp) the game has given the instance's buffer vtx so far, plus one; 0 when vtx is neither of
+ * its buffers (or a basic model, which draws the model's own). Read by the walk, which runs on the game's core between
+ * the game's updates: the same count means the buffer holds what it held then. */
+unsigned int port_kart_stamp_now(const void *instance, const void *vtx);
+/* The fixed data of batches startIndex .. startIndex + count - 1 of the model (out holds count). FALSE if count runs
+ * past the model's batches. */
+int port_kart_kit_describe(const void *model, int startIndex, int count, int override, PortKitBatch *out);
+/* K5 (DKR_KART_KIT bit 2), render_3d_model's animation update: _begin before the shade (animated: obj_animate wrote
+ * the buffer; shadeRuns: a shade routine is called), _end after it; _end says whether the buffer's stamp is to be
+ * bumped. */
+void port_kit_shade_begin(const struct Object *obj, const struct ModelInstance *inst, int racer, int animated,
+                          int shadeRuns);
+int port_kit_shade_end(void);
 /* DKR_NATIVE_LEFTOVERS (needs native draws): the menus' and HUD's sprite frames and the pulsing-light track batches are
  * draw records instead of display lists. */
 int port_native_leftovers(void);
