@@ -3556,7 +3556,14 @@ void render_3d_model(Object *obj) {
         if (modInst->animUpdateTimer <= 0) {
             obj->curVertData = modInst->vertices[modInst->animationTaskNum];
             if (modInst->modelType == MODELTYPE_ANIMATED) {
+#ifdef PORT_KART_KIT_COUNT
+                s32 kkcAnimated = obj_animate(obj);
+                if (racerObj != NULL) {
+                    port_kkc_update(obj, racerObj->playerIndex != PLAYER_COMPUTER, kkcAnimated);
+                }
+#else
                 obj_animate(obj);
+#endif
             }
             if (modInst->modelType != MODELTYPE_BASIC && objModel->normals != NULL) {
                 flags = TRUE;
@@ -4625,6 +4632,12 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
         s32 nativeDraw = obj != NULL && port_native_draw() && !gObjectTexAnim, anyNative = FALSE;
         // P72 A (DKR_KART_STAMP): the racer's vertex buffer's stamp, for the renderer to see it unchanged
         u32 kartStamp = nativeDraw && obj->behaviorId == BHV_RACER ? port_kart_stamp_bits(obj) : 0;
+#ifdef PORT_KART_KIT_COUNT
+        int kkcCapture = 0;
+#endif
+#endif
+#ifdef PORT_KART_KIT_COUNT
+        port_kkc_mesh_begin(obj, flags);
 #endif
     while (i < objModel->numberOfBatches && !endLoop) {
         if (!(objModel->batches[i].flags & RENDER_SEMI_TRANSPARENT) || flags & RENDER_SEMI_TRANSPARENT) {
@@ -4658,6 +4671,9 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
                 if (nativeDraw) {
                     // The material's commands only when the renderer hasn't kept them yet.
                     int capture; s32 id = port_nmat_key(texToSet, texToSetFlags, texOffset, &capture);
+#ifdef PORT_KART_KIT_COUNT
+                    kkcCapture = capture;
+#endif
                     if (capture) {
                         gForceFlags = TRUE;
                         gCurrentTextureHeader = NULL;
@@ -4695,6 +4711,9 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
                     }
                 }
                 if (nativeDraw) {
+#ifdef PORT_KART_KIT_COUNT
+                    port_kkc_batch(textureIndex, lightOn, offsetStartVertex != numVertices, kkcCapture, numVertices);
+#endif
                     gDPNoOpTag(dList++, PORT_NDRAW_TAG | textureIndex);
                     dList->words.w0 = OS_K0_TO_PHYSICAL(vtx);
                     dList->words.w1 = OS_K0_TO_PHYSICAL(tris);
@@ -4732,6 +4751,9 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
         }
     }
 #ifdef TARGET_PORT
+#ifdef PORT_KART_KIT_COUNT
+    port_kkc_mesh_end(obj, objModel, i >= objModel->numberOfBatches ? -1 : (endLoop ? i : -1), gObjectTexAnim);
+#endif
     if (lightOn) {
         gDPNoOpTag(dList++, PORT_LIGHT_TAG);
     }

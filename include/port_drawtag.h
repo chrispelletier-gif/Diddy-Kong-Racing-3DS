@@ -393,4 +393,15 @@ void port_gpu_light_clear(const struct Vertex *verts);
 #define PORT_PREFETCH_OBJS(list, i, end) ((void) 0)
 #define PORT_PREFETCH_OBJS_DOWN(list, i, start) ((void) 0)
 #endif
+
+#ifdef PORT_KART_KIT_COUNT
+/* P77 step 0 (host only, port/src/game/kart_kit_count.c, DKR_KART_KIT_COUNT): what the kart kit would do */
+int port_kkc_on(void);
+void port_kkc_update(const struct Object *obj, int racerPlayer, int animated);
+void port_kkc_mesh_begin(const struct Object *obj, s32 flags);
+void port_kkc_batch(s32 id, s32 want, s32 twoLoad, s32 capture, s32 numVerts);
+void port_kkc_mesh_end(const struct Object *obj, const struct ObjectModel *model, s32 endIndex, s32 texAnim);
+void port_kkc_walk_record(const float *mtx, int verdict, const void *mat, int groups, int tris);
+void port_kkc_log(unsigned long frames);
+#endif
 #endif

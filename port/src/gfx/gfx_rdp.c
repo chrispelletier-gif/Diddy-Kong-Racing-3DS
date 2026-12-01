@@ -5003,6 +5003,9 @@ static COLD void frame_logs_600(void) {
     if (UNLIKELY(sKartCounts)) {
         kart_counts_log();
     }
+#ifdef PORT_KART_KIT_COUNT
+    port_kkc_log(600);
+#endif
 }
 
 /* The debug switches read from the environment, once (DKR_OPCOUNT, DKR_WALK_CENSUS). */
@@ -7535,6 +7538,11 @@ static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, 
     }
     model_params_matrix(g.matrices[matrix], &params);
     verdict = gfxb_model_check(params.mtx, boxMin, boxMax);
+#ifdef PORT_KART_KIT_COUNT
+    if (sDrawKind == PORT_DRAW_RACERS && verdict != GFX_MODEL_GPU) {
+        port_kkc_walk_record(&g.matrices[matrix][0][0], verdict == GFX_MODEL_HIDDEN ? 1 : 2, NULL, 0, 0);
+    }
+#endif
     if (verdict == GFX_MODEL_HIDDEN) {
         sNGpuStats[1]++;
         walk_step(ws);
@@ -7559,6 +7567,11 @@ static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, 
         n[group]++;
     }
     walk_step(WS_KART_QUEUE);
+#ifdef PORT_KART_KIT_COUNT
+    if (sDrawKind == PORT_DRAW_RACERS) {
+        port_kkc_walk_record(&g.matrices[matrix][0][0], 0, mat, (n[0] > 0) | ((n[1] > 0) << 1), count);
+    }
+#endif
     if (sBatchCount > 0 || sModelCount > 0 || sMeshPartCount > 0) {
         flush_batch(); // What the CPU path left waiting came first
     }
@@ -7654,6 +7667,13 @@ static NOINLINE s32 native_gpu_draw2(NMat *mat, s32 textured, const Vertex *vtx,
     model_params_matrix(g.matrices[matrix1], &second);
     verdict[0] = gfxb_model_check(params.mtx, boxMin[0], boxMax[0]);
     verdict[1] = gfxb_model_check(second.mtx, boxMin[1], boxMax[1]);
+#ifdef PORT_KART_KIT_COUNT
+    if ((verdict[0] == GFX_MODEL_HIDDEN && verdict[1] == GFX_MODEL_HIDDEN) || verdict[0] == GFX_MODEL_CPU ||
+        verdict[1] == GFX_MODEL_CPU) {
+        port_kkc_walk_record(&g.matrices[matrix0][0][0], verdict[0] == GFX_MODEL_HIDDEN && verdict[1] == GFX_MODEL_HIDDEN ? 1 : 2,
+                             NULL, 0, 0);
+    }
+#endif
     if (verdict[0] == GFX_MODEL_CPU || verdict[1] == GFX_MODEL_CPU) {
         sKartMtx2Stats[2]++;
         return FALSE;
@@ -7684,6 +7704,9 @@ static NOINLINE s32 native_gpu_draw2(NMat *mat, s32 textured, const Vertex *vtx,
         out[2] = mesh->triCorners[i * 3 + 2];
         n[group]++;
     }
+#ifdef PORT_KART_KIT_COUNT
+    port_kkc_walk_record(&g.matrices[matrix0][0][0], 0, mat, (n[0] > 0) | ((n[1] > 0) << 1), count);
+#endif
     if (sBatchCount > 0 || sModelCount > 0 || sMeshPartCount > 0) {
         flush_batch(); // What the CPU path left waiting came first
     }
