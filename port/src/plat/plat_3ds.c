@@ -53,6 +53,9 @@ static __thread void *sCurrentOsThread;
 static int sRcpCore;
 static int sAudioCore;
 static int sSyscoreShare; // The system core's share lent to the renderer (percent), when it runs there.
+/* Set while the renderer has given that share back (5%: HOME menu, sleep, a network hold such as the results send,
+ * plat_3ds_quit_point), so the sound callback's helper is not used meanwhile (plat_3ds_syscore_share reads 0). */
+static volatile int sSyscoreAway;
 static LightLock sConsoleLock;
 /* v30 (DKR_BS_COPY_LOCK, default 1; 0 = old): the screen thread copies its picture to the framebuffer under a lock
  * of its own, so the game thread's HUD and menu updates (which take sConsoleLock) never wait for a copy and cache
@@ -236,7 +239,7 @@ void plat_split_render_cores(int on) {
 /* P73 (DKR_NDSP_CORE, audio_ndsp.c): the system core's share the application has now (percent; 0 when none was
  * asked for), which the sound callback's helper there needs. */
 int plat_3ds_syscore_share(void) {
-    return sSyscoreShare;
+    return sSyscoreAway ? 0 : sSyscoreShare;
 }
 
 /* The Sound page's results label (audio_ndsp.c). */
@@ -278,7 +281,13 @@ void plat_3ds_quit_point(int parkedState) {
         // holds even while the renderer waits, and slowed the HOME menu, whose services run there.
         int lent = sSyscoreShare > 0; // The renderer's, or the two-core renderer's second half's
         if (lent) {
-            Result res = APT_SetAppCpuTimeLimit(5);
+            Result res;
+            // The sound callback's helper there (DKR_NDSP_CORE 1/2, audio_ndsp.c) stops first: at 5% it starved, and
+            // the DSP looped its last frames while the results send froze (722cc89, 2026-12-01). One DSP frame (4.9 ms)
+            // or two lets a callback already handed over finish at the full share.
+            sSyscoreAway = 1;
+            svcSleepThread(10 * 1000 * 1000);
+            res = APT_SetAppCpuTimeLimit(5);
             plat_log("system core time limit 5%% while away: %s (0x%08lX)", R_SUCCEEDED(res) ? "ok" : "failed",
                      (unsigned long) res);
         }
@@ -291,6 +300,9 @@ void plat_3ds_quit_point(int parkedState) {
             Result res = APT_SetAppCpuTimeLimit(sSyscoreShare);
             plat_log("system core time limit %d%% again: %s (0x%08lX)", sSyscoreShare, R_SUCCEEDED(res) ? "ok" : "failed",
                      (unsigned long) res);
+            if (R_SUCCEEDED(res)) {
+                sSyscoreAway = 0; // The share is back: the sound callback may go there again
+            }
         }
     }
     if (!sQuitting) {
