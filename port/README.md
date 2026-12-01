@@ -646,6 +646,16 @@ skipped material the old way too and logs `material once check: N skipped, M wou
 the results' `checks_wrong` and is dropped as before); `=2` also frees, every 30th frame, a texture of a material
 already checked in that frame, as an eviction mid-frame would, so the check has something to catch.
 
+Materials in lists that are never run (2026-12-01, fix for pause menu letters missing on an Old 3DS): a native
+material is captured once, in the display list being built, and then taken as known to the renderer. Around a level
+load the game throws its list away or ends it at the top and writes the rest of the frame after the end, so a capture
+there never reached the renderer, which drew that material id with what it held before (another texture: "OPT ONS").
+`DKR_NMAT_DROPPED` (default 1, `0` the old way) notes each frame's captures and has those in a list the renderer won't
+run made again at their next use (log: `materials: N captures in a list the renderer won't run`).
+`DKR_NMAT_DROPPED_CHECK=1` (test builds) counts every capture the game sent against the captures the renderer ran and
+logs `material check: N captures compared, M never run by the renderer` (a wrong one counts in `checks_wrong`); `=2`
+breaks it on purpose (rule K6): the fix off, and once a race one capture left unrun, so it must report wrong ones.
+
 ### Live monitor
 
 While the readout is on, the bottom screen is a live monitor: a graph of the last 158 frames (the newest on the

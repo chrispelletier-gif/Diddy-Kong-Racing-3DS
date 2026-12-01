@@ -2296,6 +2296,8 @@ static u32 sNativeCopies; // Shared tables remade beside the old (profiler log)
 static u32 sNativeUnshares; // Drains for shared tables (profiler log)
 static u32 sTrisSkipped, sTrisMissed; // Track batches not compared, and changes found that skipping would have missed
 static s32 sWalkBackface; // P61 W1 DKR_WALK_BACKFACE (read_switches): the triangle loop reads mesh->backface
+static s32 sNMatDropCheck; // DKR_NMAT_DROPPED_CHECK (read_switches): 2 leaves a capture unrun once a race (nmat_capture)
+static u32 sNMatDropBreakEpoch = ~0u;
 static s32 sNmatOnce;     // P61 W2 DKR_NMAT_ONCE: a material's textures checked once a frame (nmat_textures_ok)
 static s32 sNmatOnceCheck; // P61 W2 DKR_NMAT_ONCE_CHECK: 1 checks each skip the old way, 2 also frees textures mid-frame
 static s32 sWalkPld;      // P61 W3 DKR_WALK_PLD: prefetches, bits: 1 vertex loop, 2 triangle loop, 4 next texture entry
@@ -3179,6 +3181,7 @@ static COLD void read_switches_now(void) {
     sWalkBackface = plat_switch("DKR_WALK_BACKFACE", 1) != 0;
     sNmatOnce = plat_switch("DKR_NMAT_ONCE", 1) != 0;
     sNmatOnceCheck = plat_switch("DKR_NMAT_ONCE_CHECK", 0);
+    sNMatDropCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_NMAT_DROPPED_CHECK", 0) : 0;
     sWalkPld = plat_switch("DKR_WALK_PLD", plat_old_3ds() ? 3 : 0);
     // R3: texture loads by handle (see TexHandle). Its game side (obj_asm.c) reads the same switch at level load.
     sTexHandleOn = plat_switch("DKR_NATIVE_TEXHANDLE", plat_old_3ds()); // P53: on by default on an Old 3DS
@@ -6114,6 +6117,7 @@ typedef struct NMat {
 } NMat;
 static NMat sNMats[NMAT_MAX];
 extern volatile unsigned char gPortNMatBad[];
+extern volatile unsigned short gPortNMatSeen[]; // Captures run, per material (obj_asm.c)
 
 static s32 tex_entry_of(const GfxTexture *t) {
     const u8 *base = (const u8 *) sTexCache, *p = (const u8 *) t;
@@ -6144,6 +6148,16 @@ static s32 same_cache_texture(const GfxTexture *a, const GfxTexture *b) {
 static COLD void nmat_capture(u32 id) {
     NMat *m = &sNMats[id & (NMAT_MAX - 1)];
     s32 k;
+    if (PLAT_DEBUG_TOOLS && UNLIKELY(sNMatDropCheck == 2) && sNMatDropBreakEpoch != plat_checks_epoch()) {
+        // DKR_NMAT_DROPPED_CHECK=2 (rule K6), once a race: this capture is left unrun, as one in a list the renderer
+        // never got; the check must count it (the game sent it). Dropped as a gone material is, so it's made again.
+        sNMatDropBreakEpoch = plat_checks_epoch();
+        m->valid = FALSE;
+        gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
+        plat_log("material check: a capture left unrun on purpose (DKR_NMAT_DROPPED_CHECK=2), frame %d", (int) sFrameCount);
+        return;
+    }
+    gPortNMatSeen[id & (NMAT_MAX - 1)]++; // DKR_NMAT_DROPPED_CHECK's truth (obj_asm.c nmat_check_frame)
     // R3: the texture just set by handle, if it is still what TMEM holds, instead of a lookup.
     sCapTex = sTexHandleOn ? handle_texture() : NULL;
     build_draw_state(&m->state, FALSE);

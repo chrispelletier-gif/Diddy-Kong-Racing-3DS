@@ -289,6 +289,22 @@ int port_interp_tags(void);
  * by handle when DKR_NATIVE_TEXHANDLE is on. For game sites that capture by hand (tracks.c, objects.c). */
 void port_nmat_capture(Gfx **dl, int id, void *texture, int flags, int texOffset);
 int port_native_rect(Gfx **dl, const void *tex);
+/*
+ * DKR_NMAT_DROPPED (default 1; 0 = the old way; fix for pause menu letters missing or drawn from another texture,
+ * 2026-12-01): a material is captured once, in the list being built, and the game then takes it as known to the
+ * renderer. But not every list the game builds is run. A level load holds one back (gDrawFrameTimer: the list is thrown
+ * away), a skipped buffer swap starts one again, and unloading a level or loading one from a menu starts the list
+ * again from the top and ends it there, while the rest of that frame is still written after the end (through copies of
+ * the old list pointer) and never run. A capture in any of those never reaches the renderer, which keeps the
+ * material that id had before the keys were last emptied (a level load empties them): another texture, so the pause
+ * menu's letters went missing. The game notes each frame's captures; those in a list the renderer won't run are marked
+ * to be made again at their next use. port_nmat_frame_end: where the list is sent (1) or dropped (0);
+ * port_nmat_list_restart: where the game ends its list at the top. DKR_NMAT_DROPPED_CHECK (test builds, obj_asm.c
+ * nmat_check_frame): every capture sent must be run by the renderer; 2 also breaks the fix on purpose (rule K6).
+ */
+void port_nmat_frame_end(int sent);
+void port_nmat_list_restart(void);
+#define PORT_NMAT_LIST_RESTART() port_nmat_list_restart()
 int port_native_draw(void);
 /*
  * P72 A (DKR_KART_STAMP, default 0, needs native draws; proposals/3ds-racer-rdp-cost-p72.md): kart vertices stamped by
@@ -455,6 +471,7 @@ void port_gpu_light_clear(const struct Vertex *verts);
 #define PORT_LATE_PART(on, part) ((void) 0)
 #define PORT_PREFETCH_OBJS(list, i, end) ((void) 0)
 #define PORT_PREFETCH_OBJS_DOWN(list, i, start) ((void) 0)
+#define PORT_NMAT_LIST_RESTART() ((void) 0)
 #endif
 
 #ifdef PORT_KART_KIT_COUNT

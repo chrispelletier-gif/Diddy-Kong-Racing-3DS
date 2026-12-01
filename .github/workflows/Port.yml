@@ -655,6 +655,25 @@ jobs:
             exit 1
           fi
 
+      - name: Materials in lists the renderer never runs
+        # DKR_NMAT_DROPPED (port_drawtag.h; pause menu letters fix, 2026-12-01): captures in a display list the renderer
+        # never runs (around a level load) are made again. With its check (DKR_NMAT_DROPPED_CHECK=1: every capture sent
+        # must be run by the renderer) the levels run with the Old 3DS defaults draws the same frames and reports 0 never
+        # run, and the fix must engage (the warps' loads). Rule K6: =2 (the fix off, one capture left unrun) must report.
+        run: |
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+            --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_NMAT_DROPPED_CHECK=1 --only levels \
+            --out "$RUNNER_TEMP/nmat-dropped" --max-images 0 --no-repeat-check --fail-on-diff
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+            --head port/build/host/dkr --head-env DKR_NMAT_DROPPED_CHECK=2 --only levels \
+            --out "$RUNNER_TEMP/nmat-dropped-broken" --max-images 0 --no-repeat-check
+          log="$RUNNER_TEMP/nmat-dropped/runs/levels/head/log.txt"
+          broken="$RUNNER_TEMP/nmat-dropped-broken/runs/levels/head/log.txt"
+          grep -h "material check\|materials:" "$log" "$broken" | tail -n 8
+          grep -q "materials: [1-9][0-9]* captures in a list the renderer won't run" "$log" || { echo "::error::The levels run's loads never dropped a material capture (DKR_NMAT_DROPPED never engaged)."; exit 1; }
+          grep -Eq "material check: [1-9][0-9]* captures compared, 0 never run" "$log" || { echo "::error::A material capture the game sent was never run by the renderer (see the log lines above)."; exit 1; }
+          grep -Eq "material check \(fix broken on purpose\): [1-9][0-9]* captures compared, [1-9][0-9]* never run" "$broken" || { echo "::error::The material send check broken on purpose (DKR_NMAT_DROPPED_CHECK=2) reported nothing."; exit 1; }
+
       - name: Remote share check
         # P75 U3 (port/src/gfx/gfx_governor.inc): the remote vertex maths' share per record changes only which core makes
         # a draw's vertices, so with the buckets on the backend (DKR_NATIVE_REMOTE=3) every frame must match NR 3's with

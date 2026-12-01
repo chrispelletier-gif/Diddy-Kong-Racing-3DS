@@ -185,6 +185,13 @@ static int sKartKitCheck; // DKR_KART_KIT_CHECK's game side: K5's skips checked 
 static int sNativeCamera; // DKR_NATIVE_CAMERA (G3)
 static int sNativeParticles; // DKR_NATIVE_PARTICLES (P54 2b-D)
 volatile unsigned char gPortNMatBad[NMAT_KEYS];
+/* DKR_NMAT_DROPPED (port_drawtag.h port_nmat_frame_end): the ids captured in the list being built (a bit each) */
+static int sNMatDropped; // 1 on; 2: DKR_NMAT_DROPPED_CHECK=2, the old way (every list taken as drawn; rule K6)
+static u32 sNMatFrameCaps[NMAT_KEYS / 32];
+static u32 sNMatFrameAny, sNMatSealed, sNMatDroppedLists, sNMatDroppedIds;
+/* The renderer's count of captures it has run, per id (gfx_rdp.c nmat_capture): DKR_NMAT_DROPPED_CHECK's truth */
+volatile unsigned short gPortNMatSeen[NMAT_KEYS];
+static int sNMatCheck; // DKR_NMAT_DROPPED_CHECK (test builds): 1 checks, 2 also breaks the fix on purpose (rule K6)
 
 static void nmat_level_reset(void) {
     {
@@ -222,6 +229,12 @@ static void nmat_level_reset(void) {
         sTexHandle = sNativeDraw && plat_switch("DKR_NATIVE_TEXHANDLE", plat_old_3ds()) != 0;
         sNativeCamera = sNativeDraw && plat_switch("DKR_NATIVE_CAMERA", plat_old_3ds()) != 0;
         sNativeParticles = sNativeCamera && plat_switch("DKR_NATIVE_PARTICLES", 0) != 0;
+        // Fix for missing pause menu letters (2026-12-01): captures in a list the renderer never runs are made again
+        sNMatDropped = sNativeDraw && plat_switch("DKR_NMAT_DROPPED", 1) != 0;
+        sNMatCheck = PLAT_DEBUG_TOOLS && sNativeDraw ? plat_switch("DKR_NMAT_DROPPED_CHECK", 0) : 0;
+        if (sNMatCheck != 0) {
+            sNMatDropped = sNMatCheck == 2 ? 2 : 1; // 2 (K6): every list taken as drawn, as before the fix
+        }
     }
 }
 
@@ -567,6 +580,119 @@ void port_nmat_texture_freed(const void *start, const void *end) {
     }
 }
 
+static inline void nmat_note_capture(u32 id) {
+    if (sNMatDropped) {
+        sNMatFrameCaps[id >> 5] |= 1u << (id & 31);
+        sNMatFrameAny = 1;
+    }
+}
+
+/*
+ * DKR_NMAT_DROPPED_CHECK (test builds): each capture the game takes as drawn must be run by the renderer
+ * (gPortNMatSeen) within a few frames. Each id's count of captures sent; a send older than NMAT_CHECK_AGE frames is
+ * compared with the renderer's count: fewer seen is wrong (a material the renderer still holds from an older key).
+ * Lists are run in order and the renderer is at most a few frames behind, so the age covers the lag on a console.
+ */
+#define NMAT_CHECK_AGE 8
+static struct {
+    u16 sent[NMAT_KEYS];
+    u32 when[NMAT_KEYS]; // The frame of the newest send not yet compared; 0: none
+} *sNMatChk;
+static u32 sNMatChkFrame, sNMatChkRun, sNMatChkWrong, sNMatChkLog;
+
+static __attribute__((cold, noinline)) void nmat_check_frame(const u32 *sent) {
+    u32 i;
+    if (sNMatChk == NULL) {
+        sNMatChk = plat_malloc(sizeof(*sNMatChk));
+        if (sNMatChk == NULL) {
+            return;
+        }
+        __builtin_memset(sNMatChk, 0, sizeof(*sNMatChk));
+    }
+    sNMatChkFrame++;
+    for (i = 0; sent != NULL && i < NMAT_KEYS; i++) {
+        if (sent[i >> 5] & (1u << (i & 31))) {
+            sNMatChk->sent[i]++;
+            sNMatChk->when[i] = sNMatChkFrame;
+        }
+    }
+    for (i = 0; i < NMAT_KEYS; i++) {
+        u32 when = sNMatChk->when[i];
+        if (when != 0 && sNMatChkFrame - when >= NMAT_CHECK_AGE) {
+            s32 behind = (s16) (u16) (sNMatChk->sent[i] - gPortNMatSeen[i]);
+            s32 wrong = behind > 0;
+            sNMatChk->when[i] = 0;
+            sNMatChk->sent[i] = gPortNMatSeen[i]; // Even again (a capture the game sealed off but that ran counts no more)
+            sNMatChkRun++;
+            sNMatChkWrong += (u32) wrong;
+            plat_check_report("material sent", wrong); /* the race's checks_run / checks_wrong */
+            if (wrong && sNMatChkWrong <= 5) {
+                plat_log("material check: material %u was sent %d time(s) more than the renderer ran it%s", (unsigned) i,
+                         (int) behind, sNMatCheck == 2 ? " (fix broken on purpose, DKR_NMAT_DROPPED_CHECK=2)" : "");
+            }
+        }
+    }
+    if (sNMatChkFrame - sNMatChkLog >= 600) {
+        sNMatChkLog = sNMatChkFrame;
+        plat_log("material check%s: %u captures compared, %u never run by the renderer",
+                 sNMatCheck == 2 ? " (fix broken on purpose)" : "", (unsigned) sNMatChkRun, (unsigned) sNMatChkWrong);
+    }
+}
+
+/* The captures noted so far: marked to be made again (dropped), or forgotten. */
+static void nmat_flush_captures(s32 dropped) {
+    u32 i, ids = 0;
+    sNMatFrameAny = 0;
+    for (i = 0; i < NMAT_KEYS / 32; i++) {
+        u32 bits = sNMatFrameCaps[i];
+        if (bits == 0) {
+            continue;
+        }
+        sNMatFrameCaps[i] = 0;
+        if (!dropped) {
+            continue;
+        }
+        ids += (u32) __builtin_popcount(bits);
+        while (bits != 0) {
+            gPortNMatBad[i * 32 + (u32) __builtin_ctz(bits)] = 1;
+            bits &= bits - 1;
+        }
+    }
+    if (dropped && ids != 0) {
+        sNMatDroppedLists++;
+        sNMatDroppedIds += ids;
+        if (sNMatDroppedLists <= 4 || (sNMatDroppedLists & 63) == 0) {
+            plat_log("materials: %u captures in a list the renderer won't run, made again at their next use (%u such "
+                     "lists, %u captures so far)",
+                     (unsigned) ids, (unsigned) sNMatDroppedLists, (unsigned) sNMatDroppedIds);
+        }
+    }
+}
+
+/* The game sends its list to the renderer (sent) or drops it: thread3_main.c, where the list goes out. */
+void port_nmat_frame_end(int sent) {
+    // A list started again from the top in this frame (port_nmat_list_restart) ends at the top: whatever was written
+    // after it (through copies of the old list pointer) is never run, so its captures are dropped too.
+    s32 dropped = sNMatDropped == 1 && (!sent || sNMatSealed);
+    sNMatSealed = 0;
+    if (PLAT_DEBUG_TOOLS && sNMatCheck != 0) {
+        nmat_check_frame(dropped ? NULL : sNMatFrameCaps); // (before the flush clears them)
+    }
+    if (sNMatFrameAny) {
+        nmat_flush_captures(dropped);
+    }
+}
+
+/* The game starts its list again from the top and ends it there (a level unloads, a menu loads a level). */
+void port_nmat_list_restart(void) {
+    if (sNMatDropped == 1) {
+        sNMatSealed = 1;
+        if (sNMatFrameAny) {
+            nmat_flush_captures(TRUE);
+        }
+    }
+}
+
 int port_nmat_key(const void *texture, int flags, int texOffset, int *capture) {
     u32 h = (u32) ((((size_t) texture >> 3) ^ (u32) flags * 31u ^ (u32) texOffset * 131u ^
                     (u32) gBlockedRenderFlags * 7u ^ (u32) gUseDirectionalLighting) * 2654435761u), i;
@@ -593,12 +719,16 @@ int port_nmat_key(const void *texture, int flags, int texOffset, int *capture) {
             sNMatCount++;
             gPortNMatBad[id] = 0;
             *capture = 1;
+            nmat_note_capture(id);
             return (int) id;
         }
         if (k->tex == texture && k->flags == flags && k->texOffset == texOffset && k->blocked == gBlockedRenderFlags &&
             k->dirLight == gUseDirectionalLighting) {
             *capture = gPortNMatBad[id] != 0;
             gPortNMatBad[id] = 0;
+            if (*capture) {
+                nmat_note_capture(id);
+            }
             return (int) id;
         }
     }

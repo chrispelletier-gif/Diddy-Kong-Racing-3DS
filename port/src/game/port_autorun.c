@@ -43,9 +43,9 @@
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
- *                                     23 (stamp and rdp sound checks), 4 Bench 24 (kart kit), 5 Bench 25 (cost
- *                                     finder), 6 Bench 26 (leftover draws)); New 3DS: 7 the 3D bench, 8 the Intro line
- *                                     check; the Test run menu's
+ *                                     23 (stamp, rdp sound and material send checks), 4 Bench 24 (kart kit), 5 Bench
+ *                                     25 (cost finder), 6 Bench 26 (leftover draws)); New 3DS: 7 the 3D bench, 8 the
+ *                                     Intro line check; the Test run menu's
  *                                     buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
@@ -222,7 +222,8 @@ enum BenchBatch {
     BATCH_NONE,
     BATCH_UNISON, // P75 U0 + U1 (2026-11-30): every Old 3DS winner together with the idle map, the button run next
     BATCH_BALANCE, // P75 U3 + U4 (2026-12-01): Bench 22, core balance (the frame governor's two levers)
-    BATCH_K6_RECHECK, // 2026-12-01, Bench 23: the kart stamp and rdp sound checks again, their K6 breaks re-armed each race
+    BATCH_K6_RECHECK, // 2026-12-01, Bench 23: the kart stamp and rdp sound checks again, their K6 breaks re-armed each race;
+                      // and the material send check (pause menu letters fix, DKR_NMAT_DROPPED)
     BATCH_KART_KIT, // P77 (2026-12-01): Bench 24, the kart kit (DKR_KART_KIT) and K5's skipped shades
     BATCH_COST, // 2026-12-01, Bench 25: Whale Bay cost finder (walk steps by kind, four kinds skipped; Bench 24 is P77's)
     BATCH_LEFTOVER, // 2026-12-01, Bench 26: P79 leftover records (track materials, snow, waves, GPU leftovers)
@@ -240,7 +241,7 @@ static const struct {
     { "", 0 },
     { "Bench 20: all winners", 0 },
     { "Bench 22: core balance", 0 },
-    { "Bench 23: stamp+rdp chk", 0 },
+    { "Bench 23: checks", 0 }, // (kart stamp, rdp sound and material sends)
     { "Bench 24: kart kit", 1 }, // (the two-matrix shader draws the kit's heads)
     { "Bench 25: cost finder", 0 },
     { "Bench 26: leftover draws", 0 },
@@ -459,6 +460,14 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "kart stamp check broken on purpose (1 lap, K6)", { "DKR_KART_STAMP_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_K6_RECHECK },
     { "rdp sound self-check (1 lap, chk: 0 wrong)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 1, 1, 1, BATCH_K6_RECHECK },
     { "rdp sound check broken on purpose (1 lap, K6)", { "DKR_RDP_SOUND_CHECK", NULL, NULL }, 0, 2, 1, 1, BATCH_K6_RECHECK },
+    // Pause menu letters (2026-12-01, DKR_NMAT_DROPPED, port_drawtag.h): material captures in a display list the
+    // renderer never runs (around a level load) are made again. Its check: every capture the game sent was run by the
+    // renderer (chk 0 wrong); the break (K6) leaves one capture unrun each race and the fix off: chk 1 wrong or more,
+    // "left unrun on purpose" in the log. The fix itself is on in every race (default 1).
+    { "material sends, self-check (1 lap, chk: 0 wrong)", { "DKR_NMAT_DROPPED_CHECK", NULL, NULL }, 0, 1, 1, 1,
+      BATCH_K6_RECHECK },
+    { "material send check broken on purpose (1 lap, K6)", { "DKR_NMAT_DROPPED_CHECK", NULL, NULL }, 0, 2, 1, 1,
+      BATCH_K6_RECHECK },
     // Bench 24 (P77, proposals/3ds-kart-kit-p77-plan.md section 4 step 5): the kart kit, one record a racer drawn from
     // kept GPU slots rewritten only when the racer's vertices changed (DKR_KART_KIT 1), and with K5 (3: a racer's shade
     // skipped when its light and animation didn't change). The kit draws heads with the two-matrix shader, so the
