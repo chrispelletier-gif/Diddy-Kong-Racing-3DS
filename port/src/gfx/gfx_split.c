@@ -207,6 +207,20 @@ static unsigned long long sWalkWaitTotalNs, sWalkWaitTakenNs; // Never reset, fo
 static unsigned long long sWalkWaitNs, sBackendBusyNs, sBackendFrameStart, sBackendWaitNs;
 static unsigned int sBackendFrames, sBackendWakes;
 static volatile unsigned long long sBackendBusyTotalNs; // Never reset (gfx_split_backend_busy_ns, the uncapped bench)
+/*
+ * P75 U1 (the idle map, DKR_UNISON_MAP; read by port_profile.c through gfx_split_unison): the backend's frames cut into
+ * parts that add up to its frame period (frame start to the next frame start): its own work, the sound callback's time
+ * inside it (the helper on core 1 preempts the backend: audio_ndsp.c adds it to gPortSoundCore1InBackendNs while
+ * gGfxSplitBackendWorking says the backend was mid-frame and not waiting), its waits for records inside the frame, and
+ * the time between its frames' end and the next start. A frame's own parts are added at the next frame's start, so
+ * every total covers the same frames. Totals never reset; the clocks are the frame start/end reads the backend already
+ * makes. All on the backend's thread but the sound total.
+ */
+volatile int gGfxSplitBackendWorking;
+volatile unsigned long long gPortSoundCore1InBackendNs; // (written by audio_ndsp.c's helper)
+static unsigned long long sUniLastStart, sUniLastEnd, sUniLastWall, sUniLastWait, sUniSoundAt, sUniLastSound;
+static volatile unsigned long long sUniNs[GFX_SPLIT_UNI_COUNT];
+static volatile unsigned int sUniFrames;
 
 static void backend_thread(void *arg);
 
@@ -625,7 +639,10 @@ static void backend_thread(void *arg) {
         __sync_synchronize(); // The flag is set before the head is looked at (see commit).
         if (sTail == sHead) {
             unsigned long long start = plat_time_ns();
+            int working = gGfxSplitBackendWorking;
+            gGfxSplitBackendWorking = 0; // (U1: the sound helper's time while the backend waits isn't the frame's)
             plat_sem_wait(sDataSems[self]);
+            gGfxSplitBackendWorking = working;
             sBackendWaitNs += plat_time_ns() - start;
             sBackendWakes++;
         }
@@ -691,6 +708,22 @@ static void backend_thread(void *arg) {
                 }
                     sBackendPrefetch = plat_switch("DKR_BACKEND_PREFETCH", plat_old_3ds()) != 0;
                     sBackendFrameStart = plat_time_ns();
+                    if (sUniLastEnd != 0) {
+                        // U1: the frame before, now that its period is known
+                        unsigned long long sound = sUniLastSound;
+                        sound = sound < sUniLastWall - sUniLastWait ? sound : sUniLastWall - sUniLastWait;
+                        sUniNs[GFX_SPLIT_UNI_PERIOD] += sBackendFrameStart - sUniLastStart;
+                        sUniNs[GFX_SPLIT_UNI_OWN] += sUniLastWall - sUniLastWait - sound;
+                        sUniNs[GFX_SPLIT_UNI_SOUND] += sound;
+                        sUniNs[GFX_SPLIT_UNI_RECORD_WAIT] += sUniLastWait;
+                        sUniNs[GFX_SPLIT_UNI_BETWEEN] += sBackendFrameStart - sUniLastEnd;
+                        __sync_synchronize();
+                        sUniFrames++;
+                    }
+                    sUniLastStart = sBackendFrameStart;
+                    sUniLastEnd = 0;
+                    sUniSoundAt = gPortSoundCore1InBackendNs;
+                    gGfxSplitBackendWorking = 1;
                     sBackendWaitNs = 0;
                     gfxb_start_frame();
                     break;
@@ -708,6 +741,13 @@ static void backend_thread(void *arg) {
                     plat_set_frame_step(((SplitEnd *) p)->step);
                     gfxb_end_frame();
                     now = plat_time_ns();
+                    gGfxSplitBackendWorking = 0;
+                    if (sUniLastStart != 0) {
+                        sUniLastEnd = now;
+                        sUniLastWall = now - sUniLastStart;
+                        sUniLastWait = sBackendWaitNs < sUniLastWall ? sBackendWaitNs : sUniLastWall;
+                        sUniLastSound = gPortSoundCore1InBackendNs - sUniSoundAt;
+                    }
                     sBackendBusyNs += now - sBackendFrameStart - sBackendWaitNs;
                     sBackendBusyTotalNs += now - sBackendFrameStart - sBackendWaitNs;
                     sBackendFrames++;
@@ -1054,6 +1094,16 @@ void gfx_split_frame_end(void) {
 
 int gfx_split_active(void) {
     return sActive;
+}
+
+unsigned int gfx_split_unison(unsigned long long *ns) {
+    unsigned int frames = sUniFrames;
+    int k;
+    __sync_synchronize();
+    for (k = 0; k < GFX_SPLIT_UNI_COUNT; k++) {
+        ns[k] = sUniNs[k];
+    }
+    return frames;
 }
 
 unsigned long long gfx_split_backend_busy_ns(void) {

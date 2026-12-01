@@ -496,6 +496,9 @@ static void *sCbArg;
 static volatile u32 sCbHandoffs, sCbHandoffsLate;
 static volatile unsigned long long sCbHandoffNs, sCbHandoffWorstNs;
 extern volatile unsigned long long gPortSoundCore1Ns; // The callback's own time on core 1 (port_profile.c)
+/* P75 U1: the part of it that preempted the renderer's backend mid-frame (both in gfx_split.c, the idle map) */
+extern volatile unsigned long long gPortSoundCore1InBackendNs;
+extern volatile int gGfxSplitBackendWorking;
 
 /* The callback's work, timed (debug builds: PROF_SOUND_CALLBACK, ~200 calls a second). P56 K8, P72 B. */
 static void voices_frame_timed(void *arg) {
@@ -503,6 +506,7 @@ static void voices_frame_timed(void *arg) {
     unsigned long long start = plat_time_ns();
     unsigned long long ns;
     int core = svcGetProcessorID();
+    int inBackend = core == 1 && gGfxSplitBackendWorking; // (the helper preempts it, so the flag holds meanwhile)
     voices_frame_run(arg);
     ns = plat_time_ns() - start;
     prof_add(PROF_SOUND_CALLBACK, ns);
@@ -510,6 +514,9 @@ static void voices_frame_timed(void *arg) {
     prof_sound_in_walk(ns); // P72 B: taken out of the kind the walk was on, when it preempted it (its core only)
     if (core == 1) {
         gPortSoundCore1Ns += ns;
+        if (inBackend) {
+            gPortSoundCore1InBackendNs += ns;
+        }
     }
 #else
     voices_frame_run(arg);

@@ -165,6 +165,7 @@ environment variables:
 | `DKR_INPUT`         | Scripted input, e.g. `"700:START 710: 900:A 910: 1250:STICK=0,-80 1262:"`: each step holds the listed buttons from that poll number until the next step. |
 | `DKR_WALK_CENSUS=1` | Counts the display list walk's commands per frame by kind and class (records, state, vertex-slot draws, texture ops, matrices, list calls, raw N64). On the host also writes `census.csv` with the game's `file:line` for each; `port/tools/census_run.py` plays the scenarios in `port/host/scenarios/` and `port/tools/census_report.py` turns the CSV into the to-do lists for the native-renderer stages. On the 3DS it adds a `census` line to the profiler log. |
 | `DKR_OCCL_COUNT=1`  | Counts, per frame, the track batches the game draws that show no pixel or are hidden behind the track's own opaque batches, and per camera segment the ones never seen over the run (`occl count` log lines; P64 candidate 2, `host/occl_count.c`). `DKR_OCCL_COUNT_CHECK=1` with `DKR_FRAG_STATS=1` compares its pixels with the renderer's (`occl check` lines); `DKR_OCCL_BREAK=1` breaks it on purpose. |
+| `DKR_OBJ_VIEW_COUNT=1` | Per object drawn, a bounding sphere against the view's planes (would a view cull have skipped it?) against its real pixels in the software renderer: per class (racers, objects, effects, shadows, racer parts) the share culled, the misses (culled but on the screen), the misses with the last frame's camera, per camera segment (`ovc` log lines per level; P71 candidate 1, `src/game/obj_view_count.c`). `DKR_OBJ_VIEW_COUNT_SAVE=path` / `_LOAD=path` write and read the model radius table (a held-out run); `_MARGIN`, `_RACER_MARGIN`, `_PARTS_MARGIN` set the margins; `DKR_OBJ_VIEW_COUNT_BREAK=1` halves every sphere on purpose (must report `check FAILED`). Turns the opaque sort and flat frame off while on. |
 | `DKR_DUMP_AUDIO`    | Write the audio output to this file as raw 16 bit stereo PCM (22050 Hz with the CPU mixer, 32728 Hz with the DSP voices). |
 | `DKR_AUDIO_DSP`     | `0` runs the CPU mixer instead of the DSP voices (see Sound). |
 | `DKR_TRACE_FRAME`   | Log every display list command and draw of this frame. |
@@ -237,6 +238,12 @@ controls) work there, as do these renderer switches:
   `DKR_RAW_REGS_CHECK=1` compares every reuse with citro3d), `DKR_NATIVE_GPU` (1: the karts' vertex maths on the GPU;
   2 adds the objects) and `DKR_VERTEX_ASM` (the native draws' vertex passes as one VFP loop; `DKR_VERTEX_ASM_CHECK=1`
   compares it with the C). The checks count in the test run results' chk cells.
+- `DKR_RAW_REGS` is the New 3DS default too since New 3DS run 33 (#607, 2026-11-24: renderer core -2.2 ms on every
+  track, GPU unchanged; roadmap P62 R). `DKR_RAW_REGS=0` for the old way.
+- 3D at 60 fps on the New 3DS (P76, 2026-11-30, default off until the New 3DS Test run > 3D bench): `DKR_TRIPLE_STEREO=1`
+  uses the third top screen buffer in 3D too (never on an Old 3DS; `DKR_TRIPLE_STEREO_CHECK=1` checks no buffer on
+  screen is drawn into, `=2` is that check broken on purpose); `DKR_RAW_STEREO=1` keeps raw register words on in 3D
+  (P62 R3D; not for stereo frames made once). `DKR_RAW_REGS_CHECK=2` is the raw check broken on purpose (rule K6).
 - `DKR_SPLIT_REF=1` (roadmap P63, off by default: the walk's opaque buckets go to the two-core renderer's backend by
   pointer instead of being copied into its queue; the bucket takes a fresh block from a pool of
   `DKR_SPLIT_REF_BLOCKS` (default 16, ~29 KB each) and gets the old one back once the backend has drawn it; with no
@@ -292,7 +299,7 @@ controls) work there, as do these renderer switches:
   wrong`); `=2` is broken on purpose (one callback left in its kind) and must report wrong. The walk steps
   (`DKR_WALK_STEPS`) are split by kind (racers / track / objects / see-through / effects / all) in the log and in
   `autorun_cores.txt`.
-- `DKR_OBJ_VIEW_CULL=1` (roadmap P71 candidate 1, off by default; `src/game/obj_view_cull.c`): scenery objects (3D
+- `DKR_OBJ_VIEW_CULL=1` (roadmap P71 candidate 1, on by default on an Old 3DS since Bench 16 run 75, off on a New 3DS; `=0` rolls it back; `src/game/obj_view_cull.c`): scenery objects (3D
   models, not racers, not objects with attach points) wholly outside the view are not drawn. A late cull:
   `render_3d_model` runs its animation, shading and texture animation as before and stops before the matrix push, so
   only the matrix, display list and walk work are saved. Sphere = the widest vertex of the buffer drawn this frame x

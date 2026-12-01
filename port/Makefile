@@ -204,6 +204,9 @@ ifneq ($(TARGET),3ds)
   # The hidden track batch count (port/host/occl_count.c, DKR_OCCL_COUNT): host only.
   GAME_DEFINES += -DPORT_OCCL_COUNT=1
   SYS_CFLAGS += -DPORT_OCCL_COUNT=1
+  # The off-screen object count (port/src/game/obj_view_count.c, DKR_OBJ_VIEW_COUNT, P71): host only.
+  GAME_DEFINES += -DPORT_OBJ_VIEW_COUNT=1
+  SYS_CFLAGS += -DPORT_OBJ_VIEW_COUNT=1
 endif
 
 GAME_CFLAGS := $(ARCH) $(GAME_ARCH_FLAGS) $(OPT_FLAGS) $(PGO_FLAGS) $(COMMON_FLAGS) -std=gnu99 $(GAME_SYSINC) $(GAME_INCLUDES) $(GAME_DEFINES) \

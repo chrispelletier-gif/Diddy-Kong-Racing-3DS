@@ -1,6 +1,6 @@
 /*
- * Raw GPU register words (roadmap P55 S3 / P60 F, DKR_RAW_REGS, off by default). Included by gfx_c3d.c after
- * write_settings_twice; the few hooks it needs in gfx_c3d.c are marked "DKR_RAW_REGS".
+ * Raw GPU register words (roadmap P55 S3 / P60 F, DKR_RAW_REGS, on by default on both consoles). Included by
+ * gfx_c3d.c after write_settings_twice; the few hooks it needs in gfx_c3d.c are marked "DKR_RAW_REGS".
  *
  * Through citro3d a draw costs the renderer core the setters (C3D_AlphaBlend, C3D_TexBind, C3D_SetTexEnv...), then
  * C3Di_UpdateContext encoding every group they marked and scanning all 2 x 96 float uniforms, 2 x 4 integer ones and
@@ -24,8 +24,11 @@
  * settings that set_all_state reads besides the draw state (wide screen, the 3D width, render scale, colour boost,
  * mipmaps, the camera's near plane): raw_frame_start compares them and empties the cache when one changed; a switch
  * change empties it too. The fog table is not in a block: it is
- * written by itself when a fogged draw needs another one. Frames in 3D, the colour fill's clamped scissor and the
- * alpha diagnostic stay on the citro3d path.
+ * written by itself when a fogged draw needs another one. The colour fill's clamped scissor and the alpha diagnostic
+ * stay on the citro3d path, and so do frames in 3D unless DKR_RAW_STEREO=1 (P62 R3D, default 0 until the New 3DS 3D
+ * bench): then each eye's draw is raw too (draw_prims_stereo: both eyes share one draw state, so the first eye writes
+ * the block and the second only the draw words, as citro3d does with its groups clean). Stereo frames made once
+ * (DKR_STEREO_ONCE) stay on citro3d either way.
  *
  * The raw functions are out of line and not in .text.hot, so the default path's per-draw code (the Old 3DS hot-code
  * budget, port/tools/hot_size.py) only gains the tests that call them; if the bench keeps raw words, they move into
@@ -34,6 +37,9 @@
  * DKR_RAW_REGS_CHECK=1 (not in release builds): every draw that reuses a block also makes it again through citro3d,
  * compares the two by the registers they set (the fog colour only when fog is on), logs any difference and throws
  * the second copy away. A difference means a block was used after something it depends on changed.
+ * DKR_RAW_REGS_CHECK=2 breaks the cache on purpose (rule K6): the textures are left out of the key (raw_key) and not
+ * compared on reuse (raw_tex_same), so draws that differ only in their textures share a block, which the check must
+ * report ("raw GPU words" wrong, the log's "... N differ" above 0). The picture is wrong in that race.
  */
 
 #define RAW_BLOCKS 512         // Draw states kept
@@ -67,14 +73,15 @@ static int sRawUsed;          // Blocks made
 static u32 sRawPoolUsed;      // Words used
 static int sRawCapturing;     // set_all_state is making a block (or the check's copy): no raw path inside it
 static int sRawNoRoom;        // Allocation failed: raw stays off
-static int sRawCheck;         // DKR_RAW_REGS_CHECK
+static int sRawCheck;         // DKR_RAW_REGS_CHECK (2: broken on purpose, K6)
+static int sRawStereo;        // DKR_RAW_STEREO: raw words in 3D too
 static const u32 *sRawAgain;  // The settings words just written, for raw_again (a block, or a block too big to keep)
 static u32 sRawAgainWords;    // Their count, 0 when the draw's settings went through citro3d
 static u32 sRawDrawWords[30]; // C3D_DrawElements's commands for triangles (raw_draw_elements fills two in)
 
 static struct {
     float scale3D, near;
-    int wide, renderScale, scaleX, boost, mipUsed, mipShown;
+    int wide, renderScale, scaleX, boost, mipUsed, mipShown, stereo;
     C3D_RenderTarget *target;
 } sRawSig;
 
@@ -145,11 +152,13 @@ static void PLAT_COLD raw_build_draw_words(void) {
 /* Read with the other switches (read_switches): whether raw words are wanted, and the check. */
 static void PLAT_COLD raw_read_switches(void) {
     // On by default on an Old 3DS (bench run 50 on 62ac36e: renderer core -4.3 ms on every track; with the karts'
-    // vertex maths on the GPU, DKR_NATIVE_GPU 1, game core -4.3 ms and renderer core -3.6 ms). Off in stereo 3D.
-    sRawWanted = plat_switch("DKR_RAW_REGS", plat_old_3ds()) != 0;
+    // vertex maths on the GPU, DKR_NATIVE_GPU 1, game core -4.3 ms and renderer core -3.6 ms) and, since New 3DS run
+    // 33 (#607: renderer core -2.2 ms on every track, GPU unchanged; P62 R), on a New 3DS too. Off in stereo 3D.
+    sRawWanted = plat_switch("DKR_RAW_REGS", 1) != 0;
 #ifndef PORT_RELEASE
-    sRawCheck = plat_switch("DKR_RAW_REGS_CHECK", 0) != 0;
+    sRawCheck = plat_switch("DKR_RAW_REGS_CHECK", 0);
 #endif
+    sRawStereo = plat_switch("DKR_RAW_STEREO", 0) != 0;
     if (sRawWanted && sRawBlocks == NULL && !sRawNoRoom) {
         sRawBlocks = malloc(sizeof(RawBlock) * RAW_BLOCKS);
         sRawPool = malloc(sizeof(u32) * RAW_POOL_WORDS);
@@ -167,8 +176,10 @@ static void PLAT_COLD raw_read_switches(void) {
     if (sRawBlocks != NULL) {
         raw_flush(); // A switch may change what set_all_state makes of a state
     }
-    plat_log("switches: GPU settings as %s%s", sRawWanted && !sRawNoRoom ? "raw register words" : "citro3d calls",
-             sRawWanted && sRawCheck ? " (each reuse checked against citro3d)" : "");
+    plat_log("switches: GPU settings as %s%s%s", sRawWanted && !sRawNoRoom ? "raw register words" : "citro3d calls",
+             sRawWanted && sRawStereo ? ", in 3D too" : "",
+             !sRawWanted || !sRawCheck ? "" : sRawCheck == 2 ? " (checked, cache broken on purpose)"
+                                                             : " (each reuse checked against citro3d)");
 }
 
 static void PLAT_COLD raw_log_stats(void) {
@@ -183,14 +194,16 @@ static void PLAT_COLD raw_log_stats(void) {
 /* At the end of gfxb_start_frame: whether this frame's draws are raw, and whether the blocks still hold. */
 static void raw_frame_start(void) {
     float nearPlane;
-    sRawDraw = sRawWanted && sRawBlocks != NULL && !sStereo;
+    // In 3D only with DKR_RAW_STEREO, and never for a stereo frame made once (DKR_STEREO_ONCE: not benched raw).
+    sRawDraw = sRawWanted && sRawBlocks != NULL && (!sStereo || (sRawStereo && !sStereoOnce));
     if (!sRawDraw) {
         return;
     }
     nearPlane = plat_camera_near();
     if (sRawSig.scale3D != sScale3D || sRawSig.near != nearPlane || sRawSig.wide != sWide ||
         sRawSig.renderScale != sRenderScale || sRawSig.scaleX != sScaleX || sRawSig.boost != sColourBoost ||
-        sRawSig.mipUsed != sMipmapsUsed || sRawSig.mipShown != sMipmapsShown || sRawSig.target != sTarget) {
+        sRawSig.mipUsed != sMipmapsUsed || sRawSig.mipShown != sMipmapsShown || sRawSig.target != sTarget ||
+        sRawSig.stereo != sStereo) {
         sRawSig.scale3D = sScale3D;
         sRawSig.near = nearPlane;
         sRawSig.wide = sWide;
@@ -200,6 +213,7 @@ static void raw_frame_start(void) {
         sRawSig.mipUsed = sMipmapsUsed;
         sRawSig.mipShown = sMipmapsShown;
         sRawSig.target = sTarget;
+        sRawSig.stereo = sStereo;
         raw_flush();
     }
     // The GPU's state isn't assumed across frames (the HOME menu, another frame's citro3d groups): the first draw
@@ -269,6 +283,12 @@ static inline void raw_key(const GfxDrawState *state, u32 *key, u32 *hash) {
         if (i == 9) {
             v &= 0xFFFF00FFu; // Byte 37: padding after fogEnabled
         }
+#ifndef PORT_RELEASE
+        if (__builtin_expect(sRawCheck == 2, 0) && i >= (int) (offsetof(GfxDrawState, textures) / 4) &&
+            i < (int) (offsetof(GfxDrawState, scissor) / 4)) {
+            v = 0; // DKR_RAW_REGS_CHECK=2, broken on purpose (K6): the textures left out of the key
+        }
+#endif
         key[i] = v;
         h = (h ^ v) * 0x9E3779B1u;
     }
@@ -428,7 +448,7 @@ static int __attribute__((noinline)) raw_set_all_state(const GfxDrawState *state
     for (i = sRawHeads[hash]; i >= 0; i = sRawBlocks[i].next) {
         RawBlock *c = &sRawBlocks[i];
         if (c->depthOnly == sDepthOnly && same_words(c->key, key, RAW_KEY_WORDS)) {
-            if (!raw_tex_same(c, state)) {
+            if (!raw_tex_same(c, state) && sRawCheck != 2) { // (2: broken on purpose, K6)
                 c->depthOnly = 2; // Stale: never matches again; made anew below
                 sRawStats.stale++;
                 if (sRawLast == c) {

@@ -416,6 +416,28 @@ jobs:
           done
           grep -Eq ": [1-9][0-9]* checks, 0 wrong" "$RUNNER_TEMP/auxfast1/last.txt" || { echo "::error::The reverb cached copy check ran no checks or found a difference."; exit 1; }
           grep -Eq "broken on purpose.*: ([1-9][0-9]*) checks, [1-9][0-9]* wrong" "$RUNNER_TEMP/auxfast2/last.txt" || { echo "::error::The reverb cached copy check broken on purpose (DKR_AUX_FAST_CHECK=2) reported nothing."; exit 1; }
+      - name: Reverb arithmetic rewrite matches the old one (U2)
+        # DKR_FX_FAST: port/tools/fx_fast_test.c runs fx_process and fx_process_fast in an ARM11 (qemu) on the game's two
+        # reverbs and 3000 random networks, comparing the returns and the whole state after every frame; then in the
+        # game, DKR_FX_FAST_CHECK compares them every 64th DSP frame of a bus over a Whale Bay race. Rule K6: both
+        # broken on purpose (the fast version's first feed back write left out) must report differences.
+        run: |
+          arm-none-eabi-gcc -O3 -march=armv6k -mtune=mpcore -mfloat-abi=hard -mfpu=vfp -marm -fno-math-errno \
+            -funsigned-char -fno-strict-aliasing -fwrapv -fno-common -fno-stack-protector -Wall -nostdlib -static \
+            -Wl,-Ttext-segment=0x400000 -Iport/src/audio -o "$RUNNER_TEMP/fx_fast_test" port/tools/fx_fast_test.c -lgcc
+          qemu-arm -cpu arm11mpcore "$RUNNER_TEMP/fx_fast_test"
+          if FX_FAST_BREAK=1 qemu-arm -cpu arm11mpcore "$RUNNER_TEMP/fx_fast_test" > "$RUNNER_TEMP/fx_fast_break.txt"; then
+            cat "$RUNNER_TEMP/fx_fast_break.txt"; echo "::error::The reverb rewrite test broken on purpose passed."; exit 1
+          fi
+          tail -1 "$RUNNER_TEMP/fx_fast_break.txt"
+          for c in 1 2; do
+            d="$RUNNER_TEMP/fxfast$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+            (cd "$d" && DKR_DATA_DIR=. DKR_FRAMES=1500 DKR_AUTORUN=1 DKR_AUTORUN_TRACKS=8 DKR_AUTORUN_RESTART=1 \
+              DKR_FX_FAST_CHECK=$c "$GITHUB_WORKSPACE/port/build/host/dkr" > log.txt 2>&1) || true
+            grep -a "fx fast check" "$d/log.txt" | tail -1 | tee "$d/last.txt"
+          done
+          grep -Eq ": [1-9][0-9]* checks, 0 wrong" "$RUNNER_TEMP/fxfast1/last.txt" || { echo "::error::The reverb rewrite check ran no checks or found a difference."; exit 1; }
+          grep -Eq "broken on purpose.*: ([1-9][0-9]*) checks, [1-9][0-9]* wrong" "$RUNNER_TEMP/fxfast2/last.txt" || { echo "::error::The reverb rewrite check broken on purpose (DKR_FX_FAST_CHECK=2) reported nothing."; exit 1; }
       - name: Kart stamps and honest rdp self-checks (P72)
         # P72 A: DKR_KART_STAMP_CHECK compares every kart record the stamp called unchanged with its vertices (records
         # the game wrote again after making them are told apart, not counted) and must find 0 wrong over a Whale Bay

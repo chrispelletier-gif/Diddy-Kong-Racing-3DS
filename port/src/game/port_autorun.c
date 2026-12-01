@@ -42,8 +42,9 @@
  *   DKR_AUTORUN_SWITCH_CONFIGS=n,...  The races' switch sets: 0 every switch at its usual setting, n switch n-1 of
  *                                     sSwitches flipped, and with two switches or more a last one with all of
  *                                     them flipped together (default all).
- *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 the Confirm bench, 2 to 13
- *                                     Bench 1 to 12, 14 Bench 16, 15 Bench 17, 16 Bench 18, 17 Bench 19; the Test run menu's buttons start
+ *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 to 13 Bench 1 to
+ *                                     12, 14 Bench 16, 15 Bench 17, 16 Bench 18, 17 Bench 19, 18 Bench 21; New
+ *                                     3DS: 19 the 3D bench; the Test run menu's buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -214,7 +215,7 @@ typedef struct BenchSwitch {
  */
 enum BenchBatch {
     BATCH_NONE,
-    BATCH_CONFIRM, // The confirmation bench (2026-11-29): first, as the button the owner runs next
+    BATCH_UNISON, // P75 U0 + U1 (2026-11-30): every Old 3DS winner together with the idle map, the button run next
     BATCH_BASICS,
     BATCH_UNCAPPED,
     BATCH_3D,
@@ -231,6 +232,9 @@ enum BenchBatch {
     BATCH_RACER_COST, // P72 (2026-11-29): numbered after P71's Bench 16
     BATCH_SOUND_CORE, // P73 (2026-11-29): the sound callback on core 1
     BATCH_PROF_SPLITS, // P74 (2026-11-29): the late section's parts and the shadow counts
+    BATCH_REVERB, // U2 (2026-11-30): the reverb arithmetic rewritten (numbered after the plan's Bench 20)
+    BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
+    BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_COUNT
 };
 /* The Test run buttons' labels (at most 24 characters: the menu's row) and whether the batch has a shader that can
@@ -240,7 +244,7 @@ static const struct {
     s8 shader;
 } sBatchInfo[BATCH_COUNT] = {
     { "", 0 },
-    { "Confirm bench", 0 }, // (2026-11-30: the new Old 3DS defaults, no shader rows)
+    { "Bench 20: all winners", 0 },
     { "Bench 1: basics", 0 },
     { "Bench 2: uncapped", 0 },
     { "Bench 3: 3D at 30 fps", 0 },
@@ -257,6 +261,8 @@ static const struct {
     { "Bench 17: racer cost", 0 },
     { "Bench 18: sound core 1", 0 },
     { "Bench 19: late, shadows", 0 },
+    { "Bench 21: reverb", 0 },
+    { "3D bench", 0 }, // New 3DS
 };
 
 /* Command list splits (P19) are off by default (#153), early depth (P20) was dropped (#155), the white-line
@@ -367,19 +373,66 @@ static const BenchSwitch sSwitchesNative[] = {
       { "DKR_NATIVE_GPU", "DKR_NATIVE_TRACK", "DKR_FILL_WAIT", NULL }, 0, 2, 1, 0 },
     // P59 D: the profiler's page turned every 3 frames (DKR_PROF_PAGE_FLIP), to show the stress is harmless here.
     { "page flip stress (1 lap)", { "DKR_PROF_PAGE_FLIP", NULL, NULL }, 0, 3, 1, 1 },
-    // P55 S3 (gpu_raw.inc): GPU settings and draws as raw register words (see the Old 3DS list); renderer core ms.
-    { "GPU settings and draws as raw register words (S3)", { "DKR_RAW_REGS", NULL, NULL }, 0, 1, 1, 0 },
+    // P55 S3 (gpu_raw.inc): GPU settings and draws as raw register words (see the Old 3DS list). New 3DS run 33
+    // (#607, 41de820, 2026-11-24): renderer core -2.2 ms on every track (5.2 -> 3.0 Haunted Woods, 5.3 -> 3.6 Crescent
+    // Island, 4.6 -> 2.7 Jungle Falls, 6.9 -> 3.6 Whale Bay), GPU unchanged, so it is the New 3DS default too (P62 R,
+    // proposals/3ds-n3ds-gpu-census-607-results.md). The old way's cost row, and the self-check for one lap (chk 0
+    // wrong, the log's "raw GPU words: ..." lines end "0 differ"). Usual -1 (each console's own default), not 1: see
+    // the Old 3DS list's self-check row.
+    { "raw register words off (old)", { "DKR_RAW_REGS", NULL, NULL }, -1, 0, 1, 0 },
+    { "raw register words, self-check (1 lap, chk: 0 wrong)", { "DKR_RAW_REGS", "DKR_RAW_REGS_CHECK", NULL }, -1, 1, 1,
+      1 },
     // P62 M2 (2026-11-22, proposals/3ds-n3ds-gpu-headroom-plan.md): measurements for the New 3DS GPU headroom plan,
-    // left out of the all-together race. 3D at 60 fps (DKR_STEREO3D=2 draws in 3D whatever the slider says; 3D has no
-    // anti-aliasing, so two 400x240 eyes with every draw sent twice): the GPU time in 3D on today's build (last measured
-    // on bench #240), which says whether 3D with anti-aliasing could fit. 400 pixels with 2x anti-aliasing (BENCH_400):
-    // the floor under the usual 800 pixels and 4x. Each race's GPU picture is in autorun_gpudraws.txt (DKR_GPU_CENSUS;
-    // the 3D races have the timeline only: draws aren't timed one by one in 3D).
-    { "3D at 60 fps (GPU time in 3D)", { "DKR_STEREO3D", NULL, NULL }, 0, 2, 1, 0 },
+    // left out of the all-together race. 400 pixels with 2x anti-aliasing (BENCH_400): the floor under the usual 800
+    // pixels and 4x. Each race's GPU picture is in autorun_gpudraws.txt (DKR_GPU_CENSUS). The "3D at 60 fps" row went
+    // to the New 3DS's Test run > 3D bench (sSwitchesNew3dsBatches, 2026-11-30).
     { "400 px, 2x anti-aliasing (the floor)", { "BENCH_400", NULL, NULL }, 0, 1, 1, 0 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 #define sSwitchesNew3ds sSwitchesNative
+/*
+ * The New 3DS's bench batches (Test run buttons, owner rule 2026-11-22: tests are buttons), raced only by their own
+ * button, not by the Switch bench. Each row against the usual settings (2D, 800 pixels, 4x) on the four New 3DS bench
+ * tracks; the 1-lap checks race Haunted Woods only.
+ * 3D bench (P76, proposals/3ds-n3ds-next-candidates.md section 3; New 3DS run 33, #607: in 3D at 60 fps the renderer
+ * core waited 6.1 ms a frame for the screen, 2% of frames fell to 30, 168 pace changes in one Haunted Woods race).
+ * DKR_STEREO3D=2 draws in 3D whatever the slider says (no anti-aliasing in 3D: two 400x240 eyes). Every row pins the
+ * stereo frame mode (made for each eye, no walk culling) unless it tests it, so the player's Settings don't decide it.
+ * Judge on 1% low, frames at 30 and pace changes; GPU and renderer work should not move with the third buffer alone.
+ * Raw words in 3D (P62 R3D, DKR_RAW_STEREO, proposals/3ds-n3ds-raw-stereo-r3d-plan.md): the renderer core against
+ * the third buffer row. The two checks' K6 rows (=2) must say wrong; their pictures may be wrong in that lap.
+ */
+static const BenchSwitch sSwitchesNew3dsBatches[] = {
+    { "3D at 60, two buffers (old)", { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=0", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" },
+      0, 2, 1, 0, BATCH_N3DS_3D },
+    { "3D at 60, third buffer (T3D)", { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" },
+      0, 2, 1, 0, BATCH_N3DS_3D },
+    { "3D, third buffer, made once (T3D + SO)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0" }, 0, 2, 1, 0, BATCH_N3DS_3D },
+    { "3D, third buffer, made once, walk culls (+ SC)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1" }, 0, 2, 1, 0, BATCH_N3DS_3D },
+    { "3D, third buffer, queue helper (T3D + QH)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0", "DKR_FE_QUEUE_HELPER=1" }, 0,
+      2, 1, 0, BATCH_N3DS_3D },
+    { "3D, third buffer, raw words in 3D (R3D)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0", "DKR_RAW_STEREO=1" }, 0, 2, 1,
+      0, BATCH_N3DS_3D },
+    { "third buffer in 3D, self-check (1 lap, chk: 0 wrong)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_TRIPLE_STEREO_CHECK=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" },
+      0, 2, 1, 1, BATCH_N3DS_3D },
+    { "third buffer check broken on purpose (1 lap, K6)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_TRIPLE_STEREO_CHECK=2", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" },
+      0, 2, 1, 1, BATCH_N3DS_3D },
+    { "raw words in 3D, self-check (1 lap, chk: 0 wrong)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_RAW_STEREO=1", "DKR_RAW_REGS_CHECK=1", "DKR_STEREO_ONCE=0",
+        "DKR_STEREO_CULL=0" },
+      0, 2, 1, 1, BATCH_N3DS_3D },
+    { "raw words check broken on purpose (1 lap, K6)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_RAW_STEREO=1", "DKR_RAW_REGS_CHECK=2", "DKR_STEREO_ONCE=0",
+        "DKR_STEREO_CULL=0" },
+      0, 2, 1, 1, BATCH_N3DS_3D },
+    { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
+};
 /*
  * Old 3DS (P53, 2026-11-17): the native frame stream (R4 and the four switches it needs) is the Old 3DS default, so
  * its rows went (the 1-lap row with all five off went after run 45: the stream is worth ~1.6 ms of game core). The
@@ -643,16 +696,8 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // (never raced all together before), against remote vertex maths off with the queue helper still on (does NR3 still
     // win next to the helper, as both load the renderer's core?) and against the previous defaults (all three off).
     // Judge each row's mean of 3 against the usual races' mean of 3 on the same track (game core and renderer ms).
-    { "confirm: remote vertex maths off (NR 0, queue helper on)", { "DKR_NATIVE_REMOTE", NULL }, -1, 0, 1, 0,
-      BATCH_CONFIRM },
-    { "confirm: previous defaults (queue helper 0, NR 0, aux fast 0)",
-      { "DKR_FE_QUEUE_HELPER=0", "DKR_AUX_FAST=0", "DKR_NATIVE_REMOTE", NULL }, -1, 0, 1, 0, BATCH_CONFIRM },
-    // The frame parts check (P57 E) allows max(5% of the bucket, 0.06 ms a frame) now: in run 77 the queue helper shrank
-    // the frame start/end bucket to ~0.8 ms, where the records' fixed ~0.04 ms tripped 5% (a false WRONG in 18 races).
-    // Its usual races (queue helper on) must say "ok"; broken on purpose (rule K6: the largest part left out, 1 lap)
-    // it must still say WRONG (chk: 1 wrong).
-    { "frame parts check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_FRAME_PARTS_CHECK", NULL }, -1, 2, 1, 1,
-      BATCH_CONFIRM },
+    // 2026-11-30: the Confirm bench ran on 4808424 (run 81) and its rows went with its button; the frame parts
+    // check's K6 row went with them. Bench 20 races NR 0 against NR 3 with the sound on core 1 (its pinned base).
     // P71 candidate 1 (2026-11-29, proposals/3ds-shader-occlusion-lighting-p71.md, host count
     // proposals/3ds-p71-obj-view-host-count.md): scenery objects wholly off the screen are not drawn
     // (DKR_OBJ_VIEW_CULL, port/src/game/obj_view_cull.c; their animation and shading still run). The host count put
@@ -663,9 +708,10 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // picture must not change (nothing culled can reach the screen). Then the self-check (every culled object drawn
     // anyway and each vertex put through the walk's matrix: chk 0 wrong, the log's "object view cull check: ... 0
     // wrong") and the same check with the spheres at half size (rule K6: chk must say wrong), one lap each.
-    { "uncapped (60 cap), usual (object cull's base)", { "DKR_FPS_PIN", NULL, NULL }, -1, 60, 1, 0, BATCH_OBJ_CULL },
-    { "uncapped (60 cap), object view cull (P71)", { "DKR_FPS_PIN", "DKR_OBJ_VIEW_CULL=1", NULL }, -1, 60, 1, 0,
-      BATCH_OBJ_CULL },
+    // 2026-11-30: the cull is the Old 3DS default since run 75 (#649), so the pair is now the usual settings (cull
+    // on) against the cull rolled back (DKR_OBJ_VIEW_CULL=0).
+    // 2026-11-30: the off/on pair went (run 75 settled it; Bench 20 races the cull with every other winner); the
+    // self-check and its K6 break stay, one lap each.
     { "object view cull, self-check (1 lap, chk: 0 wrong)", { "DKR_OBJ_VIEW_CULL=1", "DKR_OBJ_VIEW_CULL_CHECK", NULL },
       0, 1, 1, 1, BATCH_OBJ_CULL },
     { "object view cull check broken on purpose (K6, 1 lap)",
@@ -684,7 +730,9 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // Bench upkeep (2026-11-30, combined PR): DKR_AUX_FAST 1 is the Old 3DS default now (run 77), so the "reverb on a
     // cached copy alone" row was the usual race and "core 1 + reverb cached copy" was the core 1 row; both went. The
     // usual races (aux fast on) are the base for the core 1 row.
-    { "sound callback on core 1 (P73)", { "DKR_NDSP_CORE", NULL, NULL }, 0, 1, 1, 0, BATCH_SOUND_CORE },
+    // (2026-11-30: written "DKR_NDSP_CORE=1", usual -1 = the switch's own default, still 0, as Bench 20's rows put it
+    // back to 0 the same way; a plain usual 0 here would be a conflict in the whole switch bench.)
+    { "sound callback on core 1 (P73)", { "DKR_NDSP_CORE=1", NULL, NULL }, -1, 1, 1, 0, BATCH_SOUND_CORE },
     // P74 (2026-11-29, same thread; breakdown item 8 and the shadow question): profiler splits, measurements only.
     // The game core's "late" section in parts (DKR_LATE_PARTS: see-through track, waves drawn, set-up, the pass's own
     // loop, particles, see-through objects, their shadows and water effects, shields/magnets, end), Whale Bay 1.07 ms
@@ -697,6 +745,43 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       BATCH_PROF_SPLITS },
     { "late parts check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_LATE_PARTS=1", "DKR_LATE_PARTS_CHECK", NULL },
       -1, 2, 1, 1, BATCH_PROF_SPLITS },
+    // U2 (2026-11-30, proposals/3ds-old3ds-unified-pipeline-plan.md): the two N64 reverbs' arithmetic rewritten with
+    // the same results (DKR_FX_FAST, src/audio/fx_fast.inc: block copies at the delay line's wrap, each section's steps
+    // in one pass, SSAT); ARM11 instruction count 2.25x fewer for the reverb (qemu, port/tools/fx_fast_test.c), so the
+    // sound callback (sndcb, ~5.1 ms a 30 fps frame) should drop by ~2.5 ms. Read: sndcb and the game core ms against
+    // the usual race; the reverb-off row is how low sndcb can go (the rest is the voices). With the sound on core 1
+    // (P73's row, Bench 18): core 1's "busy with the sound callback" should drop the same. LISTEN: the reverb must
+    // sound exactly as before (it is the same numbers). The self-check (DKR_FX_FAST_CHECK 1: every 64th DSP frame of a
+    // bus the old and the new arithmetic from the same state, chk 0 wrong, log "fx fast check") and its break (K6: the
+    // first feed back write left out, must say WRONG) race one lap.
+    { "reverb arithmetic rewritten (U2)", { "DKR_FX_FAST", NULL, NULL }, -1, 1, 0, 0, BATCH_REVERB },
+    { "reverb rewritten, sound on core 1", { "DKR_NDSP_CORE=1", "DKR_FX_FAST=1", NULL }, -1, 1, 1, 0, BATCH_REVERB },
+    { "reverb off (how low the sound can go)", { "DKR_AUDIO_NOFX", NULL, NULL }, 0, 1, 1, 0, BATCH_REVERB },
+    { "reverb rewrite self-check (1 lap, chk: 0 wrong)", { "DKR_FX_FAST_CHECK", NULL, NULL }, 0, 1, 1, 1,
+      BATCH_REVERB },
+    { "reverb rewrite check broken on purpose (1 lap, K6)", { "DKR_FX_FAST_CHECK", NULL, NULL }, 0, 2, 1, 1,
+      BATCH_REVERB },
+    // Bench 20 (P75 U0 + U1, 2026-11-30, proposals/3ds-old3ds-unified-pipeline-plan.md section 8): every Old 3DS winner
+    // together, never raced all at once before. Its usual races have the new defaults (queue helper above the game,
+    // NATIVE_REMOTE 3, aux fast) plus the two winners not yet default everywhere, pinned for the whole batch
+    // (sUnisonBase): the object view cull (Bench 16, PR #658 makes it the default) and the sound callback on core 1
+    // (Bench 18), and the idle map on (DKR_UNISON_MAP: autorun_cores.txt "idle map", the results' umap columns). The
+    // rows race the same at the 60 cap (uncapped: the ceiling), with the remote vertex maths off (NR 0) and with the
+    // sound back on core 0, each capped and uncapped. Three races on each of Whale Bay, Jungle Falls, Windmill Plains
+    // and EverFrost Peak (sUnisonTracks). Read each row's mean of 3 against the usual races' on the same track: game
+    // core and core 1 ms, the idle map's busy/idle for both cores and the GPU, the ceiling and its 1% low, hitches, and
+    // the sound line (DSP dropped frames must stay 0; listen for clicks). Stop line (plan section 8): if all winners
+    // together lose to the best two, drop the worst. The idle map's self-check rides in every race (chk: 0 wrong, the
+    // log's "idle map ... check: ... ok"); the 1-lap row breaks it on purpose (rule K6: each core's largest part left
+    // out): its chk must say 1 wrong and "check (broken on purpose): ... WRONG".
+    { "all winners, uncapped (60 cap)", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_UNISON },
+    { "all winners, remote vertex maths off (NR 0)", { "DKR_NATIVE_REMOTE=0", NULL }, -1, 1, 1, 0, BATCH_UNISON },
+    { "all winners, NR 0, uncapped", { "DKR_NATIVE_REMOTE=0", "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_UNISON },
+    { "all winners, sound on core 0", { "DKR_NDSP_CORE=0", NULL }, -1, 1, 1, 0, BATCH_UNISON },
+    { "all winners, sound on core 0, uncapped", { "DKR_NDSP_CORE=0", "DKR_FPS_PIN", NULL }, -1, 60, 1, 0,
+      BATCH_UNISON },
+    { "idle map check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_UNISON_MAP_CHECK", NULL }, -1, 2, 1, 1,
+      BATCH_UNISON },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -752,33 +837,41 @@ static const BenchSwitch sSwitches60[] = {
 };
 static s32 sShort; // (Defined again below: the whole game run's short variant, the shelved switches bench (New 3DS)
                    // or the 60 fps bench (Old 3DS))
-/* The Old 3DS bench batch being raced (enum BenchBatch; 0: the whole switch bench), and its rows: sSwitchesOld3ds's
- * with that batch, in their order, then the empty entry. */
+/* The bench batch being raced (enum BenchBatch; 0: the whole switch bench), and its rows: this console's batch list's
+ * (sSwitchesOld3ds, or sSwitchesNew3dsBatches) with that batch, in their order, then the empty entry. */
 static s32 sBatch;
-static BenchSwitch sBatchRows[ARRAY_COUNT(sSwitchesOld3ds)];
+#define BATCH_ROWS_MAX                                                                                                 \
+    (ARRAY_COUNT(sSwitchesOld3ds) > ARRAY_COUNT(sSwitchesNew3dsBatches) ? ARRAY_COUNT(sSwitchesOld3ds)                 \
+                                                                         : ARRAY_COUNT(sSwitchesNew3dsBatches))
+static BenchSwitch sBatchRows[BATCH_ROWS_MAX];
 static s32 sBatchCount; // Rows, not counting the empty entry
-#define BENCH_BATCH (plat_old_3ds() && !sShort && sBatch > 0)
+#define BENCH_BATCH (!sShort && sBatch > 0)
+/* The list a console's batches take their rows from, and the batches it has (BATCH_FIRST to BATCH_END - 1). */
+#define BATCH_SOURCE (plat_old_3ds() ? sSwitchesOld3ds : sSwitchesNew3dsBatches)
+#define BATCH_FIRST (plat_old_3ds() ? 1 : BATCH_O3DS_END)
+#define BATCH_END (plat_old_3ds() ? BATCH_O3DS_END : BATCH_COUNT)
 /* The switch bench's list, and its races a track: the usual settings, then each switch flipped. */
 #define sSwitches                                                                                                      \
-    (plat_old_3ds() ? (sShort ? sSwitches60 : sBatch > 0 ? sBatchRows : sSwitchesOld3ds)                              \
-     : sShort       ? sSwitchesShelved                                                                                 \
-                    : sSwitchesNew3ds)
+    (sShort ? (plat_old_3ds() ? sSwitches60 : sSwitchesShelved)                                                        \
+     : sBatch > 0 ? sBatchRows                                                                                         \
+     : plat_old_3ds() ? sSwitchesOld3ds                                                                                \
+                      : sSwitchesNew3ds)
 #define SWITCH_CONFIGS                                                                                                 \
-    (plat_old_3ds() ? (sShort ? (s32) ARRAY_COUNT(sSwitches60)                                                         \
-                       : sBatch > 0 ? sBatchCount + 1                                                                   \
-                                    : (s32) ARRAY_COUNT(sSwitchesOld3ds))                                              \
-     : sShort       ? (s32) ARRAY_COUNT(sSwitchesShelved)                                                              \
-                    : (s32) ARRAY_COUNT(sSwitchesNew3ds))
+    (sShort ? (plat_old_3ds() ? (s32) ARRAY_COUNT(sSwitches60) : (s32) ARRAY_COUNT(sSwitchesShelved))                  \
+     : sBatch > 0 ? sBatchCount + 1                                                                                    \
+     : plat_old_3ds() ? (s32) ARRAY_COUNT(sSwitchesOld3ds)                                                             \
+                      : (s32) ARRAY_COUNT(sSwitchesNew3ds))
 
-/* Picks the bench batch to race (0 or out of range: the whole switch bench) and gathers its rows. */
+/* Picks the bench batch to race (0 or not one of this console's: the whole switch bench) and gathers its rows. */
 static void batch_select(s32 batch) {
     static const BenchSwitch sEnd = { NULL, { NULL }, 0, 0, 0, 0, 0 };
+    const BenchSwitch *list = BATCH_SOURCE;
     s32 i;
-    sBatch = plat_old_3ds() && batch > 0 && batch < BATCH_COUNT ? batch : 0;
+    sBatch = batch >= BATCH_FIRST && batch < BATCH_END ? batch : 0;
     sBatchCount = 0;
-    for (i = 0; sBatch > 0 && sSwitchesOld3ds[i].name != NULL; i++) {
-        if (sSwitchesOld3ds[i].batch == sBatch) {
-            sBatchRows[sBatchCount++] = sSwitchesOld3ds[i];
+    for (i = 0; sBatch > 0 && list[i].name != NULL; i++) {
+        if (list[i].batch == sBatch) {
+            sBatchRows[sBatchCount++] = list[i];
         }
     }
     sBatchRows[sBatchCount] = sEnd;
@@ -786,12 +879,13 @@ static void batch_select(s32 batch) {
 
 /* A batch's rows, and how many of them are 1-lap checks. */
 static void batch_rows(s32 batch, s32 *rows, s32 *checks) {
+    const BenchSwitch *list = BATCH_SOURCE;
     s32 i;
     *rows = *checks = 0;
-    for (i = 0; sSwitchesOld3ds[i].name != NULL; i++) {
-        if (sSwitchesOld3ds[i].batch == batch) {
+    for (i = 0; list[i].name != NULL; i++) {
+        if (list[i].batch == batch) {
             (*rows)++;
-            *checks += sSwitchesOld3ds[i].check != 0;
+            *checks += list[i].check != 0;
         }
     }
 }
@@ -799,20 +893,30 @@ static void batch_rows(s32 batch, s32 *rows, s32 *checks) {
 /* The tracks a batch races (Whale Bay, then Jungle Falls for its tunnel; the 1-lap checks race the first only), and
  * how many: one when every row is a check. */
 static const s8 sBatchTracks[] = { 8, 29 };
-/* The Confirm bench, Bench 16 (object cull, its gain near a race's noise) and Bench 18 (sound on core 1, the same):
+/* Bench 16 (object cull, its gain near a race's noise; checks only since 2026-11-30) and Bench 18 (sound on core 1):
  * each row three times on each track, the
  * tracks taking turns (a slow spell of the console's doesn't land on one row's races only); their 1-lap checks race the
  * first Whale Bay only. */
 static const s8 sConfirmTracks[] = { 8, 29, 8, 29, 8, 29 };
-#define BATCH_THRICE(batch) ((batch) == BATCH_CONFIRM || (batch) == BATCH_OBJ_CULL || (batch) == BATCH_SOUND_CORE)
+/* Bench 20 (P75 U0): three times on each of the plan's four track classes, Whale Bay, Jungle Falls, Windmill Plains and
+ * EverFrost Peak, taking turns; its 1-lap check races the first Whale Bay only. */
+static const s8 sUnisonTracks[] = { 8, 29, 20, 13, 8, 29, 20, 13, 8, 29, 20, 13 };
+#define BATCH_THRICE(batch) ((batch) == BATCH_OBJ_CULL || (batch) == BATCH_SOUND_CORE)
+/* The New 3DS's batches: the New 3DS switch bench's four tracks (build_short_list's sSwitchTracksNew3ds). */
+static const s8 sN3dsBatchTracks[] = { ASSET_LEVEL_HAUNTEDWOODS, ASSET_LEVEL_CRESCENTISLAND, ASSET_LEVEL_JUNGLEFALLS, 8 };
 static const s8 *batch_tracks(s32 batch) {
-    return BATCH_THRICE(batch) ? sConfirmTracks : sBatchTracks;
+    return batch >= BATCH_O3DS_END ? sN3dsBatchTracks
+           : batch == BATCH_UNISON ? sUnisonTracks
+           : BATCH_THRICE(batch)   ? sConfirmTracks
+                                   : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
     s32 rows, checks;
     batch_rows(batch, &rows, &checks);
-    return rows > checks ? (BATCH_THRICE(batch) ? (s32) ARRAY_COUNT(sConfirmTracks)
-                                                                       : (s32) ARRAY_COUNT(sBatchTracks))
+    return rows > checks ? (batch >= BATCH_O3DS_END ? (s32) ARRAY_COUNT(sN3dsBatchTracks)
+                            : batch == BATCH_UNISON  ? (s32) ARRAY_COUNT(sUnisonTracks)
+                            : BATCH_THRICE(batch)    ? (s32) ARRAY_COUNT(sConfirmTracks)
+                                                     : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }
 
@@ -832,20 +936,21 @@ static s32 batch_race_count(void) {
     return races;
 }
 
-/* Test run menu: the Old 3DS bench batches (0 on a New 3DS), each one's button label, and its races and minutes (a
- * full race about 2.5 minutes with the load and results, a 1-lap race about 1.2). */
+/* Test run menu: this console's bench batches (the Old 3DS's Bench 1-21; the New 3DS's 3D bench),
+ * each one's button label, and its races and minutes (a full race about 2.5 minutes with the load and results, a 1-lap
+ * race about 1.2). index counts from the console's first batch. */
 s32 port_autorun_batch_count(void) {
-    return plat_old_3ds() ? BATCH_COUNT - 1 : 0;
+    return BATCH_END - BATCH_FIRST;
 }
 
 const char *port_autorun_batch_label(s32 index) {
-    return index >= 0 && index < BATCH_COUNT - 1 ? sBatchInfo[index + 1].label : "";
+    return index >= 0 && index < BATCH_END - BATCH_FIRST ? sBatchInfo[BATCH_FIRST + index].label : "";
 }
 
 s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
-    s32 batch = index + 1, rows, checks, tracks, full, ones;
+    s32 batch = BATCH_FIRST + index, rows, checks, tracks, full, ones;
     *races = *minutes = *shader = 0;
-    if (batch < 1 || batch >= BATCH_COUNT) {
+    if (index < 0 || batch >= BATCH_END) {
         return FALSE;
     }
     batch_rows(batch, &rows, &checks);
@@ -947,6 +1052,11 @@ static const BenchPin sBenchRenderBoth[] = {
 static const BenchPin sBenchRenderNew3ds[] = {
     { "BENCH_WIDE800", 1 }, { "BENCH_COLOUR", 1 }, { "BENCH_AA", PLAT_AA_4X },
 };
+// Bench 20 (P75 U0): every race of the batch, the usual ones too, with the winners not yet the default everywhere and
+// the idle map; set after the rows' usual settings, before their test settings (a row may put one back).
+static const BenchPin sUnisonBase[] = {
+    { "DKR_OBJ_VIEW_CULL", 1 }, { "DKR_NDSP_CORE", 1 }, { "DKR_UNISON_MAP", 1 },
+};
 
 static s32 config_count(void);
 static const char *config_name(s32 config);
@@ -988,6 +1098,11 @@ static void apply_config(s32 config) {
                 s32 fixed;
                 const char *name = bench_var(sSwitches[i].env[k], &fixed);
                 plat_override_switch(name, fixed != BENCH_VAR_PLAIN ? -1 : sSwitches[i].usual);
+            }
+        }
+        if (BENCH_BATCH && sBatch == BATCH_UNISON) {
+            for (i = 0; i < (s32) ARRAY_COUNT(sUnisonBase); i++) {
+                plat_override_switch(sUnisonBase[i].name, sUnisonBase[i].value);
             }
         }
         // The bench's own frame rate cap, after the usual settings (the uncapped rows share its variable), so that only
@@ -1507,17 +1622,17 @@ static void build_short_list(void) {
     s32 numBenchConfigs = config_count();
     s32 newSwitch = sMode == MODE_SWITCH && !plat_old_3ds();
     s32 oldSwitch = sMode == MODE_SWITCH && plat_old_3ds();
-    s32 batch = oldSwitch && BENCH_BATCH;
+    s32 batch = sMode == MODE_SWITCH && BENCH_BATCH;
     const s8 *defaultTracks = boss        ? sBossTracks
                               : quick     ? sQuickTracks
-                              : newSwitch ? sSwitchTracksNew3ds
                               : batch     ? batch_tracks(sBatch)
+                              : newSwitch ? sSwitchTracksNew3ds
                               : oldSwitch ? sSwitchTracksOld3ds
                                           : sBenchTracks;
     s32 numDefault = boss        ? (s32) ARRAY_COUNT(sBossTracks)
                      : quick     ? (s32) ARRAY_COUNT(sQuickTracks)
-                     : newSwitch ? (s32) ARRAY_COUNT(sSwitchTracksNew3ds)
                      : batch     ? batch_track_count(sBatch)
+                     : newSwitch ? (s32) ARRAY_COUNT(sSwitchTracksNew3ds)
                      : oldSwitch ? (s32) ARRAY_COUNT(sSwitchTracksOld3ds)
                                  : (s32) ARRAY_COUNT(sBenchTracks);
     const char *prefix = boss                    ? "DKR_AUTORUN_BOSS"
@@ -2281,6 +2396,7 @@ void port_autorun_result_cells(char *out, int size) {
 static void record_result(const char *outcome, s32 position, const ProfStats *stats) {
     static char header[1536];
     static char line[1536];
+    static char umap[160];
     ProfCoreStats cores;
     Race *race = &sRaces[sNext];
     ProfStats empty;
@@ -2299,7 +2415,9 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
                   "start_worst_ms,pmu_mark,game_mcycles,game_ifstall_pct,game_pmn1_k,render_mcycles,render_ifstall_pct,"
                   "render_pmn1_k,pmn1_kind,shown_mark,replaced,longest_shown_gap_ms,sndcb_mark,sound_callback_ms,"
                   "clk_mark,clock_reads,wv_mark,walk_draws,walk_left,walk_noroom,scr_mark,screen_lock_wait_ms,"
-                  "screen_lock_wait_max_ms,screen_ms_area,chk_mark,checks_run,checks_wrong,first_wrong_check\n",
+                  "screen_lock_wait_max_ms,screen_ms_area,chk_mark,checks_run,checks_wrong,first_wrong_check,"
+                  "umap_mark,frame_ms,core0_busy_ms,core0_idle_ms,core1_busy_ms,core1_idle_ms,core1_record_wait_ms,"
+                  "gpu_busy_ms,gpu_idle_ms\n",
                   sModes[sMode].extraColumn ? "," : "", sModes[sMode].extraColumn ? sModes[sMode].extraColumn : "");
     if (stats == NULL) {
         bzero(&empty, sizeof(empty));
@@ -2400,7 +2518,20 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
     // time, other threads' turns included), the page flip stress rows' lag measure. Then (P59 E) the self-checks
     // (*_CHECK switches, plat_check_report) made in the race and how many went wrong, with the first one's name,
     // after the "chk" mark: log.txt keeps only its first 200 lines, so their "N differ" lines can be lost.
+    // (P75 U1: the idle map first, as its self-check goes into these cells; its own cells come after them)
+    if (stats != &empty) {
+        prof_unison_map(umap, (s32) sizeof(umap));
+    } else {
+        plat_snprintf(umap, sizeof(umap), ",umap,-,-,-,-,-,-,-,-");
+    }
     screen_check_cells(line + length, sizeof(line) - length, stats == &empty ? NULL : stats);
+    // Then (2026-11-30, P75 U1) the idle map, after the "umap" mark: the game's frame period, core 0 busy and idle,
+    // core 1 busy and idle, core 1's waits for records, the GPU busy and idle, ms a frame ("-": DKR_UNISON_MAP off).
+    length = strlen(line);
+    if (length > 0 && line[length - 1] == '\n') {
+        length--;
+    }
+    plat_snprintf(line + length, sizeof(line) - length, "%s\n", umap);
     append_file(results_file(), line, header);
     if (stats != &empty && cores.frames > 0) {
         record_cores(outcome, &cores, stats);
@@ -2652,8 +2783,9 @@ s32 port_autorun_shelved_count(void) {
 static s32 sRequestBatch; // The batch REQUEST_SWITCH_BATCH asks for
 
 void port_autorun_request(s32 start) {
-    if (start >= PORT_AUTORUN_BATCH_REQUEST && start < PORT_AUTORUN_BATCH_REQUEST + BATCH_COUNT - 1) {
-        sRequestBatch = start - PORT_AUTORUN_BATCH_REQUEST + 1; // (Before the request, which another thread reads)
+    if (start >= PORT_AUTORUN_BATCH_REQUEST && start < PORT_AUTORUN_BATCH_REQUEST + port_autorun_batch_count()) {
+        // (Before the request, which another thread reads)
+        sRequestBatch = BATCH_FIRST + start - PORT_AUTORUN_BATCH_REQUEST;
         sRequest = REQUEST_SWITCH_BATCH;
         return;
     }
@@ -4662,9 +4794,11 @@ int port_autorun_override_check(char *report, int size) {
     s32 config, k, at = 0, failures = 0, configs;
     s32 savedMode = sMode, pass, rows = 0, races = 0;
     sMode = MODE_SWITCH;
-    // An Old 3DS's two lists: the switch bench's, then the 60 fps bench's (sShort; the Shelved switches button).
-    for (pass = 0; pass < (plat_old_3ds() ? 2 : 1); pass++) {
-        sShort = pass;
+    // An Old 3DS's two lists: the switch bench's, then the 60 fps bench's (sShort; the Shelved switches button). A New
+    // 3DS's: the switch bench's, then its 3D bench (the batch's rows, which the Switch bench doesn't race).
+    for (pass = 0; pass < 2; pass++) {
+        sShort = plat_old_3ds() ? pass : 0;
+        batch_select(!plat_old_3ds() && pass == 1 ? BATCH_N3DS_3D : 0);
         configs = config_count();
         rows += SWITCH_CONFIGS - 1;
         races += configs;
@@ -4720,6 +4854,7 @@ int port_autorun_override_check(char *report, int size) {
         apply_config(-1);
     }
     sShort = 0;
+    batch_select(0);
     {
         // Rows silently replacing each other's settings (bench_conflicts): this console's lists, then a planted list
         // that must report its three conflicts (rule K6: the check is shown to catch them in every CI run).
@@ -4732,10 +4867,13 @@ int port_autorun_override_check(char *report, int size) {
         };
         static char lines[4096];
         s32 n, l;
-        const BenchSwitch *lists[2];
+        const BenchSwitch *lists[3];
         s32 count = 0;
         lists[count++] = plat_old_3ds() ? sSwitchesOld3ds : sSwitchesNew3ds;
         lists[count++] = plat_old_3ds() ? sSwitches60 : sSwitchesShelved;
+        if (!plat_old_3ds()) {
+            lists[count++] = sSwitchesNew3dsBatches;
+        }
         for (l = 0; l < count; l++) {
             n = bench_conflicts(lists[l], plat_old_3ds(), lines, (s32) sizeof(lines));
             at += plat_snprintf(report + at, size - at, "%s", lines);
@@ -4752,28 +4890,30 @@ int port_autorun_override_check(char *report, int size) {
             at = size - 1;
         }
     }
-    if (plat_old_3ds()) {
-        // The bench batches (Test run > Confirm bench, Bench 1 to 12, 16 and 17): every Old 3DS row in one batch, no
-        // batch empty, each batch's races as its button says, and a planted row with no batch reported (rule K6).
+    {
+        // The bench batches (Test run > Bench 1 to 21 on an Old 3DS; 3D bench on a New 3DS): every row
+        // of the batch list in one of this console's batches, no batch empty, each batch's races as its button says,
+        // and a planted row with no batch reported (rule K6).
         static const BenchSwitch sPlanted[] = {
             { "planted, in no batch", { "DKR_PLANTED_ONE", NULL }, 0, 1, 0, 0, BATCH_NONE },
             { NULL, { NULL }, 0, 0, 0, 0, 0 },
         };
+        const BenchSwitch *source = BATCH_SOURCE;
         s32 b, unbatched = 0, planted = 0, total = 0;
-        for (k = 0; sSwitchesOld3ds[k].name != NULL; k++) {
-            if (sSwitchesOld3ds[k].batch <= BATCH_NONE || sSwitchesOld3ds[k].batch >= BATCH_COUNT) {
+        for (k = 0; source[k].name != NULL; k++) {
+            if (source[k].batch < BATCH_FIRST || source[k].batch >= BATCH_END) {
                 unbatched++;
                 at += plat_snprintf(report + at, size - at, "bench batches: row \"%s\" is in no batch\n",
-                                    sSwitchesOld3ds[k].name);
+                                    source[k].name);
             }
         }
         for (k = 0; sPlanted[k].name != NULL; k++) {
-            planted += sPlanted[k].batch <= BATCH_NONE || sPlanted[k].batch >= BATCH_COUNT;
+            planted += sPlanted[k].batch < BATCH_FIRST || sPlanted[k].batch >= BATCH_END;
         }
         failures += unbatched + (planted != 1);
-        for (b = 1; b < BATCH_COUNT; b++) {
+        for (b = BATCH_FIRST; b < BATCH_END; b++) {
             s32 want, minutes, shader;
-            port_autorun_batch_info(b - 1, &want, &minutes, &shader);
+            port_autorun_batch_info(b - BATCH_FIRST, &want, &minutes, &shader);
             s32 races;
             batch_select(b);
             races = batch_race_count();
@@ -4792,7 +4932,7 @@ int port_autorun_override_check(char *report, int size) {
         batch_select(0);
         at += plat_snprintf(report + at, size - at,
                             "bench batches: %d batches, %d races, %d rows in no batch; planted row %s\n",
-                            (int) (BATCH_COUNT - 1), (int) total, (int) unbatched,
+                            (int) (BATCH_END - BATCH_FIRST), (int) total, (int) unbatched,
                             planted == 1 ? "reported, ok" : "NOT reported, FAILED");
     }
     at += plat_snprintf(report + at, size - at, "switch bench override check (%s list): %d races, %d rows, %d failures\n",
