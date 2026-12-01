@@ -457,6 +457,24 @@ jobs:
           grep -Eq "[0-9]+ stamped records compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/p72-2/stamp.txt" || { echo "::error::The kart stamp check broken on purpose (DKR_KART_STAMP_CHECK=2) reported nothing."; exit 1; }
           grep -Eq "check: [1-9][0-9]* frames compared, 0 wrong" "$RUNNER_TEMP/p72-1/sound.txt" || { echo "::error::The rdp sound check compared nothing or a frame's kinds, sound and waits didn't add up."; exit 1; }
           grep -Eq "frames compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/p72-2/sound.txt" || { echo "::error::The rdp sound check broken on purpose (DKR_RDP_SOUND_CHECK=2) reported nothing."; exit 1; }
+      - name: HUD and sprite batch self-checks (P80)
+        # P80 H/E/S over a Whale Bay race (HUD on the top screen): DKR_HUD_BATCH_CHECK compares each batched HUD
+        # rectangle's corners and texels with the old way's, DKR_SPRITE_BATCH_CHECK each sprite tile's page coordinates,
+        # texel and folded colour, DKR_SPRITE_RUN_CHECK each sprite run drawn as one with its tiles drawn one by one; all
+        # must check something and find 0 wrong. Rule K6: =2 breaks each once a race and must be reported.
+        run: |
+          for c in 1 2; do
+            d="$RUNNER_TEMP/p80-$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+            (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_LOCKSTEP=1 DKR_RACE_HUD=0 DKR_HUD_BATCH_CHECK=$c DKR_SPRITE_BATCH_CHECK=$c \
+              DKR_SPRITE_RUN_CHECK=$c DKR_AUTORUN_QUICK=1 DKR_AUTORUN_QUICK_TRACKS=8 DKR_FRAMES=1800 \
+              "$GITHUB_WORKSPACE/port/build/host/dkr" > log.txt 2>&1) || true
+            grep -a "hud batch: \|sprite batch: \|sprite run: " "$d/log.txt" | tee "$d/lines.txt"
+          done
+          for w in "hud batch" "sprite batch" "sprite run"; do
+            grep -Eq "^$w: .*checks [1-9][0-9]*, wrong 0" "$RUNNER_TEMP/p80-1/lines.txt" || { echo "::error::The $w check checked nothing."; exit 1; }
+            ! grep -Eq "^$w: .*wrong [1-9]" "$RUNNER_TEMP/p80-1/lines.txt" || { echo "::error::The $w check found a difference from the old way."; exit 1; }
+            grep -Eq "^$w: .*wrong [1-9]" "$RUNNER_TEMP/p80-2/lines.txt" || { echo "::error::The $w check broken on purpose (=2) reported nothing."; exit 1; }
+          done
       - name: Profiler pages fit the terminal font
         # every page of the bottom screen's profiler, with the longest bench row, fits 47 columns by 14 lines
         run: DKR_PROF_TERM_CHECK=1 port/build/host/dkr

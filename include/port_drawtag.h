@@ -259,6 +259,11 @@ int port_native_particles(void);
 /* A texture rectangle without its texture load (native draws): PORT_NRECT_TAG | material, then the game's
  * G_TEXRECT and its two G_RDPHALF words. */
 #define PORT_NRECT_TAG 0x50520000 /* "PR" */
+/* A sprite frame's tiles as one record (P80 S, DKR_SPRITE_RUN; obj_asm.c port_native_sprite_plan, gfx_rdp.c
+ * native_sprite_run): PORT_SPRITE_TAG | n, then two words a tile: w0 its vertex address, w1 its triangles' address;
+ * w0 its material | vertex count << 16 | textured << 24, w1 its triangle count. Written only when no tile captures
+ * its material that frame; the renderer draws the tiles as one, or one by one as their PORT_NDRAW_TAG records. */
+#define PORT_SPRITE_TAG 0x50530000 /* "PS" */
 /* A texture by handle (roadmap R3, DKR_NATIVE_TEXHANDLE): PORT_NTEX_TAG | its load list's command count,
  * then a word whose w1 is the load list (TextureHeader.cmd), in place of a list call to it. The renderer sets the
  * tiles and TMEM state the list would have left from its table of the textures decoded at load (gfx_rdp.c

@@ -1559,6 +1559,8 @@ static s32 sHudBatch;       // P80 H: DKR_HUD_BATCH (draw_rect, hud_batch_rect)
 static s32 sHudBatchCheck;  // DKR_HUD_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteBatch;      // P80 E: DKR_SPRITE_BATCH (native_sprite_free, spr_batch_begin)
 static s32 sSpriteBatchCheck; // DKR_SPRITE_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sSpriteRunOn;       // P80 S: DKR_SPRITE_RUN (or its check): the walk draws a sprite's run as one
+static s32 sSpriteRunCheck;    // DKR_SPRITE_RUN_CHECK: 1 checks, 2 broken on purpose (rule K6)
 
 int gfx_atlas_take(unsigned long out[3]) {
     __builtin_memcpy(out, sAtlasStats, sizeof(sAtlasStats));
@@ -2741,9 +2743,12 @@ static NOINLINE void flush_point_batch(void) {
     sBatchGeneration++;
 }
 
+static u32 sCpuFlushes; // CPU batches drawn (or held): DKR_SPRITE_RUN_CHECK's test that none was in its compare
+
 static NOINLINE HOT void flush_cpu_batch(void) {
     if (sBatchCount > 0) {
         u32 part;
+        sCpuFlushes++;
         if (sBatchPoints) {
             flush_point_batch();
             return;
@@ -3118,6 +3123,15 @@ static COLD void read_switches_now(void) {
     sSpriteBatchCheck = plat_switch("DKR_SPRITE_BATCH_CHECK", 0); // 2: broken on purpose (spr_batch_check_vertex)
     if (sSpriteBatchCheck != 0) {
         sSpriteBatch = 1;
+    }
+#endif
+    // P80 S: a sprite's tiles drawn as one (the game writes them as one record with the same switch, obj_asm.c). Off
+    // until Bench 27 has raced it.
+    sSpriteRunOn = plat_switch("DKR_SPRITE_RUN", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sSpriteRunCheck = plat_switch("DKR_SPRITE_RUN_CHECK", 0); // 2: broken on purpose (sprite_run_checked)
+    if (sSpriteRunCheck != 0) {
+        sSpriteRunOn = 1;
     }
 #endif
     // Old 3DS work (roadmap O9): the walk skips what it can show it doesn't need (draw_dkr_triangles): the per
@@ -5469,12 +5483,20 @@ static COLD void spr_batch_log(void) {
 /* Set by native_record_append around its draw_dkr_triangles call (the material's axes ready). */
 static const TexAxis *sPresetAxes;
 
+/* P80 S (DKR_SPRITE_RUN, native_sprite_run): a sprite's tiles drawn as one run. Each tile's texture axes moved into
+ * the pinned page they share (u, v a tile), and each of the run's triangles' tile. */
+#define RUN_TILES 8   // A run's tiles at most (obj_asm.c SPRITE_PLAN_TILES)
+#define RUN_TRIS 32   // Its triangles at most
+static TexAxis sRunAxes[RUN_TILES * 2];
+static u8 sRunTriTile[RUN_TRIS];
+
 /* The triangles of one command (draw_dkr_triangles), from the RSP's vertex slots (V is g.verts: pending loads
  * resolved first, late fog) or, with slots false, from an array of the caller's own (V, record_vertices: the draws of
  * native records, which make their vertices themselves and leave the slots as the game's commands left them).
  * flatBits: for the caller's own, whether any of V may be flat. */
 static inline __attribute__((always_inline)) void draw_triangles_impl(const RspVertex *V, s32 slots, s32 flatBits,
-                                                                      const Triangle *tris, s32 count, s32 textured) {
+                                                                      const Triangle *tris, s32 count, s32 textured,
+                                                                      const s32 run) {
     GfxDrawState state;
     s32 i, k, fog = (g.geometryMode & G_FOG) != 0;
     Tile *tile0 = &g.tiles[0], *tile1 = &g.tiles[1];
@@ -5485,6 +5507,7 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
     s32 tex0, tex1, anyFlat, zeroTex1;
     u32 generation, foldAnd = sFoldAnd, foldOr = sFoldOr;
     float keepSign; // The sign of a kept triangle's determinant, for the culling below
+    s32 runTile = -1; // P80 S (run): the tile whose axes the triangle uses (sRunAxes, sRunTriTile)
 
     sObjTris[sDrawObj] += count;
     if (slots && sAnyPending) {
@@ -5550,7 +5573,8 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
             tex_axis_init(&v1, tile1->shiftt, tile1->ult, tex->height, shift);
         }
     }
-    if (tex1) {
+    if (tex1 || run) {
+        // (A sprite run (P80 S) has its page in the state already, and each tile's axes moved into it: sRunAxes.)
     } else if (tex0 && ((sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1) && !u0.divide && !v0.divide) || sSprPinned)) {
         s32 minU = 0x7FFF, maxU = -0x8000, minV = 0x7FFF, maxV = -0x8000;
         GfxTexture *page;
@@ -5597,6 +5621,14 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
 
         if (idx[0] >= MAX_VERTICES || idx[1] >= MAX_VERTICES || idx[2] >= MAX_VERTICES) {
             continue;
+        }
+        if (run && sRunTriTile[i] != runTile) {
+            // P80 S: the next tile of the run. Its axes; and corners already written for the slots it uses were
+            // another tile's texture, so they aren't shared (each tile's own draw started a new table too).
+            runTile = sRunTriTile[i];
+            u0 = sRunAxes[runTile * 2];
+            v0 = sRunAxes[runTile * 2 + 1];
+            shared_vertices_clear();
         }
         // Backface culling: flag 0x40 means double sided. The game mirrors the viewport for mirror mode.
         state.cullMode = (t->flags & BACKFACE_DRAW) ? 0 : frontCull;
@@ -5694,7 +5726,7 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
             } else if (zeroTex1) {
                 v->u1 = v->v1 = 0.0f;
             }
-            if (UNLIKELY(sSprCheckOn)) {
+            if (!run && UNLIKELY(sSprCheckOn)) {
                 spr_batch_check_vertex(v, &uv[k]);
             }
         }
@@ -5702,13 +5734,13 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
 }
 
 static NOINLINE HOT_WALK void draw_dkr_triangles(const Triangle *tris, s32 count, s32 textured) {
-    draw_triangles_impl(g.verts, TRUE, 0, tris, count, textured);
+    draw_triangles_impl(g.verts, TRUE, 0, tris, count, textured, 0);
 }
 
 /* The same from vertices the caller made (record_vertices), not the RSP's slots. */
 static NOINLINE HOT void draw_record_triangles(const RspVertex *verts, s32 flatBits, const Triangle *tris, s32 count,
                                            s32 textured) {
-    draw_triangles_impl(verts, FALSE, flatBits, tris, count, textured);
+    draw_triangles_impl(verts, FALSE, flatBits, tris, count, textured, 0);
 }
 
 #define OP(x) ((u8) (x))
@@ -7444,6 +7476,279 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
     g.geometryMode = geometry;
     sTriStateValid = FALSE;
     return TRUE;
+}
+
+/*
+ * P80 S (DKR_SPRITE_RUN, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 5): a sprite frame's tiles as one
+ * record (port_drawtag.h PORT_SPRITE_TAG | n, written by obj_asm.c port_native_sprite_plan when no tile captures its
+ * material). With the sprite batch on (E), all tiles' materials good, textured, with the same settings bar the texture,
+ * and every texture in the same pinned page, the run is drawn as one: the tiles' corners made in one array (one load
+ * after another, as the slots would have held them), the state and colour fold set once, and one triangle call with
+ * each tile's coordinates moved into the page (sRunAxes). Anything else draws the tiles one by one exactly as their
+ * own records would have (sprite_run_tiles).
+ * DKR_SPRITE_RUN_CHECK=1 (test builds): each run is also drawn tile by tile first, its corners kept and taken back out
+ * of the batch, and compared with the run's (position, colour, texture coordinates); "sprite run" chk cell. =2 (rule
+ * K6): one run's second tile has its v moved a texel, once in each race.
+ */
+static RspVertex sRunVerts[MAX_VERTICES];
+static Triangle sRunTris[RUN_TRIS];
+static u32 sRunBreakEpoch = ~0u;
+static u32 sRunShown;
+static unsigned long sRunStats[6]; // Runs drawn as one, their tiles, runs drawn tile by tile, checked, wrong, skipped
+
+static NOINLINE HOT s32 native_record(const Gfx *dl, s32 remaining, u32 id);
+void port_sprite_plan_take(unsigned long out[3]); // (obj_asm.c: the frame plans' counts)
+
+/* A run's tiles one by one, each as the PORT_NDRAW_TAG record port_native_sprite would have written for it. */
+static NOINLINE void sprite_run_tiles(const Gfx *dl, u32 n) {
+    u32 i;
+    for (i = 0; i < n; i++) {
+        Gfx rec[3];
+        u32 w0 = dl[i * 2 + 1].words.w0;
+        rec[0].words.w0 = (u32) (u8) G_NOOP << 24;
+        rec[0].words.w1 = PORT_NDRAW_TAG | (w0 & 0xFFFF);
+        rec[1] = dl[i * 2];
+        rec[2].words.w0 = ((w0 >> 16) & 0xFF) | ((w0 >> 24) & 1) << 16 | (1u << 17) | (1u << 18);
+        rec[2].words.w1 = dl[i * 2 + 1].words.w1;
+        native_record(&rec[1], 2, w0 & 0xFFFF);
+    }
+}
+
+static NOINLINE void draw_run_triangles(const RspVertex *verts, s32 flatBits, const Triangle *tris, s32 count) {
+    draw_triangles_impl(verts, FALSE, flatBits, tris, count, TRUE, 1);
+}
+
+/* The run drawn as one, if it can be (see above). FALSE: nothing was drawn or changed but pinned page places. */
+static NOINLINE s32 sprite_run_draw(const Gfx *dl, u32 n, s32 breakIt) {
+    NMat *mats[RUN_TILES], *mat0;
+    GfxDrawState st0, st;
+    GfxTexture *page = NULL;
+    u8 slotOf[MAX_VERTICES];
+    s32 i, k, tris = 0, next = 1, fog;
+    u32 geometry = g.geometryMode, flatBits, f, ws;
+    Tile t0 = g.tiles[0], t1 = g.tiles[1];
+
+    if (n < 2 || n > RUN_TILES || !g.billboard || (sDrawKind != PORT_DRAW_OBJECTS && sDrawKind != PORT_DRAW_EFFECTS) ||
+        !sSpriteBatch || !sNativeRecords || sSpriteTable || sSpriteGs || UNLIKELY(sTracing) || REF_ACTIVE() ||
+        ((dl[1].words.w0 >> 16) & 0xFF) == 0) {
+        return FALSE;
+    }
+    flatBits = g.verts[0].flat;
+    for (i = 0; i < (s32) n; i++) {
+        u32 w0 = dl[i * 2 + 1].words.w0, count = dl[i * 2 + 1].words.w1;
+        NMat *mat = &sNMats[w0 & (NMAT_MAX - 1)];
+        if (!((w0 >> 24) & 1) || count == 0 || tris + (s32) count > RUN_TRIS || !mat->valid ||
+            mat->state.textures[1] != NULL || mat->fog != sNMats[dl[1].words.w0 & (NMAT_MAX - 1)].fog ||
+            !nmat_textures_ok(mat)) {
+            return FALSE;
+        }
+        mats[i] = mat;
+        tris += (s32) count;
+    }
+    mat0 = mats[0];
+    nmat_state(mat0, &st0, TRUE);
+    if (st0.textures[0] == NULL || opaque_sortable(&st0)) {
+        return FALSE;
+    }
+    // Every tile's settings the first's but for the texture; each tile's axes moved into one shared pinned page
+    for (i = 0; i < (s32) n; i++) {
+        const Triangle *tt = (const Triangle *) seg_addr(dl[i * 2].words.w1);
+        s32 count = (s32) dl[i * 2 + 1].words.w1;
+        s32 minU = 0x7FFF, maxU = -0x8000, minV = 0x7FFF, maxV = -0x8000, q;
+        TexAxis ax[4];
+        GfxTexture *p;
+        const GfxTexture *tex;
+        nmat_state(mats[i], &st, TRUE);
+        tex = st.textures[0];
+        if (i > 0) {
+            st.textures[0] = st0.textures[0];
+            if (!draw_states_equal(&st, &st0)) {
+                return FALSE;
+            }
+        }
+        nmat_axes(mats[i], &st, TRUE, ax);
+        ax[0] = mats[i]->axes[0];
+        ax[1] = mats[i]->axes[1];
+        for (q = 0; q < count; q++) {
+            const TexCoords *c = &tt[q].uv0;
+            for (k = 0; k < 3; k++) {
+                minU = c[k].u < minU ? c[k].u : minU;
+                maxU = c[k].u > maxU ? c[k].u : maxU;
+                minV = c[k].v < minV ? c[k].v : minV;
+                maxV = c[k].v > maxV ? c[k].v : maxV;
+            }
+        }
+        p = atlas_page_for(tex, &ax[0], &ax[1], minU, maxU, minV, maxV, TRUE);
+        if (p == NULL || (page != NULL && p != page)) {
+            return FALSE;
+        }
+        page = p;
+        sRunAxes[i * 2] = ax[0];
+        sRunAxes[i * 2 + 1] = ax[1];
+    }
+    // The corners: each load after the last in sRunVerts, the slots it filled pointed at its corners (slot 0 the
+    // anchor); each tile's triangles numbered into them.
+    __builtin_memset(slotOf, 0xFF, sizeof(slotOf));
+    slotOf[0] = 0;
+    if (sAnyPending) {
+        resolve_slots(0, 1); // The billboard's anchor
+    }
+    sRunVerts[0] = g.verts[0];
+    fog = mat0->fog;
+    g.geometryMode = fog ? (geometry | G_FOG) : (geometry & ~G_FOG);
+    ws = walk_step(WS_SPR_CORNERS);
+    tris = 0;
+    for (i = 0; i < (s32) n; i++) {
+        u32 w0 = dl[i * 2 + 1].words.w0;
+        s32 numVerts = (s32) ((w0 >> 16) & 0xFF), count = (s32) dl[i * 2 + 1].words.w1, q;
+        const Triangle *tt = (const Triangle *) seg_addr(dl[i * 2].words.w1);
+        if (numVerts > 0) {
+            s32 made;
+            if (numVerts > MAX_VERTICES - 1 || next + numVerts > MAX_VERTICES) {
+                walk_step(ws);
+                g.geometryMode = geometry;
+                return FALSE; // (Nothing drawn yet: the slots' anchor resolved and corners made only)
+            }
+            made = load_vertices_core(sRunVerts, &g.verts[0], (const Vertex *) seg_addr(dl[i * 2].words.w0),
+                                      numVerts, next, g.matrices[g.curMatrix], fog, TRUE, &f);
+            flatBits |= f;
+            for (k = 0; k < made; k++) {
+                slotOf[1 + k] = (u8) (next + k);
+            }
+            next += made;
+        }
+        for (q = 0; q < count; q++) {
+            Triangle *r = &sRunTris[tris];
+            *r = tt[q];
+            for (k = 1; k <= 3; k++) {
+                u8 vi = r->verticesArray[k];
+                if (vi < MAX_VERTICES) {
+                    if (slotOf[vi] == 0xFF) {
+                        walk_step(ws);
+                        g.geometryMode = geometry;
+                        return FALSE; // A slot no load of this run filled: the tile by tile draw reads the old one
+                    }
+                    r->verticesArray[k] = slotOf[vi];
+                }
+            }
+            sRunTriTile[tris++] = (u8) i;
+        }
+    }
+    walk_step(ws);
+    if (breakIt) {
+        sRunAxes[3].offset -= 1.0f / ATLAS_SIZE; // Rule K6: the second tile's v a texel off
+    }
+    // One draw: the first tile's state with the page, the colour folded once (spr_batch_begin)
+    ws = walk_step(WS_SPR_TRIS);
+    g.tiles[0] = mat0->tiles[0];
+    g.tiles[1] = mat0->tiles[1];
+    st0.textures[0] = page;
+    sTriState = st0;
+    sTriStateValid = TRUE;
+    sPresetAxes = sRunAxes; // (Read as four axes, the first two tiles'; draw_triangles_impl takes each tile's own)
+    spr_batch_begin(TRUE);
+    sSprPinned = FALSE; // (The page is in the state already)
+    sSprCheckOn = FALSE; // (DKR_SPRITE_BATCH_CHECK checks tile by tile draws; the run has its own check)
+    draw_run_triangles(sRunVerts, (s32) flatBits, sRunTris, tris);
+    spr_batch_end();
+    walk_step(ws);
+    sPresetAxes = NULL;
+    sTabLoadNoted = FALSE;
+    sSprValid = FALSE; // (sSprVerts doesn't hold the run's corners)
+    g.vertexIndex = 0;
+    g.tiles[0] = t0;
+    g.tiles[1] = t1;
+    g.geometryMode = geometry;
+    sTriStateValid = FALSE;
+    sRunStats[0]++;
+    sRunStats[1] += n;
+    sNDrawStats[0] += n;
+    return TRUE;
+}
+
+/* DKR_SPRITE_RUN_CHECK: the run drawn tile by tile, its corners kept and taken back out of the batch, then as one;
+ * the two compared triangle by triangle. Returns whether the run was drawn as one (else it was drawn tile by tile). */
+static NOINLINE COLD s32 sprite_run_checked(const Gfx *dl, u32 n) {
+    static GfxVertex oldV[RUN_TRIS * 3];
+    s32 oldCount, i, k, wrong = 0, breakIt = FALSE;
+    u32 flushes;
+    flush_batch();
+    flushes = sCpuFlushes;
+    sprite_run_tiles(dl, n);
+    oldCount = sBatchCount;
+    if (sCpuFlushes != flushes || oldCount > RUN_TRIS) {
+        sRunStats[5]++; // (A tile flushed the batch: nothing to compare; the tiles are drawn)
+        return FALSE;
+    }
+    for (i = 0; i < oldCount * 3; i++) {
+        oldV[i] = sBatchVerts[sBatchIndices[i]];
+    }
+    sBatchCount = 0; // The tile by tile corners taken back out
+    sBatchVertices = 0;
+    if (sSpriteRunCheck == 2 && n >= 2 && sRunBreakEpoch != plat_checks_epoch()) {
+        breakIt = TRUE;
+    }
+    if (!sprite_run_draw(dl, n, breakIt)) {
+        sprite_run_tiles(dl, n); // (Not a run: drawn tile by tile again, as without the check)
+        return FALSE;
+    }
+    if (breakIt) {
+        sRunBreakEpoch = plat_checks_epoch();
+    }
+    if (sCpuFlushes != flushes || sBatchCount != oldCount) {
+        wrong = sCpuFlushes == flushes;
+    } else {
+        for (i = 0; i < oldCount * 3 && !wrong; i++) {
+            const GfxVertex *a = &oldV[i], *b = &sBatchVerts[sBatchIndices[i]];
+            float du = a->u0 - b->u0, dv = a->v0 - b->v0;
+            u32 ca, cb;
+            __builtin_memcpy(&ca, &a->r, 4);
+            __builtin_memcpy(&cb, &b->r, 4);
+            k = a->x != b->x || a->y != b->y || a->z != b->z || a->w != b->w || ca != cb || du > 1e-6f ||
+                du < -1e-6f || dv > 1e-6f || dv < -1e-6f;
+            wrong |= k;
+        }
+    }
+    sRunStats[3]++;
+    sRunStats[4] += (unsigned long) wrong;
+    plat_check_report("sprite run", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sRunShown < 5 && !breakIt) {
+        sRunShown++;
+        plat_log("sprite run check: a %s run of %u tiles differs from its tiles drawn one by one, frame %d",
+                 sDrawKind == PORT_DRAW_EFFECTS ? "effects" : "objects", (unsigned) n, (int) sFrameCount);
+    }
+    return TRUE;
+}
+
+/* PORT_SPRITE_TAG | n and its 2n words. Returns the words used. */
+static NOINLINE HOT s32 native_sprite_run(const Gfx *dl, s32 remaining, u32 n) {
+    s32 words = (s32) n * 2;
+    if (words > remaining) {
+        return remaining; // (Bad data)
+    }
+    if (n == 0) {
+        return 0;
+    }
+    if (UNLIKELY(sSpriteRunCheck) && sSpriteRunOn && n >= 2) { // (One tile is never a run: nothing to check)
+        if (!sprite_run_checked(dl, n)) {
+            sRunStats[2]++;
+        }
+    } else if (!sSpriteRunOn || !sprite_run_draw(dl, n, FALSE)) {
+        sprite_run_tiles(dl, n);
+        sRunStats[2]++;
+    }
+    return words;
+}
+
+/* The sprite run's log line, every 600 frames while it is on. */
+static COLD void sprite_run_log(void) {
+    unsigned long plan[3];
+    port_sprite_plan_take(plan);
+    plat_log("sprite run: %lu runs as one (%lu tiles), %lu tile by tile; frame plans: %lu hits, %lu parsed, %lu sent "
+             "as runs; checks %lu, wrong %lu, skipped %lu",
+             sRunStats[0], sRunStats[1], sRunStats[2], plan[0], plan[1], plan[2], sRunStats[3], sRunStats[4],
+             sRunStats[5]);
+    __builtin_memset(sRunStats, 0, sizeof(sRunStats));
 }
 
 static NOINLINE void texture_rectangle(u32 w0, u32 w1, s32 flip);
@@ -11966,6 +12271,9 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         dl += used;
     } else if ((w1 & 0xFFFF0000) == PORT_NMAT_TAG) {
         nmat_capture(w1 & 0xFFFF);
+    } else if ((w1 & 0xFFFF0000) == PORT_SPRITE_TAG) {
+        s32 used = native_sprite_run(dl, remaining, w1 & 0xFFFF); // P80 S (DKR_SPRITE_RUN)
+        dl += used;
     } else if (UNLIKELY((w1 & 0xFFFF0000) == PORT_KART_TAG)) { // (a few a frame: kept out of the walk's hot code)
         s32 used = kart_kit_record(dl, remaining, w1 & 0xFFFF, flat);
         dl += used;
@@ -12943,6 +13251,9 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
             }
             if (sSpriteBatch) {
                 spr_batch_log();
+            }
+            if (sSpriteRunOn) {
+                sprite_run_log();
             }
         }
     }

@@ -184,6 +184,7 @@ static int sKartKit;      // P77 (DKR_KART_KIT): 1 a racer's opaque pass as one 
 static int sKartKitCheck; // DKR_KART_KIT_CHECK's game side: K5's skips checked (3: one broken on purpose, rule K6)
 static int sNativeCamera; // DKR_NATIVE_CAMERA (G3)
 static int sNativeParticles; // DKR_NATIVE_PARTICLES (P54 2b-D)
+static int sSpriteRun; // P80 S (DKR_SPRITE_RUN, or its renderer check): a sprite's tiles as one PORT_SPRITE_TAG record
 volatile unsigned char gPortNMatBad[NMAT_KEYS];
 /* DKR_NMAT_DROPPED (port_drawtag.h port_nmat_frame_end): the ids captured in the list being built (a bit each) */
 static int sNMatDropped; // 1 on; 2: DKR_NMAT_DROPPED_CHECK=2, the old way (every list taken as drawn; rule K6)
@@ -192,6 +193,8 @@ static u32 sNMatFrameAny, sNMatSealed, sNMatDroppedLists, sNMatDroppedIds;
 /* The renderer's count of captures it has run, per id (gfx_rdp.c nmat_capture): DKR_NMAT_DROPPED_CHECK's truth */
 volatile unsigned short gPortNMatSeen[NMAT_KEYS];
 static int sNMatCheck; // DKR_NMAT_DROPPED_CHECK (test builds): 1 checks, 2 also breaks the fix on purpose (rule K6)
+
+static void sprite_plan_clear(void);
 
 static void nmat_level_reset(void) {
     {
@@ -229,6 +232,9 @@ static void nmat_level_reset(void) {
         sTexHandle = sNativeDraw && plat_switch("DKR_NATIVE_TEXHANDLE", plat_old_3ds()) != 0;
         sNativeCamera = sNativeDraw && plat_switch("DKR_NATIVE_CAMERA", plat_old_3ds()) != 0;
         sNativeParticles = sNativeCamera && plat_switch("DKR_NATIVE_PARTICLES", 0) != 0;
+        sSpriteRun = sNativeDraw && (plat_switch("DKR_SPRITE_RUN", 0) != 0 ||
+                                     (PLAT_DEBUG_TOOLS && plat_switch("DKR_SPRITE_RUN_CHECK", 0) != 0));
+        sprite_plan_clear();
         // Fix for missing pause menu letters (2026-12-01): captures in a list the renderer never runs are made again
         sNMatDropped = sNativeDraw && plat_switch("DKR_NMAT_DROPPED", 1) != 0;
         sNMatCheck = PLAT_DEBUG_TOOLS && sNativeDraw ? plat_switch("DKR_NMAT_DROPPED_CHECK", 0) : 0;
@@ -847,16 +853,190 @@ int port_native_batch_xlu(Gfx **dl, int index, u32 prim, u32 env, void *texture,
 extern s32 gSpriteOpaque;
 void material_load_simple(Gfx **dList, s32 flags);
 
+/*
+ * P80 S (DKR_SPRITE_RUN, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 5): a sprite frame's parsed tile list
+ * (the frame plan), kept per frame pointer so the frame's display list is read once instead of decoded every frame
+ * (port_cmd on each command). A hit is taken only when a hash of the frame's command words still matches, so memory
+ * reused by another sprite is parsed afresh; the table is emptied when another level loads.
+ */
+#define SPRITE_PLAN_SLOTS 256
+#define SPRITE_PLAN_TILES 8
+typedef struct SpritePlanTile {
+    const Gfx *dma; // The texture's load list call (NULL: none)
+    u32 dmaCount, vtxAddr, vtxCount, triW1, triCount, flag;
+} SpritePlanTile;
+typedef struct SpritePlan {
+    const Gfx *frame;
+    u32 hash;
+    u16 commands;
+    u8 tiles, pad;
+    SpritePlanTile t[SPRITE_PLAN_TILES];
+} SpritePlan;
+static SpritePlan *sSpritePlans; // SPRITE_PLAN_SLOTS of them, allocated on first use
+static u32 sSpritePlanStats[3];  // Hits, parsed, sprites sent as one run record
+
+static void sprite_plan_clear(void) {
+    if (sSpritePlans != NULL) {
+        __builtin_memset(sSpritePlans, 0, SPRITE_PLAN_SLOTS * sizeof(SpritePlan));
+    }
+}
+
+static inline u32 sprite_plan_hash(const Gfx *frame, s32 commands) {
+    u32 h = 2166136261u;
+    s32 i;
+    for (i = 0; i < commands; i++) {
+        h = (h ^ frame[i].words.w0) * 16777619u;
+        h = (h ^ frame[i].words.w1) * 16777619u;
+    }
+    return h;
+}
+
+/* The frame's tiles, parsed (and kept) or from the table. NULL when it has more than SPRITE_PLAN_TILES tiles. */
+static const SpritePlan *sprite_plan(const Gfx *frame) {
+    u32 slot = (u32) (((size_t) frame >> 3) * 2654435761u) >> 24; // SPRITE_PLAN_SLOTS = 256
+    SpritePlan *p;
+    const Gfx *c, *dma = NULL;
+    u32 vtxAddr = 0, vtxCount = 0, dmaCount = 0;
+    s32 n;
+    if (sSpritePlans == NULL) {
+        sSpritePlans = (SpritePlan *) plat_malloc(SPRITE_PLAN_SLOTS * sizeof(SpritePlan));
+        if (sSpritePlans == NULL) {
+            return NULL;
+        }
+        sprite_plan_clear();
+    }
+    p = &sSpritePlans[slot];
+    if (p->frame == frame && p->commands != 0 && sprite_plan_hash(frame, p->commands) == p->hash) {
+        sSpritePlanStats[0]++;
+        return p->tiles != 0 ? p : NULL;
+    }
+    p->frame = frame;
+    p->tiles = 0;
+    p->commands = 0;
+    for (c = frame, n = 0; n < 256; c++, n++) {
+        PortCmd pc;
+        s32 kind = port_cmd(c->words.w0, c->words.w1, &pc);
+        if (kind == PCMD_CALL && pc.count != 0) {
+            dma = c;
+            dmaCount = pc.count;
+        } else if (kind == PCMD_VTX) {
+            vtxAddr = pc.addr;
+            vtxCount = pc.count;
+        } else if (kind == PCMD_TRI) {
+            SpritePlanTile *t;
+            if (p->tiles == SPRITE_PLAN_TILES) {
+                p->tiles = 0; // Too many: parsed every time, the old way
+                p->frame = NULL;
+                return NULL;
+            }
+            t = &p->t[p->tiles++];
+            t->dma = dma;
+            t->dmaCount = dmaCount;
+            t->vtxAddr = vtxAddr;
+            t->vtxCount = vtxCount;
+            t->triW1 = c->words.w1;
+            t->triCount = pc.count;
+            t->flag = pc.flag;
+            vtxAddr = 0;
+            vtxCount = 0;
+        } else if (kind == PCMD_END) {
+            n++;
+            break;
+        }
+    }
+    p->commands = (u16) n;
+    p->hash = sprite_plan_hash(frame, n);
+    sSpritePlanStats[1]++;
+    return p->tiles != 0 ? p : NULL;
+}
+
+/* The frame plan's counts since the last call (the renderer's "sprite run" log line). */
+void port_sprite_plan_take(unsigned long out[3]) {
+    out[0] = sSpritePlanStats[0];
+    out[1] = sSpritePlanStats[1];
+    out[2] = sSpritePlanStats[2];
+    sSpritePlanStats[0] = sSpritePlanStats[1] = sSpritePlanStats[2] = 0;
+}
+
+/* A sprite frame's tiles from its plan: each tile's material (port_nmat_key, in the tiles' order as before), then
+ * either one PORT_SPRITE_TAG record for all of them (no tile captures its material this frame), or each tile's
+ * capture and record exactly as port_native_sprite writes them without the plan. */
+static void port_native_sprite_plan(Gfx **dl, const SpritePlan *p, int flags, int whitePrim) {
+    s32 ids[SPRITE_PLAN_TILES], caps[SPRITE_PLAN_TILES], i, any = 0, n = p->tiles;
+    for (i = 0; i < n; i++) {
+        const SpritePlanTile *t = &p->t[i];
+        int capture;
+        ids[i] = port_nmat_key(t->dma != NULL ? (const void *) (uintptr_t) t->dma->words.w1 : NULL,
+                               (int) (0x10000000u | ((u32) (gSpriteOpaque != 0) << 27) | (u32) flags), 0, &capture);
+        caps[i] = capture;
+        any |= capture;
+    }
+    if (!any) {
+        Gfx *g;
+        if (whitePrim == 1) {
+            gDPSetPrimColor((*dl)++, 0, 0, 255, 255, 255, 255);
+        }
+        gDPNoOpTag((*dl)++, PORT_SPRITE_TAG | (u32) n);
+        for (i = 0; i < n; i++) {
+            const SpritePlanTile *t = &p->t[i];
+            g = (*dl)++;
+            g->words.w0 = t->vtxAddr;
+            g->words.w1 = t->triW1;
+            g = (*dl)++;
+            g->words.w0 = (u32) (ids[i] & 0xFFFF) | (t->vtxCount & 0xFF) << 16 | (t->flag & 1) << 24;
+            g->words.w1 = t->triCount;
+        }
+        sSpritePlanStats[2]++;
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        const SpritePlanTile *t = &p->t[i];
+        Gfx *g;
+        if (caps[i]) {
+            gForceFlags = TRUE;
+            material_load_simple(dl, flags);
+            if (t->dma != NULL) {
+                if (sTexHandle) {
+                    nmat_texture(dl, (const Gfx *) (uintptr_t) t->dma->words.w1, (int) t->dmaCount);
+                } else {
+                    *(*dl)++ = *t->dma;
+                }
+            }
+            gDPNoOpTag((*dl)++, PORT_NMAT_TAG | ids[i]);
+        }
+        if (whitePrim == 1 || (whitePrim == 2 && caps[i])) {
+            gDPSetPrimColor((*dl)++, 0, 0, 255, 255, 255, 255);
+            whitePrim = FALSE;
+        }
+        gDPNoOpTag((*dl)++, PORT_NDRAW_TAG | ids[i]);
+        g = (*dl)++;
+        g->words.w0 = t->vtxAddr;
+        g->words.w1 = t->triW1;
+        g = (*dl)++;
+        g->words.w0 = t->vtxCount | (t->flag & 1) << 16 | (1u << 17) | (1u << 18);
+        g->words.w1 = t->triCount;
+    }
+}
+
 /* A sprite frame (sprite_init_frame's list: per tile its texture's load commands, every fifth tile a vertex load, two
  * triangles) as one draw record per tile, each tile's settings kept as a material. The anchor, matrix and billboard
  * mode are the caller's, as for the frame's list. whitePrim: the primitive colour set to white after the settings, as
- * the game does; 2 (a particle's record has just set it white): only after a capture's settings. */
+ * the game does; 2 (a particle's record has just set it white): only after a capture's settings. With DKR_SPRITE_RUN
+ * (P80 S) the frame's tiles come from its plan and, when no tile captures, go as one record (port_native_sprite_plan). */
 int port_native_sprite(Gfx **dl, const Gfx *frame, int flags, int whitePrim) {
     const Gfx *c, *dma = NULL;
     u32 vtxAddr = 0, vtxCount = 0, dmaCount = 0;
     s32 n;
     if (!port_native_draw() || frame == NULL) {
         return 0;
+    }
+    if (sSpriteRun) {
+        const SpritePlan *p = sprite_plan(frame);
+        if (p != NULL) {
+            port_native_sprite_plan(dl, p, flags, whitePrim);
+            port_native_end();
+            return 1;
+        }
     }
     for (c = frame, n = 0; n < 256; c++, n++) {
         PortCmd pc;
