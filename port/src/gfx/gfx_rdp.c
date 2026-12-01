@@ -1557,6 +1557,8 @@ static unsigned long sAtlasStats[3]; // Commands drawn from a page, textures pla
 static unsigned long sAtlasPinnedStats[2]; // P80: draws from a pinned page, textures that found no room there
 static s32 sHudBatch;       // P80 H: DKR_HUD_BATCH (draw_rect, hud_batch_rect)
 static s32 sHudBatchCheck;  // DKR_HUD_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sSpriteBatch;      // P80 E: DKR_SPRITE_BATCH (native_sprite_free, spr_batch_begin)
+static s32 sSpriteBatchCheck; // DKR_SPRITE_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
 
 int gfx_atlas_take(unsigned long out[3]) {
     __builtin_memcpy(out, sAtlasStats, sizeof(sAtlasStats));
@@ -3106,6 +3108,16 @@ static COLD void read_switches_now(void) {
     sHudBatchCheck = plat_switch("DKR_HUD_BATCH_CHECK", 0); // 2: broken on purpose (hud_batch_check)
     if (sHudBatchCheck != 0) {
         sHudBatch = 1;
+    }
+#endif
+    // P80 E: the sprite tiles of objects and effects batched (pinned atlas pages, colours in the corners). Off until
+    // Bench 27 has raced it. The picture is the same bar a level of rounding on a few pixels: most sprite textures are
+    // not powers of two, whose old coordinates were divided by their size, the page's are exact.
+    sSpriteBatch = plat_switch("DKR_SPRITE_BATCH", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sSpriteBatchCheck = plat_switch("DKR_SPRITE_BATCH_CHECK", 0); // 2: broken on purpose (spr_batch_check_vertex)
+    if (sSpriteBatchCheck != 0) {
+        sSpriteBatch = 1;
     }
 #endif
     // Old 3DS work (roadmap O9): the walk skips what it can show it doesn't need (draw_dkr_triangles): the per
@@ -5354,6 +5366,106 @@ static unsigned int tex_texel_at(const GfxTexture *tex, float u, float v) {
     return tex->pixels[atlas_wrap(y, tex->height, tex->wrapT) * tex->width + atlas_wrap(x, tex->width, tex->wrapS)];
 }
 
+/*
+ * P80 E (DKR_SPRITE_BATCH, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 4): the sprite tiles of objects and
+ * effects batched. Every tile has its own texture, and particles their own primitive colour, so each tile was its own
+ * draw. native_sprite_free sets sSprPinned around a tile's draw: draw_triangles_impl takes its texture from a pinned
+ * atlas page (atlas_page_for, never reset in a race), and its colour goes in the corners (fold_colour, sFoldAnd/sFoldOr
+ * applied to every corner the draw writes). Opaque sprites (opaque_sortable: the opaque sorter's buckets) and the sprite
+ * table and geometry shader paths are left as they are.
+ * DKR_SPRITE_BATCH_CHECK=1 (test builds): every corner drawn from a page has its texture coordinates checked against
+ * the old way's mapped into the page (within a thousandth of a texel) and the texel there against the texture's own at
+ * the old coordinates; a folded corner's colour against the colour it replaced. "sprite batch" chk cell, a log line
+ * every 600 frames. =2 (rule K6): one folded corner's red is read one off, once in each race.
+ */
+static s32 sSprPinned;        // This draw is a sprite tile that takes a pinned page (native_sprite_free)
+static u32 sFoldAnd = ~0u, sFoldOr; // The corners' colour: (rgba & sFoldAnd) | sFoldOr
+static s32 sSprCheckOn;       // Checking this tile's corners (sSpriteBatchCheck)
+static TexAxis sSprChkAxes[2];
+static const GfxTexture *sSprChkTex, *sSprChkPage;
+static s32 sSprChkFolded, sSprChkWrong;
+static u32 sSprBreakEpoch = ~0u;
+static unsigned long sSprBatchStats[5]; // Tiles from a pinned page, declined, colours folded, checks, wrong
+static u32 sSprBatchShown;
+
+/* A corner the sprite batch moved (draw_triangles_impl, check on): its coordinates and texel, and its colour. */
+static NOINLINE COLD void spr_batch_check_vertex(const GfxVertex *v, const TexCoords *uv) {
+    if (sSprChkPage != NULL) {
+        const GfxTexture *tex = sSprChkTex;
+        float ou = tex_axis_coord(&sSprChkAxes[0], uv->u), ov = tex_axis_coord(&sSprChkAxes[1], uv->v);
+        TexCacheEntry *e = atlas_entry_of(tex);
+        s32 f = tex == &e->tex ? 0 : 1;
+        double pu = (double) ou * tex->width + e->atlasX[f], pv = (double) ov * tex->height + e->atlasY[f];
+        double du = (double) v->u0 * ATLAS_SIZE - pu, dv = (double) v->v0 * ATLAS_SIZE - pv;
+        if (du > 1e-3 || du < -1e-3 || dv > 1e-3 || dv < -1e-3 ||
+            tex_texel_at(tex, ou, ov) != tex_texel_at(sSprChkPage, (float) (pu / ATLAS_SIZE),
+                                                      (float) (pv / ATLAS_SIZE))) {
+            sSprChkWrong |= 1;
+        }
+    }
+    if (sSprChkFolded) {
+        u32 c, want = sFoldOr;
+        __builtin_memcpy(&c, &v->r, 4);
+        if (sSpriteBatchCheck == 2 && sSprBreakEpoch != plat_checks_epoch()) {
+            sSprBreakEpoch = plat_checks_epoch();
+            c ^= 1; // Rule K6: the red read one off
+        }
+        if ((c & ~sFoldAnd) != want) {
+            sSprChkWrong |= 2;
+        }
+    }
+}
+
+/* Around a sprite tile's draw (native_sprite_free), DKR_SPRITE_BATCH on: its texture from a pinned page, its colour
+ * folded into its corners. */
+static NOINLINE void spr_batch_begin(s32 textured) {
+    u32 rgba = 0;
+    s32 keepAlpha = FALSE, folded;
+    sSprPinned = textured;
+    folded = fold_colour(&sTriState, (g.geometryMode & G_FOG) != 0 || sTriState.fogEnabled, &rgba, &keepAlpha);
+    if (folded) {
+        sFoldAnd = keepAlpha ? 0xFF000000u : 0;
+        sFoldOr = rgba;
+        sSprBatchStats[2]++;
+    }
+    if (UNLIKELY(sSpriteBatchCheck)) {
+        sSprCheckOn = TRUE;
+        sSprChkPage = NULL;
+        sSprChkFolded = folded;
+        sSprChkWrong = 0;
+    }
+}
+
+static NOINLINE void spr_batch_end(void) {
+    sSprPinned = FALSE;
+    sFoldAnd = ~0u;
+    sFoldOr = 0;
+    if (sSprCheckOn) {
+        sSprCheckOn = FALSE;
+        if (sSprChkPage != NULL || sSprChkFolded) {
+            s32 wrong = sSprChkWrong != 0;
+            sSprBatchStats[3]++;
+            sSprBatchStats[4] += (unsigned long) wrong;
+            plat_check_report("sprite batch", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+            if (wrong && sSprBatchShown < 5 && !(sSpriteBatchCheck == 2 && sSprChkWrong == 2)) {
+                sSprBatchShown++;
+                plat_log("sprite batch check: a %s tile's %s differs from the old way's, frame %d",
+                         sDrawKind == PORT_DRAW_EFFECTS ? "effects" : "objects",
+                         (sSprChkWrong & 1) ? "texture coordinates or texel" : "colour", (int) sFrameCount);
+            }
+        }
+    }
+}
+
+/* The sprite batch's log line, every 600 frames while it is on. */
+static COLD void spr_batch_log(void) {
+    plat_log("sprite batch: %lu tiles, %lu colours folded; pinned pages: %lu draws from them, %lu textures found no "
+             "room; checks %lu, wrong %lu",
+             sSprBatchStats[0], sSprBatchStats[2], sAtlasPinnedStats[0], sAtlasPinnedStats[1], sSprBatchStats[3],
+             sSprBatchStats[4]);
+    __builtin_memset(sSprBatchStats, 0, sizeof(sSprBatchStats));
+}
+
 /* Set by native_record_append around its draw_dkr_triangles call (the material's axes ready). */
 static const TexAxis *sPresetAxes;
 
@@ -5371,7 +5483,7 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
     u8 batchedKey = 0xFF; // The batch's culling and flatness
     u8 frontCull = g.vpScale[0] < 0.0f ? 2 : 1;
     s32 tex0, tex1, anyFlat, zeroTex1;
-    u32 generation;
+    u32 generation, foldAnd = sFoldAnd, foldOr = sFoldOr;
     float keepSign; // The sign of a kept triangle's determinant, for the culling below
 
     sObjTris[sDrawObj] += count;
@@ -5439,9 +5551,14 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
         }
     }
     if (tex1) {
-    } else if (tex0 && sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1) && !u0.divide && !v0.divide) {
+    } else if (tex0 && ((sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1) && !u0.divide && !v0.divide) || sSprPinned)) {
         s32 minU = 0x7FFF, maxU = -0x8000, minV = 0x7FFF, maxV = -0x8000;
         GfxTexture *page;
+        if (UNLIKELY(sSprCheckOn)) {
+            sSprChkAxes[0] = u0;
+            sSprChkAxes[1] = v0;
+            sSprChkTex = state.textures[0];
+        }
         for (i = 0; i < count; i++) {
             const TexCoords *c = &tris[i].uv0;
             for (k = 0; k < 3; k++) {
@@ -5451,9 +5568,12 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
                 maxV = c[k].v > maxV ? c[k].v : maxV;
             }
         }
-        page = atlas_page_for(state.textures[0], &u0, &v0, minU, maxU, minV, maxV, FALSE);
+        page = atlas_page_for(state.textures[0], &u0, &v0, minU, maxU, minV, maxV, sSprPinned);
         if (page != NULL) {
             state.textures[0] = page;
+        }
+        if (UNLIKELY(sSprCheckOn)) {
+            sSprChkPage = page;
         }
     }
     // While no loaded vertex is flat (the 3D world) no triangle is, so DKR_WALK_LEAN skips the checks per triangle.
@@ -5557,7 +5677,7 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
             v->y = in->y * vp.scaleY + in->w * vp.transY;
             v->z = in->z;
             v->w = in->w;
-            rgba = in->rgba;
+            rgba = (in->rgba & foldAnd) | foldOr; // P80 E: a folded colour (fold_colour), else as it is
             if (fog) {
                 rgba = (rgba & 0x00FFFFFFu) | (in->fogFlat << 24);
             }
@@ -5573,6 +5693,9 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
                 v->v1 = tex_axis_coord(&v1, uv[k].v);
             } else if (zeroTex1) {
                 v->u1 = v->v1 = 0.0f;
+            }
+            if (UNLIKELY(sSprCheckOn)) {
+                spr_batch_check_vertex(v, &uv[k]);
             }
         }
     }
@@ -7291,7 +7414,15 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
     BC(bc_sprite_tile(&sTriState, tris, count, textured));
     native_preset_axes(mat, textured);
     ws = walk_step(WS_SPR_TRIS);
-    if (sTabLoadNoted && sprite_table_try(tris, count, textured)) {
+    if (UNLIKELY(sSpriteBatch) && !sSpriteTable && !sSpriteGs &&
+        (sDrawKind == PORT_DRAW_OBJECTS || sDrawKind == PORT_DRAW_EFFECTS) && !opaque_sortable(&sTriState) &&
+        !UNLIKELY(sTracing)) {
+        // P80 E: pinned page and colour in the corners (the sprite table and geometry shader paths are off)
+        sSprBatchStats[0]++;
+        spr_batch_begin(textured);
+        draw_record_triangles(sSprVerts, (s32) sSprFlat, tris, count, textured);
+        spr_batch_end();
+    } else if (sTabLoadNoted && sprite_table_try(tris, count, textured)) {
         // P65 rank 1: drawn from the table
     } else {
         if (sTabLoadNoted && sTabLoad.pending) {
@@ -12804,10 +12935,15 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
         bc_frame();
     }
 #endif
-    if (UNLIKELY(sHudBatch)) {
+    if (UNLIKELY(sHudBatch | sSpriteBatch)) {
         atlas_pinned_frame();
         if (sFrameCount % 600 == 0) {
-            hud_batch_log();
+            if (sHudBatch) {
+                hud_batch_log();
+            }
+            if (sSpriteBatch) {
+                spr_batch_log();
+            }
         }
     }
 #ifdef PORT_GFX_REFERENCE
