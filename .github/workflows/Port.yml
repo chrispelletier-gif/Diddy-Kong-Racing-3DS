@@ -1082,6 +1082,12 @@ jobs:
             --base port/build/host/dkr --head-env DKR_TRACK_NMAT=1 --head-env DKR_TRACK_NMAT_CHECK=1 \
             --head-env DKR_SNOW_PACK=1 --head-env DKR_WAVE_PACK=1 --only levels,leftover-tracks --out "$o/same" \
             --max-images 0 --no-repeat-check --fail-on-diff &
+          # L1-L3 are the Old 3DS defaults since Bench 26 run 89, so the base build already has them on: this run turns
+          # them off in the head and must still draw identical frames.
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --base port/build/host/dkr --head-env DKR_TRACK_NMAT=0 --head-env DKR_SNOW_PACK=0 \
+            --head-env DKR_WAVE_PACK=0 --only levels,leftover-tracks --out "$o/off" \
+            --max-images 0 --no-repeat-check --fail-on-diff &
           DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
             --head-env DKR_TRACK_NMAT_CHECK=2 --head-env DKR_GPU_LEFTOVERS_CHECK=2 --only levels \
             --out "$o/broken" --max-images 0 --no-repeat-check > /dev/null &
