@@ -548,6 +548,12 @@ jobs:
           gcc -DBUGREPORT_BREAK_ERRLOG -Iport/tools/stub_curl -Iport/src/plat -o "$RUNNER_TEMP/bugreport_crumbs_break" \
             port/tools/bugreport_stream_test.c port/src/plat/bugreport.c -lz
           cd "$RUNNER_TEMP" && if ./bugreport_crumbs_break; then echo "the broken test passed"; exit 1; fi
+      - name: Bug report retries broken on purpose
+        # DKR_NET_RETRY, rule K6: with the retry left out, the out-of-memory part of the test must fail
+        run: |
+          gcc -DBUGREPORT_BREAK_RETRY -Iport/tools/stub_curl -Iport/src/plat -o "$RUNNER_TEMP/bugreport_retry_break" \
+            port/tools/bugreport_stream_test.c port/src/plat/bugreport.c -lz
+          cd "$RUNNER_TEMP" && if ./bugreport_retry_break; then echo "the broken test passed"; exit 1; fi
       - name: Fused VFP vertex loop matches the C
         # P60 B: gfx_vertex_asm (DKR_VERTEX_ASM) against native_record's C passes on random vertices in an ARM11, with
         # the 3DS hot files' flags; then broken on purpose (rule K6: the C leaves the fog out), which must fail. Linked at
