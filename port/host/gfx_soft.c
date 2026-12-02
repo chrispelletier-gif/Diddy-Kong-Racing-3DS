@@ -377,6 +377,10 @@ void gfxb_texture_share(GfxTexture *dst, const GfxTexture *src) {
     build_mips(dst);
 }
 
+/* DKR_LOAD_VRAM: no VRAM here. */
+void gfxb_textures_to_vram_now(void) {
+}
+
 /******************************** Texturing ********************************/
 
 static inline int wrap_coord(int c, int size, int mode) {

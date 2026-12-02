@@ -13090,6 +13090,33 @@ static void prewarm_textures(void) {
 }
 
 /*
+ * P53 round 3 (DKR_LOAD_VRAM, default on an Old 3DS; proposals/3ds-race-start-hub-hitch-plan.md): at the load's end,
+ * after the uploads are drained, the backend copies every texture waiting for VRAM at once, behind the black screen
+ * (gfxb_textures_to_vram_now), instead of 16 a frame in the first ~12 racing frames, each of which took 75-84 ms on an
+ * Old 3DS (runs 88-90, #678). Through the split queue so it runs on the backend's thread in order with the uploads,
+ * then drained so the frees and the track bake below see the final addresses. 0 = the old way (bench row "old way").
+ */
+static void load_vram_call(void *payload) {
+    (void) payload;
+    gfxb_textures_to_vram_now();
+}
+
+static void load_vram(void) {
+    void *rec;
+    if (plat_switch("DKR_LOAD_VRAM", plat_old_3ds()) == 0) {
+        return;
+    }
+    rec = gfx_split_call_reserve(load_vram_call, 8);
+    if (rec == NULL) {
+        gfxb_textures_to_vram_now(); // The calls aren't queued: this thread is the backend's
+        return;
+    }
+    gfx_split_call_commit(rec);
+    gfx_split_kick();
+    gfx_split_drain();
+}
+
+/*
  * P53 (DKR_LOAD_PREWARM): the renderer thread, between frames, during a level load (os_sp.c's textures-only item):
  * decodes the textures queued so far now, instead of at the next frame's set-up, and wakes the backend to upload them.
  * With drain set (the load's end) it also waits for the backend to finish the uploads, runs the load's one sweep of
@@ -13116,6 +13143,7 @@ void port_gfx_textures_between_frames(int drain) {
         gfx_split_drain();
         waitNs = plat_time_ns() - mark;
         sLoadUploadWaitNs += waitNs;
+        load_vram(); // P53 round 3 (DKR_LOAD_VRAM): logs its own line with its time
         mark = plat_time_ns();
         if (loadFrees && sTexFreeLaterCount > 0) {
             // P57 A3 (DKR_LOAD_FREES, default 1): the frees the load noted (the old level's textures, kept until a

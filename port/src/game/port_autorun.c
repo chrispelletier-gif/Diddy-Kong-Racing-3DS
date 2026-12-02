@@ -44,8 +44,9 @@
  *                                     them flipped together (default all).
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
  *                                     23 (stamp, rdp sound and material send checks), 4 Bench 24 (kart kit), 5 Bench
- *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD));
- *                                     New 3DS: 8 the 3D bench, 9 the Intro line check; the Test run menu's
+ *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD),
+ *                                     8 Bench 28 (race start and hub entry));
+ *                                     New 3DS: 9 the 3D bench, 10 the Intro line check; the Test run menu's
  *                                     buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
@@ -228,6 +229,7 @@ enum BenchBatch {
     BATCH_COST, // 2026-12-01, Bench 25: Whale Bay cost finder (walk steps by kind, four kinds skipped; Bench 24 is P77's)
     BATCH_LEFTOVER, // 2026-12-01, Bench 26: P79 leftover records (track materials, snow, waves, GPU leftovers)
     BATCH_SPRITE_HUD, // 2026-12-01, Bench 27: P80 HUD and sprite batching (DKR_HUD_BATCH, DKR_SPRITE_BATCH, _RUN)
+    BATCH_RACE_START, // 2026-12-02, Bench 28: P53 round 3, the race start's and hub entry's VRAM copies (DKR_LOAD_VRAM)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -247,6 +249,7 @@ static const struct {
     { "Bench 25: cost finder", 0 },
     { "Bench 26: leftover draws", 0 },
     { "Bench 27: sprites + HUD", 0 },
+    { "Bench 28: race start", 0 },
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
 };
@@ -551,6 +554,18 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "H+E+S", { "DKR_HUD_BATCH=1", "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", NULL }, -1, 1, 1, 0, BATCH_SPRITE_HUD },
     { "H+E+S, second sample", { "DKR_HUD_BATCH=1", "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", NULL }, -1, 1, 1, 0,
       BATCH_SPRITE_HUD },
+    // Bench 28 (P53 round 3, 2026-12-02, proposals/3ds-race-start-hub-hitch-plan.md): the race start's ~12 frames of
+    // 75-84 ms (runs 88-90, #678) were the level's textures copied to VRAM 16 a frame; DKR_LOAD_VRAM (default on an Old
+    // 3DS) copies them all at the load's end, behind the black screen. Whale Bay, Jungle Falls and the story mode's hub
+    // entry (Central Area: loaded as story mode does, the kart left at its start spot for HUB_ENTRY_SECONDS;
+    // sRaceStartTracks). Bug-check races: one lap each (rule 2026-11-01), every row on every track. Read start_worst /
+    // start_excess per race and the hitch lines of the first 30 frames (autorun_hitches.txt: "VRAM copies N, raw blocks
+    // remade M" in a frame's "during" shows the old way), and the log's "textures to VRAM at the load" line (its ms is
+    // load time behind black). Aims: usual start_worst < 50 ms, start_excess < 100 ms, no "VRAM copies" in a racing frame;
+    // the old way must hitch again (or the bench can't tell, rule K6's spirit); with no VRAM copies at all (control) a
+    // start that still hitches has another cause, which the hitch lines then name.
+    { "old way: VRAM copies in the race (LOAD_VRAM 0)", { "DKR_LOAD_VRAM", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
+    { "control: no VRAM copies (TEX_VRAM 0)", { "DKR_TEX_VRAM", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -677,6 +692,8 @@ static const s8 sIntroLineTracks[] = { ASSET_LEVEL_JUNGLEFALLS };
 static const s8 sLeftoverTracks[] = { 8, 29, 13, 8 };
 /* Bench 27 (P80 sprites and HUD): Whale Bay, Jungle Falls, Whale Bay again. */
 static const s8 sSpriteHudTracks[] = { 8, 29, 8 };
+/* Bench 28 (P53 round 3): Whale Bay (the worst start), Jungle Falls (the lightest) and the story mode's hub entry. */
+static const s8 sRaceStartTracks[] = { 8, 29, ASSET_LEVEL_CENTRALAREAHUB };
 static const s8 *batch_tracks(s32 batch) {
     return batch == BATCH_N3DS_INTRO_LINE ? sIntroLineTracks
            : batch >= BATCH_O3DS_END ? sN3dsBatchTracks
@@ -685,6 +702,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_COST                             ? sCostTracks
            : batch == BATCH_LEFTOVER                         ? sLeftoverTracks
            : batch == BATCH_SPRITE_HUD                       ? sSpriteHudTracks
+           : batch == BATCH_RACE_START                       ? sRaceStartTracks
                                                              : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
@@ -696,6 +714,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_COST                             ? (s32) ARRAY_COUNT(sCostTracks)
                             : batch == BATCH_LEFTOVER                         ? (s32) ARRAY_COUNT(sLeftoverTracks)
                             : batch == BATCH_SPRITE_HUD                       ? (s32) ARRAY_COUNT(sSpriteHudTracks)
+                            : batch == BATCH_RACE_START                       ? (s32) ARRAY_COUNT(sRaceStartTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }
@@ -748,6 +767,9 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
     ones = checks + (rows > checks ? 0 : 1);                  // Checks (and an all-check batch's usual race)
     *races = full + ones;
     *minutes = (full * 25 + ones * 12 + 9) / 10;
+    if (batch == BATCH_RACE_START) {
+        *minutes = (*races * 12 + 9) / 10; // Every race one lap (the hub entry about as long)
+    }
     *shader = sBatchInfo[batch].shader;
     return TRUE;
 }
@@ -1472,6 +1494,14 @@ static void build_short_list(void) {
             sRaces[sNumRaces].config = (quick || boss) ? -1 : configs[pass];
             sRaces[sNumRaces].kind = STOP_RACE;
             sRaces[sNumRaces].laps = sMode == MODE_SWITCH ? switch_race_laps(configs[pass]) : 0;
+            if (batch && sBatch == BATCH_RACE_START) {
+                // Bench 28: bug-check races, one lap; the hub is entered as story mode does (hub_entry_frame).
+                sRaces[sNumRaces].laps = 1;
+                if (tracks[t] == ASSET_LEVEL_CENTRALAREAHUB) {
+                    sRaces[sNumRaces].kind = STOP_HUB;
+                    sRaces[sNumRaces].vehicle = VEHICLE_CAR;
+                }
+            }
             sNumRaces++;
         }
     }
@@ -1661,7 +1691,7 @@ static const char *stop_name(const Race *race) {
     if (race->kind == STOP_HUB || race->kind == STOP_COINS) {
         which ^= 1;
         plat_snprintf(text[which], sizeof(text[which]), "%s %s", track_name(race->track),
-                      race->kind == STOP_HUB ? "tour" : "coins");
+                      race->kind == STOP_HUB ? (sMode == MODE_SWITCH ? "entry" : "tour") : "coins");
         return text[which];
     }
     return track_name(race->track);
@@ -2739,6 +2769,20 @@ static s32 tour_next_segment(Object *obj, Object_Racer *racer) {
     return FALSE;
 }
 
+/*
+ * Bench 28 (P53 round 3): the hub entered as story mode does, measured from its start: no teleports, the kart left at
+ * its start spot (the AI doesn't drive on a hub) for HUB_ENTRY_SECONDS. Returns the outcome when the time is up.
+ */
+#define HUB_ENTRY_SECONDS 10
+static const char *hub_entry_frame(void) {
+    if (!sDriving) {
+        sDriving = TRUE;
+        sRaceLevel = level_id();
+        sTourSegment = -1;
+    }
+    return sRaceRetraces >= HUB_ENTRY_SECONDS * 60 ? "held" : NULL;
+}
+
 /* Returns the outcome when the tour is over, else NULL. */
 static const char *hub_tour_frame(Object *obj, Object_Racer *racer, s32 updateRate) {
     s32 stopRetraces = (sShort ? TOUR_SECONDS / 2 : TOUR_SECONDS) * 60;
@@ -3080,7 +3124,11 @@ static void show_status(void) {
             if (race->kind == STOP_MENUS) {
                 plat_snprintf(lap, sizeof(lap), "step %d/%d", (int) sMenuStep + 1, (int) MENU_STEPS);
             } else if (race->kind == STOP_HUB) {
-                plat_snprintf(lap, sizeof(lap), "segment %d", (int) sTourSegment + 1);
+                if (sMode == MODE_SWITCH) {
+                    plat_snprintf(lap, sizeof(lap), "held %ds", (int) (sRaceRetraces / 60)); // Bench 28's hub entry
+                } else {
+                    plat_snprintf(lap, sizeof(lap), "segment %d", (int) sTourSegment + 1);
+                }
             } else if (obj != NULL && header != NULL) {
                 plat_snprintf(lap, sizeof(lap), "lap %d/%d %d:%02d", obj->racer->lap + 1, header->laps,
                               (int) (sRaceRetraces / 3600), (int) (sRaceRetraces / 60 % 60));
@@ -4446,7 +4494,7 @@ void port_autorun_frame(s32 updateRate) {
                     end_race("left_level", 0);
                     break;
                 }
-                outcome = hub_tour_frame(obj, racer, updateRate);
+                outcome = sMode == MODE_SWITCH ? hub_entry_frame() : hub_tour_frame(obj, racer, updateRate);
                 if (outcome != NULL) {
                     end_race(outcome, 0);
                 }

@@ -18,6 +18,7 @@
 #include "gfx/gfx_waves.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
+#include "plat/recorder.h"
 #include "plat/settings.h"
 #include "plat/shown.h"
 #include "shader_shbin.h"
@@ -403,6 +404,8 @@ static int in_vram(const void *data) {
 static C3DTexture *sTextures; // Every texture, those sharing another's memory included
 static int sToVram;           // How many wait to be copied to VRAM
 static u32 sVramTextureBytes;
+static unsigned int sPromotedFrame; // P53 round 3: textures promote_textures copied this frame (the hitch event)
+static unsigned int raw_stale_total(void) __attribute__((unused)); // gpu_raw.inc: raw blocks remade because their textures changed
 
 static void texture_link(C3DTexture *t) {
     t->prev = NULL;
@@ -484,6 +487,7 @@ static void promote_textures(void) {
         defer_delete(old);
         done++;
     }
+    sPromotedFrame = (unsigned int) done;
     if (done > 0) {
         forget_gpu_state(); // The bound textures' addresses changed.
     }
@@ -5750,6 +5754,19 @@ void gfxb_end_frame(void) {
             sprite_gs_log();
             sprite_table_log();
         }
+#if PLAT_DEBUG_TOOLS
+        {
+            // P53 round 3 (race-start hitch proof): a frame that copied textures to VRAM, or had raw GPU blocks made
+            // again because a texture moved, says so on the timeline, so a hitch line's "during" shows it.
+            static unsigned int sRawStaleSeen;
+            unsigned int stale = raw_stale_total();
+            if (sPromotedFrame > 0 || stale != sRawStaleSeen) {
+                rec_event("VRAM copies %u, raw blocks remade %u", sPromotedFrame, stale - sRawStaleSeen);
+            }
+            sRawStaleSeen = stale;
+            sPromotedFrame = 0;
+        }
+#endif
         {
             static u32 sLoggedVramBytes;
             if (sVramTextureBytes != sLoggedVramBytes) {
@@ -7334,6 +7351,72 @@ PLAT_HOT static void write_settings_twice(const GfxDrawState *state, float *su0,
 }
 
 #include "gpu_raw.inc" // DKR_RAW_REGS (P55 S3): settings, uniforms and draws as raw register words
+
+static unsigned int raw_stale_total(void) {
+    return sRawStats.stale;
+}
+
+/*
+ * P53 round 3 (DKR_LOAD_VRAM, default on an Old 3DS): at a level load's end (gfx_rdp.c's load-end drain, the screen
+ * black), copies every texture waiting for VRAM now, instead of 16 a frame in the race's first frames
+ * (promote_textures). Old 3DS runs 88-90 (#678): every race start had 10-12 frames of 75-84 ms, each with a "textures
+ * in VRAM" change: a moved texture's raw GPU blocks are made again through citro3d (raw_tex_same), so most of those
+ * frames' draws took the slow path. Backend thread, between frames (no citro3d frame begun): waits for the GPU to be
+ * idle (at most 100 ms, else leaves the textures to promote_textures), copies each one with the GPU (C3D_SyncTextureCopy
+ * waits for it), frees the linear copies at once (nothing queued or on the GPU uses them), then empties the raw block
+ * cache so the first frame makes each block once, with the final addresses.
+ */
+PLAT_COLD void gfxb_textures_to_vram_now(void) {
+    unsigned long long start = plat_time_ns();
+    unsigned int copied = 0, left = 0;
+    u32 bytes = 0;
+    C3DTexture *t;
+    if (sToVram == 0) {
+        return;
+    }
+    if (sInterpChain != 0) {
+        plat_log("textures to VRAM at the load: skipped, the 60 Hz picture's second run is queued");
+        return;
+    }
+    while (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
+        if (plat_time_ns() - start > 100000000ULL) {
+            plat_log("textures to VRAM at the load: skipped, the GPU was still busy after 100 ms");
+            return;
+        }
+        plat_3ds_quit_point(PLAT_3DS_PARKED_GPU_BUSY);
+        plat_sleep_ns(250000);
+    }
+    C3D_FrameEnd(0); // Nothing in it: only used to wait for the GPU (as apply_screen_mode).
+    for (t = sTextures; t != NULL && sToVram > 0; t = t->next) {
+        u32 total;
+        void *vram, *linear;
+        if (!t->toVram) {
+            continue;
+        }
+        t->toVram = 0;
+        sToVram--;
+        total = C3D_TexCalcTotalSize(t->tex.size, t->levels);
+        if (vramSpaceFree() < total + VRAM_RESERVE || (vram = vramAlloc(total)) == NULL) {
+            left++;
+            continue;
+        }
+        linear = t->tex.data;
+        C3D_SyncTextureCopy((u32 *) linear, 0, (u32 *) vram, 0, total, GX_TRANSFER_RAW_COPY(1));
+        move_shares(linear, vram);
+        t->tex.data = vram;
+        linearFree(linear);
+        sVramTextureBytes += total;
+        bytes += total;
+        copied++;
+    }
+    forget_gpu_state();
+    if (sRawBlocks != NULL) {
+        raw_flush(); // Each block made again once, by the first frame, with the textures' VRAM addresses
+    }
+    plat_log("textures to VRAM at the load: %u copied (%lu KB) in %.1f ms, %u left (no room); %lu KB in VRAM, %lu KB "
+             "free", copied, (unsigned long) (bytes / 1024), (plat_time_ns() - start) / 1e6, left,
+             (unsigned long) (sVramTextureBytes / 1024), (unsigned long) (vramSpaceFree() / 1024));
+}
 
 /* Triangles reaching far off the screen, such as the sky dome and big stretches of ground around the camera, are cut
  * down to a guard band before they reach the GPU, as the N64 does. The 3DS's GPU can drop such triangles or draw them

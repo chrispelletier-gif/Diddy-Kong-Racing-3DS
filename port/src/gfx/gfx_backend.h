@@ -555,6 +555,9 @@ void gfxb_texture_free(GfxTexture *tex);
 /* Makes dst (a copy of src with another filter) draw from src's GPU copy instead of uploading its own. Both are freed
  * with gfxb_texture_free, together. */
 void gfxb_texture_share(GfxTexture *dst, const GfxTexture *src);
+/* P53 round 3 (DKR_LOAD_VRAM): at a level load's end, between frames on the backend's thread: every texture waiting to
+ * be copied to VRAM is copied now (gfx_c3d.c), not a few a frame in the race's first frames. Nothing to do elsewhere. */
+void gfxb_textures_to_vram_now(void);
 
 /* A pixel (RGBA8888, R in the lowest byte) in a texture format's bits, and back the way the 3DS GPU widens them. */
 static inline unsigned int gfx_texel_encode(unsigned int c, int format) {
