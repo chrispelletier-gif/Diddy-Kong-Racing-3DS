@@ -478,16 +478,11 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // steady measure), then core 1 model/mesh ms and game core ms; the log's "kart kit (...)" line says how many karts
     // went the old way and why, and "kart kit K5" how many shades were skipped. Checks: chk 0 wrong; each break (rule
     // K6) chk 1 wrong or more, with "(broken on purpose)" in the log.
-    { "two-matrix kart heads only", { "DKR_KART_MTX2", NULL }, 0, 1, 1, 0, BATCH_KART_KIT },
-    { "kart kit", { "DKR_KART_KIT", NULL }, -1, 1, 1, 0, BATCH_KART_KIT },
-    { "kart kit + K5 (shades skipped)", { "DKR_KART_KIT", NULL }, -1, 3, 1, 0, BATCH_KART_KIT },
-    { "kart kit self-check (1 lap, chk: 0 wrong)", { "DKR_KART_KIT_CHECK", NULL }, 0, 1, 1, 1, BATCH_KART_KIT },
-    { "K5 self-check (1 lap, chk: 0 wrong)", { "DKR_KART_KIT=3", "DKR_KART_KIT_CHECK", NULL }, 0, 1, 1, 1,
-      BATCH_KART_KIT },
-    { "kart kit check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_KART_KIT_CHECK", NULL }, 0, 2, 1, 1,
-      BATCH_KART_KIT },
-    { "K5 check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_KART_KIT_CHECK", NULL }, 0, 3, 1, 1,
-      BATCH_KART_KIT },
+    // Bench 24 run 93 (2026-12-02, 91055e8): the kit + K5 won (game core -1.3..-1.4 ms WB, -0.6 JF; core 1 +1.1 / -0.5
+    // WB, 0 JF) and DKR_KART_KIT 3 is the Old 3DS default; two-matrix heads alone saved nothing and cost core 1 +1.5;
+    // the kit and K5 checks said 0 wrong (3,584 / 3,021) and both K6 breaks WRONG, so those rows went. Left: one
+    // confirming row, the old kart path against the new usual.
+    { "kart kit off (old kart path)", { "DKR_KART_KIT=0", NULL }, -1, 1, 1, 0, BATCH_KART_KIT },
     // Bench 25 (2026-12-01, proposals/3ds-whale-bay-cost-finder-plan.md): where Whale Bay's see-through, effects,
     // objects and track time goes on the game core. Whale Bay twice, Jungle Falls once (the control: almost no see-through
     // and no effects; sCostTracks), full laps, today's defaults. Row 1 times the walk's steps by kind (autorun_cores.txt
