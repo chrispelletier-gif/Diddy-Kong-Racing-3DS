@@ -149,6 +149,7 @@ typedef struct ProfStats {
     unsigned long long idleNs;    /* Main core idle time (3DS with the idle meter, else 0). */
     unsigned long long renderIdleNs; /* The renderer's core (the same core on an Old 3DS). */
     unsigned long long backendBusyNs; /* The two-core renderer's backend busy time (gfx_split_backend_busy_ns; 0 without) */
+    unsigned long long sound1Ns;  /* The sound callback's time on core 1 (gPortSoundCore1Ns, DKR_NDSP_CORE 1; 0 without) */
     ProfCpuStats cpu;             /* P56 */
 } ProfStats;
 

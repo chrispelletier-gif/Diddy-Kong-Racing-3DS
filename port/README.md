@@ -585,6 +585,19 @@ the first line left out when a test run's status needs the room. In the draw mix
 `renderer walk on this core`, so `menus/other` is the game's own work. `DKR_PROF_CORES=0` gives the view before
 (`game CPU` / `renderer CPU`, the walk counted with the scene in the graph and with the kind in the draw mix).
 
+The PROFILER page by core (`DKR_PROF_CORE_PAGE`, 2026-12-02; on by default on an Old 3DS, off on a New 3DS). Before it,
+an uncapped run showed the game line "over 100%" with the renderer "60-80% idle": the per cents were of the cap's budget
+(16.7 ms with the cap lifted), the `render` line was the display list walk (which runs on core 0, inside the game line
+as `+ renderer on this core`), and both idle numbers were core 0's. Now the per cents are of the real frame (the
+header reads `time a frame 30.4 ms (60 fps budget 16.7):`), and with the two-core renderer the `render` line is
+`core 1 <ms> <%> backend <ms> sound <ms>` (the backend and the sound callback there, `DKR_NDSP_CORE 1`, as the core
+window and `autorun_cores.txt` count it), the walk's texture loads move to the `+ renderer on this core` line, and the
+last line reads `wait: game <ms> GPU <ms>, idle core 0/1 <%>/<%>` (core 1's idle is worked out from its busy time: it
+has no idle meter). The renderer core in the limit and in `spare ms` (`core 1` there) then includes the sound callback.
+Display only. `DKR_PROF_CORE_PAGE=0` gives the page before. CI's `DKR_PROF_CORE1_TEST=1` feeds a made-up race to the
+page and the core window and checks their core 1 is the same, then leaves the sound out on purpose (rule K6) and
+checks that the mismatch is reported.
+
 CPU counters and the timings beside them (roadmap P56, 2026-11-19). `DKR_PMU=1` in `env.txt` (debug builds, off by
 default) reads the ARM11's own performance counters once a frame on the game's core and, when it is another core, on
 the renderer's (`port/3ds/pmu_3ds.c`): cycles, the cycles the core waited for instructions (the fetch stall, which

@@ -111,6 +111,7 @@ typedef struct Window {
     unsigned long long startIdleNs;
     unsigned long long startRenderIdleNs;
     unsigned long long startBackendNs;
+    unsigned long long startSound1Ns; // the sound callback's time on core 1 (gPortSoundCore1Ns)
     // Game thread statistics, kept per window directly.
     u32 rateFrames[PROF_RATE_BUCKETS];
     u32 worstFrameUs;
@@ -129,6 +130,18 @@ typedef struct Window {
 } Window;
 
 static Window sWindows[PROF_WINDOW_COUNT];
+/* P73 (DKR_NDSP_CORE, audio_ndsp.c): the sound callback's own time on core 1 (defined with the core window, below). */
+extern volatile unsigned long long gPortSoundCore1Ns;
+/* The host's core 1 check (prof_core1_test, DKR_PROF_CORE1_TEST): stands in for the two-core renderer's backend, which
+ * a PC doesn't run, so the PROFILER page's core 1 and the core window's are fed the same made-up race. */
+static s32 sCore1Test;
+static unsigned long long sCore1TestBackendNs;
+static unsigned long long core1_backend_ns(void) {
+    return sCore1Test ? sCore1TestBackendNs : gfx_split_backend_busy_ns();
+}
+static s32 core1_split(void) {
+    return sCore1Test || gfx_split_active();
+}
 static char sStatus[320]; /* a test run's lines (port_autorun.c show_status): room for the longest bench row's name */
 static s32 sOverlayShown; // The readout is on the bottom screen.
 static s32 sLogCounter;
@@ -311,7 +324,8 @@ void prof_window_start(int window) {
     w->startNs = plat_time_ns();
     w->startIdleNs = plat_idle_ns();
     w->startRenderIdleNs = plat_render_idle_ns();
-    w->startBackendNs = gfx_split_backend_busy_ns();
+    w->startBackendNs = core1_backend_ns();
+    w->startSound1Ns = gPortSoundCore1Ns;
     w->worstFrameUs = 0;
     w->worstBuildUs = 0;
     w->hitches = 0;
@@ -431,7 +445,8 @@ void prof_window_read(int window, ProfStats *out) {
     out->elapsedNs = plat_time_ns() - w->startNs;
     out->idleNs = plat_idle_ns() - w->startIdleNs;
     out->renderIdleNs = plat_render_idle_ns() - w->startRenderIdleNs;
-    out->backendBusyNs = gfx_split_backend_busy_ns() - w->startBackendNs;
+    out->backendBusyNs = core1_backend_ns() - w->startBackendNs;
+    out->sound1Ns = gPortSoundCore1Ns - w->startSound1Ns;
     out->worstFrameUs = w->worstFrameUs;
     out->worstBuildUs = w->worstBuildUs;
     out->hitches = w->hitches;
@@ -458,8 +473,21 @@ static double per_frame_ms(const ProfStats *s, s32 stage, u32 frames) {
 /* P54 step 0: the renderer core's busy ms a game frame, as the uncapped table counts it (core_frame): the two-core
  * renderer's backend when it runs (an Old 3DS's system core), else a New 3DS's renderer whole (an Old 3DS without the
  * split has its renderer on the game's core, counted there). */
+static int port_prof_core_page(void);
+
+/* DKR_PROF_CORE_PAGE: core 1's busy ms a game frame on an Old 3DS with the two-core renderer: the backend and the sound
+ * callback when it runs there (DKR_NDSP_CORE 1), as the core window counts it (core_frame's sCore1SumUs). The host's
+ * check broken on purpose (DKR_PROF_CORE1_TEST=2, rule K6) leaves the sound out, and must then report a mismatch. */
+static double core1_ms(const ProfStats *s) {
+    unsigned long long ns = s->backendBusyNs + (sCore1Test == 2 ? 0 : s->sound1Ns);
+    return s->gameFrames ? ns / 1e6 / s->gameFrames : 0.0;
+}
+
 static double renderer_core_ms(const ProfStats *s) {
-    if (gfx_split_active()) {
+    if (core1_split()) {
+        if (port_prof_core_page()) {
+            return core1_ms(s); // (with the sound callback: the spare line and the limit agree with the core window)
+        }
         return s->gameFrames ? s->backendBusyNs / 1e6 / s->gameFrames : 0.0;
     }
     return plat_old_3ds() ? 0.0
@@ -987,6 +1015,21 @@ int port_prof_cores(void) {
     return on;
 }
 
+/* DKR_PROF_CORE_PAGE (owner 2026-12-02: game core "over 100%" with the renderer "60-80% idle" in an uncapped
+ * run; default 1 on an Old 3DS, 0 elsewhere): the PROFILER page's per cents are of the real frame time (the window's
+ * mean frame period), not of the cap's budget (16.7 ms uncapped); with the two-core renderer its "render" line (the
+ * walk, which runs on core 0 and is already the game line's "+ renderer on this core") becomes core 1's: the backend
+ * and the sound callback there; and its idle line gives core 0's meter and core 1's idle worked out from core 1's busy
+ * time (core 1 has no meter). 0 = the page before. Display only. */
+static int port_prof_core_page(void) {
+    static int epoch = -1, on;
+    if (epoch != gPlatSwitchEpoch) {
+        epoch = gPlatSwitchEpoch;
+        on = plat_switch("DKR_PROF_CORE_PAGE", plat_old_3ds() ? 1 : 0) != 0;
+    }
+    return on;
+}
+
 int port_shadows_first(void) {
     static int epoch = -1, on;
     if (epoch != gPlatSwitchEpoch) {
@@ -1326,6 +1369,10 @@ typedef struct {
     int stallGame, stallRender;
     double soundCb;
     unsigned clockReads;
+    /* DKR_PROF_CORE_PAGE (0: the page before): the window's mean frame period (ms, the per cents' base), and with the
+     * two-core renderer core 1's busy ms a frame and its parts (core1 -1: no core 1 line) and its idle per cent */
+    int corePage, idleCore1;
+    double period, core1, core1Backend, core1Sound;
 } TermNumbers;
 static TermNumbers sTermNumbers;
 
@@ -1347,46 +1394,86 @@ static double term_spare(double budget, double ms) {
 }
 
 static int term_summary_text(char *out, int size, const TermNumbers *n) {
-    char logic[8], scene[8], sound[8], tex[8], game[64], render[64], spare[64], a[8], b[8], c[8];
+    char logic[8], scene[8], sound[8], tex[8], game[64], render[64], spare[64], wait[64], a[8], b[8], c[8];
     s32 whole;
     int at;
+    /* DKR_PROF_CORE_PAGE: the per cents of the real frame (an uncapped run's 16.7 ms budget made a 20 ms game core read
+     * 120%), and on an Old 3DS with the two-core renderer core 1's line in place of the walk's (on core 0) */
+    double base = n->corePage && n->period > 0.05 ? n->period : n->budget;
+    s32 core1 = n->corePage && n->core1 >= 0.0;
     /* the game's and the renderer's lines: with decimals if they fit, else the parts of 10 ms or more whole */
     for (whole = 0; whole < 2; whole++) {
         plat_snprintf(game, sizeof(game), "game  %5.1f%4d%% logic %s scene %s sound %s", n->game,
-                      (int) (n->game * 100.0 / n->budget + 0.5), term_ms(logic, n->logic, whole),
+                      (int) (n->game * 100.0 / base + 0.5), term_ms(logic, n->logic, whole),
                       term_ms(scene, n->scene, whole), term_ms(sound, n->sound, whole));
         if (strlen(game) <= TERM_COLS) {
             break;
         }
     }
     for (whole = 0; whole < 2; whole++) {
-        plat_snprintf(render, sizeof(render), "render%5.1f%4d%% textures %s, %u loads", n->render,
-                      (int) (n->render * 100.0 / n->budget + 0.5), term_ms(tex, n->tex, whole), n->loads);
+        if (core1) {
+            plat_snprintf(render, sizeof(render), "core 1%5.1f%4d%% backend %s sound %s", n->core1,
+                          (int) (n->core1 * 100.0 / base + 0.5), term_ms(tex, n->core1Backend, whole),
+                          term_ms(a, n->core1Sound, whole));
+        } else {
+            plat_snprintf(render, sizeof(render), "render%5.1f%4d%% textures %s, %u loads", n->render,
+                          (int) (n->render * 100.0 / base + 0.5), term_ms(tex, n->tex, whole), n->loads);
+        }
         if (strlen(render) <= TERM_COLS) {
             break;
         }
     }
-    at = plat_snprintf(out, size,
-                       "%.1f/%d fps held back by %s\n"
-                       "on time %d%%, 1 vsync late %d%%, 2+ late %d%%\n"
-                       "worst %u ms, steady %.1f ms, hitches %u\n"
-                       "time a frame, budget %.1f ms:\n"
-                       "%s\n",
-                       n->fps, n->cap, n->limit, n->onTime, n->late, n->later, n->worst, n->steady, n->hitches,
-                       n->budget, game);
+    for (whole = 0; whole < 2; whole++) {
+        if (core1) {
+            /* core 0's idle meter, and core 1's worked out from its busy time (it has no meter) */
+            plat_snprintf(wait, sizeof(wait), "wait: game %s GPU %s, idle core 0/1 %d%%/%d%%",
+                          term_ms(a, n->waitGame, whole), term_ms(b, n->waitRender, whole), n->idleGame,
+                          n->idleCore1);
+        } else {
+            plat_snprintf(wait, sizeof(wait), "waiting: game %.1f render %.1f, idle %d%% %d%%", n->waitGame,
+                          n->waitRender, n->idleGame, n->idleRender);
+        }
+        if (strlen(wait) <= TERM_COLS) {
+            break;
+        }
+    }
+    if (n->corePage) {
+        at = plat_snprintf(out, size,
+                           "%.1f/%d fps held back by %s\n"
+                           "on time %d%%, 1 vsync late %d%%, 2+ late %d%%\n"
+                           "worst %u ms, steady %.1f ms, hitches %u\n"
+                           "time a frame %.1f ms (%d fps budget %.1f):\n"
+                           "%s\n",
+                           n->fps, n->cap, n->limit, n->onTime, n->late, n->later, n->worst, n->steady, n->hitches,
+                           base, n->cap, n->budget, game);
+    } else {
+        at = plat_snprintf(out, size,
+                           "%.1f/%d fps held back by %s\n"
+                           "on time %d%%, 1 vsync late %d%%, 2+ late %d%%\n"
+                           "worst %u ms, steady %.1f ms, hitches %u\n"
+                           "time a frame, budget %.1f ms:\n"
+                           "%s\n",
+                           n->fps, n->cap, n->limit, n->onTime, n->late, n->later, n->worst, n->steady, n->hitches,
+                           n->budget, game);
+    }
     if (n->shared > 0.05) {
-        at += plat_snprintf(out + at, size - at, "      + renderer on this core %.1f\n", n->shared);
+        if (core1) { /* (the walk's texture loads, which the render line gave) */
+            at += plat_snprintf(out + at, size - at, "      + renderer on this core %.1f, %u loads\n", n->shared,
+                                n->loads);
+        } else {
+            at += plat_snprintf(out + at, size - at, "      + renderer on this core %.1f\n", n->shared);
+        }
     }
     at += plat_snprintf(out + at, size - at,
                         "%s\n"
                         "GPU   %5.1f%4d%% for %u tris in %u draws\n"
-                        "waiting: game %.1f render %.1f, idle %d%% %d%%\n",
-                        render, n->gpu, (int) (n->gpu * 100.0 / n->budget + 0.5), n->tris, n->draws, n->waitGame,
-                        n->waitRender, n->idleGame, n->idleRender);
+                        "%s\n",
+                        render, n->gpu, (int) (n->gpu * 100.0 / base + 0.5), n->tris, n->draws, wait);
     if (n->cores) {
         /* P54: what each core has left of the budget (the busiest core is the limit); the first line to give way */
         for (whole = 0; whole < 2; whole++) {
-            plat_snprintf(spare, sizeof(spare), "spare ms: game core %s renderer %s GPU %s",
+            plat_snprintf(spare, sizeof(spare), core1 ? "spare ms: game core %s core 1 %s GPU %s"
+                                                      : "spare ms: game core %s renderer %s GPU %s",
                           term_ms(a, term_spare(n->budget, n->coreGame), whole),
                           term_ms(b, term_spare(n->budget, n->coreRender), whole),
                           term_ms(c, term_spare(n->budget, n->gpu), whole));
@@ -1541,8 +1628,9 @@ static int term_fit(const char *in, char *out, int size) {
 
 /*
  * The PC's check (host_main.c, DKR_PROF_TERM_CHECK=1, run by CI): each terminal page with its widest numbers and the
- * longest test run status (port_autorun_longest_status), with and without the Old 3DS's renderer-on-this-core line,
- * must fit 47 columns by 14 lines with nothing cut and no line lost but the spare line and the graph's key. Returns 0
+ * longest test run status (port_autorun_longest_status), with and without the Old 3DS's renderer-on-this-core line and
+ * with its core 1 page (DKR_PROF_CORE_PAGE), must fit 47 columns by 14 lines with nothing cut and no line lost but the
+ * spare line and the graph's key. Returns 0
  * when all fit.
  */
 int prof_term_check(char *report, int size) {
@@ -1553,7 +1641,7 @@ int prof_term_check(char *report, int size) {
     s32 failures = 0, layout, page, at, k;
     s32 which;
     for (which = 0; port_autorun_longest_status(which, 0, status, (int) sizeof(status)); which++) {
-    for (layout = 0; layout < 2; layout++) {
+    for (layout = 0; layout < 3; layout++) {
         for (page = 0; page < TERM_PAGES; page++) {
             s32 result, rows = 1, width = 0, row = 0;
             const char *c;
@@ -1579,6 +1667,11 @@ int prof_term_check(char *report, int size) {
                 n.budget = 33.3;
                 n.game = n.render = n.gpu = 99.9;
                 n.shared = layout == 0 ? 0.0 : 99.9;
+                if (layout == 2) { /* DKR_PROF_CORE_PAGE with the two-core renderer: the core 1 and idle lines */
+                    n.corePage = 1;
+                    n.period = n.core1 = n.core1Backend = n.core1Sound = 99.9;
+                    n.idleCore1 = 100;
+                }
                 n.hitches = 9999;
                 n.tris = 99999;
                 n.draws = 9999;
@@ -1614,7 +1707,9 @@ int prof_term_check(char *report, int size) {
                 }
             }
             out += plat_snprintf(report + out, size - out, "prof_term_check: status %d, page %d, %s: %d rows%s%s\n%s\n\n",
-                   (int) which, (int) page + 1, layout ? "Old 3DS (renderer on this core)" : "New 3DS", (int) rows,
+                   (int) which, (int) page + 1,
+                   layout == 2 ? "Old 3DS (core 1 page)" : layout ? "Old 3DS (renderer on this core)" : "New 3DS",
+                   (int) rows,
                    result % 100 == 3 ? ", the spare and CPU lines and the graph's key left out"
                    : result % 100 == 2 ? ", the spare and CPU lines left out"
                    : result % 100 ? ", the CPU line left out" : "", result >= 100 ? ", CUT SHORT" : "", fitted);
@@ -1672,6 +1767,13 @@ void prof_term_preview(int oldLayout, char *out, int size) {
     if (oldLayout) {
         n.scene = 6.0;
         n.shared = 3.8;
+        /* DKR_PROF_CORE_PAGE (the Old 3DS default): per cents of the real frame, core 1's line and idle */
+        n.corePage = 1;
+        n.period = 34.1;
+        n.core1 = 25.5;
+        n.core1Backend = 20.6;
+        n.core1Sound = 4.9;
+        n.idleCore1 = 25;
     }
     port_autorun_longest_status(0, 1, status, (int) sizeof(status));
     at = plat_snprintf(text, sizeof(text), "PROFILER 1/%d  tap: page\n", TERM_PAGES);
@@ -2133,10 +2235,40 @@ static void show_overlay(void) {
          * (DKR_PROF_SHARED_CORE, an Old 3DS) the renderer's time on that core while the game built the frame */
         double sound = per_frame_ms(&s, PROF_AUDIO, s.gameFrames);
         double shared = per_frame_ms(&s, PROF_SHARED_CORE, s.gameFrames), game = logic + scene + shared + sound;
-        char sharedLine[48];
+        char sharedLine[48], renderLine[64], idleLine[64], budgetLine[48];
+        /* DKR_PROF_CORE_PAGE: per cents of the window's mean frame period, and with the two-core renderer core 1's
+         * line (the backend and the sound callback there) and idle (worked out: core 1 has no idle meter) */
+        double period = s.gameFrames ? s.elapsedNs / 1e6 / s.gameFrames : 0.0;
+        s32 corePage = port_prof_core_page(), core1On = corePage && core1_split();
+        double base = corePage && period > 0.05 ? period : budget;
+        double core1 = core1On ? core1_ms(&s) : -1.0;
+        double core1Backend = core1On && s.gameFrames ? s.backendBusyNs / 1e6 / s.gameFrames : 0.0;
+        s32 idle1 = 0;
+        if (core1On && period > 0.05) {
+            idle1 = (s32) (100.0 - core1 * 100.0 / period + 0.5);
+            idle1 = idle1 < 0 ? 0 : idle1 > 100 ? 100 : idle1;
+        }
         sharedLine[0] = '\0';
         if (shared > 0.05) {
             plat_snprintf(sharedLine, sizeof(sharedLine), "  + renderer on this core %.1f\n", shared);
+        }
+        if (core1On) {
+            plat_snprintf(renderLine, sizeof(renderLine), " core 1 %5.1f %3d%% backend %.1f sound %.1f\n", core1,
+                          (int) (core1 * 100.0 / base + 0.5), core1Backend, core1 - core1Backend);
+            plat_snprintf(idleLine, sizeof(idleLine), "idle: core 0 %d%% core 1 %d%%\n",
+                          percent((u32) (s.idleNs / 1000), (u32) (s.elapsedNs / 1000)), (int) idle1);
+        } else {
+            plat_snprintf(renderLine, sizeof(renderLine), " render %5.1f %3d%% textures %.1f\n", rdp + tex,
+                          (int) ((rdp + tex) * 100.0 / base + 0.5), tex);
+            plat_snprintf(idleLine, sizeof(idleLine), "idle: game core %d%% render core %d%%\n",
+                          percent((u32) (s.idleNs / 1000), (u32) (s.elapsedNs / 1000)),
+                          percent((u32) (s.renderIdleNs / 1000), (u32) (s.elapsedNs / 1000)));
+        }
+        if (corePage) {
+            plat_snprintf(budgetLine, sizeof(budgetLine), "time a frame %.1f ms (%d fps budget %.1f):\n", base,
+                          (int) (60 / target), budget);
+        } else {
+            plat_snprintf(budgetLine, sizeof(budgetLine), "time a frame, budget %.1f ms:\n", budget);
         }
         for (i = 0; i < PROF_RATE_BUCKETS; i++) {
             if ((s32) i <= target) {
@@ -2153,24 +2285,22 @@ static void show_overlay(void) {
                       "on time %d%%, 1 vsync late %d%%, 2+ late %d%%\n"
                       "worst %u ms (budget %.0f) hitches %u\n"
                       "steady: frame to frame %.1f ms\n"
-                      "time a frame, budget %.1f ms:\n"
+                      "%s"
                       " game   %5.1f %3d%% logic %.1f scene %.1f sound %.1f\n"
                       "%s"
-                      " render %5.1f %3d%% textures %.1f\n"
+                      "%s"
                       " GPU    %5.1f %3d%%\n"
                       "waiting: game %.1f render %.1f\n"
-                      "idle: game core %d%% render core %d%%\n"
+                      "%s"
                       "tris %u draws %u texture loads %u\n"
                       "%s"
                       "%s",
                       fps, (int) (60 / target), prof_limit(&s), percent(onTime, s.gameFrames), percent(late, s.gameFrames),
                       percent(later, s.gameFrames), s.worstFrameUs / 1000, budget, s.hitches, s.jitterUs / 1000.0,
-                      budget, game, (int) (game * 100.0 / budget + 0.5), logic, scene, sound, sharedLine,
-                      rdp + tex, (int) ((rdp + tex) * 100.0 / budget + 0.5), tex, gpu, (int) (gpu * 100.0 / budget + 0.5),
+                      budgetLine, game, (int) (game * 100.0 / base + 0.5), logic, scene, sound, sharedLine,
+                      renderLine, gpu, (int) (gpu * 100.0 / base + 0.5),
                       per_frame_ms(&s, PROF_FRAME_WAIT, s.gameFrames),
-                      per_frame_ms(&s, PROF_GPU_WAIT, s.renderedFrames),
-                      percent((u32) (s.idleNs / 1000), (u32) (s.elapsedNs / 1000)),
-                      percent((u32) (s.renderIdleNs / 1000), (u32) (s.elapsedNs / 1000)),
+                      per_frame_ms(&s, PROF_GPU_WAIT, s.renderedFrames), idleLine,
                       s.renderedFrames ? s.counters[PROF_TRIANGLES] / s.renderedFrames : 0,
                       s.renderedFrames ? s.counters[PROF_DRAWS] / s.renderedFrames : 0, s.counters[PROF_TEXTURE_UPLOADS],
                       cpu_line(&s), sStatus);
@@ -2212,6 +2342,12 @@ static void show_overlay(void) {
                              : s.cpu.cycles[1] ? (int) (s.cpu.fetchStall[1] * 100 / s.cpu.cycles[1]) : 0;
             n->soundCb = s.counters[PROF_SOUND_CALLBACKS] ? per_frame_ms(&s, PROF_SOUND_CALLBACK, s.gameFrames) : -1.0;
             n->clockReads = s.gameFrames ? s.cpu.clockReads / s.gameFrames : 0;
+            n->corePage = corePage;
+            n->period = period;
+            n->core1 = core1;
+            n->core1Backend = core1Backend;
+            n->core1Sound = core1On ? core1 - core1Backend : 0.0;
+            n->idleCore1 = idle1;
         }
     }
     if (sEnabled || sUserOn || page_flip_every() > 0) {
@@ -2441,7 +2577,7 @@ void prof_core_window_start(void) {
     late_parts_window(1, NULL, 0);
     shadow_count_window(1, NULL, 0);
     sCoreOtherLast = shared_core_now(plat_time_ns());
-    sCoreBackendLast = gfx_split_backend_busy_ns();
+    sCoreBackendLast = core1_backend_ns();
     for (i = 0; i < PORT_SEC_COUNT; i++) {
         sCoreSecStart[i] = sSecRunNs[i];
         sCoreSecOtherStart[i] = sSecRunOtherNs[i];
@@ -2471,7 +2607,7 @@ void prof_core_window_start(void) {
 /* record_frame: one game frame's core times (us). */
 static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long now, u32 periodUs, u32 buildUs,
                        u32 slotUs, u32 holdUs) {
-    unsigned long long other = shared_core_now(now), backend = gfx_split_backend_busy_ns();
+    unsigned long long other = shared_core_now(now), backend = core1_backend_ns();
     u32 otherUs = other > sCoreOtherLast ? (u32) ((other - sCoreOtherLast) / 1000) : 0;
     u32 backendUs = backend > sCoreBackendLast ? (u32) ((backend - sCoreBackendLast) / 1000) : 0;
     u32 t[PROF_CORE_COUNT], worst;
@@ -2485,7 +2621,7 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
         return;
     }
     t[PROF_CORE_GAME] = ownUs + otherUs;
-    t[PROF_CORE_RENDER] = gfx_split_active() ? backendUs : plat_old_3ds() ? 0 : renderUs;
+    t[PROF_CORE_RENDER] = core1_split() ? backendUs : plat_old_3ds() ? 0 : renderUs;
     t[PROF_CORE_GPU] = gpuUs;
     for (i = 1; i < PROF_CORE_COUNT; i++) {
         if (t[i] > t[limit]) {
@@ -2511,7 +2647,7 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
         sCoreSumUs[i] += t[i];
     }
     sCoreSumUs[PROF_CORE_COUNT] += worst;
-    if (gfx_split_active()) { // P73: core 1 = the backend, and the sound callback when it runs there
+    if (core1_split()) { // P73: core 1 = the backend, and the sound callback when it runs there
         u32 core1 = backendUs + sound1Us;
         sCore1SumUs += core1;
         sCore1WorstUs = core1 > sCore1WorstUs ? core1 : sCore1WorstUs;
@@ -2548,6 +2684,41 @@ void prof_core_window_read(ProfCoreStats *out) {
         seen += sCoreBins[i];
     }
     out->ceilingPct60 = (int) (seen * 100ULL / sCoreFrames);
+}
+
+/*
+ * The PC's core 1 check (host_main.c, DKR_PROF_CORE1_TEST=1, run by CI; DKR_PROF_CORE_PAGE): a made-up race of 600
+ * frames whose backend (18-25 ms) and sound callback on core 1 (4-6 ms) stand in for an Old 3DS's, fed both to the
+ * PROFILER page's window and to the core window (core_frame, the bench's autorun_cores.txt); the page's core 1 ms a
+ * frame must equal the core window's core 1 mean. broken (rule K6) leaves the sound out of the page's sum, which must
+ * then be reported as a mismatch. Returns 1 when the two differ.
+ */
+int prof_core1_test(int broken, char *report, int size) {
+    ProfStats s;
+    double page, window;
+    u32 f, frames = 600;
+    int wrong;
+    sCore1Test = broken ? 2 : 1;
+    prof_window_start(PROF_WINDOW_OVERLAY);
+    prof_core_window_start();
+    for (f = 0; f < frames; f++) {
+        sCore1TestBackendNs += (18000ULL + (f * 37) % 7000) * 1000;
+        gPortSoundCore1Ns += (4000ULL + (f * 13) % 2000) * 1000;
+        sGameFrames++;
+        core_frame(15000, 0, 9000, plat_time_ns(), 0, 0, 0, 0);
+    }
+    prof_window_read(PROF_WINDOW_OVERLAY, &s);
+    page = core1_ms(&s);
+    window = sCoreFrames ? sCore1SumUs / 1000.0 / sCoreFrames : 0.0;
+    wrong = s.gameFrames != frames || sCoreFrames != frames || page - window > 0.005 || window - page > 0.005;
+    plat_snprintf(report, size, "core 1 check%s: page %.3f ms a frame (backend %.3f, sound %.3f), core window %.3f, "
+                  "%u/%u frames: %s\n", broken ? " (broken on purpose)" : "", page,
+                  s.gameFrames ? s.backendBusyNs / 1e6 / s.gameFrames : 0.0,
+                  s.gameFrames ? s.sound1Ns / 1e6 / s.gameFrames : 0.0, window, (unsigned) s.gameFrames,
+                  (unsigned) sCoreFrames,
+                  wrong ? "MISMATCH" : "same");
+    sCore1Test = 0;
+    return wrong;
 }
 
 void prof_unison_map(char *cells, int size) {

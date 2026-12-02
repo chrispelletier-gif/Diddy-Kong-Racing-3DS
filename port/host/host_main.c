@@ -10,6 +10,8 @@
  *   DKR_PROF_TERM_CHECK  check that every profiler page fits the terminal font's 47 columns and 14 lines, then exit
  *   DKR_BENCH_OVERRIDE_CHECK  check that every switch bench race's switches reach the game (port_autorun.c), then exit
  *   DKR_CHECKS_CSV_TEST  check that the self-checks' totals reach the test run's results line (port_autorun.c), then exit
+ *   DKR_PROF_CORE1_TEST  check that the PROFILER page's core 1 (DKR_PROF_CORE_PAGE) is the core window's, and that the
+ *                    check broken on purpose (rule K6) reports a mismatch, then exit
  *   DKR_TTBEST_TEST  check P58's time trial bests index against its files (port_race_hud.c; DKR_DATA_DIR an empty
  *                    folder), then exit
  */
@@ -105,6 +107,19 @@ int main(int argc, char **argv) {
         int failed = prof_term_check(report, (int) sizeof(report));
         fputs(report, stdout);
         return failed;
+    }
+    if (getenv("DKR_PROF_CORE1_TEST") != NULL) {
+        /* CI (rule K6): the PROFILER page's core 1 against the core window's, then broken once on purpose */
+        int prof_core1_test(int broken, char *report, int size);
+        static char report[512];
+        int same = !prof_core1_test(0, report, (int) sizeof(report)), caught;
+        fputs(report, stdout);
+        caught = prof_core1_test(1, report, (int) sizeof(report));
+        fputs(report, stdout);
+        printf("prof_core1_test: %s\n", same && caught ? "passed (the break was reported)"
+                                         : !same ? "FAILED (the page's core 1 differs from the core window's)"
+                                                 : "FAILED (the break went unreported)");
+        return !(same && caught);
     }
     if (getenv("DKR_TTBEST_TEST") != NULL) {
         /* CI (P58, rule K6): the time trial bests index and its self-check, broken once on purpose */
