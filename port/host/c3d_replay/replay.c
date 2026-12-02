@@ -47,6 +47,9 @@ extern void gfxb_walk_stats(unsigned int *drawn, unsigned int *checked, unsigned
 /* DKR_RAW_REGS (P55 S3): the raw path's counts, with DKR_RAW_REGS_CHECK's. Weak: older backends have none. */
 extern void gfxb_raw_stats(unsigned int *draws, unsigned int *hits, unsigned int *checked, unsigned int *differ)
     __attribute__((weak));
+/* P84 A (DKR_RAW_GROUPS): draws written by groups, group words, and DKR_RAW_GROUPS_CHECK's counts. Weak, as above. */
+extern void gfxb_raw_group_stats(unsigned int *deltas, unsigned int *words, unsigned int *checked, unsigned int *wrong)
+    __attribute__((weak));
 static int sWalk; // REPLAY_WALK=1 and the backend has the walk's side
 
 /******** GPU register model ********/
@@ -637,6 +640,11 @@ done:
         unsigned int draws, hits, checked, differ;
         gfxb_raw_stats(&draws, &hits, &checked, &differ);
         printf("raw_draws %u raw_hits %u raw_checked %u raw_differ %u ", draws, hits, checked, differ);
+    }
+    if (gfxb_raw_group_stats != NULL) {
+        unsigned int deltas, words, checked, wrong;
+        gfxb_raw_group_stats(&deltas, &words, &checked, &wrong);
+        printf("group_draws %u group_words %u group_checked %u group_wrong %u ", deltas, words, checked, wrong);
     }
     printf("frames %d draws %llu words %llu words/draw %.2f jobs %llu\n", keptFrames, sDraws, sWordsTotal,
            sDraws ? (double) sWordsTotal / (double) sDraws : 0.0, sJobs);
