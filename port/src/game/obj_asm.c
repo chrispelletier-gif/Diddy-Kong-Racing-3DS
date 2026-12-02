@@ -215,15 +215,17 @@ static void nmat_level_reset(void) {
         sKartStamp = sNativeDraw && (plat_switch("DKR_KART_STAMP", 0) != 0 || sKartStampCheckGame);
         // P53: the native frame stream's game side, on by default on an Old 3DS (gfx_rdp.c read_switches).
         sNativeLeftovers = sNativeDraw && plat_switch("DKR_NATIVE_LEFTOVERS", plat_old_3ds()) != 0;
-        // P79 L1: track batches by material id (default off; the renderer reads DKR_TRACK_NMAT_CHECK itself)
-        sTrackNmat = sNativeDraw && plat_switch("DKR_TRACK_NMAT", 0) != 0 ? 1 : 0;
+        // P79 L1: track batches by material id (the renderer reads DKR_TRACK_NMAT_CHECK itself). Old 3DS default with L2
+        // and L3 since Bench 26 (run 89, 3ds/3ds-switch-bench-c92e9ab-bench26-22-o3ds-results.md: L1+L2+L3 game core
+        // -1.8 ms Whale Bay, -2.0 EverFrost, -0.3 Jungle Falls; check 0 wrong, K6 WRONG).
+        sTrackNmat = sNativeDraw && plat_switch("DKR_TRACK_NMAT", plat_old_3ds()) != 0 ? 1 : 0;
         if (PLAT_DEBUG_TOOLS && sNativeDraw && plat_switch("DKR_TRACK_NMAT_CHECK", 0) != 0) {
             sTrackNmat = 2;
         }
         sNMatHashHi = plat_switch("DKR_NMAT_HASH", sTrackNmat != 0) != 0;
         // L2 and L3: 2 is the host frame test's break (rule K6: a snowflake / a wave row left out of each record)
-        sSnowPack = sNativeDraw ? plat_switch("DKR_SNOW_PACK", 0) : 0;
-        sWavePack = sNativeDraw ? plat_switch("DKR_WAVE_PACK", 0) : 0;
+        sSnowPack = sNativeDraw ? plat_switch("DKR_SNOW_PACK", plat_old_3ds()) : 0;
+        sWavePack = sNativeDraw ? plat_switch("DKR_WAVE_PACK", plat_old_3ds()) : 0;
 #ifdef PORT_NATIVE_OPS
         // The game's draw-state calls write native ops with native draws (include/port_nops.h; DKR_NATIVE_OPS=0: N64
         // commands with native draws still on).

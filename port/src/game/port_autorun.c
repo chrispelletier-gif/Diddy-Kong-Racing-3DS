@@ -516,25 +516,15 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // default when it saves >= 0.3 ms game core on its tracks (all samples agree) and core 1 rises <= 1 ms; L4 bits only
     // while core 1 stays under its frame. Checks race Whale Bay once, one lap: chk 0 wrong; each break (rule K6) chk 1
     // wrong or more, with "WRONG" in the log.
-    { "L1 track batches by material id", { "DKR_TRACK_NMAT=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
-    { "material key hash fix alone", { "DKR_NMAT_HASH=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
-    { "L2 snowflakes 16 a record (EverFrost)", { "DKR_SNOW_PACK=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
-    { "L3 wave rows packed", { "DKR_WAVE_PACK=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
-    { "L1+L2+L3", { "DKR_TRACK_NMAT=1", "DKR_SNOW_PACK=1", "DKR_WAVE_PACK=1", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
-    { "L1+L2+L3 + sky on GPU maths (L4 1)",
-      { "DKR_TRACK_NMAT=1", "DKR_SNOW_PACK=1", "DKR_WAVE_PACK=1", "DKR_GPU_LEFTOVERS=1", NULL }, -1, 1, 1, 0,
+    // Bench 26 run 89 (2026-12-02, 3ds/3ds-switch-bench-c92e9ab-bench26-22-o3ds-results.md): L1+L2+L3 (with the hash
+    // fix) passed the gates and are the Old 3DS defaults; the sky on the GPU's maths (L4 1) lost 0.2-0.5 ms game core
+    // and stays off; the L1 and L4 checks said 0 wrong (90,940 and 34,390 checks) and their K6 breaks WRONG, so those
+    // rows went. Left: L4 with and without the sky bit against the new usual (L1+L2+L3 on), as L4 15 saved a further
+    // 0.4-0.6 ms game core on both Whale Bay races but 0 on Jungle Falls and +0.2 on EverFrost (one race each), with
+    // core 1 +2.1 / -0.6 on Whale Bay (noise). Same gates.
+    { "L4 waves, snow, shadows on GPU maths (14, no sky)", { "DKR_GPU_LEFTOVERS=14", NULL }, -1, 1, 1, 0,
       BATCH_LEFTOVER },
-    { "L1+L2+L3 + all leftovers on GPU maths (L4 15)",
-      { "DKR_TRACK_NMAT=1", "DKR_SNOW_PACK=1", "DKR_WAVE_PACK=1", "DKR_GPU_LEFTOVERS=15", NULL }, -1, 1, 1, 0,
-      BATCH_LEFTOVER },
-    { "L1 track material self-check (1 lap, chk: 0 wrong)", { "DKR_TRACK_NMAT=1", "DKR_TRACK_NMAT_CHECK", NULL }, 0, 1,
-      1, 1, BATCH_LEFTOVER },
-    { "L1 track material check broken on purpose (K6, 1 lap, chk: 1 wrong)",
-      { "DKR_TRACK_NMAT=1", "DKR_TRACK_NMAT_CHECK", NULL }, 0, 2, 1, 1, BATCH_LEFTOVER },
-    { "L4 GPU leftovers self-check (1 lap, chk: 0 wrong)",
-      { "DKR_GPU_LEFTOVERS=15", "DKR_GPU_LEFTOVERS_CHECK", NULL }, 0, 1, 1, 1, BATCH_LEFTOVER },
-    { "L4 GPU leftovers check broken on purpose (K6, 1 lap, chk: 1 wrong)",
-      { "DKR_GPU_LEFTOVERS=15", "DKR_GPU_LEFTOVERS_CHECK", NULL }, 0, 2, 1, 1, BATCH_LEFTOVER },
+    { "L4 all leftovers on GPU maths (15)", { "DKR_GPU_LEFTOVERS=15", NULL }, -1, 1, 1, 0, BATCH_LEFTOVER },
     // Bench 27 (P80, 2026-12-01, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 9): the HUD's rectangles and the
     // objects' and effects' sprite tiles batched. Whale Bay twice and Jungle Falls (sSpriteHudTracks), full laps, today's
     // defaults. H (DKR_HUD_BATCH): the HUD's textures in pinned atlas pages and its colours in the corners, ~19 HUD draws
