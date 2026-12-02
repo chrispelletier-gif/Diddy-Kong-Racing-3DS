@@ -438,22 +438,13 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // The governor's per-race line ("governor: ..." in autorun_cores.txt) and the results' gov columns say what it
     // chose. Decision rules: plan section 4 (with NR 0 now the default, "row 2" there is the usual races here). Checks:
     // chk 0 wrong; each break (rule K6) chk 1 wrong, with "WRONG" / "first wrong" in the log.
-    { "NR 3 (remote vertex maths on)", { "DKR_NATIVE_REMOTE=3", NULL }, -1, 1, 1, 0, BATCH_BALANCE },
-    { "remote share 0 (NR 3, buckets still on core 1)", { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_SHARE=0", NULL }, -1, 1, 1,
-      0, BATCH_BALANCE, 1 },
-    { "remote share chosen each frame (NR 3)", { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", NULL }, -1, 1, 1, 0,
-      BATCH_BALANCE },
-    { "sound core chosen each callback (NR 0)", { "DKR_NDSP_CORE=2", NULL }, -1, 1, 1, 0, BATCH_BALANCE },
-    { "full governor (share + sound core)", { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", "DKR_NDSP_CORE=2", NULL }, -1,
-      1, 1, 0, BATCH_BALANCE },
-    { "usual, uncapped (60 cap)", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_BALANCE, 1 },
-    { "NR 3, uncapped", { "DKR_NATIVE_REMOTE=3", "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_BALANCE, 1 },
-    { "full governor, uncapped", { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", "DKR_NDSP_CORE=2", "DKR_FPS_PIN", NULL },
-      -1, 60, 1, 0, BATCH_BALANCE, 1 },
-    { "remote share self-check (1 lap, chk: 0 wrong)",
-      { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", "DKR_REMOTE_AUTO_CHECK", NULL }, 0, 1, 1, 1, BATCH_BALANCE },
-    { "remote share check broken on purpose (K6, 1 lap, chk: 1 wrong)",
-      { "DKR_NATIVE_REMOTE=3", "DKR_REMOTE_AUTO=1", "DKR_REMOTE_AUTO_CHECK", NULL }, 0, 2, 1, 1, BATCH_BALANCE },
+    // Bench 22 run 95 (2026-12-02, 91055e8, 96 races; 3ds/3ds-switch-bench-c92e9ab-bench26-22-o3ds-results.md): no lever
+    // shortens the longer core. NR 3, the auto share and the full governor move 0.3-0.8 ms off the game core but put
+    // 1-4 ms on core 1 (longer core +1 ms on Windmill Plains and EverFrost); share 0 and the sound core per callback
+    // ~+0.1..+0.7; uncapped, no row beats the usual (Jungle Falls 48.6-49.0 fps usual, 44.9-46.1 full governor). NR 0
+    // stays, the governor stays off; the remote share check passed (919 checks, 0 wrong; K6 684 wrong). Left: the sound
+    // core check pair, whose log line works ("6185 chosen, 0 misplaced, ok" / "WRONG") but whose chk cell stays 1/0
+    // (it never calls plat_check_report), so its K6 is unproven in the results.
     { "sound core self-check (1 lap, chk: 0 wrong)", { "DKR_NDSP_CORE=2", "DKR_NDSP_CORE_CHECK", NULL }, 0, 1, 1, 1,
       BATCH_BALANCE },
     { "sound core check broken on purpose (K6, 1 lap, chk: 1 wrong)", { "DKR_NDSP_CORE=2", "DKR_NDSP_CORE_CHECK", NULL },
@@ -536,26 +527,10 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // Whale Bay samples (all agree in sign), neither core up by more than 0.3 ms, checks 0 wrong, the K6 rows WRONG, and
     // no visible change (the owner's eye on the HUD and sprites: no blur or seams). Checks race Whale Bay once, one lap.
     { "H HUD batched", { "DKR_HUD_BATCH=1", NULL }, -1, 1, 1, 0, BATCH_SPRITE_HUD },
-    { "H HUD batch self-check (1 lap, chk: 0 wrong)", { "DKR_HUD_BATCH=1", "DKR_HUD_BATCH_CHECK", NULL }, 0, 1, 1, 1,
-      BATCH_SPRITE_HUD },
-    { "H HUD batch check broken on purpose (K6, 1 lap, chk: 1 wrong)",
-      { "DKR_HUD_BATCH=1", "DKR_HUD_BATCH_CHECK", NULL }, 0, 2, 1, 1, BATCH_SPRITE_HUD },
-    { "old atlas, effects + objects (measurement)", { "DKR_TEX_ATLAS=1", "DKR_TEX_ATLAS_KINDS=72", NULL }, -1, 1, 1, 0,
-      BATCH_SPRITE_HUD },
-    { "E sprite tiles batched", { "DKR_SPRITE_BATCH=1", NULL }, -1, 1, 1, 0, BATCH_SPRITE_HUD },
-    { "E sprite batch self-check (1 lap, chk: 0 wrong)", { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_BATCH_CHECK", NULL }, 0, 1,
-      1, 1, BATCH_SPRITE_HUD },
-    { "E sprite batch check broken on purpose (K6, 1 lap, chk: 1 wrong)",
-      { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_BATCH_CHECK", NULL }, 0, 2, 1, 1, BATCH_SPRITE_HUD },
-    { "S one draw a sprite (with E)", { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", NULL }, -1, 1, 1, 0,
-      BATCH_SPRITE_HUD },
-    { "S sprite run self-check (1 lap, chk: 0 wrong)",
-      { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", "DKR_SPRITE_RUN_CHECK", NULL }, 0, 1, 1, 1, BATCH_SPRITE_HUD },
-    { "S sprite run check broken on purpose (K6, 1 lap, chk: 1 wrong)",
-      { "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", "DKR_SPRITE_RUN_CHECK", NULL }, 0, 2, 1, 1, BATCH_SPRITE_HUD },
-    { "H+E+S", { "DKR_HUD_BATCH=1", "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", NULL }, -1, 1, 1, 0, BATCH_SPRITE_HUD },
-    { "H+E+S, second sample", { "DKR_HUD_BATCH=1", "DKR_SPRITE_BATCH=1", "DKR_SPRITE_RUN=1", NULL }, -1, 1, 1, 0,
-      BATCH_SPRITE_HUD },
+    // Bench 27 run 94 (2026-12-01, 91055e8, unsent; files from the SD card): H saved core 1 0.7-1.0 ms on Whale Bay
+    // (0.3 Jungle Falls) with the game core flat; E, S and H+E+S put 0.2-0.8 ms on the game core (the limit) and lose;
+    // the old atlas measurement ~0; all six checks passed (H 14,315 / E 15,283 / S 594 checks 0 wrong, each K6 1 wrong);
+    // texture hitches 0, texture failures 0. Left: H again, for its default once the owner has looked at the HUD.
     // Bench 28 (P53 round 3, 2026-12-02, proposals/3ds-race-start-hub-hitch-plan.md): the race start's ~12 frames of
     // 75-84 ms (runs 88-90, #678) were the level's textures copied to VRAM 16 a frame; DKR_LOAD_VRAM (default on an Old
     // 3DS) copies them all at the load's end, behind the black screen. Whale Bay, Jungle Falls and the story mode's hub
