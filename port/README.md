@@ -695,6 +695,27 @@ status shows the bench row's whole name; when the page runs out of rows the grap
 build checks this (`DKR_PROF_TERM_CHECK=1 port/build/host/dkr`, run by CI): every page, with the longest status of
 each kind of run, on both consoles' layouts, must fit with no line lost.
 
+The profiler's page 1 (`DKR_PROF_VERDICT`, default 1, 2026-12-02; owner's ask: say what we learn and what to work on
+next). Four pages: PROFILER, CORES (the page above, without the test run's status, so its spare, CPU and graph key lines
+always show), DRAW KINDS and OBJECTS. Page 1 answers, in this order: how fast against the target (`41.8 fps, aim 60:
+held back by core 1`, or `57.9 of 60 fps` within 10% of it), which part was the slowest how often, a bar per part
+(game core, core 1 on an Old 3DS or core 2 on a New 3DS, GPU: busy ms a frame, the bar's full width 1.5 budgets, a white
+line at the budget, the limit in gold), what to cut to reach the target (or the spare time when nothing is over), each
+part's three biggest costs (`top:`; the game core: logic, walk, build, sound; core 1: the backend by record type and the
+sound callback; core 2: the draw kinds; the GPU: fill, lists, copy), on a switch bench row the race so far against the
+usual race on the same track (`vs usual:`, negative is faster), then the checks, hitches and loads and the test run's
+status. When the status needs rows the checks row gives way first, then the other parts' top rows. A check gone wrong
+replaces the verdict (`CHECK FAILED: <check>`): numbers from a broken run mislead. `DKR_PROF_VERDICT=0` gives the three
+pages before.
+
+`DKR_PROF_SORT_LIMIT` (default 1) sorts DRAW KINDS and OBJECTS by the limit's column (game core: `bld` / `logic`; core 1
+or 2: `rdp`; GPU: `tris`), draws that column's head in gold and says so on a last row. `DKR_PROF_VERDICT_CHECK=1` (test
+builds) compares page 1's three bars once a second with the core counters of the same second (a mismatch goes to the
+self-checks; 2 leaves core 1's sound callback out on purpose, rule K6). Host checks run by CI:
+`DKR_PROF_TERM_CHECK=1` covers page 1 in every case on both consoles (and fails on purpose with the verdict one column
+too long), `DKR_PROF_VERDICT_TEST=1` checks page 1's rules against hand-worked answers (and fails on purpose with the
+limit picked by the smallest busy time and core 1's sound left out).
+
 A page flip and the once-a-second update redraw the readout from a cache of its panels (`DKR_BS_PANEL_CACHE`, default
 1): the background, the panels, the graph's dim fill and its 60/30 fps labels are drawn once per look, and each redraw
 copies them and draws only the bars and the text over them. The panels' gradients were most of a redraw's time (on a

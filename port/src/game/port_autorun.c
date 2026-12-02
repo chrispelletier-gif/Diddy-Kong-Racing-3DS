@@ -2217,6 +2217,32 @@ void port_autorun_result_cells(char *out, int size) {
 }
 
 /* Writes the results line of the race that just ended. stats may be NULL (the race never got going). */
+/* DKR_PROF_VERDICT's "vs usual" (the profiler's page 1): the usual race's core means on each track of this run (game
+ * core, the renderer's core with core 1's sound callback, GPU: busy ms a frame), for the switch bench's other rows on
+ * the same track. Cleared when a run starts. */
+#define USUAL_TRACKS 128
+static float sUsualMs[USUAL_TRACKS][3];
+static u8 sUsualSet[USUAL_TRACKS];
+
+int port_autorun_usual_delta(double delta[3]) {
+    ProfCoreStats cores;
+    const Race *race = &sRaces[sNext];
+    s32 slot = race->track & (USUAL_TRACKS - 1);
+    delta[0] = delta[1] = delta[2] = 0.0;
+    if (sEnabled <= 0 || sMode != MODE_SWITCH || sPhase != PHASE_RACING || sNext >= sNumRaces || race->config <= 0 ||
+        !sUsualSet[slot]) {
+        return 0;
+    }
+    prof_core_window_read(&cores); /* (this race so far, counted as the usual race was) */
+    if (cores.frames == 0) {
+        return 0;
+    }
+    delta[0] = cores.ms[PROF_CORE_GAME] - sUsualMs[slot][0];
+    delta[1] = (cores.core1Ms > 0.0 ? cores.core1Ms : cores.ms[PROF_CORE_RENDER]) - sUsualMs[slot][1];
+    delta[2] = cores.ms[PROF_CORE_GPU] - sUsualMs[slot][2];
+    return 1;
+}
+
 static void record_result(const char *outcome, s32 position, const ProfStats *stats) {
     static char header[1536];
     static char line[1536];
@@ -2315,6 +2341,13 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
         bzero(&cores, sizeof(cores));
     } else {
         prof_core_window_read(&cores);
+        if (sMode == MODE_SWITCH && race->config == 0 && cores.frames > 0 && str_equal(outcome, "finished")) {
+            s32 slot = race->track & (USUAL_TRACKS - 1);
+            sUsualMs[slot][0] = (float) cores.ms[PROF_CORE_GAME];
+            sUsualMs[slot][1] = (float) (cores.core1Ms > 0.0 ? cores.core1Ms : cores.ms[PROF_CORE_RENDER]);
+            sUsualMs[slot][2] = (float) cores.ms[PROF_CORE_GPU];
+            sUsualSet[slot] = 1;
+        }
     }
     plat_snprintf(line + length, sizeof(line) - length, ",%.2f,%.2f,%.1f,%.1f,%d,%s", cores.ms[PROF_CORE_GAME],
                   cores.ms[PROF_CORE_RENDER], cores.ceilingFps, cores.ceilingLow1Fps, cores.ceilingPct60,
@@ -2480,6 +2513,7 @@ static void init(void) {
     }
     build_race_list();
     sTimeoutSeconds = plat_getenv("DKR_AUTORUN_TIMEOUT") ? port_atoi(plat_getenv("DKR_AUTORUN_TIMEOUT")) : 300;
+    bzero(sUsualSet, sizeof(sUsualSet));
     sRun = 1;
     sNext = 0;
     sFinished = 0;

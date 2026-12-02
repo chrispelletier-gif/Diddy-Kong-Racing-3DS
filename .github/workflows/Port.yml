@@ -480,6 +480,8 @@ jobs:
         run: DKR_PROF_TERM_CHECK=1 port/build/host/dkr
       - name: Check the PROFILER page's core 1 against the core window's (DKR_PROF_CORE_PAGE, broken once on purpose)
         run: DKR_PROF_CORE1_TEST=1 port/build/host/dkr
+      - name: Check the profiler's page 1 against hand-worked answers (DKR_PROF_VERDICT, broken once on purpose)
+        run: DKR_PROF_VERDICT_TEST=1 port/build/host/dkr
       - name: Profiler panel cache
         # P59 A: the readout drawn from its cached panels (DKR_BS_PANEL_CACHE) matches the old way pixel for pixel, in
         # every look, page and graph state, and a look change rebuilds the cache (host/bottom_preview.c)

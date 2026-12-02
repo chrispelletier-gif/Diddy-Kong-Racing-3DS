@@ -231,6 +231,7 @@ static void backend_thread(void *arg);
  * frame go. Two clock reads a record on timed frames only. Totals never reset; each reader keeps where it last read.
  */
 enum { MIX_PIECES, MIX_DRAWS, MIX_MODELS, MIX_TEXTURES, MIX_FRAME, MIX_CLOSE, MIX_OTHER, MIX_COUNT };
+_Static_assert(MIX_COUNT == GFX_SPLIT_PARTS, "gfx_split.h GFX_SPLIT_PARTS");
 static const char *const sMixNames[MIX_COUNT] = { "native pieces", "draws", "model/mesh", "textures",
                                                   "frame start/end", "batch close", "other" };
 static volatile unsigned long long sMixTicks[MIX_COUNT];
@@ -295,6 +296,26 @@ static void msplit_take(int reader, unsigned long long delta[GFXB_MSPLIT_COUNT],
     *reads = allReads - sMsplitReadReads[reader];
     sMsplitReadDraws[reader] = allDraws;
     sMsplitReadReads[reader] = allReads;
+}
+
+/* DKR_PROF_VERDICT: the backend's ms a timed frame by record type since the profiler's page 1 last asked (its own
+ * marks: the log's and the core window's readers are left alone), with each type's short name; returns the frames
+ * timed (0: none, ms all 0). */
+int gfx_split_backend_parts(double ms[GFX_SPLIT_PARTS], const char **names) {
+    static const char *const sShortNames[MIX_COUNT] = { "pieces", "draws", "models", "textures", "frame", "close",
+                                                        "other" };
+    static unsigned long long readTicks[MIX_COUNT];
+    static unsigned int readFrames;
+    double perTick = 1e3 / (double) plat_ticks_per_second();
+    unsigned int frames = sMixFrames - readFrames, k;
+    readFrames += frames;
+    for (k = 0; k < MIX_COUNT; k++) {
+        unsigned long long now = sMixTicks[k];
+        ms[k] = frames ? (now - readTicks[k]) * perTick / frames : 0.0;
+        readTicks[k] = now;
+        names[k] = sShortNames[k];
+    }
+    return (int) frames;
 }
 
 int gfx_split_backend_mix(int reader, char *out, int size) {

@@ -220,6 +220,9 @@ s32 port_autorun_active(void);
 s32 port_autorun_title(void);
 /* The longest status a test run can show on the profiler (port_profile.c prof_term_check) */
 int port_autorun_longest_status(int which, int sample, char *text, int size);
+/* DKR_PROF_VERDICT: on a switch bench row's race, this race so far minus the usual race on the same track (game core,
+ * renderer's core, GPU: busy ms a frame); returns 0 (delta all 0) when there is no such race to compare with. */
+int port_autorun_usual_delta(double delta[3]);
 s32 port_autorun_drives(void);
 s32 port_autorun_time_trial(void);
 s32 port_autorun_quit_race(void);

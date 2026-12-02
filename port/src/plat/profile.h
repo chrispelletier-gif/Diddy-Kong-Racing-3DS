@@ -177,6 +177,7 @@ typedef struct ProfCoreStats {
     int limitPct[PROF_CORE_COUNT];
     double ceilingFps, ceilingLow1Fps;
     int ceilingPct60;
+    double core1Ms; /* DKR_PROF_VERDICT: core 1's busy ms a frame with its sound callback (P73), 0 without the split */
 } ProfCoreStats;
 void prof_core_window_start(void);
 void prof_core_window_read(ProfCoreStats *out);
@@ -193,9 +194,15 @@ void prof_unison_map(char *cells, int size);
 void prof_set_status(const char *text);
 
 /* The PC's check that every page of the terminal-font readout fits its 47 columns and 14 lines: 0 when it does. */
-int prof_term_check(char *report, int size);
+int prof_term_check(char *report, int size, int term_break);
 /* The PC preview's PROFILER page in the terminal font, for a New 3DS or an Old 3DS (renderer on the game's core). */
 void prof_term_preview(int oldLayout, char *out, int size);
+/* DKR_PROF_VERDICT's pages for the approved mockups' second (0-2 page 1: Old 3DS uncapped, Old 3DS 30 fps, New 3DS 60;
+ * 3 CORES, 4 DRAW KINDS, 5 OBJECTS), fitted to the terminal; returns 0 past the last. */
+int prof_verdict_preview(int which, char *out, int size);
+/* The PC's verdict test (DKR_PROF_VERDICT_TEST): page 1's rules against hand-worked answers; broken (rule K6) must be
+ * reported. Returns the mismatches. */
+int prof_verdict_test(int broken, char *report, int size);
 /* P59 C: whether the readout is shown, its page, and when it was last tapped (plat_time_ns; 0: never). */
 void prof_monitor_state(int *shown, int *page, unsigned long long *lastTapNs);
 

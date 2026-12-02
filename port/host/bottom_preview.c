@@ -163,8 +163,8 @@ static void cache_draw(int area) {
 }
 
 static int panel_cache_test(void) {
-    static char summary[2][1024];
-    const char *pages[4];
+    static char summary[2][1024], verdict[6][1536];
+    const char *pages[10];
     unsigned builds, checks, wrong, before, unused;
     int look, graph, page, missed = 0;
     prof_term_preview(0, summary[0], (int) sizeof(summary[0]));
@@ -173,6 +173,10 @@ static int panel_cache_test(void) {
     pages[1] = summary[1];
     pages[2] = sTermKinds;
     pages[3] = sTermObjects;
+    for (page = 0; page < 6; page++) { /* DKR_PROF_VERDICT's pages: page 1's bars are ink too */
+        prof_verdict_preview(page, verdict[page], (int) sizeof(verdict[page]));
+        pages[4 + page] = verdict[page];
+    }
     bs_set_grid(1);
     for (look = 0; look < 8; look++) {
         apply_look(look);
@@ -182,7 +186,7 @@ static int panel_cache_test(void) {
             } else {
                 bs_set_frame_graph(NULL, NULL, 0);
             }
-            for (page = 0; page < 4; page++) {
+            for (page = 0; page < 10; page++) {
                 bs_set_overlay(pages[page]);
                 cache_draw(BS_AREA_TOP); /* builds the cache (or not, if the key is the same) */
                 cache_draw(BS_AREA_TOP); /* from the cache */
@@ -311,7 +315,20 @@ void host_bottom_preview(const char *dir) {
      * late (50 ms): 1 / (0.95 x 33.3 + 0.05 x 50) ms = 29.3 fps. The kinds (2b) add up to the page totals (2d) and the
      * objects (2c) to the kinds' racers and objects rows.
      */
-    if (plat_switch("DKR_PROF_TERM", 1)) {
+    if (plat_switch("DKR_PROF_TERM", 1) && plat_switch("DKR_PROF_VERDICT", 1)) {
+        /* DKR_PROF_VERDICT's four pages (port_profile.c prof_verdict_preview), from the approved mockups' second
+           (3ds/profiler-rework/): page 1 on an Old 3DS uncapped (a switch bench row), at 30 fps (spikes) and on a New
+           3DS (the GPU), then CORES, DRAW KINDS and OBJECTS sorted by core 1's column */
+        static const char *const sNames[6] = { "2a_monitor_profiler", "2a_monitor_profiler_30",
+                                               "2a_monitor_profiler_new3ds", "2d_monitor_cores_old3ds",
+                                               "2b_monitor_kinds", "2c_monitor_objects" };
+        static char page[1536];
+        int which;
+        for (which = 0; prof_verdict_preview(which, page, (int) sizeof(page)); which++) {
+            bs_set_overlay(page);
+            save(dir, sNames[which]);
+        }
+    } else if (plat_switch("DKR_PROF_TERM", 1)) {
         /* the terminal font's three pages (port_profile.c show_term_page): the same second, every kind, 12 objects */
         /* the summary as port_profile.c lays it out, during the switch bench's longest row, on both consoles */
         {

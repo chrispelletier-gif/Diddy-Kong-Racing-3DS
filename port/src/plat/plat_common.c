@@ -829,6 +829,14 @@ static unsigned sChecksRun, sChecksWrong;
 static const char *volatile sFirstWrong;
 static volatile unsigned sChecksEpoch;
 
+/* The profiler's page 1 (DKR_PROF_VERDICT): the totals so far, read without starting them again. */
+void plat_checks_peek(unsigned *run, unsigned *wrong, const char **firstWrong) {
+    const char *first = sFirstWrong;
+    *run = __atomic_load_n(&sChecksRun, __ATOMIC_RELAXED);
+    *wrong = __atomic_load_n(&sChecksWrong, __ATOMIC_RELAXED);
+    *firstWrong = first != NULL ? first : "";
+}
+
 unsigned plat_checks_epoch(void) {
     return sChecksEpoch;
 }

@@ -84,6 +84,10 @@ unsigned int gfx_split_unison(unsigned long long *ns);
 /* P54 DKR_BACKEND_MIX: the backend's ms a timed frame by record type since this reader (0 the log, 1 the core window)
  * last asked, as one line; returns its length (0: no frame timed). */
 int gfx_split_backend_mix(int reader, char *out, int size);
+/* DKR_PROF_VERDICT: the same by record type for the profiler's page 1 (its own marks), each type's short name ("draws",
+ * "models", ...); returns the frames timed since the last call. */
+#define GFX_SPLIT_PARTS 7
+int gfx_split_backend_parts(double ms[GFX_SPLIT_PARTS], const char **names);
 /* P57 E DKR_FRAME_PARTS: the backend's frame start/end split into parts (ms a timed frame since this reader last asked)
  * and their self-check (DKR_FRAME_PARTS_CHECK), as one line; returns its length (0: no frame timed). */
 int gfx_split_frame_parts(int reader, char *out, int size);
