@@ -4970,10 +4970,60 @@ int gfxb_model_mtx2_ok(void) {
 /* Before a two-matrix draw (model_draw_begin, after set_model_uniforms gave the camera offset): the second matrix's
  * four rows, mapped to the 3DS screen and moved by the same camera offset as the first (set_model_uniforms), written
  * twice as the other uniforms are. */
+/*
+ * P84 B (DKR_MTX2_MEMO, default 1): a kart's draws share one second matrix, so it is written only when it, the camera
+ * offset or the 3D width changed since it was last written, or something else wrote over its stab rows since (the
+ * sprite table program rewrites all of stab: draw_table_gpu forgets the memo), or a new frame began (the HOME menu,
+ * a GPU reset). The waves use stab rows 0..53 only. DKR_MTX2_MEMO_CHECK=1: every memo hit works the rows out anyway
+ * and compares them with what the GPU holds in those rows (sMtx2Gpu, which the sprite table's writes update too); a
+ * difference is counted ("second matrix memo: N wrong") and the rows are written. =2 breaks the memo on purpose (rule
+ * K6): the sprite table no longer forgets it, so a frame with a sprite table draw between two kart draws must report
+ * WRONG.
+ */
+static int sMtx2MemoOn = 1, sMtx2MemoValid, sMtx2MemoCheck;
+static float sMtx2MemoIn[4][4], sMtx2MemoScale;
+static double sMtx2MemoCam[3];
+static unsigned int sMtx2MemoHits, sMtx2MemoWrites, sMtx2MemoWrong, sMtx2MemoLogFrame;
+
+/* What the GPU holds in the second matrix's rows as far as the check knows: written by mtx2_uniforms_write and by the
+ * sprite table (mtx2_rows_seen), so the check sees a sprite table's rows that the memo missed. */
+static C3D_FVec sMtx2Gpu[4];
+
+static void mtx2_rows_seen(int first, const C3D_FVec *rows, int count) {
+    int k;
+    if (sMtx2Loc < 0) {
+        return;
+    }
+    for (k = 0; k < 4; k++) {
+        int at = sMtx2Loc + k - first;
+        if (at >= 0 && at < count) {
+            sMtx2Gpu[k] = rows[at];
+        }
+    }
+}
+
+static inline void mtx2_memo_forget(int bySpriteTable) {
+#ifndef PORT_RELEASE
+    if (bySpriteTable && sMtx2MemoCheck == 2) {
+        return; // Broken on purpose (K6)
+    }
+#else
+    (void) bySpriteTable;
+#endif
+    sMtx2MemoValid = 0;
+}
+
 static void PLAT_COLD mtx2_uniforms_write(void) {
     C3D_FVec v[4];
     double rows[4][4];
-    int r, k, t;
+    int r, k, t, hit;
+    hit = sMtx2MemoOn && sMtx2MemoValid && sMtx2MemoScale == sScale3D && sMtx2MemoCam[0] == sLastCam[0] &&
+          sMtx2MemoCam[1] == sLastCam[1] && sMtx2MemoCam[2] == sLastCam[2] &&
+          memcmp(sMtx2MemoIn, sMtx2, sizeof(sMtx2)) == 0;
+    if (hit && !sMtx2MemoCheck) {
+        sMtx2MemoHits++;
+        return;
+    }
     for (r = 0; r < 4; r++) {
         rows[0][r] = sMtx2[r][1];
         rows[1][r] = -(double) sMtx2[r][0] * sScale3D;
@@ -4987,9 +5037,32 @@ static void PLAT_COLD mtx2_uniforms_write(void) {
         v[k].z = (float) rows[k][2];
         v[k].w = (float) tr;
     }
+    if (hit) {
+        // DKR_MTX2_MEMO_CHECK: the memo said skip; the GPU must already have these rows
+        if (memcmp(v, sMtx2Gpu, sizeof(v)) == 0) {
+            sMtx2MemoHits++;
+            return;
+        }
+        sMtx2MemoWrong++;
+    }
     C3Di_UpdateContext(); // citro3d's waiting settings first, so the words land after them
     for (t = 0; t < 2; t++) {
         wave_unif_words(sMtx2Loc, v, 4);
+    }
+    memcpy(sMtx2Gpu, v, sizeof(v));
+    memcpy(sMtx2MemoIn, sMtx2, sizeof(sMtx2));
+    sMtx2MemoCam[0] = sLastCam[0], sMtx2MemoCam[1] = sLastCam[1], sMtx2MemoCam[2] = sLastCam[2];
+    sMtx2MemoScale = sScale3D;
+    sMtx2MemoValid = 1;
+    sMtx2MemoWrites++;
+}
+
+/* Once a frame (gfxb_start_frame): forgets the memo, and logs its counts now and then. */
+static void mtx2_memo_frame(void) {
+    sMtx2MemoValid = 0;
+    if (++sMtx2MemoLogFrame % 900 == 0 && sMtx2MemoHits + sMtx2MemoWrites != 0) {
+        plat_log("second matrix memo: %u written, %u skipped, %u wrong%s", sMtx2MemoWrites, sMtx2MemoHits,
+                 sMtx2MemoWrong, sMtx2MemoCheck ? (sMtx2MemoCheck == 2 ? " (check, broken on purpose)" : " (check)") : "");
     }
 }
 
@@ -5247,6 +5320,10 @@ static void read_switches(void) {
                     plat_switch("DKR_KART_KIT", 0) != 0 || plat_switch("DKR_KART_KIT_CHECK", 0) != 0; // (P77: the kit
                     // draws its heads with the two-matrix program, so its hang test is armed as with DKR_KART_MTX2)
     raw_read_switches(); // DKR_RAW_REGS, DKR_RAW_REGS_CHECK
+    sMtx2MemoOn = plat_switch("DKR_MTX2_MEMO", 1) != 0; // P84 B
+#ifndef PORT_RELEASE
+    sMtx2MemoCheck = plat_switch("DKR_MTX2_MEMO_CHECK", 0);
+#endif
     sStereoOnce = plat_switch("DKR_STEREO_ONCE", plat_stereo_once_setting()) != 0;
 #ifdef PICA_ALL
     // Off in the PICA_ALL build (user 2026-11-06): test run #430 (4x, 800 pixels) spent 80-100% of its frames at the
@@ -5323,6 +5400,7 @@ void gfxb_frame_parts_totals(unsigned long long ticks[GFXB_FPART_COUNT], unsigne
 
 void gfxb_start_frame(void) {
     FrameSlot *slot;
+    mtx2_memo_frame(); // P84 B
     sFpOn = gGfxbFramePartsOn && plat_switch("DKR_FRAME_PARTS", 1) != 0;
     if (sFpOn) {
         sFpLast = plat_ticks();
@@ -8667,6 +8745,10 @@ static int __attribute__((noinline)) draw_table_gpu(const GfxDrawState *state, c
     }
     sWaveTabFrame = -1; // the wave tables and tile share stab's rows (waves.v.pica): written again at the next wave draw
     sWaveTileNew = 1;
+    mtx2_memo_forget(1); // P84 B: and the second matrix's rows (54..57)
+    if (sMtx2MemoCheck) {
+        mtx2_rows_seen(sStabLoc, sRows, numGroups * GFX_TAB_ROWS);
+    }
     if (sVfmtBound != VFMT_STAB) {
         bind_vertex_format(VFMT_STAB);
     }
