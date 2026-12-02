@@ -45,7 +45,7 @@
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
  *                                     23 (stamp, rdp sound and material send checks), 4 Bench 24 (kart kit), 5 Bench
  *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD),
- *                                     8 Bench 28 (race start and hub entry));
+ *                                     8 Bench 28 (race start and hub entry), 9 Bench 29 (draw cost));
  *                                     New 3DS: 9 the 3D bench, 10 the Intro line check; the Test run menu's
  *                                     buttons start
  *                                     them on the console, no env.txt needed).
@@ -230,6 +230,7 @@ enum BenchBatch {
     BATCH_LEFTOVER, // 2026-12-01, Bench 26: P79 leftover records (track materials, snow, waves, GPU leftovers)
     BATCH_SPRITE_HUD, // 2026-12-01, Bench 27: P80 HUD and sprite batching (DKR_HUD_BATCH, DKR_SPRITE_BATCH, _RUN)
     BATCH_RACE_START, // 2026-12-02, Bench 28: P53 round 3, the race start's and hub entry's VRAM copies (DKR_LOAD_VRAM)
+    BATCH_DRAW_COST, // 2026-12-02, Bench 29: P84 core 1 draw cost (DKR_RAW_GROUPS, DKR_MTX2_MEMO)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -250,6 +251,7 @@ static const struct {
     { "Bench 26: leftover draws", 0 },
     { "Bench 27: sprites + HUD", 0 },
     { "Bench 28: race start", 0 },
+    { "Bench 29: draw cost", 1 }, // (its memo check rows draw with the sprite table shader)
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
 };
@@ -566,6 +568,30 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // start that still hitches has another cause, which the hitch lines then name.
     { "old way: VRAM copies in the race (LOAD_VRAM 0)", { "DKR_LOAD_VRAM", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
     { "control: no VRAM copies (TEX_VRAM 0)", { "DKR_TEX_VRAM", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
+    // Bench 29 (P84, 2026-12-02, proposals/3ds-core1-draw-cost-p84-plan.md): core 1's per-draw cost. A (DKR_RAW_GROUPS):
+    // a draw whose settings differ from the last draw's gets only the settings groups that changed, not the whole
+    // ~102-word block (backend replay: 168 -> 136 command words a draw). B (DKR_MTX2_MEMO, default on): the kart kit's
+    // second matrix written only when it changed; its row races the old way. Whale Bay twice and Jungle Falls
+    // (sDrawCostTracks), full laps. Read core 1 ms (the idle map's backend own), the backend records line (model/mesh
+    // state and uniforms, and its new "sound callback inside them"), the log's "raw settings groups" and "second matrix
+    // memo" lines, and GPU ms. Gates: A >= 0.4 ms core 1 saved on both Whale Bay samples, game core and GPU not up by
+    // more than 0.3 ms, no visible change; B's old-way row must cost core 1 (else the memo is moot but harmless). The NR 3
+    // rows say whether cheaper records make moving vertex maths to core 1 pay (runs 81/84: game -0.8, core 1 +3.1..3.7).
+    // Uncapped rows: the ceiling. Checks (Whale Bay, one lap): 0 wrong; K6 rows WRONG. The memo's check rows turn the
+    // sprite table on (its draws are what overwrite the second matrix's rows).
+    { "A settings by changed groups", { "DKR_RAW_GROUPS=1", NULL }, -1, 1, 1, 0, BATCH_DRAW_COST },
+    { "B second matrix memo off (old way)", { "DKR_MTX2_MEMO", NULL }, -1, 0, 1, 0, BATCH_DRAW_COST },
+    { "A + NR 3 (remote vertex maths)", { "DKR_RAW_GROUPS=1", "DKR_NATIVE_REMOTE=3", NULL }, -1, 1, 1, 0,
+      BATCH_DRAW_COST },
+    { "NR 3 alone", { "DKR_NATIVE_REMOTE=3", NULL }, -1, 1, 1, 0, BATCH_DRAW_COST },
+    { "usual, uncapped (60 cap)", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_DRAW_COST },
+    { "A, uncapped (60 cap)", { "DKR_FPS_PIN", "DKR_RAW_GROUPS=1", NULL }, -1, 60, 1, 0, BATCH_DRAW_COST },
+    { "A groups self-check (1 lap, chk: 0 wrong)", { "DKR_RAW_GROUPS_CHECK", NULL }, 0, 1, 1, 1, BATCH_DRAW_COST },
+    { "A groups check broken on purpose (1 lap, K6)", { "DKR_RAW_GROUPS_CHECK", NULL }, 0, 2, 1, 1, BATCH_DRAW_COST },
+    { "B memo self-check (1 lap, chk: 0 wrong)", { "DKR_MTX2_MEMO_CHECK", "DKR_SPRITE_TABLE=1", NULL }, 0, 1, 1, 1,
+      BATCH_DRAW_COST },
+    { "B memo check broken on purpose (1 lap, K6)", { "DKR_MTX2_MEMO_CHECK", "DKR_SPRITE_TABLE=1", NULL }, 0, 2, 1, 1,
+      BATCH_DRAW_COST },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -692,6 +718,8 @@ static const s8 sIntroLineTracks[] = { ASSET_LEVEL_JUNGLEFALLS };
 static const s8 sLeftoverTracks[] = { 8, 29, 13, 8 };
 /* Bench 27 (P80 sprites and HUD): Whale Bay, Jungle Falls, Whale Bay again. */
 static const s8 sSpriteHudTracks[] = { 8, 29, 8 };
+/* Bench 29 (P84 draw cost): Whale Bay, Jungle Falls, Whale Bay again. */
+static const s8 sDrawCostTracks[] = { 8, 29, 8 };
 /* Bench 28 (P53 round 3): Whale Bay (the worst start), Jungle Falls (the lightest) and the story mode's hub entry. */
 static const s8 sRaceStartTracks[] = { 8, 29, ASSET_LEVEL_CENTRALAREAHUB };
 static const s8 *batch_tracks(s32 batch) {
@@ -703,6 +731,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_LEFTOVER                         ? sLeftoverTracks
            : batch == BATCH_SPRITE_HUD                       ? sSpriteHudTracks
            : batch == BATCH_RACE_START                       ? sRaceStartTracks
+           : batch == BATCH_DRAW_COST                        ? sDrawCostTracks
                                                              : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
@@ -715,6 +744,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_LEFTOVER                         ? (s32) ARRAY_COUNT(sLeftoverTracks)
                             : batch == BATCH_SPRITE_HUD                       ? (s32) ARRAY_COUNT(sSpriteHudTracks)
                             : batch == BATCH_RACE_START                       ? (s32) ARRAY_COUNT(sRaceStartTracks)
+                            : batch == BATCH_DRAW_COST                        ? (s32) ARRAY_COUNT(sDrawCostTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }

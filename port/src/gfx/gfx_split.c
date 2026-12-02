@@ -234,6 +234,11 @@ enum { MIX_PIECES, MIX_DRAWS, MIX_MODELS, MIX_TEXTURES, MIX_FRAME, MIX_CLOSE, MI
 static const char *const sMixNames[MIX_COUNT] = { "native pieces", "draws", "model/mesh", "textures",
                                                   "frame start/end", "batch close", "other" };
 static volatile unsigned long long sMixTicks[MIX_COUNT];
+/* P84 D: the sound callback's time that landed inside the timed records (the helper on core 1 preempts the backend:
+ * its time is inside whichever record was running; audio_ndsp.c adds each callback's time when it ends), so the
+ * record buckets can be read without it. A plain counter read around each timed record: no extra clock reads. */
+static volatile unsigned long long sMixSoundNs;
+static unsigned long long sMixSoundRead[2];
 static volatile unsigned int sMixFrames;
 static unsigned long long sMixReadTicks[2][MIX_COUNT];
 static unsigned int sMixReadFrames[2], sMixCount;
@@ -304,6 +309,7 @@ int gfx_split_backend_mix(int reader, char *out, int size) {
     }
     sMixReadFrames[reader] += frames;
     if (frames == 0 || size <= 0) {
+        sMixSoundRead[reader] = sMixSoundNs; // P84 D: a "from here" read moves this mark too
         if (plat_switch("DKR_MSPLIT_FROM_HERE", 1) != 0) {
             unsigned long long delta[GFXB_MSPLIT_COUNT];
             unsigned int draws, reads;
@@ -319,7 +325,11 @@ int gfx_split_backend_mix(int reader, char *out, int size) {
         at += plat_snprintf(out + at, size - at, "%s %s %.2f", k ? "," : "", sMixNames[k], ms[k]);
     }
     if (at < size) {
-        at += plat_snprintf(out + at, size - at, " (%u frames timed)", frames);
+        // P84 D: of which the sound callback (on core 1 it preempts the backend, inside whichever record runs)
+        unsigned long long sound = sMixSoundNs;
+        at += plat_snprintf(out + at, size - at, " (%u frames timed; sound callback inside them %.2f)", frames,
+                            (double) (sound - sMixSoundRead[reader]) / 1e6 / frames);
+        sMixSoundRead[reader] = sound;
     }
     {
         // P61 M3: the model and mesh draws' parts (gfx_c3d.c), less the clock reads that timed them; and the
@@ -706,7 +716,7 @@ static void backend_thread(void *arg) {
           do {
             SplitRecord *rec;
             unsigned int op, bytes;
-            unsigned long long mixStart;
+            unsigned long long mixStart, mixSoundAt;
             int mixKind = MIX_OTHER;
             void *p;
             rec = (SplitRecord *) (sRing + RING_AT(tail));
@@ -725,6 +735,7 @@ static void backend_thread(void *arg) {
                 gGfxbFramePartsOn = sMixOn; // P57 E: the frame start and end's parts
             }
             mixStart = sMixOn ? plat_ticks() : 0;
+            mixSoundAt = gPortSoundCore1InBackendNs; // P84 D
             if (sBackendPrefetch && tail + bytes != head) {
                 // v31 (DKR_BACKEND_PREFETCH): the next record's first 256 bytes (a native piece's header: state,
                 // matrices, axes) start coming over from the walk's core under this record's work. A hint only.
@@ -891,6 +902,7 @@ static void backend_thread(void *arg) {
             }
             if (mixStart != 0) {
                 sMixTicks[mixKind] += plat_ticks() - mixStart;
+                sMixSoundNs += gPortSoundCore1InBackendNs - mixSoundAt;
                 if (op == OP_END) {
                     sMixFrames++;
                     sMixOn = 0;

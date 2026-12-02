@@ -5041,9 +5041,11 @@ static void PLAT_COLD mtx2_uniforms_write(void) {
         // DKR_MTX2_MEMO_CHECK: the memo said skip; the GPU must already have these rows
         if (memcmp(v, sMtx2Gpu, sizeof(v)) == 0) {
             sMtx2MemoHits++;
+            plat_check_report("second matrix memo", 0);
             return;
         }
         sMtx2MemoWrong++;
+        plat_check_report("second matrix memo", 1); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
     }
     C3Di_UpdateContext(); // citro3d's waiting settings first, so the words land after them
     for (t = 0; t < 2; t++) {
