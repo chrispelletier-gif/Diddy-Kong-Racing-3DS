@@ -816,13 +816,14 @@ jobs:
         # draw identical frames with its self-check on (DKR_KART_RESIDENT_CHECK=1: every kept draw made again the usual
         # way and compared), on top of slim kart runs with the Old 3DS defaults, and report 0 wrong. Modes 2 and 3 are
         # the check broken on purpose (rule K6: changed vertices taken as unchanged; a kept box too small) and must
-        # report it.
+        # report it. DKR_KART_KIT=0: the kart kit (Old 3DS default on both sides since 0540aad) draws karts without
+        # these records, so the check keeps the kit off to reach the resident path (still used when the kit is off).
         run: |
-          DKR_HOST_OLD3DS=1 DKR_KART_BATCH=2 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+          DKR_HOST_OLD3DS=1 DKR_KART_KIT=0 DKR_KART_BATCH=2 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_KART_RESIDENT_CHECK=1 --only levels \
             --out "$RUNNER_TEMP/kart-resident" --max-images 0 --no-repeat-check --fail-on-diff
           for m in 2 3; do
-            DKR_HOST_OLD3DS=1 DKR_KART_BATCH=2 python3 port/tools/frame_regression.py \
+            DKR_HOST_OLD3DS=1 DKR_KART_KIT=0 DKR_KART_BATCH=2 python3 port/tools/frame_regression.py \
               --rom "$RUNNER_TEMP/rom/baserom.z64" --head port/build/host/dkr --head-env DKR_KART_RESIDENT_CHECK=$m \
               --only levels --out "$RUNNER_TEMP/kart-resident-broken$m" --max-images 0 --no-repeat-check
           done
