@@ -3320,7 +3320,6 @@ static COLD void read_switches_now(void) {
     // P60 D: sprite tiles as points, the GPU's geometry shader making their corners (1: the backend's CPU makes them,
     // 2: the geometry shader where it can). Off by default until an Old 3DS bench has raced it.
     sSpriteGs = plat_switch("DKR_SPRITE_GS", 0);
-    ikey_switches(); // DKR_INTERP60 (gfx_interp.inc): no opaque sort or sprite geometry shader while it is set
 #if PLAT_DEBUG_TOOLS
     sSpriteGsCheck = plat_switch("DKR_SPRITE_GS_CHECK", 0) != 0;
 #endif
@@ -3332,6 +3331,9 @@ static COLD void read_switches_now(void) {
 #if PLAT_DEBUG_TOOLS
     sSpriteTableCheck = plat_switch("DKR_SPRITE_TABLE_CHECK", 0); // 2: broken on purpose (rule K6)
 #endif
+    // DKR_INTERP60 (gfx_interp.inc): no opaque sort, sprite geometry shader or sprite table while it is set; after
+    // the sprite table's switch, which it turns off (review D).
+    ikey_switches();
 }
 
 static inline void read_switches(void) {
