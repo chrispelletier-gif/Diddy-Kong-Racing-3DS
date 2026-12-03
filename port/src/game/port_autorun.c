@@ -1029,6 +1029,7 @@ static s32 bench_pin_conflicts(const BenchSwitch *row, const char *name, s32 usu
     return conflicts;
 }
 
+static s32 sClampBreak; // The host check's break of the clamp below (rule K6)
 static s32 bench_conflicts(const BenchSwitch *list, s32 old3ds, char *report, s32 size) {
     s32 i, j, k, m, at = 0, conflicts = 0;
     report[0] = '\0';
@@ -1061,6 +1062,9 @@ static s32 bench_conflicts(const BenchSwitch *list, s32 old3ds, char *report, s3
                                             "switch bench conflict: %s: row \"%s\" usual %d, row \"%s\" usual %d (the "
                                             "second wins in every race but their own)\n",
                                             nameA, list[i].name, (int) usualA, list[j].name, (int) usualB);
+                        if (at >= size - 1 && !sClampBreak) { // (after each line: two in a row could pass a negative size; review F)
+                            at = size - 1;
+                        }
                     }
                     if (!list[i].alone && !list[j].alone && testA != testB) {
                         conflicts++;
@@ -4854,6 +4858,31 @@ int port_autorun_override_check(char *report, int size) {
             n = bench_conflicts(lists[l], plat_old_3ds(), lines, (s32) sizeof(lines));
             at += plat_snprintf(report + at, size - at, "%s", lines);
             failures += n;
+        }
+        {
+            // Review F (finding 8): two conflict lines in a row into a report too small for one stay inside it (a
+            // canary after the 40 bytes). sClampBreak is the break (rule K6, DKR_BENCH_CLAMP_BREAK=1).
+            static const BenchSwitch sPair[] = {
+                { "pair X", { "DKR_PLANTED_THREE", NULL }, 0, 1, 0, 0 },
+                { "pair Y (usual and test both differ: two lines at once)", { "DKR_PLANTED_THREE", NULL }, 1, 2, 0, 0 },
+                { NULL, { NULL }, 0, 0 },
+            };
+            static char small[40 + 512]; // (room for an unclamped second line to land in the canary)
+            s32 c, spoiled = 0;
+            for (c = 0; c < (s32) sizeof(small); c++) {
+                small[c] = 0x5A;
+            }
+            sClampBreak = plat_getenv("DKR_BENCH_CLAMP_BREAK") != NULL;
+            n = bench_conflicts(sPair, plat_old_3ds(), small, 40);
+            sClampBreak = 0;
+            for (c = 40; c < (s32) sizeof(small); c++) {
+                spoiled += small[c] != 0x5A;
+            }
+            at += plat_snprintf(report + at, size - at,
+                                "switch bench conflict report clamp (2 lines into 40 bytes): %d found, %d bytes written "
+                                "past the end%s\n",
+                                (int) n, (int) spoiled, n == 2 && spoiled == 0 ? ", ok" : ", FAILED");
+            failures += n != 2 || spoiled != 0;
         }
         n = bench_conflicts(sPlanted, plat_old_3ds(), lines, (s32) sizeof(lines));
         at += plat_snprintf(report + at, size - at, "switch bench conflict self-test (planted list, want 3): %d found%s\n",

@@ -528,6 +528,11 @@ jobs:
         run: |
           DKR_BENCH_OVERRIDE_CHECK=1 port/build/host/dkr
           DKR_BENCH_OVERRIDE_CHECK=1 DKR_HOST_OLD3DS=1 port/build/host/dkr
+      - name: Native heap registry under two threads
+        # Review F: DKR_NATIVE_HEAP's block registry is changed by the game thread and the background loader; two host
+        # threads allocate and free at once and every block must stay its own. =2 (no lock) is the break that fails
+        # (rule K6: 58 wrong or lost blocks and 128 left in the registry).
+        run: DKR_NATIVE_HEAP_TEST=1 port/build/host/dkr
       - name: Frame governor rule check
         # P75 U3 (rule K6, planner review 2026-12-01): the governor's core 0 sample and rule (port/src/gfx/
         # gfx_governor_rule.h) on made-up frames: core 1 the limit with the walk blocked 6 ms must lower the remote share,

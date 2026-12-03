@@ -536,10 +536,16 @@ void plat_override_switch(const char *name, int value) {
         }
         return;
     }
-    // The value before the name, as the renderer may be reading the table on the other core.
-    sSwitchOverrides[i].value = value;
-    __sync_synchronize();
-    sSwitchOverrides[i].name = value < 0 ? NULL : name;
+    if (value < 0) {
+        // Removing: only the name is cleared, so a reader on the other core sees the old value or no entry, never -1
+        // (which "!= 0" tests take for on) under the switch's name (review F, finding 9).
+        sSwitchOverrides[i].name = NULL;
+    } else {
+        // The value before the name, as the renderer may be reading the table on the other core.
+        sSwitchOverrides[i].value = value;
+        __sync_synchronize();
+        sSwitchOverrides[i].name = name;
+    }
     gPlatSwitchEpoch++;
 }
 

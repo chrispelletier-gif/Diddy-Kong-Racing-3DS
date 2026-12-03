@@ -3049,7 +3049,7 @@ unsigned int port_wave_tables(const float **heights, int *count, const float **s
 /* The entry of the visible tiles list for a model and quarter, or -1. */
 static s32 wave_find_k(s32 block, s32 quadrant) {
     s32 k;
-    for (k = 0; D_8012A5E8[k].blockID != -1 && k < 26; k++) {
+    for (k = 0; k < 26 && D_8012A5E8[k].blockID != -1; k++) { // (the bound first: review F, finding 15)
         if (D_8012A5E8[k].blockID == block && (!gWaveController.doubleDensity || D_8012A5E8[k].unk2 == quadrant)) {
             return k;
         }
