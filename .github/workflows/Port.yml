@@ -1068,9 +1068,11 @@ jobs:
         # P68 step 5: DKR_KART_MTX2 draws two-load kart batches with the two-matrix shader; its self-check makes every
         # corner again with its own load's matrix (DKR_KART_MTX2_CHECK=1) and must report 0 wrong with the Old 3DS
         # defaults. Mode 2 is the check broken on purpose (rule K6: one corner on the other matrix) and must report it.
+        # DKR_KART_KIT=0: the kart kit (Old 3DS default on both sides since 0540aad) draws karts its own way, so the
+        # check keeps the kit off to reach this path (still used when the kit is off).
         run: |
           for m in 1 2; do
-            DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+            DKR_HOST_OLD3DS=1 DKR_KART_KIT=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
               --head port/build/host/dkr --head-env DKR_KART_MTX2_CHECK=$m --only levels \
               --out "$RUNNER_TEMP/kart-mtx2-$m" --max-images 0 --no-repeat-check
           done
