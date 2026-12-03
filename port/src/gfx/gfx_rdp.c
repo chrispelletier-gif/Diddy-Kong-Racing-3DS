@@ -2968,6 +2968,19 @@ static s32 sVertexAsmCheck; // DKR_VERTEX_ASM_CHECK: the C passes run too and ar
  * (fog_late_vertices). sFogSkipped counts the factors left out, logged every 600 frames while the switch is on.
  */
 static s32 sFogSkip;
+/* Review E (finding 4): the record replays (native_record_slots / _append and their R2 twins) draw with the material's
+ * state, not the walk's, as the material's own commands didn't run: the fog skip's test then reads the material's
+ * combiner (mat->shadeAlpha) for the time of the draw, not the last combiner the walk set. DKR_FOG_MAT=0: the old way. */
+static s32 sFogMat;
+static u32 sFogMatReplays, sFogMatDiffer, sFogMatReads; // Fogged record replays; the walk's combiner flag not the
+                                                        // material's; the material's combiner reads the shade alpha
+static inline void fog_mat_count(const u8 matShadeAlpha, s32 fog) {
+    if (fog) {
+        sFogMatReplays++;
+        sFogMatDiffer += g.combinerShadeAlpha != matShadeAlpha;
+        sFogMatReads += matShadeAlpha != 0;
+    }
+}
 static u32 sFogSkipped, sFogWorked;
 
 /* P60 C: whether fogged vertices drawn with a combiner (shadeAlpha: combiner_shade_alpha's answer) need their fog
@@ -3088,6 +3101,7 @@ static COLD void read_switches_now(void) {
     // P60 C: on by default on an Old 3DS (bench run 50: game core -0.7 ms). Off where the backend reads the vertex fog
     // (its DKR_VERTEX_FOG, read the same way)
     sFogSkip = plat_switch("DKR_FOG_SKIP", plat_old_3ds()) != 0 && plat_switch("DKR_VERTEX_FOG", 0) == 0;
+    sFogMat = plat_switch("DKR_FOG_MAT", 1) != 0;
     // 8 frames on an Old 3DS (the best of its switches together with the system-call flush).
     sTexRehash = plat_switch("DKR_TEX_REHASH", plat_old_3ds() ? 8 : 1);
     if (sTexRehash < 1) {
@@ -6652,14 +6666,29 @@ static void native_record_free(NMat *mat, const Vertex *vtx, s32 numVerts, s32 s
 static s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 numVerts, const Triangle *tris, s32 count,
                               s32 textured);
 
+static NOINLINE void native_record_slots_now(NMat *mat, const Vertex *vtx, s32 numVerts, s32 start,
+                                             const Triangle *tris, s32 count, s32 textured);
 static NOINLINE void native_record_slots(NMat *mat, const Vertex *vtx, s32 numVerts, s32 start,
                                          const Triangle *tris, s32 count, s32 textured) {
-    Tile t0 = g.tiles[0], t1 = g.tiles[1];
-    u32 geometry = g.geometryMode, bb;
+    u8 shadeAlpha = g.combinerShadeAlpha;
+    if (UNLIKELY(sFogSkip)) {
+        fog_mat_count(mat->shadeAlpha, mat->fog);
+    }
+    if (sFogMat) {
+        g.combinerShadeAlpha = mat->shadeAlpha; // Review E: the material's combiner, for the draw's fog skip tests
+    }
     if (sNativeRecords) {
         native_record_free(mat, vtx, numVerts, start, tris, count, textured);
-        return;
+    } else {
+        native_record_slots_now(mat, vtx, numVerts, start, tris, count, textured);
     }
+    g.combinerShadeAlpha = shadeAlpha;
+}
+
+static NOINLINE void native_record_slots_now(NMat *mat, const Vertex *vtx, s32 numVerts, s32 start,
+                                             const Triangle *tris, s32 count, s32 textured) {
+    Tile t0 = g.tiles[0], t1 = g.tiles[1];
+    u32 geometry = g.geometryMode, bb;
     g.tiles[0] = mat->tiles[0];
     g.tiles[1] = mat->tiles[1];
     g.geometryMode = mat->fog ? (geometry | G_FOG) : (geometry & ~G_FOG);
@@ -6816,8 +6845,23 @@ static NOINLINE s32 native_track_tag(const Gfx *dl, s32 remaining, u32 id) {
 
 /* A sprite tile (port_native_sprite): its vertices, if any, go where the frame's appending load would have put them
  * (after a billboard's anchor, or after the slots loaded so far), and its two triangles use them. */
+static NOINLINE HOT void native_record_append_now(NMat *mat, const Vertex *vtx, s32 numVerts, const Triangle *tris,
+                                              s32 count, s32 textured);
 static NOINLINE HOT void native_record_append(NMat *mat, const Vertex *vtx, s32 numVerts, const Triangle *tris,
                                           s32 count, s32 textured) {
+    u8 shadeAlpha = g.combinerShadeAlpha;
+    if (UNLIKELY(sFogSkip)) {
+        fog_mat_count(mat->shadeAlpha, mat->fog);
+    }
+    if (sFogMat) {
+        g.combinerShadeAlpha = mat->shadeAlpha; // Review E: as native_record_slots
+    }
+    native_record_append_now(mat, vtx, numVerts, tris, count, textured);
+    g.combinerShadeAlpha = shadeAlpha;
+}
+
+static NOINLINE HOT void native_record_append_now(NMat *mat, const Vertex *vtx, s32 numVerts, const Triangle *tris,
+                                              s32 count, s32 textured) {
     Tile t0 = g.tiles[0], t1 = g.tiles[1];
     u32 geometry = g.geometryMode, ws;
     if (sNativeRecords && native_sprite_free(mat, vtx, numVerts, tris, count, textured)) {
@@ -7531,7 +7575,21 @@ static NOINLINE void draw_run_triangles(const RspVertex *verts, s32 flatBits, co
 }
 
 /* The run drawn as one, if it can be (see above). FALSE: nothing was drawn or changed but pinned page places. */
+static NOINLINE s32 sprite_run_draw_now(const Gfx *dl, u32 n, s32 breakIt);
+/* Review E: a run is a row of sprite records, so its fog skip tests read its materials' combiner flag (all the same,
+ * see the run's checks), as each tile's own draw does (native_record_append), not the walk's. */
 static NOINLINE s32 sprite_run_draw(const Gfx *dl, u32 n, s32 breakIt) {
+    u8 shadeAlpha = g.combinerShadeAlpha;
+    s32 drawn;
+    if (sFogMat && n >= 1) {
+        g.combinerShadeAlpha = sNMats[dl[1].words.w0 & (NMAT_MAX - 1)].shadeAlpha;
+    }
+    drawn = sprite_run_draw_now(dl, n, breakIt);
+    g.combinerShadeAlpha = shadeAlpha;
+    return drawn;
+}
+
+static NOINLINE s32 sprite_run_draw_now(const Gfx *dl, u32 n, s32 breakIt) {
     NMat *mats[RUN_TILES], *mat0;
     GfxDrawState st0, st;
     GfxTexture *page = NULL;
@@ -7551,6 +7609,7 @@ static NOINLINE s32 sprite_run_draw(const Gfx *dl, u32 n, s32 breakIt) {
         NMat *mat = &sNMats[w0 & (NMAT_MAX - 1)];
         if (!((w0 >> 24) & 1) || count == 0 || tris + (s32) count > RUN_TRIS || !mat->valid ||
             mat->state.textures[1] != NULL || mat->fog != sNMats[dl[1].words.w0 & (NMAT_MAX - 1)].fog ||
+            (sFogMat && mat->shadeAlpha != sNMats[dl[1].words.w0 & (NMAT_MAX - 1)].shadeAlpha) ||
             !nmat_textures_ok(mat)) {
             return FALSE;
         }
@@ -13253,7 +13312,13 @@ static COLD void end_reference_frame(void) {
 static COLD void fog_skip_log_600(void) {
     plat_log("fog skip: %u fog factors left out, %u worked out in 600 frames", (unsigned) sFogSkipped,
              (unsigned) sFogWorked);
+    // Review E: fogged record replays, how many found the walk's combiner flag not their material's (what DKR_FOG_MAT
+    // corrects), and how many materials' combiners read the shade alpha (only those can draw differently).
+    plat_log("fog skip records: %u fogged replays, %u with the walk's combiner not the material's, %u read the shade "
+             "alpha (DKR_FOG_MAT %d)",
+             (unsigned) sFogMatReplays, (unsigned) sFogMatDiffer, (unsigned) sFogMatReads, (int) sFogMat);
     sFogSkipped = sFogWorked = 0;
+    sFogMatReplays = sFogMatDiffer = sFogMatReads = 0;
 }
 
 /* The GPU vertex maths' meshes, every 600 frames (port_gfx_run_frame). */
