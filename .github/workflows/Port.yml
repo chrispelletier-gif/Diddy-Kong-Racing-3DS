@@ -443,11 +443,13 @@ jobs:
         # the game wrote again after making them are told apart, not counted) and must find 0 wrong over a Whale Bay
         # race; rule K6: =2 takes one changed record as stamped unchanged and must be reported. P72 B:
         # DKR_RDP_SOUND_CHECK adds each timed frame's kinds, the sound taken out and the waits up to its walk time and
-        # must find 0 wrong; =2 leaves one callback's time in its kind and must be reported.
+        # must find 0 wrong; =2 leaves one callback's time in its kind and must be reported. The kart kit (Old 3DS
+        # default on both sides since 0540aad) draws karts without stamped records, so these runs set DKR_KART_KIT=0
+        # to keep the stamp path (still used when the kit is off) under its check.
         run: |
           for c in 1 2; do
             d="$RUNNER_TEMP/p72-$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
-            (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_KART_STAMP_CHECK=$c DKR_RDP_SOUND_CHECK=$c \
+            (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_KART_KIT=0 DKR_KART_STAMP_CHECK=$c DKR_RDP_SOUND_CHECK=$c \
               DKR_AUTORUN_QUICK=1 DKR_AUTORUN_QUICK_TRACKS=8 DKR_FRAMES=1500 "$GITHUB_WORKSPACE/port/build/host/dkr" \
               > log.txt 2>&1) || true
             grep -a "kart stamp check: [0-9]" "$d/log.txt" | tail -1 | tee "$d/stamp.txt"
