@@ -3215,10 +3215,12 @@ static COLD void read_switches_now(void) {
     }
 #endif
     // P77 kart kit (gfx_kart_kit.inc): a racer's opaque pass as one record, drawn from vertex slots kept in the GPU's
-    // memory and written only when the game changed them. 3: also K5 (the game's side). Off until an Old 3DS bench has
-    // raced it; the picture is the same either way. Its heads go by the two-matrix program, and so do the ones it
+    // memory and written only when the game changed them. 3: also K5 (the game's side). The picture is the
+    // same either way. Its heads go by the two-matrix program, and so do the ones it
     // leaves to the old way (DKR_KART_MTX2 on with it); it replaces the kept pieces and their stamps (P68 step 4, P72 A).
-    sKartKit = plat_switch("DKR_KART_KIT", 0);
+    // Old 3DS default since Bench 24 run 93, the same default as the game's side (PLAT_KART_KIT_DEFAULT): until
+    // 2026-12-03 this read defaulted to 0, so the game sent kit records and the renderer drew them all the old way.
+    sKartKit = plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT());
 #if PLAT_DEBUG_TOOLS
     sKartKitCheck = plat_switch("DKR_KART_KIT_CHECK", 0); // 2: broken on purpose (kit_slot); 3: K5's (obj_asm.c)
     if (sKartKitCheck != 0 && sKartKit == 0) {

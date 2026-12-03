@@ -5319,7 +5319,7 @@ static void read_switches(void) {
     }
     sWaveSwitchOn = plat_switch("DKR_WAVE_SHADER", 0) != 0;
     sMtx2SwitchOn = plat_switch("DKR_KART_MTX2", 0) != 0 || plat_switch("DKR_KART_MTX2_CHECK", 0) != 0 ||
-                    plat_switch("DKR_KART_KIT", 0) != 0 || plat_switch("DKR_KART_KIT_CHECK", 0) != 0; // (P77: the kit
+                    plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) != 0 || plat_switch("DKR_KART_KIT_CHECK", 0) != 0; // (P77: the kit
                     // draws its heads with the two-matrix program, so its hang test is armed as with DKR_KART_MTX2)
     raw_read_switches(); // DKR_RAW_REGS, DKR_RAW_REGS_CHECK
     sMtx2MemoOn = plat_switch("DKR_MTX2_MEMO", 1) != 0; // P84 B

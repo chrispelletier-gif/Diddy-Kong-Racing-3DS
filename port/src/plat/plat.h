@@ -101,6 +101,10 @@ unsigned long long plat_render_idle_ns(void);
 unsigned long long plat_screen_busy_ns(void);
 /* Nonzero on an Old 3DS: some switches default differently there. */
 int plat_old_3ds(void);
+/* DKR_KART_KIT's default (P77 kart kit + K5: 3 on an Old 3DS since Bench 24 run 93). The game (obj_asm.c), the renderer
+ * (gfx_rdp.c) and the backend's two-matrix hang test (gfx_c3d.c) all read the switch: one default for all of them, so
+ * the game's side can't be on while the renderer's is off (c34973f: kit records all drawn the old way). */
+#define PLAT_KART_KIT_DEFAULT() (plat_old_3ds() ? 3 : 0)
 /* fn run on the system core as N64 thread osThread, the caller waiting; 0 if it can't be (Old 3DS only). */
 int plat_syscore_call(void (*fn)(void), void *osThread);
 int plat_core_id(void); /* The core the calling thread runs on (-1 if unknown) */

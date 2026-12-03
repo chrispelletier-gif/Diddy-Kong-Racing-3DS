@@ -209,7 +209,7 @@ static void nmat_level_reset(void) {
         sKartKitCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KART_KIT_CHECK", 0) : 0;
         // Old 3DS default 3 (kit + K5) since Bench 24 run 93 (91055e8, 3ds/3ds-switch-bench-c92e9ab-bench26-22-o3ds-results.md):
         // game core -1.3..-1.4 ms Whale Bay, -0.6 Jungle Falls, racer rdp 5.1-5.7 -> 2.6-3.9 us a triangle; checks 0 wrong.
-        sKartKit = sNativeDraw ? plat_switch("DKR_KART_KIT", plat_old_3ds() ? 3 : 0) : 0;
+        sKartKit = sNativeDraw ? plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) : 0;
         if (sKartKitCheck != 0 && sKartKit == 0) {
             sKartKit = sKartKitCheck == 3 ? 3 : 1;
         }

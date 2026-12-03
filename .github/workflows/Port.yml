@@ -457,6 +457,22 @@ jobs:
           grep -Eq "[0-9]+ stamped records compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/p72-2/stamp.txt" || { echo "::error::The kart stamp check broken on purpose (DKR_KART_STAMP_CHECK=2) reported nothing."; exit 1; }
           grep -Eq "check: [1-9][0-9]* frames compared, 0 wrong" "$RUNNER_TEMP/p72-1/sound.txt" || { echo "::error::The rdp sound check compared nothing or a frame's kinds, sound and waits didn't add up."; exit 1; }
           grep -Eq "frames compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/p72-2/sound.txt" || { echo "::error::The rdp sound check broken on purpose (DKR_RDP_SOUND_CHECK=2) reported nothing."; exit 1; }
+      - name: Old 3DS kart kit default on both sides, and its self-check (P77)
+        # The game (obj_asm.c) and the renderer (gfx_rdp.c) both read DKR_KART_KIT; c34973f had the Old 3DS default on
+        # the game's side only, so every kit record was drawn the old way. With no switches set, an Old 3DS Whale Bay
+        # race must draw its karts by the kit with none left to the old way for "kit off" (the c34973f build fails this:
+        # "kart kit (DKR_KART_KIT 0): 0 karts drawn by the kit ... (2707 kit off"). DKR_KART_KIT_CHECK compares every kit
+        # kart's slot with its corners made the old way and must find 0 wrong; rule K6: =2 must be reported.
+        run: |
+          for c in 0 1 2; do
+            d="$RUNNER_TEMP/kit-$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+            (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_KART_KIT_CHECK=$c DKR_AUTORUN_QUICK=1 \
+              DKR_AUTORUN_QUICK_TRACKS=8 DKR_FRAMES=1500 "$GITHUB_WORKSPACE/port/build/host/dkr" > log.txt 2>&1) || true
+            grep -a "kart kit (DKR_KART_KIT\|kart kit check: " "$d/log.txt" | tail -2 | tee "$d/kit.txt"
+          done
+          grep -Eq "kart kit \(DKR_KART_KIT 3\): [1-9][0-9]* karts drawn by the kit .* \(0 kit off," "$RUNNER_TEMP/kit-0/kit.txt" || { echo "::error::With the Old 3DS defaults the renderer did not draw the karts by the kart kit (DKR_KART_KIT default split between the game and the renderer?)."; exit 1; }
+          grep -Eq "kart kit check: [1-9][0-9]* karts compared, 0 wrong" "$RUNNER_TEMP/kit-1/kit.txt" || { echo "::error::The kart kit check compared nothing or found a slot that differs from the old way."; exit 1; }
+          grep -Eq "kart kit check: [0-9]+ karts compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/kit-2/kit.txt" || { echo "::error::The kart kit check broken on purpose (DKR_KART_KIT_CHECK=2) reported nothing."; exit 1; }
       - name: HUD and sprite batch self-checks (P80)
         # P80 H/E/S over a Whale Bay race (HUD on the top screen): DKR_HUD_BATCH_CHECK compares each batched HUD
         # rectangle's corners and texels with the old way's, DKR_SPRITE_BATCH_CHECK each sprite tile's page coordinates,
