@@ -212,12 +212,17 @@ void port_rcp_textures_now(s32 drain);
 void port_gfx_textures_between_frames(int drain);
 /* P53: the race start's frames over the frame cap's period, and the longest (port_loadtime.c). */
 void port_race_start_stats(float *excessMs, float *worstMs);
+/* P85: the last level load's ms and its textures step's (the test run's "ld" cells). */
+void port_load_last(u32 *totalMs, u32 *texturesMs);
 s32 port_apply_test_save(void *settings);
 
 /* Unattended test run (port/src/game/port_autorun.c). */
 s32 port_autorun_enabled(void);
 s32 port_autorun_active(void);
 s32 port_autorun_title(void);
+/* P85 (DKR_LOAD_SD_OVERLAP): a level load's end, behind black: waits for the test run's SD writes the title started.
+ * Returns TRUE when it waited (the load's "bench SD" step). */
+s32 port_autorun_load_end(void);
 /* The longest status a test run can show on the profiler (port_profile.c prof_term_check) */
 int port_autorun_longest_status(int which, int sample, char *text, int size);
 /* DKR_PROF_VERDICT: on a switch bench row's race, this race so far minus the usual race on the same track (game core,

@@ -296,6 +296,36 @@ void __wrap_gfxb_draw_kart_call(void *payload) {
     __real_gfxb_draw_kart_call(payload);
 }
 
+/* P85 (DKR_RECORD_TO_VRAM=1, the backend replay's "vram" check): a level load's VRAM copies, at the load's texture
+ * passes (early) and its end, in order with the uploads. Not recorded otherwise, so the other checks' records stay as
+ * they were. */
+static int record_to_vram(void) {
+    static int sOn = -1;
+    if (sOn < 0) {
+        const char *v = getenv("DKR_RECORD_TO_VRAM");
+        sOn = v != NULL && atoi(v) != 0;
+    }
+    return sOn && on();
+}
+
+void __real_gfxb_textures_to_vram_now(void);
+void __wrap_gfxb_textures_to_vram_now(void) {
+    if (record_to_vram()) {
+        put_op(REC_TO_VRAM);
+        put_s32(0);
+    }
+    __real_gfxb_textures_to_vram_now();
+}
+
+void __real_gfxb_textures_to_vram_early(void);
+void __wrap_gfxb_textures_to_vram_early(void) {
+    if (record_to_vram()) {
+        put_op(REC_TO_VRAM);
+        put_s32(1);
+    }
+    __real_gfxb_textures_to_vram_early();
+}
+
 void *__real_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,
                               int numIndices);
 void *__wrap_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,

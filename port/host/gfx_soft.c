@@ -381,6 +381,11 @@ void gfxb_texture_share(GfxTexture *dst, const GfxTexture *src) {
 void gfxb_textures_to_vram_now(void) {
 }
 
+void gfxb_textures_to_vram_early(void) {
+}
+
+GfxLoadVram gGfxLoadVram; // P85: stays zero here (no VRAM)
+
 /******************************** Texturing ********************************/
 
 static inline int wrap_coord(int c, int size, int mode) {

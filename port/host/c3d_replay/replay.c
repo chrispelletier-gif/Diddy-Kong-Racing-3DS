@@ -53,6 +53,10 @@ extern void gfxb_raw_group_stats(unsigned int *deltas, unsigned int *words, unsi
 /* P84 s7 #2 (DKR_KART_CHUNK): hits, kept, live, declined, checked, wrong, words copied. Weak, as above. */
 extern void gfxb_kart_chunk_stats(unsigned int out[7]) __attribute__((weak));
 extern void gfxb_kart_chunk_log(void) __attribute__((weak));
+/* P85 (DKR_LOAD_VRAM_BATCH / _EARLY / _CHECK): a load's VRAM copies, and the run's totals: textures copied, GPU jobs,
+ * started early, compared by the check, differing. Weak, as above (gfxb_textures_to_vram_now is older: round 3). */
+extern void gfxb_textures_to_vram_early(void) __attribute__((weak));
+extern void gfxb_load_vram_stats(unsigned int out[5]) __attribute__((weak));
 static int sWalk; // REPLAY_WALK=1 and the backend has the walk's side
 
 /******** GPU register model ********/
@@ -702,6 +706,13 @@ int main(int argc, char **argv) {
             case REC_GPU_TRANSFORM:
                 gfxb_gpu_transform();
                 break;
+            case REC_TO_VRAM:
+                if (read_s32() == 0) {
+                    gfxb_textures_to_vram_now();
+                } else if (gfxb_textures_to_vram_early != NULL) {
+                    gfxb_textures_to_vram_early();
+                }
+                break;
             case REC_KART: {
                 // P84 s7 #2: a kit kart's draws in one call (gfxb_draw_kart)
                 GfxKartHead *head = scratch(0, sizeof(GfxKartHead) + sizeof(GfxKartDraw) * GFX_KART_MAX_DRAWS);
@@ -765,6 +776,11 @@ done:
         }
         printf("kc_hits %u kc_kept %u kc_live %u kc_declined %u kc_checked %u kc_wrong %u kc_words %u ", k[0], k[1],
                k[2], k[3], k[4], k[5], k[6]);
+    }
+    if (gfxb_load_vram_stats != NULL) {
+        unsigned int v[5];
+        gfxb_load_vram_stats(v);
+        printf("lv_copies %u lv_jobs %u lv_early %u lv_checked %u lv_wrong %u ", v[0], v[1], v[2], v[3], v[4]);
     }
     if (sKindWords) {
         for (i = 0; i < 16; i++) {

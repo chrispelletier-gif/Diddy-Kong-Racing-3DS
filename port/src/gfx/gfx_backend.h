@@ -578,6 +578,24 @@ void gfxb_texture_share(GfxTexture *dst, const GfxTexture *src);
 /* P53 round 3 (DKR_LOAD_VRAM): at a level load's end, between frames on the backend's thread: every texture waiting to
  * be copied to VRAM is copied now (gfx_c3d.c), not a few a frame in the race's first frames. Nothing to do elsewhere. */
 void gfxb_textures_to_vram_now(void);
+/* P85 (DKR_LOAD_VRAM_EARLY, with DKR_LOAD_VRAM_BATCH): at each of a level load's texture passes before its end, the
+ * backend starts GPU copies to VRAM of the textures uploaded so far, without waiting for them, so they run while the
+ * load goes on; gfxb_textures_to_vram_now waits for them once. Nothing to do elsewhere. */
+void gfxb_textures_to_vram_early(void);
+/* P85: the last level load's VRAM copies (gfx_c3d.c fills it; zero elsewhere), for the test run's "ld" cells. */
+typedef struct GfxLoadVram {
+    unsigned int us;          // The load end's copy step (gfxb_textures_to_vram_now), wall time
+    unsigned int copies;      // Textures copied to VRAM in the load (early ones included)
+    unsigned int early;       // Of them, started during the load (DKR_LOAD_VRAM_EARLY)
+    unsigned int jobs;        // GPU copy jobs (DKR_LOAD_VRAM_BATCH: textures next to each other in both go in one)
+    unsigned int kb;          // Their size
+    volatile int checkRan;    // DKR_LOAD_VRAM_CHECK: a load's copies compared, not yet reported in a race
+    int checkWrong;           // Textures whose VRAM copy differed
+} GfxLoadVram;
+extern GfxLoadVram gGfxLoadVram;
+/* The 3DS backend's totals since start-up, for the backend replay's "vram" check: textures copied, GPU jobs, started
+ * early, compared by DKR_LOAD_VRAM_CHECK, differing. Only in gfx_c3d.c. */
+void gfxb_load_vram_stats(unsigned int out[5]);
 
 /* A pixel (RGBA8888, R in the lowest byte) in a texture format's bits, and back the way the 3DS GPU widens them. */
 static inline unsigned int gfx_texel_encode(unsigned int c, int format) {

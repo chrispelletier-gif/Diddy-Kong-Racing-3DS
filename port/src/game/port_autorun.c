@@ -45,7 +45,7 @@
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
  *                                     23 (stamp, rdp sound and material send checks), 4 Bench 24 (kart kit), 5 Bench
  *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD),
- *                                     8 Bench 28 (race start and hub entry), 9 Bench 29 (draw cost), 10 Bench
+ *                                     8 Bench 31 (load time, race start and hub entry; was Bench 28), 9 Bench 29 (draw cost), 10 Bench
  *                                     30 (kart chunks)); New 3DS: 11 the 3D bench, 12 the Intro line check; the
  *                                     Test run menu's
  *                                     buttons start
@@ -230,7 +230,8 @@ enum BenchBatch {
     BATCH_COST, // 2026-12-01, Bench 25: Whale Bay cost finder (walk steps by kind, four kinds skipped; Bench 24 is P77's)
     BATCH_LEFTOVER, // 2026-12-01, Bench 26: P79 leftover records (track materials, snow, waves, GPU leftovers)
     BATCH_SPRITE_HUD, // 2026-12-01, Bench 27: P80 HUD and sprite batching (DKR_HUD_BATCH, DKR_SPRITE_BATCH, _RUN)
-    BATCH_RACE_START, // 2026-12-02, Bench 28: P53 round 3, the race start's and hub entry's VRAM copies (DKR_LOAD_VRAM)
+    BATCH_RACE_START, // 2026-12-02, Bench 28: P53 round 3, the race start's and hub entry's VRAM copies (DKR_LOAD_VRAM);
+                      // 2026-12-03 Bench 31 (P85): the same with the black load's rows (DKR_LOAD_VRAM_BATCH, _EARLY, SD)
     BATCH_DRAW_COST, // 2026-12-02, Bench 29: P84 core 1 draw cost (DKR_RAW_GROUPS, DKR_MTX2_MEMO)
     BATCH_KART_CHUNK, // 2026-12-03, Bench 30: P84 s7 #2 kart chunks (DKR_KART_CHUNK, DKR_KART_ONE_PROG) and board L7
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
@@ -252,7 +253,7 @@ static const struct {
     { "Bench 25: cost finder", 0 },
     { "Bench 26: leftover draws", 0 },
     { "Bench 27: sprites + HUD", 0 },
-    { "Bench 28: race start", 0 },
+    { "Bench 31: load + start", 0 }, // (P85: Bench 28's rows and the black load's)
     { "Bench 29: draw cost", 1 }, // (its memo check rows draw with the sprite table shader)
     { "Bench 30: kart chunks", 1 }, // (the two-matrix shader draws whole karts in its one-program rows)
     { "3D bench", 0 }, // New 3DS
@@ -546,6 +547,26 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // start that still hitches has another cause, which the hitch lines then name.
     { "old way: VRAM copies in the race (LOAD_VRAM 0)", { "DKR_LOAD_VRAM", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
     { "control: no VRAM copies (TEX_VRAM 0)", { "DKR_TEX_VRAM", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
+    // Bench 31 (P85, 2026-12-03, board L21; replaces Bench 28's button, whose two rows above it keeps): the black load
+    // before a race (run 9: 1.6-2.0 s; the VRAM copies at its end ~2 ms a texture, 300-900 ms a load). B
+    // (DKR_LOAD_VRAM_BATCH): the copies queued for the GPU and waited for once, neighbours in one job; E
+    // (DKR_LOAD_VRAM_EARLY): they start at each of the load's texture passes, while the load goes on; S
+    // (DKR_LOAD_SD_OVERLAP): the bench's own SD writes (the state file, 420-983 ms in run 9) run during the load instead
+    // of before it (bench only: normal play has none). Same tracks and one lap as Bench 28. Read the results' ld cells
+    // (load_ms, load_vram_ms, load_vram_jobs, load_sd_wait_ms) against the usual races, the log's "textures to VRAM at
+    // the load (batched)" and "level load" lines, and start_worst / start_excess (must not get worse). Aims: B cuts
+    // load_vram_ms to under 100 ms on Whale Bay (usual ~600-900), E leaves under 30 ms at the load's end, S's
+    // load_sd_wait_ms well under the usual's. Checks (C): 0 wrong; the K6 row (first copy job left out) 1 wrong.
+    { "B VRAM copies batched (LOAD_VRAM_BATCH)", { "DKR_LOAD_VRAM_BATCH=1", NULL }, -1, 1, 1, 0, BATCH_RACE_START },
+    { "B + E copies start during the load", { "DKR_LOAD_VRAM_BATCH=1", "DKR_LOAD_VRAM_EARLY=1", NULL }, -1, 1, 1, 0,
+      BATCH_RACE_START },
+    { "S bench SD writes during the load", { "DKR_LOAD_SD_OVERLAP=1", NULL }, -1, 1, 1, 0, BATCH_RACE_START },
+    { "B + E + S", { "DKR_LOAD_VRAM_BATCH=1", "DKR_LOAD_VRAM_EARLY=1", "DKR_LOAD_SD_OVERLAP=1", NULL }, -1, 1, 1, 0,
+      BATCH_RACE_START },
+    { "C B + E copy check (1 lap, chk: 0 wrong)",
+      { "DKR_LOAD_VRAM_BATCH=1", "DKR_LOAD_VRAM_EARLY=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 1, 1, 1, BATCH_RACE_START },
+    { "C copy check broken on purpose (K6, 1 lap, chk: 1 wrong)",
+      { "DKR_LOAD_VRAM_BATCH=1", "DKR_LOAD_VRAM_EARLY=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 2, 1, 1, BATCH_RACE_START },
     // Bench 29 (P84, 2026-12-02, proposals/3ds-core1-draw-cost-p84-plan.md): core 1's per-draw cost. A (DKR_RAW_GROUPS):
     // a draw whose settings differ from the last draw's gets only the settings groups that changed, not the whole
     // ~102-word block (backend replay: 168 -> 136 command words a draw). B (DKR_MTX2_MEMO, default on): the kart kit's
@@ -1271,6 +1292,17 @@ static PlatSem *sIoWake;
 static u32 sIoHeld;
 static s32 sQuiet;
 static unsigned long long sQuietUntilNs;
+/*
+ * P85 (DKR_LOAD_SD_OVERLAP, default 0; 2026-12-03, black load): with the quiet window on, the title no longer waits for
+ * the writer before the load (run 9: the state file's write took 420-983 ms there, "SD writes finished before the
+ * load" 467 ms, all of it black screen); the writer runs during the load, and the load's end (port_autorun_load_end,
+ * still behind black) waits for what is left, so the race still starts with the state on the card. Only a freeze in
+ * the load itself, before the write lands, would restart that race instead of the next. sSdWaitMs: the game's wait
+ * for the bench's SD writes at this race's load, either way (the results' ld cells).
+ */
+static s32 sSdOverlapPending;
+static u32 sSdTarget;
+static u32 sSdWaitMs;
 
 /*
  * P58 S2 (DKR_AUTORUN_PROBE_ONCE, default 1; 2026-11-23, proposals/3ds-sd-access-vs-kohjoh-pak.md): an append with a
@@ -2325,7 +2357,8 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
                   "screen_lock_wait_max_ms,screen_ms_area,chk_mark,checks_run,checks_wrong,first_wrong_check,"
                   "umap_mark,frame_ms,core0_busy_ms,core0_idle_ms,core1_busy_ms,core1_idle_ms,core1_record_wait_ms,"
                   "gpu_busy_ms,gpu_idle_ms,gov_mark,remote_share_pct,sound_bias8,cb_core1_idle,cb_core0_idle,"
-                  "cb_busy_core1,cb_busy_core0\n",
+                  "cb_busy_core1,cb_busy_core0,ld_mark,load_ms,load_textures_ms,load_vram_ms,load_vram_copies,"
+                  "load_vram_early,load_vram_jobs,load_sd_wait_ms\n",
                   sModes[sMode].extraColumn ? "," : "", sModes[sMode].extraColumn ? sModes[sMode].extraColumn : "");
     if (stats == NULL) {
         bzero(&empty, sizeof(empty));
@@ -2452,6 +2485,20 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
     // core 0); "-" for a race with the governor off.
     length = strlen(line);
     gfx_governor_cells(line + length, (s32) sizeof(line) - length);
+    // Then (2026-12-03, P85) the race's level load, after the "ld" mark: its ms (the black screen, from the load's
+    // start to its end), its textures step's, the VRAM copies at its end (ms, textures, of them started during the
+    // load, GPU jobs; DKR_LOAD_VRAM_BATCH / _EARLY) and the game's wait for the bench's own SD writes (before the load,
+    // or at its end with DKR_LOAD_SD_OVERLAP).
+    {
+        u32 loadMs, texturesMs;
+        port_load_last(&loadMs, &texturesMs);
+        length = strlen(line);
+        plat_snprintf(line + length, sizeof(line) - length, ",ld,%u,%u", (unsigned) loadMs, (unsigned) texturesMs);
+        length = strlen(line);
+        gfx_load_vram_cells(line + length, (s32) sizeof(line) - length);
+        length = strlen(line);
+        plat_snprintf(line + length, sizeof(line) - length, ",%u", (unsigned) sSdWaitMs);
+    }
     length = strlen(line);
     plat_snprintf(line + length, sizeof(line) - length, "\n");
     append_file(results_file(), line, header);
@@ -3324,6 +3371,23 @@ int port_autorun_longest_status(int which, int sample, char *text, int size) {
     return 1;
 }
 
+/* P85 (DKR_LOAD_SD_OVERLAP): a level load's end (port_load_end, game thread, the screen still black). */
+s32 port_autorun_load_end(void) {
+    unsigned long long mark;
+    if (!sSdOverlapPending) {
+        return FALSE;
+    }
+    sSdOverlapPending = FALSE;
+    mark = plat_time_ns();
+    while ((s32) (sSdTarget - sIoDone) > 0) {
+        plat_sleep_ns(1000000);
+    }
+    plat_saves_drain();
+    sSdWaitMs = (u32) ((plat_time_ns() - mark) / 1000000ULL);
+    port_log("autorun: SD writes ran during the load, %d ms left to wait at its end", (int) sSdWaitMs);
+    return TRUE;
+}
+
 /*
  * Title screen: returns the menu result that starts the next race (as the tracks menu would), or 0. Waits a moment
  * first, so the title screen's own loading is over.
@@ -3357,11 +3421,19 @@ s32 port_autorun_title(void) {
         lean_apply(); // The lean quick test's (v34)
     }
     sQuiet = plat_switch("DKR_AUTORUN_QUIET", 1) != 0; // After the row's switches: its old-way row turns it off
-    if (sQuiet) {
+    sSdWaitMs = 0;
+    sSdOverlapPending = FALSE;
+    if (sQuiet && plat_switch("DKR_LOAD_SD_OVERLAP", 0)) {
+        // P85: the writes run during the load; its end waits for them (port_autorun_load_end)
+        io_release();
+        sSdTarget = sIoQueued;
+        sSdOverlapPending = TRUE;
+    } else if (sQuiet) {
         // P57 A2: the state file (just queued) and anything before it are on the card before the load starts.
         unsigned long long mark = plat_time_ns();
         io_flush();
         plat_saves_drain();
+        sSdWaitMs = (u32) ((plat_time_ns() - mark) / 1000000ULL);
         if (plat_time_ns() - mark > 20000000ULL) {
             port_log("autorun: SD writes finished before the load, %d ms", (int) ((plat_time_ns() - mark) / 1000000ULL));
         }
@@ -4559,7 +4631,12 @@ void port_autorun_frame(s32 updateRate) {
                 {
                     unsigned run, wrong;
                     const char *first;
+                    int vramWrong;
                     plat_checks_take(&run, &wrong, &first); /* the race's checks from here on */
+                    if (gfx_load_vram_check_take(&vramWrong)) {
+                        // P85: the load's VRAM copy check ran before the race's checks start; counted in its race
+                        plat_check_report("load VRAM copies", vramWrong != 0);
+                    }
                 }
                 port_hover_float_start();
                 {

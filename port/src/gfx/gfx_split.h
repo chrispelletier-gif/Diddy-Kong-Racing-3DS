@@ -104,6 +104,11 @@ int gfx_split_wait_kinds(int reader, char *out, int size);
  * results' gov cells. */
 int gfx_governor_line(int reset, char *out, int size);
 int gfx_governor_cells(char *out, int size);
+/* P85: the last level load's VRAM copies (gGfxLoadVram, gfx_rdp.c): ms at the load's end, textures copied, of them
+ * started during the load, GPU jobs, written as ",<ms>,<copies>,<early>,<jobs>"; returns its length. */
+int gfx_load_vram_cells(char *out, int size);
+/* P85 (DKR_LOAD_VRAM_CHECK): TRUE once after a load's copies were checked, with *wrong how many differed. */
+int gfx_load_vram_check_take(int *wrong);
 void gfx_split_take_times(unsigned long long *walkWaitNs, unsigned long long *backendBusyNs,
                           unsigned int *backendFrames, unsigned int *backendWakes);
 

@@ -47,6 +47,8 @@
 #define gfxb_walk_coverage refb_walk_coverage
 #define gfxb_model_split_totals refb_model_split_totals
 #define gfxb_textures_to_vram_now refb_textures_to_vram_now
+#define gfxb_textures_to_vram_early refb_textures_to_vram_early
+#define gGfxLoadVram gRefbLoadVram
 #define gGfxbModelSplitOn gRefbModelSplitOn
 #define gfxb_frame_parts_totals refb_frame_parts_totals
 #define gfxb_frame_cuts_line refb_frame_cuts_line

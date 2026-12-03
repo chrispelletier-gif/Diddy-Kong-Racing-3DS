@@ -405,6 +405,7 @@ static C3DTexture *sTextures; // Every texture, those sharing another's memory i
 static int sToVram;           // How many wait to be copied to VRAM
 static u32 sVramTextureBytes;
 static unsigned int sPromotedFrame; // P53 round 3: textures promote_textures copied this frame (the hitch event)
+static void vram_copies_settle(void); // P85 (DKR_LOAD_VRAM_BATCH): a load's copies done: their linear memory freed
 static unsigned int raw_stale_total(void) __attribute__((unused)); // gpu_raw.inc: raw blocks remade because their textures changed
 
 static void texture_link(C3DTexture *t) {
@@ -457,6 +458,7 @@ static void move_shares(const void *from, void *to) {
 static void promote_textures(void) {
     C3DTexture *t;
     int done = 0;
+    vram_copies_settle(); // P85: the frame's start waited for the GPU, so a load's copies left over are done
     if (sToVram == 0 || sInterpChain == 1 || sInterpChain == 2) {
         // The 60 Hz picture's second run is queued from the GSP's thread (gpu_interp.inc): not two threads adding
         // to the queue at once. The textures go to VRAM on a later frame.
@@ -7463,57 +7465,342 @@ static unsigned int raw_stale_total(void) {
  * idle (at most 100 ms, else leaves the textures to promote_textures), copies each one with the GPU (C3D_SyncTextureCopy
  * waits for it), frees the linear copies at once (nothing queued or on the GPU uses them), then empties the raw block
  * cache so the first frame makes each block once, with the final addresses.
+ *
+ * P85 (2026-12-03, black load; 3ds/3ds-run9-c34973f-o3ds-results.md): that took ~2 ms a texture on an Old 3DS (run 9:
+ * 443 copied, 1090 KB, in 887 ms; 1.2 MB/s), the waits, not the copying: each C3D_SyncTextureCopy is one GPU job and
+ * one wait for its interrupt. DKR_LOAD_VRAM_BATCH=1: the copies go into citro3d's own GPU queue (libctru's gxCmdQueue,
+ * which hands the GPU the next job from the GSP's interrupt, up to three at once) and the backend waits once, when the
+ * queue is full (GX_QUEUE_ENTRIES jobs) and at the end; textures next to each other both in linear memory and in VRAM
+ * (allocated oldest first, as uploaded) go as one job. Their linear memory is freed after the wait.
+ * DKR_LOAD_VRAM_EARLY=1 (with BATCH): each of the load's texture passes before its end (gfxb_textures_to_vram_early)
+ * starts the copies of what is uploaded so far without waiting, so they run while the load goes on; the end waits once.
+ * DKR_LOAD_VRAM_CHECK=1: before the linear memory is freed, each texture's VRAM copy is copied back (one GPU copy each,
+ * waited for) and compared with it byte for byte; a differing one is copied again. The load's line says how many
+ * differ, and the next race's chk cells count it (port_autorun.c, gGfxLoadVram). =2 is rule K6's break: the load's
+ * first copy job is left out, so its textures' VRAM holds whatever was there (the check must find them, and mends them).
  */
+#define VC_WAIT_TICKS ((s64) SYSCLOCK_ARM11) // One second for a queue of copies: then logged, and waited for anyway
+
+typedef struct VramCopy {
+    void *linear, *vram;
+    u32 total;
+} VramCopy;
+static VramCopy *sVc;          // Copies queued in this load, oldest first
+static int sVcCount, sVcCap;
+static int sVcFreed;           // sVc[0 .. sVcFreed) done and their linear memory freed
+static int sVcOpen;            // The GPU was found idle and citro3d's queue started: copies can be added to it
+static u32 sVcRunSrc, sVcRunDst, sVcRunSize; // The job being gathered (textures next to each other)
+static int sVcCheck = -1;      // DKR_LOAD_VRAM_CHECK, read at the load's first copy
+static unsigned int sVcJobs, sVcCopies, sVcEarly, sVcBytes, sVcWaits, sVcLateWaits;
+GfxLoadVram gGfxLoadVram;
+static unsigned int sVcTotals[5]; // Since start-up: copied, jobs, early, compared by the check, differing
+
+/* The backend replay's "vram" check (port/host/c3d_replay/replay.c). */
+void gfxb_load_vram_stats(unsigned int out[5]) {
+    int i;
+    for (i = 0; i < 5; i++) {
+        out[i] = sVcTotals[i];
+    }
+}
+
+/* Waits for every copy queued so far (the queue is then cleared); frees the linear memory of those copied, unless the
+ * check still needs it. */
+PLAT_COLD static void vc_wait(void) {
+    gxCmdQueue_s *queue = &__C3D_Context.gxQueue;
+    int i;
+    if (!gxCmdQueueWait(queue, VC_WAIT_TICKS)) {
+        sVcLateWaits++;
+        plat_log("textures to VRAM: the GPU queue was still busy after a second (%u jobs, %u of them done)",
+                 (unsigned) queue->numEntries, (unsigned) queue->lastEntry);
+        gxCmdQueueWait(queue, -1);
+    }
+    if (queue->lastEntry < queue->numEntries) {
+        // Never expected: the queue was stopped with jobs in it (nothing ran them). Started again and waited for, so
+        // no linear memory is freed under a copy.
+        plat_log("textures to VRAM: the GPU queue was stopped with %u of %u jobs left: started again",
+                 (unsigned) (queue->numEntries - queue->lastEntry), (unsigned) queue->numEntries);
+        gxCmdQueueRun(queue);
+        gxCmdQueueWait(queue, -1);
+    }
+    gxCmdQueueClear(queue);
+    sVcWaits++;
+    if (sVcCheck > 0) {
+        return; // The check compares them with their sources first (vc_check)
+    }
+    for (i = sVcFreed; i < sVcCount; i++) {
+        linearFree(sVc[i].linear);
+    }
+    sVcFreed = sVcCount;
+}
+
+/* Hands the gathered job to the GPU queue (waiting for room first when it is full). */
+PLAT_COLD static void vc_issue_run(void) {
+    gxCmdQueue_s *queue = &__C3D_Context.gxQueue;
+    if (sVcRunSize == 0) {
+        return;
+    }
+    if (queue->numEntries >= queue->maxEntries) {
+        vc_wait();
+    }
+    if (!(sVcCheck == 2 && sVcJobs == 0)) { // (K6: the load's first job left out)
+        GX_TextureCopy((u32 *) sVcRunSrc, 0, (u32 *) sVcRunDst, 0, sVcRunSize, GX_TRANSFER_RAW_COPY(1));
+    }
+    sVcJobs++;
+    sVcRunSize = 0;
+}
+
+/* Waits (at most waitNs) for the GPU to be idle, outside a citro3d frame, and starts citro3d's queue, empty: copies
+ * added to it then start at once. FALSE: still busy. */
+PLAT_COLD static int vc_open(unsigned long long waitNs) {
+    unsigned long long start = plat_time_ns();
+    if (sVcOpen) {
+        return 1;
+    }
+    while (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
+        if (plat_time_ns() - start >= waitNs) {
+            return 0;
+        }
+        plat_3ds_quit_point(PLAT_3DS_PARKED_GPU_BUSY);
+        plat_sleep_ns(250000);
+    }
+    C3D_FrameEnd(0); // Nothing in it: waits for the GPU, and starts the queue (as apply_screen_mode)
+    sVcOpen = 1;
+    return 1;
+}
+
+/* Queues the GPU copies of every texture waiting for VRAM, oldest first (so that neighbours in linear memory get
+ * neighbours in VRAM and share a job). Returns how many. */
+PLAT_COLD static unsigned int vc_queue_all(void) {
+    static C3DTexture **sOrder;
+    static int sOrderCap;
+    C3DTexture *t;
+    int n = 0, i;
+    unsigned int copied = 0;
+    if (sVcCheck < 0) {
+        sVcCheck = plat_switch("DKR_LOAD_VRAM_CHECK", 0);
+    }
+    for (t = sTextures; t != NULL && n < sToVram; t = t->next) {
+        if (!t->toVram) {
+            continue;
+        }
+        if (n == sOrderCap) {
+            int capacity = sOrderCap ? sOrderCap * 2 : 512;
+            C3DTexture **list = realloc(sOrder, capacity * sizeof(C3DTexture *));
+            if (list == NULL) {
+                break; // The rest wait for promote_textures
+            }
+            sOrder = list;
+            sOrderCap = capacity;
+        }
+        sOrder[n++] = t;
+    }
+    for (i = n - 1; i >= 0; i--) { // sTextures is newest first
+        u32 total;
+        void *vram, *linear;
+        t = sOrder[i];
+        total = C3D_TexCalcTotalSize(t->tex.size, t->levels);
+        if (vramSpaceFree() < total + VRAM_RESERVE) {
+            continue; // Left for promote_textures (which has the same rule)
+        }
+        if (sVcCount == sVcCap) {
+            int capacity = sVcCap ? sVcCap * 2 : 512;
+            VramCopy *list = realloc(sVc, capacity * sizeof(VramCopy));
+            if (list == NULL) {
+                break;
+            }
+            sVc = list;
+            sVcCap = capacity;
+        }
+        if ((vram = vramAlloc(total)) == NULL) {
+            continue;
+        }
+        t->toVram = 0;
+        sToVram--;
+        linear = t->tex.data;
+        if (sVcRunSize != 0 && sVcRunSrc + sVcRunSize == (u32) linear && sVcRunDst + sVcRunSize == (u32) vram) {
+            sVcRunSize += total; // Next to the last one in both: the same job
+        } else {
+            vc_issue_run();
+            sVcRunSrc = (u32) linear;
+            sVcRunDst = (u32) vram;
+            sVcRunSize = total;
+        }
+        sVc[sVcCount].linear = linear;
+        sVc[sVcCount].vram = vram;
+        sVc[sVcCount].total = total;
+        sVcCount++;
+        move_shares(linear, vram);
+        t->tex.data = vram; // Nothing draws until the load's end has waited for the copies
+        sVramTextureBytes += total;
+        sVcBytes += total;
+        copied++;
+    }
+    vc_issue_run();
+    sVcCopies += copied;
+    if (copied > 0) {
+        forget_gpu_state(); // The bound textures' addresses changed.
+    }
+    return copied;
+}
+
+/* DKR_LOAD_VRAM_CHECK: each copy read back from VRAM and compared with its source, mended when it differs. */
+PLAT_COLD static void vc_check(void) {
+    u8 *back = NULL;
+    u32 backSize = 0;
+    unsigned int wrong = 0, compared = 0, firstAt = 0;
+    int i;
+    for (i = sVcFreed; i < sVcCount; i++) {
+        const VramCopy *c = &sVc[i];
+        if (c->total > backSize) {
+            linearFree(back);
+            backSize = c->total;
+            back = linearAlloc(backSize);
+            if (back == NULL) {
+                plat_log("VRAM copy check: no linear memory for a %lu byte texture", (unsigned long) c->total);
+                break;
+            }
+        }
+        C3D_SyncTextureCopy((u32 *) c->vram, 0, (u32 *) back, 0, c->total, GX_TRANSFER_RAW_COPY(1));
+        GSPGPU_InvalidateDataCache(back, c->total);
+        compared++;
+        if (memcmp(back, c->linear, c->total) != 0) {
+            if (wrong++ == 0) {
+                firstAt = (unsigned) i;
+            }
+            C3D_SyncTextureCopy((u32 *) c->linear, 0, (u32 *) c->vram, 0, c->total, GX_TRANSFER_RAW_COPY(1));
+        }
+    }
+    linearFree(back);
+    plat_log("VRAM copy check: %u textures compared, %u differ%s (first: copy %u of the load)%s", compared, wrong,
+             wrong ? " WRONG" : ", ok", firstAt, sVcCheck == 2 ? " (broken on purpose: first job left out)" : "");
+    sVcTotals[3] += compared;
+    sVcTotals[4] += wrong;
+    gGfxLoadVram.checkWrong = (int) wrong;
+    gGfxLoadVram.checkRan = 1; // Counted in the next race's chk cells (port_autorun.c)
+}
+
+/* The frees left over after a load whose end did not wait (never expected): the GPU has finished since (a frame's
+ * start waited for it). */
+static void vram_copies_settle(void) {
+    int i;
+    sVcOpen = 0; // A frame began: citro3d's queue is the frame's again
+    if (sVcFreed == sVcCount) {
+        return;
+    }
+    for (i = sVcFreed; i < sVcCount; i++) {
+        linearFree(sVc[i].linear);
+    }
+    plat_log("textures to VRAM: %d copies of a load settled at a frame's start", sVcCount - sVcFreed);
+    sVcFreed = sVcCount = 0;
+}
+
+void gfxb_textures_to_vram_early(void) {
+    if (sToVram == 0 || sInterpChain != 0 || !plat_switch("DKR_LOAD_VRAM_EARLY", 0) ||
+        !plat_switch("DKR_LOAD_VRAM_BATCH", 0)) {
+        return;
+    }
+    if (!vc_open(0)) {
+        return; // The GPU is busy: the next pass, or the end, copies them
+    }
+    sVcEarly += vc_queue_all();
+}
+
+/* DKR_LOAD_VRAM_BATCH: the load's end. The copies all queued, waited for once, checked, their linear memory freed. */
+PLAT_COLD static void textures_to_vram_batched(unsigned long long start) {
+    unsigned int left;
+    if (!vc_open(100000000ULL)) {
+        if (sVcCount > sVcFreed) {
+            vc_wait(); // The early copies are queued: waited for, whatever else the GPU does
+        }
+        plat_log("textures to VRAM at the load: skipped, the GPU was still busy after 100 ms");
+    } else {
+        vc_queue_all();
+        vc_wait();
+    }
+    if (sVcCheck > 0 && sVcCount > sVcFreed) {
+        int i;
+        vc_check();
+        for (i = sVcFreed; i < sVcCount; i++) {
+            linearFree(sVc[i].linear);
+        }
+    }
+    left = (unsigned) sToVram;
+    gGfxLoadVram.us = (unsigned) ((plat_time_ns() - start) / 1000ULL);
+    gGfxLoadVram.copies = sVcCopies;
+    gGfxLoadVram.early = sVcEarly;
+    gGfxLoadVram.jobs = sVcJobs;
+    gGfxLoadVram.kb = sVcBytes / 1024;
+    sVcTotals[0] += sVcCopies;
+    sVcTotals[1] += sVcJobs;
+    sVcTotals[2] += sVcEarly;
+    plat_log("textures to VRAM at the load (batched): %u copied (%lu KB) in %u jobs, %u started during the load; %.1f ms "
+             "at its end (%u waits, %u late), %u left; %lu KB in VRAM, %lu KB free",
+             sVcCopies, (unsigned long) (sVcBytes / 1024), sVcJobs, sVcEarly, (plat_time_ns() - start) / 1e6, sVcWaits,
+             sVcLateWaits, left, (unsigned long) (sVramTextureBytes / 1024), (unsigned long) (vramSpaceFree() / 1024));
+    sVcFreed = sVcCount = 0;
+    sVcOpen = 0;
+    sVcCheck = -1;
+    sVcJobs = sVcCopies = sVcEarly = sVcBytes = sVcWaits = sVcLateWaits = 0;
+}
+
 PLAT_COLD void gfxb_textures_to_vram_now(void) {
     unsigned long long start = plat_time_ns();
     unsigned int copied = 0, left = 0;
     u32 bytes = 0;
     C3DTexture *t;
-    if (sToVram == 0) {
+    if (sToVram == 0 && sVcCount == sVcFreed) {
         return;
     }
     if (sInterpChain != 0) {
         plat_log("textures to VRAM at the load: skipped, the 60 Hz picture's second run is queued");
         return;
     }
-    while (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
-        if (plat_time_ns() - start > 100000000ULL) {
-            plat_log("textures to VRAM at the load: skipped, the GPU was still busy after 100 ms");
-            return;
+    if (sVcCount > sVcFreed || plat_switch("DKR_LOAD_VRAM_BATCH", 0)) {
+        textures_to_vram_batched(start);
+    } else {
+        while (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
+            if (plat_time_ns() - start > 100000000ULL) {
+                plat_log("textures to VRAM at the load: skipped, the GPU was still busy after 100 ms");
+                return;
+            }
+            plat_3ds_quit_point(PLAT_3DS_PARKED_GPU_BUSY);
+            plat_sleep_ns(250000);
         }
-        plat_3ds_quit_point(PLAT_3DS_PARKED_GPU_BUSY);
-        plat_sleep_ns(250000);
-    }
-    C3D_FrameEnd(0); // Nothing in it: only used to wait for the GPU (as apply_screen_mode).
-    for (t = sTextures; t != NULL && sToVram > 0; t = t->next) {
-        u32 total;
-        void *vram, *linear;
-        if (!t->toVram) {
-            continue;
+        C3D_FrameEnd(0); // Nothing in it: only used to wait for the GPU (as apply_screen_mode).
+        for (t = sTextures; t != NULL && sToVram > 0; t = t->next) {
+            u32 total;
+            void *vram, *linear;
+            if (!t->toVram) {
+                continue;
+            }
+            t->toVram = 0;
+            sToVram--;
+            total = C3D_TexCalcTotalSize(t->tex.size, t->levels);
+            if (vramSpaceFree() < total + VRAM_RESERVE || (vram = vramAlloc(total)) == NULL) {
+                left++;
+                continue;
+            }
+            linear = t->tex.data;
+            C3D_SyncTextureCopy((u32 *) linear, 0, (u32 *) vram, 0, total, GX_TRANSFER_RAW_COPY(1));
+            move_shares(linear, vram);
+            t->tex.data = vram;
+            linearFree(linear);
+            sVramTextureBytes += total;
+            bytes += total;
+            copied++;
         }
-        t->toVram = 0;
-        sToVram--;
-        total = C3D_TexCalcTotalSize(t->tex.size, t->levels);
-        if (vramSpaceFree() < total + VRAM_RESERVE || (vram = vramAlloc(total)) == NULL) {
-            left++;
-            continue;
-        }
-        linear = t->tex.data;
-        C3D_SyncTextureCopy((u32 *) linear, 0, (u32 *) vram, 0, total, GX_TRANSFER_RAW_COPY(1));
-        move_shares(linear, vram);
-        t->tex.data = vram;
-        linearFree(linear);
-        sVramTextureBytes += total;
-        bytes += total;
-        copied++;
+        gGfxLoadVram.us = (unsigned) ((plat_time_ns() - start) / 1000ULL);
+        gGfxLoadVram.copies = gGfxLoadVram.jobs = copied;
+        gGfxLoadVram.early = 0;
+        gGfxLoadVram.kb = bytes / 1024;
+        plat_log("textures to VRAM at the load: %u copied (%lu KB) in %.1f ms, %u left (no room); %lu KB in VRAM, %lu "
+                 "KB free", copied, (unsigned long) (bytes / 1024), (plat_time_ns() - start) / 1e6, left,
+                 (unsigned long) (sVramTextureBytes / 1024), (unsigned long) (vramSpaceFree() / 1024));
     }
     forget_gpu_state();
     if (sRawBlocks != NULL) {
         raw_flush(); // Each block made again once, by the first frame, with the textures' VRAM addresses
     }
-    plat_log("textures to VRAM at the load: %u copied (%lu KB) in %.1f ms, %u left (no room); %lu KB in VRAM, %lu KB "
-             "free", copied, (unsigned long) (bytes / 1024), (plat_time_ns() - start) / 1e6, left,
-             (unsigned long) (sVramTextureBytes / 1024), (unsigned long) (vramSpaceFree() / 1024));
 }
 
 /* Triangles reaching far off the screen, such as the sky dome and big stretches of ground around the camera, are cut

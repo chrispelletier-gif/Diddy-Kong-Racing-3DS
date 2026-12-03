@@ -13172,6 +13172,27 @@ static void load_vram_call(void *payload) {
     gfxb_textures_to_vram_now();
 }
 
+/* P85 (DKR_LOAD_VRAM_EARLY): a load's texture pass before its end starts the VRAM copies of what is uploaded so far,
+ * on the backend's thread after those uploads (the split queue keeps the order), and nobody waits for them here. */
+static void load_vram_early_call(void *payload) {
+    (void) payload;
+    gfxb_textures_to_vram_early();
+}
+
+static void load_vram_early(void) {
+    void *rec;
+    if (plat_switch("DKR_LOAD_VRAM", plat_old_3ds()) == 0 || plat_switch("DKR_LOAD_VRAM_EARLY", 0) == 0) {
+        return;
+    }
+    rec = gfx_split_call_reserve(load_vram_early_call, 8);
+    if (rec == NULL) {
+        gfxb_textures_to_vram_early(); // The calls aren't queued: this thread is the backend's
+        return;
+    }
+    gfx_split_call_commit(rec);
+    gfx_split_kick();
+}
+
 static void load_vram(void) {
     void *rec;
     if (plat_switch("DKR_LOAD_VRAM", plat_old_3ds()) == 0) {
@@ -13185,6 +13206,20 @@ static void load_vram(void) {
     gfx_split_call_commit(rec);
     gfx_split_kick();
     gfx_split_drain();
+}
+
+int gfx_load_vram_cells(char *out, int size) {
+    return plat_snprintf(out, size, ",%.1f,%u,%u,%u", gGfxLoadVram.us / 1e3, gGfxLoadVram.copies, gGfxLoadVram.early,
+                         gGfxLoadVram.jobs);
+}
+
+int gfx_load_vram_check_take(int *wrong) {
+    if (!gGfxLoadVram.checkRan) {
+        return FALSE;
+    }
+    gGfxLoadVram.checkRan = 0;
+    *wrong = gGfxLoadVram.checkWrong;
+    return TRUE;
 }
 
 /*
@@ -13202,11 +13237,18 @@ void port_gfx_textures_between_frames(int drain) {
         plat_log("textures between frames: a batch was still open"); // The frame's end flushes it; never expected
         OPAQUE_FLUSH();
     }
+    if (sLoadPasses == 0) {
+        // P85: a new load's VRAM copy figures (the old way, LOAD_VRAM 0, leaves them 0)
+        gGfxLoadVram.us = gGfxLoadVram.copies = gGfxLoadVram.early = gGfxLoadVram.jobs = gGfxLoadVram.kb = 0;
+    }
     sBetweenFrames = TRUE;
     prewarm_textures();
     sBetweenFrames = FALSE;
     sLoadPasses++;
     gfx_split_kick(); // Uploads queued: the backend starts on them now, not once 16 KB or a frame's end are queued
+    if (!drain) {
+        load_vram_early(); // P85 (DKR_LOAD_VRAM_EARLY): their VRAM copies start now, while the load goes on
+    }
     sLoadPrewarmNs += plat_time_ns() - start;
     if (drain) {
         s32 swept = 0;
