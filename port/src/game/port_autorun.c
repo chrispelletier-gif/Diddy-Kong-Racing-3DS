@@ -879,7 +879,18 @@ static s32 switch_race_laps(s32 config) {
     return all ? 1 : 0;
 }
 #define SWITCH_RACES (SWITCH_CONFIGS + (SWITCH_ALL >= 0))
-#define MAX_CONFIGS 64 // The switch bench's usual races, its rows and the all-together race (46 on the Old 3DS, 2026-11-23)
+/* The switch bench's usual races, its rows and the all-together race (68 on the Old 3DS full list, 2026-12-03; it was
+ * 64, which the full Old 3DS list outgrew: build_short_list's configs[] and bench_summary's groups overflowed). A race's
+ * config is kept in an s8, so it stays under 128. Every list is checked against it at compile time below, and
+ * build_short_list and bench_summary clamp to it too. */
+#define MAX_CONFIGS 96
+_Static_assert(MAX_CONFIGS <= 127, "a race's config is an s8");
+_Static_assert(ARRAY_COUNT(sSwitchesOld3ds) + 1 <= MAX_CONFIGS, "Old 3DS switch bench: raise MAX_CONFIGS");
+_Static_assert(ARRAY_COUNT(sSwitchesNative) + 1 <= MAX_CONFIGS, "New 3DS switch bench: raise MAX_CONFIGS");
+_Static_assert(ARRAY_COUNT(sSwitchesNew3dsBatches) + 1 <= MAX_CONFIGS, "New 3DS batches: raise MAX_CONFIGS");
+_Static_assert(ARRAY_COUNT(sSwitchesShelved) + 1 <= MAX_CONFIGS, "shelved switch bench: raise MAX_CONFIGS");
+_Static_assert(ARRAY_COUNT(sSwitches60) + 1 <= MAX_CONFIGS, "60 fps bench: raise MAX_CONFIGS");
+_Static_assert(ARRAY_COUNT(sBenchConfigs) <= MAX_CONFIGS, "GPU benchmark: raise MAX_CONFIGS");
 
 static s32 sMode; // enum Mode
 
@@ -1447,6 +1458,22 @@ static s32 parse_list(const char *list, s8 *ids, s32 maxIds) {
     return count;
 }
 
+/* The configs a short run races on each track: the list in the environment variable (when set), else every one of the
+ * mode's configs in order. Never more than MAX_CONFIGS (review A; configs holds MAX_CONFIGS). Returns the count. */
+static s32 short_configs(const char *list, s8 *configs) {
+    s32 numBenchConfigs = config_count(), numConfigs;
+    if (numBenchConfigs > MAX_CONFIGS) { // (the compile-time checks above keep this from happening)
+        numBenchConfigs = MAX_CONFIGS;
+    }
+    numConfigs = parse_list(list, configs, numBenchConfigs);
+    if (numConfigs < 0) {
+        for (numConfigs = 0; numConfigs < numBenchConfigs; numConfigs++) {
+            configs[numConfigs] = numConfigs;
+        }
+    }
+    return numConfigs;
+}
+
 /*
  * The short runs: each track a number of times with one character. The benchmark races each track once with each of
  * its render settings; the quick test and the boss fights leave the settings as they are.
@@ -1467,7 +1494,6 @@ static void build_short_list(void) {
         ASSET_LEVEL_TRICKYTOPS2, ASSET_LEVEL_BLUEY2, ASSET_LEVEL_BUBBLER2, ASSET_LEVEL_SMOKEY2, ASSET_LEVEL_WIZPIG2,
     };
     s32 quick = sMode == MODE_QUICK, boss = sMode == MODE_BOSS;
-    s32 numBenchConfigs = config_count();
     s32 newSwitch = sMode == MODE_SWITCH && !plat_old_3ds();
     s32 oldSwitch = sMode == MODE_SWITCH && plat_old_3ds();
     s32 batch = sMode == MODE_SWITCH && BENCH_BATCH;
@@ -1504,12 +1530,7 @@ static void build_short_list(void) {
         character[0] = 1; // Bumper
     }
     plat_snprintf(name, sizeof(name), "%s_CONFIGS", prefix);
-    numConfigs = parse_list(plat_getenv(name), configs, numBenchConfigs);
-    if (numConfigs < 0) {
-        for (numConfigs = 0; numConfigs < numBenchConfigs; numConfigs++) {
-            configs[numConfigs] = numConfigs;
-        }
-    }
+    numConfigs = short_configs(plat_getenv(name), configs);
     passes = numConfigs;
     if (quick || boss) {
         plat_snprintf(name, sizeof(name), "%s_PASSES", prefix);
@@ -3628,7 +3649,7 @@ static void bench_summary(char *out, s32 size) {
                 continue;
             }
             k = port_atoi(fields[COL_EXTRA]);
-            if (k < 0 || k >= config_count()) {
+            if (k < 0 || k >= config_count() || k >= MAX_CONFIGS) {
                 continue;
             }
         }
@@ -3778,7 +3799,7 @@ static void bench_summary(char *out, s32 size) {
     }
     if (!quick) {
         for (t = 0; t < numTracks; t++) {
-            for (k = 0; k < config_count(); k++) {
+            for (k = 0; k < config_count() && k < MAX_CONFIGS; k++) {
                 BenchGroup *g = &groups[t][k], *base = &groups[t][0];
                 s32 limit = 0;
                 if (g->races == 0) {
@@ -4721,6 +4742,42 @@ int port_autorun_override_check(char *report, int size) {
         configs = config_count();
         rows += SWITCH_CONFIGS - 1;
         races += configs;
+        {
+            // Review A: the races a track gets (short_configs) fit build_short_list's configs[MAX_CONFIGS]: every config in
+            // order, nothing written past the array (a canary after it), and a long list from the environment cut at
+            // MAX_CONFIGS rather than overflowing.
+            static s8 buf[MAX_CONFIGS + 8];
+            static char longList[MAX_CONFIGS * 4 + 64];
+            s32 n, i, bad = 0, len = 0;
+            for (i = 0; i < (s32) sizeof(buf); i++) {
+                buf[i] = 0x5A;
+            }
+            n = short_configs(NULL, buf);
+            for (i = 0; i < n; i++) {
+                bad += buf[i] != i;
+            }
+            for (i = MAX_CONFIGS; i < (s32) sizeof(buf); i++) {
+                bad += buf[i] != 0x5A;
+            }
+            for (i = 0; i < MAX_CONFIGS + 10; i++) {
+                len += plat_snprintf(longList + len, (s32) sizeof(longList) - len, "%s%d", i ? "," : "", (int) (i % 64));
+            }
+            for (i = 0; i < (s32) sizeof(buf); i++) {
+                buf[i] = 0x5A;
+            }
+            i = short_configs(longList, buf);
+            if (n != configs || bad != 0 || i > MAX_CONFIGS || buf[MAX_CONFIGS] != 0x5A) {
+                failures++;
+                at += plat_snprintf(report + at, size - at,
+                                    "switch bench list %d: %d races a track of %d, %d wrong or past the end, long list "
+                                    "%d (MAX_CONFIGS %d): FAILED\n",
+                                    (int) pass, (int) n, (int) configs, (int) bad, (int) i, MAX_CONFIGS);
+            } else {
+                at += plat_snprintf(report + at, size - at,
+                                    "switch bench list %d: %d races a track, fits MAX_CONFIGS %d, ok\n", (int) pass,
+                                    (int) n, MAX_CONFIGS);
+            }
+        }
         for (config = 0; config < configs; config++) {
             unsigned int dropped = gPlatOverridesDropped;
             apply_config(config);
