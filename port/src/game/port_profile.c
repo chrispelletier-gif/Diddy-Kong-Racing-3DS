@@ -2946,8 +2946,11 @@ static unsigned long long sCoreSumUs[PROF_CORE_COUNT + 1]; /* game, renderer, GP
 static u32 sCoreFrames, sCoreLimit[PROF_CORE_COUNT];
 /* DKR_PROF_VERDICT: the same per frame for the profiler's last second (sec_core_take), counted whether or not the
  * bench's core window is on */
-static u32 sSecFrames, sSecLimit[PROF_CORE_COUNT];
-static unsigned long long sSecSumUs[PROF_CORE_COUNT];
+/* Its own names (review G): c34973f named its frame count sSecFrames, a second tentative definition of the log
+ * sections' count above, so both counted into one variable and each reset the other (log.txt's sections a frame came
+ * out ~60x too high, page 1's ms wrong too). */
+static u32 sVerdictFrames, sVerdictLimit[PROF_CORE_COUNT];
+static unsigned long long sVerdictSumUs[PROF_CORE_COUNT];
 static unsigned long long sCoreOtherLast, sCoreBackendLast;
 static s32 sCoreOn;
 /* P73 (DKR_NDSP_CORE, audio_ndsp.c): the sound callback's own time on core 1 (written there, by the callback), and
@@ -3069,10 +3072,10 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
             }
         }
         for (i = 0; i < PROF_CORE_COUNT; i++) {
-            sSecSumUs[i] += sec[i];
+            sVerdictSumUs[i] += sec[i];
         }
-        sSecLimit[secLimit]++;
-        sSecFrames++;
+        sVerdictLimit[secLimit]++;
+        sVerdictFrames++;
     }
     if (!sCoreOn) {
         return;
@@ -3111,14 +3114,14 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
 static void sec_core_take(ProfCoreStats *out) {
     s32 i;
     bzero(out, sizeof(*out));
-    out->frames = sSecFrames;
-    for (i = 0; i < PROF_CORE_COUNT && sSecFrames != 0; i++) {
-        out->ms[i] = sSecSumUs[i] / 1000.0 / sSecFrames;
-        out->limitPct[i] = (int) ((sSecLimit[i] * 100ULL + sSecFrames / 2) / sSecFrames);
+    out->frames = sVerdictFrames;
+    for (i = 0; i < PROF_CORE_COUNT && sVerdictFrames != 0; i++) {
+        out->ms[i] = sVerdictSumUs[i] / 1000.0 / sVerdictFrames;
+        out->limitPct[i] = (int) ((sVerdictLimit[i] * 100ULL + sVerdictFrames / 2) / sVerdictFrames);
     }
-    bzero(sSecSumUs, sizeof(sSecSumUs));
-    bzero(sSecLimit, sizeof(sSecLimit));
-    sSecFrames = 0;
+    bzero(sVerdictSumUs, sizeof(sVerdictSumUs));
+    bzero(sVerdictLimit, sizeof(sVerdictLimit));
+    sVerdictFrames = 0;
 }
 
 /* DKR_PROF_VERDICT_CHECK (test builds, default 0; 2 broken on purpose, rule K6: core 1's sound callback left out of

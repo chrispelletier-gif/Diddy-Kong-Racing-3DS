@@ -500,6 +500,20 @@ jobs:
         run: DKR_PROF_CORE1_TEST=1 port/build/host/dkr
       - name: Check the profiler's page 1 against hand-worked answers (DKR_PROF_VERDICT, broken once on purpose)
         run: DKR_PROF_VERDICT_TEST=1 port/build/host/dkr
+      - name: Log's game core sections a frame stay sane with page 1's verdict on (review G)
+        # c34973f's verdict code shared the log sections' frame count (a second static sSecFrames) and reset it once a
+        # second, so log.txt's sections came out ~60x too high on the 3DS (run 9: 2,070 ms a frame) or not at all. A
+        # Whale Bay race must log the line every second with a total within 0.5..250 ms (~33 at 30 fps, more when the
+        # PC runs slow; a shared count gives 60x). Rule K6: the build before the fix logged no such line in 1500 frames
+        # and fails this step.
+        run: |
+          d="$RUNNER_TEMP/sections"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+          (cd "$d" && DKR_DATA_DIR=. DKR_FRAMES=1500 DKR_AUTORUN=1 DKR_AUTORUN_TRACKS=8 DKR_AUTORUN_RESTART=1 \
+            "$GITHUB_WORKSPACE/port/build/host/dkr" > log.txt 2>&1) || true
+          grep -a "game core sections a frame" "$d/log.txt" | sed 's/.*(ms, \([0-9.]*\) in all).*/\1/' > "$d/totals.txt"
+          echo "$(wc -l < "$d/totals.txt") lines: $(tr '\n' ' ' < "$d/totals.txt")"
+          awk 'BEGIN { n = 0; bad = 0 } { n++; if ($1 < 0.5 || $1 > 250) bad++ } END { exit !(n >= 5 && bad == 0) }' \
+            "$d/totals.txt" || { echo "::error::log.txt's game core sections a frame are missing or out of range (sSecFrames shared again?)."; exit 1; }
       - name: Profiler panel cache
         # P59 A: the readout drawn from its cached panels (DKR_BS_PANEL_CACHE) matches the old way pixel for pixel, in
         # every look, page and graph state, and a look change rebuilds the cache (host/bottom_preview.c)
