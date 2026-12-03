@@ -3018,6 +3018,8 @@ static void kart_stamp_log(void);
 static void kart_res_drop_all(void);
 static s32 sKartKit;           // DKR_KART_KIT (P77): racers' opaque passes as one record, drawn from kept slots
 static s32 sKartKitCheck;      // DKR_KART_KIT_CHECK (test builds): 1 the check, 2 broken on purpose (K6), 3 K5's break
+static s32 sKartChunk;         // DKR_KART_CHUNK (P84 s7 #2): a kit kart's draws as one call (gfxb_draw_kart)
+static s32 sKartOneProg;       // DKR_KART_ONE_PROG (P84 s7 #2): a two-matrix kart's batches all by the two-matrix program
 static void kit_drop_all(void);
 static void kit_log(void);
 static s32 sKartMtx2;          // DKR_KART_MTX2 (P68 step 5): two-load kart batches by the two-matrix shader
@@ -3227,6 +3229,12 @@ static COLD void read_switches_now(void) {
         sKartKit = sKartKitCheck == 3 ? 3 : 1;
     }
 #endif
+    // P84 s7 #2: a kit kart's draws handed to the backend as one call, whose command words the 3DS backend keeps and
+    // copies the next time (gpu_kart_chunk.inc). Off until an Old 3DS bench has raced it; its check (backend) turns it on.
+    sKartChunk = plat_switch("DKR_KART_CHUNK", 0) != 0 || (PLAT_DEBUG_TOOLS && plat_switch("DKR_KART_CHUNK_CHECK", 0) != 0);
+    // ... and a two-matrix kart's one-load batches by the two-matrix program too: one program switch a kart (P84 s7 #2,
+    // host replay: ~10 switches a kart, a third of its backend cost). Off until the Old 3DS bench has raced it.
+    sKartOneProg = plat_switch("DKR_KART_ONE_PROG", 0) != 0;
     if (sKartKit) {
         sKartMtx2 = 1;
         sKartResident = 0;

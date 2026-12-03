@@ -4242,6 +4242,14 @@ static int sUnifKnown; // sUnifVal holds what citro3d has
 static int sUnifModel; // The uniforms are a model draw's (else the CPU draws' identity)
 static unsigned sUnifChanged; // Uniforms set since they were last written (bit per UNIF_*)
 static int sUnifTwice;        // DKR_UNIF_TWICE: changed uniforms written twice (unif_write_twice)
+/* P84 s7 #2 (DKR_KART_CHUNK, gpu_kart_chunk.inc): while a kart's command words are being kept, the uniform words they
+ * will patch are noted where they are written (raw_emit_uniforms: KC_SRC_MTX + row, KC_SRC_CAMOFF, KC_SRC_LIGHT;
+ * mtx2_uniforms_write: KC_SRC_MTX2; raw_draw_elements: KC_SRC_IBO, the index list's address), and a kart's draws take their indices from the mesh's own list (sKcResident) instead of a copy. */
+enum { KC_SRC_MTX, KC_SRC_CAMOFF = 4, KC_SRC_LIGHT, KC_SRC_MTX2, KC_SRC_IBO };
+static int sKcCap, sKcResident;
+static u32 sKcEpoch; // Chunks hold while it stays (raw_flush, raw_groups_flush, read_switches change it)
+static void kc_note_words(int src, const u32 *p);
+static void kc_read_switches(void);
 
 static void transform_marker_path(char *out, size_t size) {
     snprintf(out, size, "%s/gpu_transform.txt", plat_data_dir());
@@ -5013,17 +5021,10 @@ static inline void mtx2_memo_forget(int bySpriteTable) {
     sMtx2MemoValid = 0;
 }
 
-static void PLAT_COLD mtx2_uniforms_write(void) {
-    C3D_FVec v[4];
+/* The second matrix's four uniform rows: mapped to the 3DS screen, moved by the last model draw's camera offset. */
+static void mtx2_rows(C3D_FVec v[4]) {
     double rows[4][4];
-    int r, k, t, hit;
-    hit = sMtx2MemoOn && sMtx2MemoValid && sMtx2MemoScale == sScale3D && sMtx2MemoCam[0] == sLastCam[0] &&
-          sMtx2MemoCam[1] == sLastCam[1] && sMtx2MemoCam[2] == sLastCam[2] &&
-          memcmp(sMtx2MemoIn, sMtx2, sizeof(sMtx2)) == 0;
-    if (hit && !sMtx2MemoCheck) {
-        sMtx2MemoHits++;
-        return;
-    }
+    int r, k;
     for (r = 0; r < 4; r++) {
         rows[0][r] = sMtx2[r][1];
         rows[1][r] = -(double) sMtx2[r][0] * sScale3D;
@@ -5037,6 +5038,19 @@ static void PLAT_COLD mtx2_uniforms_write(void) {
         v[k].z = (float) rows[k][2];
         v[k].w = (float) tr;
     }
+}
+
+static void PLAT_COLD mtx2_uniforms_write(void) {
+    C3D_FVec v[4];
+    int t, hit;
+    hit = sMtx2MemoOn && sMtx2MemoValid && sMtx2MemoScale == sScale3D && sMtx2MemoCam[0] == sLastCam[0] &&
+          sMtx2MemoCam[1] == sLastCam[1] && sMtx2MemoCam[2] == sLastCam[2] &&
+          memcmp(sMtx2MemoIn, sMtx2, sizeof(sMtx2)) == 0;
+    if (hit && !sMtx2MemoCheck) {
+        sMtx2MemoHits++;
+        return;
+    }
+    mtx2_rows(v);
     if (hit) {
         // DKR_MTX2_MEMO_CHECK: the memo said skip; the GPU must already have these rows
         if (memcmp(v, sMtx2Gpu, sizeof(v)) == 0) {
@@ -5049,6 +5063,9 @@ static void PLAT_COLD mtx2_uniforms_write(void) {
     }
     C3Di_UpdateContext(); // citro3d's waiting settings first, so the words land after them
     for (t = 0; t < 2; t++) {
+        if (__builtin_expect(sKcCap, 0)) {
+            kc_note_words(KC_SRC_MTX2, gpuCmdBuf + gpuCmdBufOffset); // P84 s7 #2: patched when the kart's words are copied
+        }
         wave_unif_words(sMtx2Loc, v, 4);
     }
     memcpy(sMtx2Gpu, v, sizeof(v));
@@ -5325,6 +5342,7 @@ static void read_switches(void) {
     sMtx2MemoOn = plat_switch("DKR_MTX2_MEMO", 1) != 0; // P84 B
 #ifndef PORT_RELEASE
     sMtx2MemoCheck = plat_switch("DKR_MTX2_MEMO_CHECK", 0);
+    kc_read_switches(); // P84 s7 #2: DKR_KART_CHUNK, DKR_KART_CHUNK_CHECK
 #endif
     sStereoOnce = plat_switch("DKR_STEREO_ONCE", plat_stereo_once_setting()) != 0;
 #ifdef PICA_ALL
@@ -9603,6 +9621,8 @@ void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, co
 typedef struct C3DMesh {
     u32 base, numVerts;
     u16 *indices; // Arena indices
+    u16 *gpuIndices; // P84 s7 #2: the same in linear memory, made the first time a kart chunk draws from the mesh
+    u32 numIndices;
 } C3DMesh;
 
 static GfxModelVertex *sMeshArena;
@@ -9700,6 +9720,8 @@ void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned
         return NULL;
     }
     m->numVerts = numVerts;
+    m->gpuIndices = NULL;
+    m->numIndices = (u32) numIndices;
     memcpy(&arena[m->base], verts, numVerts * sizeof(GfxModelVertex));
     for (i = 0; i < numIndices; i++) {
         m->indices[i] = (u16) (m->base + indices[i]);
@@ -9789,6 +9811,9 @@ static void delete_mesh(void *mesh) {
         plat_log("meshes: arena freed");
     }
     LightLock_Unlock(&sArenaLock);
+    if (m->gpuIndices != NULL) {
+        linearFree(m->gpuIndices); // (every frame that drew from it is done, as frees wait for that)
+    }
     free(m->indices);
     free(m);
 }
@@ -9845,14 +9870,21 @@ void gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *params, c
     }
     ts = gGfxbModelSplitOn ? plat_ticks() : 0; // P61 M3
     sMsplitReads += ts != 0;
-    ibo_align();
-    ibo = sIbo + sIboUsed;
-    for (i = 0, count = 0; i < numParts; i++) {
-        const C3DMesh *m = parts[i].mesh;
-        memcpy(ibo + count, m->indices + parts[i].firstIndex, parts[i].numTriangles * 3 * sizeof(u16));
-        count += parts[i].numTriangles * 3;
+    if (__builtin_expect(sKcResident, 0)) {
+        // P84 s7 #2: a kart chunk's draw (one part) reads the mesh's own list, which its kept words name
+        const C3DMesh *m = parts[0].mesh;
+        ibo = m->gpuIndices + parts[0].firstIndex;
+        count = parts[0].numTriangles * 3;
+    } else {
+        ibo_align();
+        ibo = sIbo + sIboUsed;
+        for (i = 0, count = 0; i < numParts; i++) {
+            const C3DMesh *m = parts[i].mesh;
+            memcpy(ibo + count, m->indices + parts[i].firstIndex, parts[i].numTriangles * 3 * sizeof(u16));
+            count += parts[i].numTriangles * 3;
+        }
+        sIboUsed += count;
     }
-    sIboUsed += count;
     ts = msplit(ts, GFXB_MSPLIT_COPY);
     draw_prims(0, count, ibo);
     msplit(ts, GFXB_MSPLIT_DRAW);
@@ -9865,6 +9897,8 @@ void gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *params, c
         sDrawPartReads += 2;
     }
 }
+
+#include "gpu_kart_chunk.inc" // P84 s7 #2 (DKR_KART_CHUNK): a kit kart's command words kept and copied
 
 /* Draws a screen rectangle with a flat colour, optionally only writing depth. */
 static void draw_clear_rect(const short rect[4], u32 rgba, int depthOnly) {

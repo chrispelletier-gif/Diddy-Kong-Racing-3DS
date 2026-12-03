@@ -525,6 +525,26 @@ void gfxb_model_mtx2(const float m[4][4]);
 void gfxb_model_mtx2_call(void *payload);
 int gfxb_model_mtx2_ok(void);
 
+/*
+ * P84 s7 #2 (DKR_KART_CHUNK, gfx_kart_kit.inc): a kit kart's draws in one call, in order, instead of a mesh draw each
+ * (and the second matrix's call before them). Same as gfxb_model_mtx2(mtx2) when hasMtx2, then gfxb_draw_meshes(state,
+ * params, &part, 1) for each draw; every draw's params share one matrix. The 3DS backend keeps the command words it
+ * wrote for a kart and copies them the next time the same draws come, patching the matrix rows (gpu_kart_chunk.inc).
+ * The _call form takes the head and its draws as a queued call's payload.
+ */
+#define GFX_KART_MAX_DRAWS 64
+typedef struct GfxKartDraw {
+    GfxDrawState state;
+    GfxModelParams params;
+    GfxMeshPart part;
+} GfxKartDraw;
+typedef struct GfxKartHead {
+    int numDraws, hasMtx2;
+    float mtx2[4][4];
+} GfxKartHead; // Followed by numDraws GfxKartDraw
+void gfxb_draw_kart(const GfxKartHead *head);
+void gfxb_draw_kart_call(void *payload);
+
 /* A model vertex the way the CPU path makes it, for backends without GPU vertex maths and for comparisons. */
 static inline void gfx_model_to_vertex(GfxVertex *out, const GfxModelVertex *in, const GfxModelParams *p) {
     float x = in->x, y = in->y, z = in->z;

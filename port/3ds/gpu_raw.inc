@@ -186,6 +186,7 @@ static void __attribute__((noinline, cold)) raw_groups_flush(void) {
     }
     sRawGUsed = 0;
     sRawGPoolUsed = 0;
+    sKcEpoch++; // P84 s7 #2: kept kart words name group runs
 }
 
 static void raw_flush(void) {
@@ -779,6 +780,9 @@ static void raw_emit_uniforms(unsigned changed) {
             if (changed & (1u << u)) {
                 const u32 *v = (const u32 *) C3D_FVUnif[GPU_VERTEX_SHADER][sUnifLoc[u]].c;
                 u32 *p = raw_words(8);
+                if (__builtin_expect(sKcCap, 0) && (u <= UNIF_CAMOFF || u == UNIF_LIGHT)) {
+                    kc_note_words(u <= UNIF_CAMOFF ? u : KC_SRC_LIGHT, p); // P84 s7 #2: patched when copied
+                }
                 p[0] = 0x80000000u | (u32) sUnifLoc[u];
                 p[1] = GPUCMD_HEADER(0, 0xF, GPUREG_VSH_FLOATUNIFORM_CONFIG);
                 p[2] = v[0];
@@ -801,6 +805,9 @@ static void __attribute__((noinline)) raw_draw_elements(int count, const u16 *in
     }
     raw_sync();
     p = raw_words(30);
+    if (__builtin_expect(sKcCap, 0)) {
+        kc_note_words(KC_SRC_IBO, p); // P84 s7 #2: the kart's slot meshes change from frame to frame
+    }
     memcpy(p, sRawDrawWords, sizeof(sRawDrawWords));
     p[4] = (pa - 0x18000000u) | (1u << 31); // GPUREG_INDEXBUFFER_CONFIG: offset, 16-bit indices
     p[6] = (u32) count;                     // GPUREG_NUMVERTICES

@@ -45,8 +45,9 @@
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
  *                                     23 (stamp, rdp sound and material send checks), 4 Bench 24 (kart kit), 5 Bench
  *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD),
- *                                     8 Bench 28 (race start and hub entry), 9 Bench 29 (draw cost));
- *                                     New 3DS: 9 the 3D bench, 10 the Intro line check; the Test run menu's
+ *                                     8 Bench 28 (race start and hub entry), 9 Bench 29 (draw cost), 10 Bench
+ *                                     30 (kart chunks)); New 3DS: 11 the 3D bench, 12 the Intro line check; the
+ *                                     Test run menu's
  *                                     buttons start
  *                                     them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
@@ -231,6 +232,7 @@ enum BenchBatch {
     BATCH_SPRITE_HUD, // 2026-12-01, Bench 27: P80 HUD and sprite batching (DKR_HUD_BATCH, DKR_SPRITE_BATCH, _RUN)
     BATCH_RACE_START, // 2026-12-02, Bench 28: P53 round 3, the race start's and hub entry's VRAM copies (DKR_LOAD_VRAM)
     BATCH_DRAW_COST, // 2026-12-02, Bench 29: P84 core 1 draw cost (DKR_RAW_GROUPS, DKR_MTX2_MEMO)
+    BATCH_KART_CHUNK, // 2026-12-03, Bench 30: P84 s7 #2 kart chunks (DKR_KART_CHUNK, DKR_KART_ONE_PROG) and board L7
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -252,6 +254,7 @@ static const struct {
     { "Bench 27: sprites + HUD", 0 },
     { "Bench 28: race start", 0 },
     { "Bench 29: draw cost", 1 }, // (its memo check rows draw with the sprite table shader)
+    { "Bench 30: kart chunks", 1 }, // (the two-matrix shader draws whole karts in its one-program rows)
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
 };
@@ -567,6 +570,35 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       BATCH_DRAW_COST },
     { "B memo check broken on purpose (1 lap, K6)", { "DKR_MTX2_MEMO_CHECK", "DKR_SPRITE_TABLE=1", NULL }, 0, 2, 1, 1,
       BATCH_DRAW_COST },
+    // Bench 30 (P84 s7 #2, board L6 + L7, 2026-12-03, proposals/3ds-kart-chunk-step0-results.md): racers are ~75% of
+    // core 1's command words. C (DKR_KART_CHUNK=1): a kit kart's draws come to the backend as one call, and the command
+    // words they wrote are kept and copied the next time, only the matrix rows, camera offset, light, second matrix and
+    // index list addresses written again (gpu_kart_chunk.inc). P (DKR_KART_ONE_PROG=1): a two-matrix kart's one-load
+    // batches by the two-matrix program too, one program switch a kart instead of ~10 (bit-identical: pica_sim.py).
+    // Backend replay (bench tracks, Old 3DS, kit on): P cuts racer words 260 -> 172 a draw and kart backend
+    // instructions ~30%; C + P halves a copied kart's instructions again, 75% of karts copied. L7: settings written
+    // once on a blend/depth change (REWRITE 0) and uniforms once (UNIF_TWICE 0), against the usual races: what the
+    // double writes cost core 1 and the GPU (picture: no missing walls or heads; the Jungle Falls tunnel). Whale Bay
+    // twice and Jungle Falls (sDrawCostTracks), full laps. Read core 1 ms (the idle map's backend own), the backend
+    // records line, the log's "kart chunks:" line (copied / kept / one by one) and GPU ms. Gates: C+P >= 0.5 ms core 1
+    // saved on both Whale Bay samples, game core and GPU not up by more than 0.3 ms, no visible change. Uncapped rows:
+    // the ceiling. Checks (Whale Bay, one lap): the chunk check draws every hit live and compares ("kart chunk check:
+    // N compared, 0 wrong"); its K6 row leaves the camera offset unpatched and must report wrong.
+    { "C kart chunks", { "DKR_KART_CHUNK=1", NULL }, -1, 1, 1, 0, BATCH_KART_CHUNK },
+    { "P one program a kart", { "DKR_KART_ONE_PROG=1", NULL }, -1, 1, 1, 0, BATCH_KART_CHUNK },
+    { "C + P", { "DKR_KART_CHUNK=1", "DKR_KART_ONE_PROG=1", NULL }, -1, 1, 1, 0, BATCH_KART_CHUNK },
+    { "L7 settings written once (REWRITE 0)", { "DKR_REWRITE", NULL }, -1, 0, 1, 0, BATCH_KART_CHUNK },
+    { "L7 uniforms written once (UNIF_TWICE 0)", { "DKR_UNIF_TWICE", NULL }, -1, 0, 1, 0, BATCH_KART_CHUNK },
+    { "usual, uncapped (60 cap)", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_KART_CHUNK },
+    { "C, uncapped (60 cap)", { "DKR_FPS_PIN", "DKR_KART_CHUNK=1", NULL }, -1, 60, 1, 0, BATCH_KART_CHUNK },
+    { "C + P, uncapped (60 cap)", { "DKR_FPS_PIN", "DKR_KART_CHUNK=1", "DKR_KART_ONE_PROG=1", NULL }, -1, 60, 1, 0,
+      BATCH_KART_CHUNK },
+    { "REWRITE 0, uncapped (60 cap)", { "DKR_FPS_PIN", "DKR_REWRITE=0", NULL }, -1, 60, 1, 0, BATCH_KART_CHUNK },
+    { "UNIF_TWICE 0, uncapped (60 cap)", { "DKR_FPS_PIN", "DKR_UNIF_TWICE=0", NULL }, -1, 60, 1, 0, BATCH_KART_CHUNK },
+    { "C + P chunk self-check (1 lap, chk: 0 wrong)", { "DKR_KART_CHUNK_CHECK", "DKR_KART_ONE_PROG=1", NULL }, 0, 1, 1,
+      1, BATCH_KART_CHUNK },
+    { "chunk check broken on purpose (1 lap, K6)", { "DKR_KART_CHUNK_CHECK", "DKR_KART_ONE_PROG=1", NULL }, 0, 2, 1, 1,
+      BATCH_KART_CHUNK },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -706,7 +738,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_LEFTOVER                         ? sLeftoverTracks
            : batch == BATCH_SPRITE_HUD                       ? sSpriteHudTracks
            : batch == BATCH_RACE_START                       ? sRaceStartTracks
-           : batch == BATCH_DRAW_COST                        ? sDrawCostTracks
+           : batch == BATCH_DRAW_COST || batch == BATCH_KART_CHUNK ? sDrawCostTracks
                                                              : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
@@ -719,7 +751,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_LEFTOVER                         ? (s32) ARRAY_COUNT(sLeftoverTracks)
                             : batch == BATCH_SPRITE_HUD                       ? (s32) ARRAY_COUNT(sSpriteHudTracks)
                             : batch == BATCH_RACE_START                       ? (s32) ARRAY_COUNT(sRaceStartTracks)
-                            : batch == BATCH_DRAW_COST                        ? (s32) ARRAY_COUNT(sDrawCostTracks)
+                            : batch == BATCH_DRAW_COST || batch == BATCH_KART_CHUNK ? (s32) ARRAY_COUNT(sDrawCostTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }

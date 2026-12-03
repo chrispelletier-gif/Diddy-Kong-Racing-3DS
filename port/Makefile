@@ -191,7 +191,7 @@ else
   # backend: the calls it writes down are wrapped here.
   RECORD_WRAPS := init start_frame end_frame clear_color clear_depth draw_triangles draw_indexed draw_model \
                   draw_meshes mesh_create mesh_free texture_upload texture_free texture_share gpu_kind gpu_kind_call \
-                  gpu_kinds_frame gpu_transform mesh_written
+                  gpu_kinds_frame gpu_transform mesh_written draw_kart_call
   LDFLAGS   += $(foreach f,$(RECORD_WRAPS),-Wl,--wrap=gfxb_$(f))
   LIBS      := -lm -lpthread
   EXE       := $(BUILD_DIR)/dkr

@@ -275,6 +275,27 @@ void __wrap_gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *pa
     __real_gfxb_draw_meshes(state, params, parts, numParts);
 }
 
+/* P84 s7 #2: a kit kart's draws in one call (DKR_KART_CHUNK), queued by the walk: the head, then its draws with their
+ * meshes as ids. */
+void __real_gfxb_draw_kart_call(void *payload);
+void __wrap_gfxb_draw_kart_call(void *payload) {
+    if (draws_kept()) {
+        const GfxKartHead *head = payload;
+        const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+        int i;
+        put_op(REC_KART);
+        put(head, sizeof(*head));
+        for (i = 0; i < head->numDraws; i++) {
+            GfxKartDraw k = d[i];
+            put_state(&k.state);
+            put(&k.params, sizeof(k.params));
+            k.part.mesh = (void *) (unsigned long) map_get(d[i].part.mesh);
+            put(&k.part, sizeof(k.part));
+        }
+    }
+    __real_gfxb_draw_kart_call(payload);
+}
+
 void *__real_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,
                               int numIndices);
 void *__wrap_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,

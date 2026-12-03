@@ -1144,6 +1144,22 @@ int gfxb_model_mtx2_ok(void) {
     return 1;
 }
 
+/* P84 s7 #2: a kit kart's draws in one call (the 3DS backend keeps their command words); here, drawn one by one. */
+void gfxb_draw_kart(const GfxKartHead *head) {
+    const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+    int i;
+    if (head->hasMtx2) {
+        gfxb_model_mtx2(head->mtx2);
+    }
+    for (i = 0; i < head->numDraws; i++) {
+        gfxb_draw_meshes(&d[i].state, &d[i].params, &d[i].part, 1);
+    }
+}
+
+void gfxb_draw_kart_call(void *payload) {
+    gfxb_draw_kart((const GfxKartHead *) payload);
+}
+
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
                      const unsigned short *indices, int numTriangles) {
     static GfxVertex sConverted[GFX_MAX_BATCH_VERTICES];

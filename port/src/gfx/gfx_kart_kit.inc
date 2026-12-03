@@ -648,6 +648,15 @@ static KitSlot *kit_slot(KitInst *e, const KitPlan *p, const Vertex *vtx, u32 st
     return NULL;
 }
 
+/* P84 s7 #2: the kart's call queued, with only the room its draws took (remote_end makes it here when it isn't). */
+static NOINLINE COLD void kit_chunk_end(GfxKartHead *chunk) {
+    if (sRemoteNowFn == NULL) {
+        gfx_split_call_commit_shrink(chunk, sizeof(GfxKartHead) + (u32) chunk->numDraws * sizeof(GfxKartDraw));
+        return;
+    }
+    remote_end(chunk);
+}
+
 /* The kart through the kit: 0 when drawn (or wholly off the screen), else why not (KIT_*: the old way). */
 static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 info, const float light[4],
                     const u16 *ids) {
@@ -664,6 +673,8 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
     s32 i, k, grp, verdict[2], whyRoom, written, broken, anyWant = FALSE, maxVerts = 0, tris = 0, verts = 0;
     u8 frontCull = g.vpScale[0] < 0.0f ? 2 : 1, lightWas = sLightOn;
     u32 ws;
+    GfxKartHead *chunk = NULL; // P84 s7 #2 (DKR_KART_CHUNK): the kart's draws as one call
+    u32 chunkBytes = 0;        // ... the room it reserves (0: the draws one by one)
 
     if (!sKartKit) {
         return KIT_OFF;
@@ -747,7 +758,16 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
         return 0;
     }
     walk_step(WS_KART_QUEUE);
-    if (p->twoLoad && s->seen[1]) {
+    if (sKartChunk) {
+        // P84 s7 #2: the kart's draws as one call (at most two a visible batch: a run per cull group), reserved at its
+        // first draw, after what the CPU path left waiting is flushed (no other queued record may come in between)
+        u32 most = 0;
+        for (i = 0; i < (s32) n; i++) {
+            most += p->batch[i].hidden ? 0 : 2;
+        }
+        chunkBytes = most <= GFX_KART_MAX_DRAWS ? sizeof(GfxKartHead) + most * sizeof(GfxKartDraw) : 0;
+    }
+    if (chunkBytes == 0 && p->twoLoad && s->seen[1]) {
         // The head's matrix, once for the kart's two-load draws (as native_gpu_draw2 queues it a batch)
         float *m2 = (float *) remote_begin(gfxb_model_mtx2_call, sizeof(float) * 16);
         if (m2 == NULL) {
@@ -786,14 +806,46 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
             prm = params;
             sLightOn = lit && !pt->vtxCol;
             native_gpu_params(mat, p->batch[first].textured, &state, &prm);
-            if (pt->twoLoad) {
+            if (pt->twoLoad || (sKartOneProg && p->twoLoad && s->seen[1])) {
+                // DKR_KART_ONE_PROG (P84 s7 #2): the kart's one-load batches too, so the backend binds the two-matrix
+                // program once a kart, not at every change between batch kinds (~10 a kart). Their vertices' w is 1, so
+                // transform2.v.pica gives transform.v.pica's result bit for bit (pica_sim.py check_mtx2, picks 1 and 2)
                 prm.pad[1] = GFX_MODEL_PROG_MTX2;
+            }
+            if (UNLIKELY(chunk != NULL) && (sBatchCount > 0 || sModelCount > 0 || sMeshPartCount > 0 ||
+                                            (sOpaquePending && !opaque_sortable(&state)))) {
+                kit_chunk_end(chunk); // (not seen: a flush is only ever needed before the first draw) the rest one by one
+                chunk = NULL;
+                chunkBytes = 0;
             }
             if (sBatchCount > 0 || sModelCount > 0 || sMeshPartCount > 0) {
                 flush_batch(); // What the CPU path left waiting came first
             }
             if (!opaque_sortable(&state)) {
                 OPAQUE_FLUSH(); // Its order matters: after the held opaque draws, as the CPU path would be
+            }
+            if (chunkBytes != 0 && chunk == NULL) {
+                chunk = (GfxKartHead *) remote_begin(gfxb_draw_kart_call, chunkBytes);
+                if (chunk == NULL) {
+                    chunkBytes = 0;
+                    if (p->twoLoad && s->seen[1]) {
+                        // The second matrix the old way (nothing drawn yet)
+                        float *m2 = (float *) remote_begin(gfxb_model_mtx2_call, sizeof(float) * 16);
+                        if (m2 == NULL) {
+                            sLightOn = lightWas;
+                            walk_step(ws);
+                            return KIT_MTX2;
+                        }
+                        __builtin_memcpy(m2, second.mtx, sizeof(float) * 16);
+                        remote_end(m2);
+                    }
+                } else {
+                    chunk->numDraws = 0;
+                    chunk->hasMtx2 = p->twoLoad && s->seen[1];
+                    if (chunk->hasMtx2) {
+                        __builtin_memcpy(chunk->mtx2, second.mtx, sizeof(float) * 16);
+                    }
+                }
             }
             b0 = first;
             for (grp = 0; grp < 2; grp++) {
@@ -809,7 +861,14 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
                 mp.mesh = s->mesh;
                 mp.firstIndex = (int) p->batch[b0].at[grp];
                 mp.numTriangles = (int) cnt;
-                gfx_split_draw_meshes(&state, &prm, &mp, 1);
+                if (chunk != NULL) {
+                    GfxKartDraw *kd = (GfxKartDraw *) (chunk + 1) + chunk->numDraws++;
+                    kd->state = state;
+                    kd->params = prm;
+                    kd->part = mp;
+                } else {
+                    gfx_split_draw_meshes(&state, &prm, &mp, 1);
+                }
                 prof_count(PROF_TRIANGLES, cnt);
                 prof_count(PROF_DRAWS, 1);
                 sMix.kinds[sDrawKind].draws++;
@@ -818,6 +877,9 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
             sNGpuStats[0]++;
             first = last + 1;
         }
+    }
+    if (chunk != NULL) {
+        kit_chunk_end(chunk);
     }
     sMix.kinds[sDrawKind].verts += (unsigned long) verts;
     sLightOn = anyWant ? FALSE : lightWas;
