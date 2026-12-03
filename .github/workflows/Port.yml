@@ -508,6 +508,14 @@ jobs:
           DKR_BS_PANEL_CACHE_CHECK=1 DKR_DATA_DIR="$RUNNER_TEMP/rom" DKR_BOTTOM_PREVIEW="$RUNNER_TEMP/panel-cache" \
             port/build/host/dkr | grep "panel cache"
           test "${PIPESTATUS[0]}" -eq 0
+      - name: First-run setup buttons answer taps where they are drawn
+        # Review B: in every look, on the grid and in Classic, each pixel of the setup's NEXT / BACK / FINISH buttons
+        # taps as its own button (DKR_SETUP_TAP=0, the old geometry, is the break that fails: rule K6)
+        run: |
+          mkdir -p "$RUNNER_TEMP/setup-tap"
+          DKR_SETUP_TAP_CHECK=1 DKR_DATA_DIR="$RUNNER_TEMP/rom" DKR_BOTTOM_PREVIEW="$RUNNER_TEMP/setup-tap" \
+            port/build/host/dkr | grep "setup tap"
+          test "${PIPESTATUS[0]}" -eq 0
       - name: Self-checks reach the test run's results
         # P59 E (rule K6): a fake check reported right and one wrong reach the CSV's chk cells as 2 run, 1 wrong
         run: DKR_CHECKS_CSV_TEST=1 port/build/host/dkr

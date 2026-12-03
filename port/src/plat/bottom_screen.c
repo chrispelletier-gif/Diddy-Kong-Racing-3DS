@@ -7038,7 +7038,30 @@ int bs_setup_hit(int x, int y) {
     if (!sState.setupShown) {
         return SETUP_HIT_NONE;
     }
-    if (y >= BS_BUTTONS_Y && y < BS_STATUS_Y) {
+    if (plat_switch("DKR_SETUP_TAP", 1)) {
+        // Review B (finding 2): the buttons answer where they are drawn. The grid (default on 3DS): where gbuttons
+        // last drew them; it used the Classic geometry below, which left most of NEXT, BACK and FINISH dead. Classic:
+        // button_span's three, as draw_button_row lays them out (the 13-column cells missed their outer pixels).
+        // DKR_SETUP_TAP=0: the old geometry.
+        int y0 = sGrid ? GBTN_Y0 : BS_BUTTONS_Y, y1 = sGrid ? gbtn_y1() : BS_STATUS_Y;
+        if (y >= y0 && y < y1) {
+            if (sGrid) {
+                i = bs_grid_button_hit(x);
+            } else {
+                int x0, x1;
+                for (i = 0; i < 3; i++) {
+                    button_span(i, 3, &x0, &x1);
+                    if (x >= x0 && x <= x1) {
+                        break;
+                    }
+                }
+            }
+            if (i >= 0 && i < 3 && s->buttons[i][0] != '\0') {
+                return SETUP_HIT_BACK + i;
+            }
+            return SETUP_HIT_NONE;
+        }
+    } else if (y >= BS_BUTTONS_Y && y < BS_STATUS_Y) {
         // As draw_button_row lays out three: 13 columns of 8 pixels each, the first one a gap.
         int column = x / 8;
         i = column / 13;

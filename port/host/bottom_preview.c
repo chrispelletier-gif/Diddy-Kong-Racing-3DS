@@ -219,6 +219,97 @@ static int panel_cache_test(void) {
     return 0;
 }
 
+/*
+ * Review B host test (DKR_SETUP_TAP_CHECK=1 with DKR_BOTTOM_PREVIEW): the first-run setup's buttons answer taps
+ * wherever they are drawn. In every look, on the grid and in Classic, for the three button rows the setup shows (NEXT
+ * alone, BACK + FINISH, BACK + middle + NEXT): the bar is drawn with its labels and without, the pixels that differ
+ * are the buttons, and each must tap (bs_setup_hit) as its own button. A tap off every button (more than 2 px from
+ * one's columns) must not press one. Exits 1 on any miss. DKR_SETUP_TAP=0 (the old Classic geometry, on the grid too)
+ * is the break that must fail.
+ */
+static int setup_tap_test(void) {
+    static const char *const sRows[3][3] = { { "", "", "NEXT" }, { "BACK", "", "FINISH" }, { "BACK", "DONE", "NEXT" } };
+    static unsigned short sWith[BS_WIDTH * BS_HEIGHT], sWithout[BS_WIDTH * BS_HEIGHT];
+    static SetupScreen screen;
+    int look, grid, row, i, x, y, failures = 0, checked = 0;
+    for (grid = 1; grid >= 0; grid--) {
+        bs_set_grid(grid);
+        for (look = 0; look < 8; look++) {
+            apply_look(look);
+            for (row = 0; row < 3; row++) {
+                int dead = 0, wrong = 0, stray = 0, colOf[BS_WIDTH], order[3], n = 0;
+                memset(&screen, 0, sizeof(screen));
+                screen.page = row == 0 ? SETUP_PAGE_LANGUAGE : SETUP_PAGE_STYLE;
+                snprintf(screen.question, sizeof(screen.question), "TAP CHECK");
+                bs_set_setup(&screen);
+                bs_take_changes();
+                bs_draw(sWithout, BS_AREA_BUTTONS);
+                bs_draw(sWithout, BS_AREA_STATUS);
+                for (i = 0; i < 3; i++) {
+                    snprintf(screen.buttons[i], sizeof(screen.buttons[i]), "%s", sRows[row][i]);
+                    if (sRows[row][i][0] != '\0') {
+                        order[n++] = i;
+                    }
+                }
+                bs_set_setup(&screen);
+                bs_take_changes();
+                memcpy(sWith, sWithout, sizeof(sWith));
+                bs_draw(sWith, BS_AREA_BUTTONS);
+                bs_draw(sWith, BS_AREA_STATUS);
+                /* each column's button: the shown buttons left to right, by runs of columns with button pixels */
+                {
+                    int run = -1, inRun = 0;
+                    for (x = 0; x < BS_WIDTH; x++) {
+                        int any = 0;
+                        for (y = 180; y < BS_HEIGHT; y++) {
+                            any |= sWith[y * BS_WIDTH + x] != sWithout[y * BS_WIDTH + x];
+                        }
+                        if (any && !inRun) {
+                            run++;
+                        }
+                        inRun = any;
+                        colOf[x] = any && run < n ? order[run] : -1;
+                    }
+                    if (run + 1 != n) {
+                        printf("setup tap check: grid %d look %d row %d: %d buttons drawn, want %d\n", grid, look, row,
+                               run + 1, n);
+                        failures++;
+                        continue;
+                    }
+                }
+                for (y = 180; y < BS_HEIGHT; y++) {
+                    for (x = 0; x < BS_WIDTH; x++) {
+                        int drawn = sWith[y * BS_WIDTH + x] != sWithout[y * BS_WIDTH + x], hit = bs_setup_hit(x, y), near = 0, k;
+                        for (k = -2; k <= 2; k++) {
+                            near |= x + k >= 0 && x + k < BS_WIDTH && colOf[x + k] >= 0;
+                        }
+                        if (drawn && colOf[x] >= 0) {
+                            checked++;
+                            if (hit == SETUP_HIT_NONE) {
+                                dead++;
+                            } else if (hit != SETUP_HIT_BACK + colOf[x]) {
+                                wrong++;
+                            }
+                        } else if (!near && hit >= SETUP_HIT_BACK) {
+                            stray++;
+                        }
+                    }
+                }
+                if (dead + wrong + stray > 0) {
+                    printf("setup tap check: grid %d look %d row %s/%s/%s: %d button pixels dead, %d press the wrong "
+                           "button, %d taps off the buttons press one\n",
+                           grid, look, sRows[row][0], sRows[row][1], sRows[row][2], dead, wrong, stray);
+                    failures++;
+                }
+            }
+        }
+    }
+    bs_set_setup(NULL);
+    printf("setup tap check: %d button pixels checked, %d failures%s\n", checked, failures,
+           failures == 0 && checked > 0 ? ", ok" : ", FAILED");
+    return failures != 0 || checked == 0;
+}
+
 void host_bottom_preview(const char *dir) {
     static unsigned char sMono[2048];
     const char *monoPath = getenv("DKR_MONO_FONT");
@@ -278,6 +369,9 @@ void host_bottom_preview(const char *dir) {
     }
     if (getenv("DKR_BOTTOM_SMOOTH") != NULL) {
         bs_set_smooth_art(atoi(getenv("DKR_BOTTOM_SMOOTH")));
+    }
+    if (plat_switch("DKR_SETUP_TAP_CHECK", 0)) {
+        exit(setup_tap_test());
     }
     if (plat_switch("DKR_BS_PANEL_CACHE_CHECK", 0) && getenv("DKR_BOTTOM_TIME") == NULL) {
         exit(panel_cache_test());
