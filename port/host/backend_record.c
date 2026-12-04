@@ -275,6 +275,27 @@ void __wrap_gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *pa
     __real_gfxb_draw_meshes(state, params, parts, numParts);
 }
 
+/* P84 s7 #2: a kit kart's draws in one call (DKR_KART_CHUNK), queued by the walk: the head, then its draws with their
+ * meshes as ids. */
+void __real_gfxb_draw_kart_call(void *payload);
+void __wrap_gfxb_draw_kart_call(void *payload) {
+    if (draws_kept()) {
+        const GfxKartHead *head = payload;
+        const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+        int i;
+        put_op(REC_KART);
+        put(head, sizeof(*head));
+        for (i = 0; i < head->numDraws; i++) {
+            GfxKartDraw k = d[i];
+            put_state(&k.state);
+            put(&k.params, sizeof(k.params));
+            k.part.mesh = (void *) (unsigned long) map_get(d[i].part.mesh);
+            put(&k.part, sizeof(k.part));
+        }
+    }
+    __real_gfxb_draw_kart_call(payload);
+}
+
 void *__real_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,
                               int numIndices);
 void *__wrap_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,
@@ -289,6 +310,30 @@ void *__wrap_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const u
         put(indices, 2 * (size_t) numIndices);
     }
     return mesh;
+}
+
+/* P77 kart kit: a mesh rewritten in place is recorded as the old one freed and a new one made with what it holds now
+ * (the draws after it name the new one), so the replay needs nothing new. */
+void gfx_soft_mesh_data(void *mesh, const GfxModelVertex **verts, int *numVerts, const unsigned short **indices,
+                        int *numIndices);
+void __real_gfxb_mesh_written(void *mesh, int first, int count);
+void __wrap_gfxb_mesh_written(void *mesh, int first, int count) {
+    __real_gfxb_mesh_written(mesh, first, count);
+    if (on() && mesh != NULL && map_get(mesh) != 0) {
+        const GfxModelVertex *verts;
+        const unsigned short *indices;
+        int numVerts, numIndices;
+        gfx_soft_mesh_data(mesh, &verts, &numVerts, &indices, &numIndices);
+        put_op(REC_MESH_FREE);
+        put_s32((int) map_get(mesh));
+        map_remove(mesh);
+        put_op(REC_MESH_CREATE);
+        put_s32((int) map_new(mesh));
+        put_s32(numVerts);
+        put(verts, sizeof(GfxModelVertex) * (size_t) numVerts);
+        put_s32(numIndices);
+        put(indices, 2 * (size_t) numIndices);
+    }
 }
 
 void __real_gfxb_mesh_free(void *mesh);

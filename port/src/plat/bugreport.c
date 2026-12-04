@@ -183,16 +183,18 @@ static void error_log_append(const char *path, const char *text) {
 
 /* Sends JSON to apiUrl + path with method (NULL: POST). Returns the HTTP status (0 if the request failed), with the
  * response in response. */
-static long send_json(const BugReportConfig *config, const char *method, const char *path, const char *json,
-                      StrBuf *response, char *error, size_t errorSize) {
+static long send_json_once(const BugReportConfig *config, const char *method, const char *path, const char *json,
+                           StrBuf *response, char *error, size_t errorSize, int *retryable) {
     CURL *curl = curl_take();
     struct curl_slist *headers = NULL;
     char url[512], auth[512], curlError[CURL_ERROR_SIZE];
     long status = 0;
     CURLcode code;
 
+    *retryable = 0;
     if (curl == NULL) {
         snprintf(error, errorSize, "out of memory (curl)");
+        *retryable = 1;
         return 0;
     }
     if (sLimit && plat_time_ns() - sSendStart > SEND_LIMIT_NS) {
@@ -225,12 +227,54 @@ static long send_json(const BugReportConfig *config, const char *method, const c
     code = curl_easy_perform(curl);
     if (code != CURLE_OK) {
         snprintf(error, errorSize, "%s", curlError[0] != '\0' ? curlError : curl_easy_strerror(code));
+        // Failures where GitHub can't have taken the request (so a second try can't post a comment twice).
+        *retryable = code == CURLE_OUT_OF_MEMORY || code == CURLE_COULDNT_RESOLVE_HOST ||
+                     code == CURLE_COULDNT_CONNECT || code == CURLE_SSL_CONNECT_ERROR || code == CURLE_SEND_ERROR;
     } else {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     }
     curl_slist_free_all(headers);
     curl_give_back(curl);
     return status;
+}
+
+/*
+ * DKR_NET_RETRY (default 3, 0 = the old way): a request that fails before GitHub could have taken it (out of memory,
+ * no connection, the TLS handshake or the upload cut short) is tried again, up to this many times, after 2, 4 and
+ * 8 s, on a new connection (the old one and its TLS state freed first). Old 3DS Bench 26 and Bench 20 (c92e9ab,
+ * 2026-12-01): the issue went up, then the first attachment's request failed with "Out of memory" while the heap had
+ * 1.9 MB free in one block a moment later: something else held the memory for a few seconds, and every file was lost
+ * because the send stopped at the first failure. Each retry is written to the error log with the heap at that moment
+ * (send_errors.txt), so what held the memory can be found.
+ */
+static int sRetries, sRetryCount, sKeepGoing;
+static void error_log_append(const char *path, const char *text);
+static void trace_line(const BugReportConfig *config, char *line, size_t size);
+
+static long send_json(const BugReportConfig *config, const char *method, const char *path, const char *json,
+                      StrBuf *response, char *error, size_t errorSize) {
+    int attempt, retryable;
+    long status;
+    for (attempt = 0;; attempt++) {
+        status = send_json_once(config, method, path, json, response, error, errorSize, &retryable);
+#ifdef BUGREPORT_BREAK_RETRY
+        retryable = 0; // Rule K6: no retry; bugreport_stream_test must report the lost attachment
+#endif
+        if (status != 0 || !retryable || attempt >= sRetries ||
+            (sLimit && plat_time_ns() - sSendStart > SEND_LIMIT_NS)) {
+            return status;
+        }
+        {
+            char where[400], line[700];
+            trace_line(config, where, sizeof(where));
+            snprintf(line, sizeof(line), "retry %d of %d after: %s (at %s)", attempt + 1, sRetries, error, where);
+            error_log_append(config->errorLogPath, line);
+        }
+        sRetryCount++;
+        sb_free(response); // A partial answer of the failed try is not kept
+        curl_done(); // Its connection and TLS state go; the next try makes new ones
+        plat_sleep_ns(2000000000ULL << attempt);
+    }
 }
 
 /* Copies the string value of "key" in a JSON response (the first one, which for an issue is the issue's own). */
@@ -599,9 +643,10 @@ static int post_file(const BugReportConfig *config, const char *commentsPath, co
 static int send_report(const BugReportConfig *config, const char *issue, const char *title, const char *body,
                        const BugReportFile *files, int fileCount, unsigned int maxAttachmentBytes,
                        BugReportProgress progress, char *result, size_t resultSize) {
-    StrBuf json = { 0 }, response = { 0 }, skipped = { 0 };
-    char path[256], number[32], url[256], curlError[CURL_ERROR_SIZE];
+    StrBuf json = { 0 }, response = { 0 }, skipped = { 0 }, notSent = { 0 };
+    char path[256], number[32], url[256], curlError[CURL_ERROR_SIZE], firstReason[256];
     unsigned int budget = maxAttachmentBytes;
+    int failedInRow = 0;
     long status;
     int i;
 
@@ -673,15 +718,39 @@ attach:
         if (files[i].data == NULL && files[i].path == NULL) {
             continue;
         }
+        if (sKeepGoing && notSent.length > 0 && failedInRow >= 2) {
+            // Two files in a row lost even after their retries: the network is gone, not one file's bad luck.
+            sb_add(&notSent, ", ");
+            sb_add(&notSent, files[i].name);
+            continue;
+        }
         outcome = post_file(config, path, &files[i], &budget, progress, result, resultSize);
         if (outcome < 0) {
             // The issue exists; say where, and what did not make it.
             char reason[256];
             snprintf(reason, sizeof(reason), "%s", result);
-            snprintf(result, resultSize, "%s (sending %s: %s)", url, files[i].name, reason);
-            sb_free(&skipped);
-            return 1;
+            if (!sKeepGoing) {
+                snprintf(result, resultSize, "%s (sending %s: %s)", url, files[i].name, reason);
+                sb_free(&skipped);
+                return 1;
+            }
+            // DKR_NET_KEEP_GOING (default 1): the files after it are still sent; this one is listed as not sent.
+            {
+                char where[400], line[800];
+                trace_line(config, where, sizeof(where));
+                snprintf(line, sizeof(line), "not sent %s: %s (at %s)", files[i].name, reason, where);
+                error_log_append(config->errorLogPath, line);
+            }
+            if (notSent.length == 0) {
+                snprintf(firstReason, sizeof(firstReason), "%s", reason);
+            } else {
+                sb_add(&notSent, ", ");
+            }
+            sb_add(&notSent, files[i].name);
+            failedInRow++;
+            continue;
         }
+        failedInRow = 0;
         if (outcome > 0) {
             char line[160];
             snprintf(line, sizeof(line), "- %s (%u bytes)\n", files[i].name, files[i].size);
@@ -699,6 +768,24 @@ attach:
         sb_free(&text);
     }
     sb_free(&skipped);
+    if (notSent.length > 0) {
+        StrBuf text = { 0 };
+        sb_add(&text, "These files could not be sent (");
+        sb_add(&text, firstReason);
+        sb_add(&text, ") and are still on the SD card in `sdmc:/3ds/dkr/`; Test run > Send test results again "
+                      "sends them: ");
+        sb_add(&text, notSent.data);
+        sb_add(&text, "\n");
+        trace_step("list of files not sent", NULL, 0, 0);
+        if (!text.failed) {
+            post_comment(config, path, text.data, curlError, sizeof(curlError));
+        }
+        sb_free(&text);
+        snprintf(result, resultSize, "%s (not sent: %s: %s)", url, notSent.data != NULL ? notSent.data : "?",
+                 firstReason);
+        sb_free(&notSent);
+        return 1;
+    }
     snprintf(result, resultSize, "%s", url);
     return 0;
 }
@@ -710,11 +797,21 @@ int bugreport_send_to(const BugReportConfig *config, const char *issue, const ch
     sReuse = plat_switch("DKR_NET_REUSE", 1) != 0;
     sYield = plat_switch("DKR_NET_YIELD", 1) != 0;
     sLimit = plat_switch("DKR_NET_LIMIT", 1) != 0;
+    sRetries = plat_switch("DKR_NET_RETRY", 3);
+    sRetries = sRetries < 0 ? 0 : sRetries > 5 ? 5 : sRetries;
+    sRetryCount = 0;
+    sKeepGoing = plat_switch("DKR_NET_KEEP_GOING", 1) != 0;
     sSendStart = plat_time_ns();
     trace_step("start", NULL, 0, 0);
     trace_write(config);
     status = send_report(config, issue, title, body, files, fileCount, maxAttachmentBytes, progress, result, resultSize);
     curl_done();
+    if (status == 0 && sRetryCount > 0) {
+        char line[300];
+        snprintf(line, sizeof(line), "sent %s after %d retries (DKR_NET_RETRY)", title != NULL ? title : "(comment)",
+                 sRetryCount);
+        error_log_append(config->errorLogPath, line);
+    }
     if (status != 0) {
         char line[900], where[400];
         trace_line(config, where, sizeof(where));

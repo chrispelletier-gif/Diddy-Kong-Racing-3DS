@@ -443,11 +443,13 @@ jobs:
         # the game wrote again after making them are told apart, not counted) and must find 0 wrong over a Whale Bay
         # race; rule K6: =2 takes one changed record as stamped unchanged and must be reported. P72 B:
         # DKR_RDP_SOUND_CHECK adds each timed frame's kinds, the sound taken out and the waits up to its walk time and
-        # must find 0 wrong; =2 leaves one callback's time in its kind and must be reported.
+        # must find 0 wrong; =2 leaves one callback's time in its kind and must be reported. The kart kit (Old 3DS
+        # default on both sides since 0540aad) draws karts without stamped records, so these runs set DKR_KART_KIT=0
+        # to keep the stamp path (still used when the kit is off) under its check.
         run: |
           for c in 1 2; do
             d="$RUNNER_TEMP/p72-$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
-            (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_KART_STAMP_CHECK=$c DKR_RDP_SOUND_CHECK=$c \
+            (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_KART_KIT=0 DKR_KART_STAMP_CHECK=$c DKR_RDP_SOUND_CHECK=$c \
               DKR_AUTORUN_QUICK=1 DKR_AUTORUN_QUICK_TRACKS=8 DKR_FRAMES=1500 "$GITHUB_WORKSPACE/port/build/host/dkr" \
               > log.txt 2>&1) || true
             grep -a "kart stamp check: [0-9]" "$d/log.txt" | tail -1 | tee "$d/stamp.txt"
@@ -457,9 +459,47 @@ jobs:
           grep -Eq "[0-9]+ stamped records compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/p72-2/stamp.txt" || { echo "::error::The kart stamp check broken on purpose (DKR_KART_STAMP_CHECK=2) reported nothing."; exit 1; }
           grep -Eq "check: [1-9][0-9]* frames compared, 0 wrong" "$RUNNER_TEMP/p72-1/sound.txt" || { echo "::error::The rdp sound check compared nothing or a frame's kinds, sound and waits didn't add up."; exit 1; }
           grep -Eq "frames compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/p72-2/sound.txt" || { echo "::error::The rdp sound check broken on purpose (DKR_RDP_SOUND_CHECK=2) reported nothing."; exit 1; }
+      - name: Old 3DS kart kit default on both sides, and its self-check (P77)
+        # The game (obj_asm.c) and the renderer (gfx_rdp.c) both read DKR_KART_KIT; c34973f had the Old 3DS default on
+        # the game's side only, so every kit record was drawn the old way. With no switches set, an Old 3DS Whale Bay
+        # race must draw its karts by the kit with none left to the old way for "kit off" (the c34973f build fails this:
+        # "kart kit (DKR_KART_KIT 0): 0 karts drawn by the kit ... (2707 kit off"). DKR_KART_KIT_CHECK compares every kit
+        # kart's slot with its corners made the old way and must find 0 wrong; rule K6: =2 must be reported.
+        run: |
+          for c in 0 1 2; do
+            d="$RUNNER_TEMP/kit-$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+            (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_KART_KIT_CHECK=$c DKR_AUTORUN_QUICK=1 \
+              DKR_AUTORUN_QUICK_TRACKS=8 DKR_FRAMES=1500 "$GITHUB_WORKSPACE/port/build/host/dkr" > log.txt 2>&1) || true
+            grep -a "kart kit (DKR_KART_KIT\|kart kit check: " "$d/log.txt" | tail -2 | tee "$d/kit.txt"
+          done
+          grep -Eq "kart kit \(DKR_KART_KIT 3\): [1-9][0-9]* karts drawn by the kit .* \(0 kit off," "$RUNNER_TEMP/kit-0/kit.txt" || { echo "::error::With the Old 3DS defaults the renderer did not draw the karts by the kart kit (DKR_KART_KIT default split between the game and the renderer?)."; exit 1; }
+          grep -Eq "kart kit check: [1-9][0-9]* karts compared, 0 wrong" "$RUNNER_TEMP/kit-1/kit.txt" || { echo "::error::The kart kit check compared nothing or found a slot that differs from the old way."; exit 1; }
+          grep -Eq "kart kit check: [0-9]+ karts compared, [1-9][0-9]* wrong \(broken on purpose\)" "$RUNNER_TEMP/kit-2/kit.txt" || { echo "::error::The kart kit check broken on purpose (DKR_KART_KIT_CHECK=2) reported nothing."; exit 1; }
+      - name: HUD and sprite batch self-checks (P80)
+        # P80 H/E/S over a Whale Bay race (HUD on the top screen): DKR_HUD_BATCH_CHECK compares each batched HUD
+        # rectangle's corners and texels with the old way's, DKR_SPRITE_BATCH_CHECK each sprite tile's page coordinates,
+        # texel and folded colour, DKR_SPRITE_RUN_CHECK each sprite run drawn as one with its tiles drawn one by one; all
+        # must check something and find 0 wrong. Rule K6: =2 breaks each once a race and must be reported.
+        run: |
+          for c in 1 2; do
+            d="$RUNNER_TEMP/p80-$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+            (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_LOCKSTEP=1 DKR_RACE_HUD=0 DKR_HUD_BATCH_CHECK=$c DKR_SPRITE_BATCH_CHECK=$c \
+              DKR_SPRITE_RUN_CHECK=$c DKR_AUTORUN_QUICK=1 DKR_AUTORUN_QUICK_TRACKS=8 DKR_FRAMES=1800 \
+              "$GITHUB_WORKSPACE/port/build/host/dkr" > log.txt 2>&1) || true
+            grep -a "hud batch: \|sprite batch: \|sprite run: " "$d/log.txt" | tee "$d/lines.txt"
+          done
+          for w in "hud batch" "sprite batch" "sprite run"; do
+            grep -Eq "^$w: .*checks [1-9][0-9]*, wrong 0" "$RUNNER_TEMP/p80-1/lines.txt" || { echo "::error::The $w check checked nothing."; exit 1; }
+            ! grep -Eq "^$w: .*wrong [1-9]" "$RUNNER_TEMP/p80-1/lines.txt" || { echo "::error::The $w check found a difference from the old way."; exit 1; }
+            grep -Eq "^$w: .*wrong [1-9]" "$RUNNER_TEMP/p80-2/lines.txt" || { echo "::error::The $w check broken on purpose (=2) reported nothing."; exit 1; }
+          done
       - name: Profiler pages fit the terminal font
         # every page of the bottom screen's profiler, with the longest bench row, fits 47 columns by 14 lines
         run: DKR_PROF_TERM_CHECK=1 port/build/host/dkr
+      - name: Check the PROFILER page's core 1 against the core window's (DKR_PROF_CORE_PAGE, broken once on purpose)
+        run: DKR_PROF_CORE1_TEST=1 port/build/host/dkr
+      - name: Check the profiler's page 1 against hand-worked answers (DKR_PROF_VERDICT, broken once on purpose)
+        run: DKR_PROF_VERDICT_TEST=1 port/build/host/dkr
       - name: Profiler panel cache
         # P59 A: the readout drawn from its cached panels (DKR_BS_PANEL_CACHE) matches the old way pixel for pixel, in
         # every look, page and graph state, and a look change rebuilds the cache (host/bottom_preview.c)
@@ -480,6 +520,16 @@ jobs:
         run: |
           DKR_BENCH_OVERRIDE_CHECK=1 port/build/host/dkr
           DKR_BENCH_OVERRIDE_CHECK=1 DKR_HOST_OLD3DS=1 port/build/host/dkr
+      - name: Frame governor rule check
+        # P75 U3 (rule K6, planner review 2026-12-01): the governor's core 0 sample and rule (port/src/gfx/
+        # gfx_governor_rule.h) on made-up frames: core 1 the limit with the walk blocked 6 ms must lower the remote share,
+        # and the sample with the walk's waits left out (the break) must raise it; bad samples are skipped
+        run: gcc -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/governor_test" port/tools/governor_test.c && "$RUNNER_TEMP/governor_test"
+      - name: Sound core per callback check
+        # P75 U3/U4 (rule K6): DKR_NDSP_CORE 2's choice of core per DSP frame (port/src/audio/sound_core.h) follows its
+        # rules on a simulated race and its self-check says ok; one reason left out (DKR_NDSP_CORE_CHECK 2) and a frame
+        # run on the other core must each report WRONG
+        run: gcc -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/sound_core_test" port/tools/sound_core_test.c && "$RUNNER_TEMP/sound_core_test"
       - name: Frame start/end parts check
         # P57 E (rule K6): the 3DS backend's frame start/end parts must add up to the mix's bucket; parts that add up
         # pass, the check broken on purpose (the largest part left out) and a part counted twice must fail
@@ -520,6 +570,12 @@ jobs:
           gcc -DBUGREPORT_BREAK_ERRLOG -Iport/tools/stub_curl -Iport/src/plat -o "$RUNNER_TEMP/bugreport_crumbs_break" \
             port/tools/bugreport_stream_test.c port/src/plat/bugreport.c -lz
           cd "$RUNNER_TEMP" && if ./bugreport_crumbs_break; then echo "the broken test passed"; exit 1; fi
+      - name: Bug report retries broken on purpose
+        # DKR_NET_RETRY, rule K6: with the retry left out, the out-of-memory part of the test must fail
+        run: |
+          gcc -DBUGREPORT_BREAK_RETRY -Iport/tools/stub_curl -Iport/src/plat -o "$RUNNER_TEMP/bugreport_retry_break" \
+            port/tools/bugreport_stream_test.c port/src/plat/bugreport.c -lz
+          cd "$RUNNER_TEMP" && if ./bugreport_retry_break; then echo "the broken test passed"; exit 1; fi
       - name: Fused VFP vertex loop matches the C
         # P60 B: gfx_vertex_asm (DKR_VERTEX_ASM) against native_record's C passes on random vertices in an ARM11, with
         # the 3DS hot files' flags; then broken on purpose (rule K6: the C leaves the fog out), which must fail. Linked at
@@ -645,6 +701,81 @@ jobs:
             exit 1
           fi
 
+      - name: Materials in lists the renderer never runs
+        # DKR_NMAT_DROPPED (port_drawtag.h; pause menu letters fix, 2026-12-01): captures in a display list the renderer
+        # never runs (around a level load) are made again. With its check (DKR_NMAT_DROPPED_CHECK=1: every capture sent
+        # must be run by the renderer) the levels run with the Old 3DS defaults draws the same frames and reports 0 never
+        # run, and the fix must engage (the warps' loads). Rule K6: =2 (the fix off, one capture left unrun) must report.
+        run: |
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+            --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_NMAT_DROPPED_CHECK=1 --only levels \
+            --out "$RUNNER_TEMP/nmat-dropped" --max-images 0 --no-repeat-check --fail-on-diff
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+            --head port/build/host/dkr --head-env DKR_NMAT_DROPPED_CHECK=2 --only levels \
+            --out "$RUNNER_TEMP/nmat-dropped-broken" --max-images 0 --no-repeat-check
+          log="$RUNNER_TEMP/nmat-dropped/runs/levels/head/log.txt"
+          broken="$RUNNER_TEMP/nmat-dropped-broken/runs/levels/head/log.txt"
+          grep -h "material check\|materials:" "$log" "$broken" | tail -n 8
+          grep -q "materials: [1-9][0-9]* captures in a list the renderer won't run" "$log" || { echo "::error::The levels run's loads never dropped a material capture (DKR_NMAT_DROPPED never engaged)."; exit 1; }
+          grep -Eq "material check: [1-9][0-9]* captures compared, 0 never run" "$log" || { echo "::error::A material capture the game sent was never run by the renderer (see the log lines above)."; exit 1; }
+          grep -Eq "material check \(fix broken on purpose\): [1-9][0-9]* captures compared, [1-9][0-9]* never run" "$broken" || { echo "::error::The material send check broken on purpose (DKR_NMAT_DROPPED_CHECK=2) reported nothing."; exit 1; }
+
+      - name: Remote share check
+        # P75 U3 (port/src/gfx/gfx_governor.inc): the remote vertex maths' share per record changes only which core makes
+        # a draw's vertices, so with the buckets on the backend (DKR_NATIVE_REMOTE=3) every frame must match NR 3's with
+        # the share at 0, 77 and 128, a new random share every frame (-1) and the governor choosing it (DKR_REMOTE_AUTO),
+        # and the self-check (DKR_REMOTE_AUTO_CHECK=1: no remote send with the walk's batch waiting, sent/all on the
+        # share) must say 0 wrong. Rule K6: the check broken on purpose (=2: once a frame the flush before a remote send
+        # skipped) must report wrong and change frames (2026-12-01: 19 of 112 frames, 1657 wrong). The random share and the
+        # governor also race the Old 3DS bench's four tracks for 300 race frames each (bench-tracks), where the share must
+        # have kept order-dependent records on the walk and sent some (both counts over 0, or that path never ran).
+        run: |
+          rom="$RUNNER_TEMP/rom/baserom.z64"
+          o="$RUNNER_TEMP/rshare"
+          run() { n=$1; shift; only="--only levels"; case "$*" in *--only*) only="";; esac
+            DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=3 python3 port/tools/frame_regression.py --rom "$rom" \
+            --head port/build/host/dkr --base port/build/host/dkr "$@" $only --out "$o/$n" --max-images 0 \
+            --no-repeat-check > "$o-$n.txt" 2>&1; }
+          mkdir -p "$o"
+          run s0 --head-env DKR_REMOTE_SHARE=0 --head-env DKR_REMOTE_AUTO_CHECK=1 &
+          run s77 --head-env DKR_REMOTE_SHARE=77 &
+          run s128 --head-env DKR_REMOTE_SHARE=128 --head-env DKR_REMOTE_AUTO_CHECK=1 &
+          run rand --head-env DKR_REMOTE_SHARE=-1 --head-env DKR_REMOTE_AUTO_CHECK=1 &
+          wait
+          run auto --head-env DKR_REMOTE_AUTO=1 --head-env DKR_REMOTE_AUTO_CHECK=1 &
+          run broken --head-env DKR_REMOTE_SHARE=128 --head-env DKR_REMOTE_AUTO_CHECK=2 &
+          wait
+          run trand --head-env DKR_REMOTE_SHARE=-1 --head-env DKR_REMOTE_AUTO_CHECK=1 --only bench-tracks &
+          run tauto --head-env DKR_REMOTE_AUTO=1 --head-env DKR_REMOTE_AUTO_CHECK=1 --only bench-tracks &
+          wait
+          logs() { find "$o/$1/runs" -path "*/head/log.txt"; }
+          fail=0
+          for n in s0 s77 s128 rand auto trand tauto; do
+            grep "| levels |\|| bench-tracks |" "$o-$n.txt"
+            if ! grep -Eq "\| (levels|bench-tracks) \| [1-9][0-9]* \| 0 \|" "$o-$n.txt"; then
+              echo "::error::The remote share run $n changed a frame (or failed; see $o-$n.txt)."; fail=1
+            fi
+          done
+          for n in trand tauto; do
+            if ! grep "remote share check:" $(logs $n) | tail -n 1 | grep -Eq "records [1-9][0-9]* kept on the walk, [1-9][0-9]* sent"; then
+              echo "::error::The remote share ($n) never kept or never sent an order-dependent record: that path was not exercised."; fail=1
+            fi
+          done
+          for n in s0 s128 rand auto trand tauto; do
+            grep -h "remote share check" $(logs $n) | tail -n 1
+            if ! grep "remote share check:" $(logs $n) | tail -n 1 | grep -Eq "[1-9][0-9]* frames checked, 0 wrong"; then
+              echo "::error::The remote share self-check ($n) found a wrong frame or never ran (the share never engaged)."; fail=1
+            fi
+          done
+          grep -h "remote share check" $(logs broken) | tail -n 1
+          if ! grep -q "remote share check: first wrong" $(logs broken); then
+            echo "::error::The remote share check broken on purpose (DKR_REMOTE_AUTO_CHECK=2) reported nothing."; fail=1
+          fi
+          if grep -Eq "\| levels \| [0-9]+ \| 0 \|" "$o-broken.txt"; then
+            echo "::error::The remote send with its flush skipped (DKR_REMOTE_AUTO_CHECK=2) changed no frame: the frame test can't see it."; fail=1
+          fi
+          exit $fail
+
       - name: Split lines check
         # P66: DKR_SPLIT_LINES hands the split ring's head and tail over in batches, so the same build must draw
         # identical frames with its self-check on (DKR_SPLIT_LINES_CHECK=1: the backend compares every frame's records
@@ -685,13 +816,14 @@ jobs:
         # draw identical frames with its self-check on (DKR_KART_RESIDENT_CHECK=1: every kept draw made again the usual
         # way and compared), on top of slim kart runs with the Old 3DS defaults, and report 0 wrong. Modes 2 and 3 are
         # the check broken on purpose (rule K6: changed vertices taken as unchanged; a kept box too small) and must
-        # report it.
+        # report it. DKR_KART_KIT=0: the kart kit (Old 3DS default on both sides since 0540aad) draws karts without
+        # these records, so the check keeps the kit off to reach the resident path (still used when the kit is off).
         run: |
-          DKR_HOST_OLD3DS=1 DKR_KART_BATCH=2 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+          DKR_HOST_OLD3DS=1 DKR_KART_KIT=0 DKR_KART_BATCH=2 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_KART_RESIDENT_CHECK=1 --only levels \
             --out "$RUNNER_TEMP/kart-resident" --max-images 0 --no-repeat-check --fail-on-diff
           for m in 2 3; do
-            DKR_HOST_OLD3DS=1 DKR_KART_BATCH=2 python3 port/tools/frame_regression.py \
+            DKR_HOST_OLD3DS=1 DKR_KART_KIT=0 DKR_KART_BATCH=2 python3 port/tools/frame_regression.py \
               --rom "$RUNNER_TEMP/rom/baserom.z64" --head port/build/host/dkr --head-env DKR_KART_RESIDENT_CHECK=$m \
               --only levels --out "$RUNNER_TEMP/kart-resident-broken$m" --max-images 0 --no-repeat-check
           done
@@ -837,7 +969,7 @@ jobs:
         # path native_record_flat), which must draw frames identical to the record dispatcher's with the Old 3DS
         # defaults, its self-check on (DKR_FLAT_FRAME_CHECK=1) reporting 0 wrong. Mode 2 is the check broken on purpose
         # (rule K6: the kart counts turned on mid-frame, a path the flat record lacks) and must report wrong records.
-        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 3 is the Old 3DS default since run 77).
+        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 0 is the Old 3DS default again since Bench 20, run 84).
         run: |
           DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_FLAT_FRAME=1 \
@@ -868,7 +1000,7 @@ jobs:
         # 3DS defaults, its self-check on (DKR_FLAT_RES_CHECK=1: each handle against the tables' search, each reused
         # matrix against a new one) reporting 0 wrong. Mode 2 is the check broken on purpose (rule K6: each frame's
         # first comparison given a wrong value) and must report.
-        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 3 is the Old 3DS default since run 77).
+        # Flat frames need the remote vertex maths off (DKR_NATIVE_REMOTE 0 is the Old 3DS default again since Bench 20, run 84).
         run: |
           DKR_HOST_OLD3DS=1 DKR_NATIVE_REMOTE=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
             --head port/build/host/dkr --base port/build/host/dkr --head-env DKR_FLAT_FRAME=1 --head-env DKR_FLAT_RES=1 \
@@ -936,9 +1068,11 @@ jobs:
         # P68 step 5: DKR_KART_MTX2 draws two-load kart batches with the two-matrix shader; its self-check makes every
         # corner again with its own load's matrix (DKR_KART_MTX2_CHECK=1) and must report 0 wrong with the Old 3DS
         # defaults. Mode 2 is the check broken on purpose (rule K6: one corner on the other matrix) and must report it.
+        # DKR_KART_KIT=0: the kart kit (Old 3DS default on both sides since 0540aad) draws karts its own way, so the
+        # check keeps the kit off to reach this path (still used when the kit is off).
         run: |
           for m in 1 2; do
-            DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+            DKR_HOST_OLD3DS=1 DKR_KART_KIT=0 python3 port/tools/frame_regression.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
               --head port/build/host/dkr --head-env DKR_KART_MTX2_CHECK=$m --only levels \
               --out "$RUNNER_TEMP/kart-mtx2-$m" --max-images 0 --no-repeat-check
           done
@@ -955,6 +1089,67 @@ jobs:
           fi
           if ! grep -q "kart two-matrix check: a draw" $broken; then
             echo "::error::The kart two-matrix check broken on purpose (DKR_KART_MTX2_CHECK=2) reported nothing."
+            exit 1
+          fi
+      - name: Leftover records check (P79)
+        # P79 (proposals/3ds-leftover-records-p79-plan.md): L1 track batches by material id (DKR_TRACK_NMAT, with its
+        # self-check DKR_TRACK_NMAT_CHECK=1 comparing each batch's material with what its lists set, and the material key
+        # hash fix it turns on), L2 snowflakes 16 a record (DKR_SNOW_PACK) and L3 wave rows packed (DKR_WAVE_PACK) must
+        # draw identical frames with the Old 3DS defaults, on the levels scenario and the leftover tracks (waves, snow),
+        # and the check must say 0 wrong. L4 (DKR_GPU_LEFTOVERS, GPU vertex maths: rounds differently, so not compared)
+        # with its self-check (DKR_GPU_LEFTOVERS_CHECK=1: every corner the CPU path's way too) must say 0 wrong.
+        # Rule K6: each check broken on purpose (=2) must report WRONG, and the L2 and L3 breaks (=2: a flake or a wave
+        # row left out of each record) must change frames.
+        run: |
+          rom="$RUNNER_TEMP/rom/baserom.z64"
+          o="$RUNNER_TEMP/p79"
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --base port/build/host/dkr --head-env DKR_TRACK_NMAT=1 --head-env DKR_TRACK_NMAT_CHECK=1 \
+            --head-env DKR_SNOW_PACK=1 --head-env DKR_WAVE_PACK=1 --only levels,leftover-tracks --out "$o/same" \
+            --max-images 0 --no-repeat-check --fail-on-diff &
+          # L1-L3 are the Old 3DS defaults since Bench 26 run 89, so the base build already has them on: this run turns
+          # them off in the head and must still draw identical frames.
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --base port/build/host/dkr --head-env DKR_TRACK_NMAT=0 --head-env DKR_SNOW_PACK=0 \
+            --head-env DKR_WAVE_PACK=0 --only levels,leftover-tracks --out "$o/off" \
+            --max-images 0 --no-repeat-check --fail-on-diff &
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --head-env DKR_TRACK_NMAT_CHECK=2 --head-env DKR_GPU_LEFTOVERS_CHECK=2 --only levels \
+            --out "$o/broken" --max-images 0 --no-repeat-check > /dev/null &
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --head-env DKR_GPU_LEFTOVERS_CHECK=1 --only leftover-tracks --out "$o/gpu" --max-images 0 \
+            --no-repeat-check > /dev/null &
+          DKR_HOST_OLD3DS=1 python3 port/tools/frame_regression.py --rom "$rom" --head port/build/host/dkr \
+            --base port/build/host/dkr --head-env DKR_SNOW_PACK=2 --head-env DKR_WAVE_PACK=2 --only leftover-tracks \
+            --out "$o/pack-broken" --max-images 0 --no-repeat-check > "$o-pack-broken.txt" &
+          fail=0
+          for job in $(jobs -p); do wait $job || fail=1; done
+          same=$(find "$o/same/runs" -path "*/head/log.txt")
+          broken=$(find "$o/broken/runs" -path "*/head/log.txt")
+          gpu=$(find "$o/gpu/runs" -path "*/head/log.txt")
+          grep -h "track nmat\|gpu leftovers" $same $broken $gpu | tail -n 6
+          if [ $fail -ne 0 ]; then
+            echo "::error::A leftover records switch changed frames or a run failed (see the frame regression above)."
+            exit 1
+          fi
+          if grep -q "track nmat check: a batch" $same || ! grep -q "track nmat check: [1-9][0-9]* checked, 0 wrong" $same; then
+            echo "::error::The track material check found a wrong material or never ran (DKR_TRACK_NMAT_CHECK=1)."
+            exit 1
+          fi
+          if grep -q "gpu leftovers check: a " $gpu || ! grep -q "gpu leftovers check: [1-9][0-9]* draws compared, 0 wrong" $gpu; then
+            echo "::error::The GPU leftovers check found a wrong corner or never ran (DKR_GPU_LEFTOVERS_CHECK=1)."
+            exit 1
+          fi
+          if ! grep -q "track nmat check: .* (WRONG)" $broken; then
+            echo "::error::The track material check broken on purpose (DKR_TRACK_NMAT_CHECK=2) reported nothing."
+            exit 1
+          fi
+          if ! grep -q "gpu leftovers check: .* (WRONG)" $broken; then
+            echo "::error::The GPU leftovers check broken on purpose (DKR_GPU_LEFTOVERS_CHECK=2) reported nothing."
+            exit 1
+          fi
+          if grep -Eq "\| leftover-tracks \| [0-9]+ \| 0 \|" "$o-pack-broken.txt"; then
+            echo "::error::Snow and waves packed with a flake and a row left out (=2) changed no frame: the frame test can't see them."
             exit 1
           fi
       # P56 D: the 3DS backend (port/3ds/gfx_c3d.c) on the PC through the real citro3d, fed the draws the host build

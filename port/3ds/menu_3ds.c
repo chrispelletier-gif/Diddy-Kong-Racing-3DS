@@ -551,7 +551,7 @@ static int test_interp60_value(void) {
 
 /* The slim track shader row's value: 0 off, 1 DKR_TRACK_SLIM with the light program switch, 2 with the list split. */
 static int test_slim_value(void) {
-    int mode = plat_switch("DKR_PROG_SWITCH", 0);
+    int mode = plat_switch("DKR_PROG_SWITCH", 1); // (gfx_c3d.c PROG_SWITCH_DEFAULT)
     if (!plat_switch("DKR_TRACK_SLIM", 0)) {
         return 0;
     }
