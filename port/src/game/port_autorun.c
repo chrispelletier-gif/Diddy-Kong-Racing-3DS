@@ -697,7 +697,7 @@ static s32 sBatchCount; // Rows, not counting the empty entry
  * (full-detail karts at every distance, the Old 3DS default since 50b4705), est. +2..3 ms on core 1. Rows: the usual
  * (255), the old model swap (0), kart chunks + one program a kart (Bench 30's C + P) at 255, and the same at 0. Read
  * core 1 ms, hitches a race and 1% low per row. Its own list, so it doesn't count against the Switch bench's
- * MAX_CONFIGS (the Old 3DS list is at 62 of 64).
+ * MAX_CONFIGS (the Old 3DS list is at 62 of 96).
  */
 static const BenchSwitch sSwitchesKartDetail[] = {
     { "LOD_FAR 0: the old model swap", { "DKR_RACER_LOD_FAR=0", NULL }, -1, 1, 1, 0, BATCH_KART_DETAIL },
