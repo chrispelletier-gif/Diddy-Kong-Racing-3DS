@@ -46,7 +46,8 @@
  *                                     23 (stamp, rdp sound and material send checks), 4 Bench 24 (kart kit), 5 Bench
  *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD),
  *                                     8 Bench 31 (load time, race start and hub entry; was Bench 28), 9 Bench 29 (draw cost), 10 Bench
- *                                     30 (kart chunks)); New 3DS: 11 the 3D bench, 12 the Intro line check; the
+ *                                     30 (kart chunks), 11 Bench 32 (kart detail, lean)); New 3DS: 12 the 3D
+ *                                     bench, 13 the Intro line check; the
  *                                     Test run menu's
  *                                     buttons start
  *                                     them on the console, no env.txt needed).
@@ -234,6 +235,8 @@ enum BenchBatch {
                       // 2026-12-03 Bench 31 (P85): the same with the black load's rows (DKR_LOAD_VRAM_BATCH, _EARLY, SD)
     BATCH_DRAW_COST, // 2026-12-02, Bench 29: P84 core 1 draw cost (DKR_RAW_GROUPS, DKR_MTX2_MEMO)
     BATCH_KART_CHUNK, // 2026-12-03, Bench 30: P84 s7 #2 kart chunks (DKR_KART_CHUNK, DKR_KART_ONE_PROG) and board L7
+    BATCH_KART_DETAIL, // 2026-12-03, Bench 32 (board L24): kart detail on the plane tracks, lean; its own row list
+                       // (sSwitchesKartDetail), not in the Switch bench's
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -256,6 +259,7 @@ static const struct {
     { "Bench 31: load + start", 0 }, // (P85: Bench 28's rows and the black load's)
     { "Bench 29: draw cost", 1 }, // (its memo check rows draw with the sprite table shader)
     { "Bench 30: kart chunks", 1 }, // (the two-matrix shader draws whole karts in its one-program rows)
+    { "Bench 32: kart detail", 1 }, // (its chunk rows: the two-matrix shader, as Bench 30's)
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
 };
@@ -686,6 +690,26 @@ static s32 sBatchCount; // Rows, not counting the empty entry
 #define BENCH_BATCH (!sShort && sBatch > 0)
 /* The list a console's batches take their rows from, and the batches it has (BATCH_FIRST to BATCH_END - 1). */
 #define BATCH_SOURCE (plat_old_3ds() ? sSwitchesOld3ds : sSwitchesNew3dsBatches)
+/*
+ * Bench 32 (board L24, 2026-12-03; measurement only, no default changes): kart detail on the two plane tracks that
+ * hitch most in run 9 (Windmill Plains 59.6 hitches a race, Spaceport Alpha 31.2), one full race each, profiler lean
+ * (as the lean Switch bench). Run 9's L23 reading: the top suspect for 0.3 -> now is DKR_RACER_LOD_FAR 255
+ * (full-detail karts at every distance, the Old 3DS default since 50b4705), est. +2..3 ms on core 1. Rows: the usual
+ * (255), the old model swap (0), kart chunks + one program a kart (Bench 30's C + P) at 255, and the same at 0. Read
+ * core 1 ms, hitches a race and 1% low per row. Its own list, so it doesn't count against the Switch bench's
+ * MAX_CONFIGS (the Old 3DS list is at 62 of 64).
+ */
+static const BenchSwitch sSwitchesKartDetail[] = {
+    { "LOD_FAR 0: the old model swap", { "DKR_RACER_LOD_FAR=0", NULL }, -1, 1, 1, 0, BATCH_KART_DETAIL },
+    { "C + P kart chunks at 255", { "DKR_KART_CHUNK=1", "DKR_KART_ONE_PROG=1", NULL }, -1, 1, 1, 0, BATCH_KART_DETAIL },
+    { "C + P kart chunks at LOD_FAR 0", { "DKR_KART_CHUNK=1", "DKR_KART_ONE_PROG=1", "DKR_RACER_LOD_FAR=0", NULL }, -1, 1,
+      1, 0, BATCH_KART_DETAIL },
+    { NULL, { NULL }, 0, 0, 0, 0, 0 },
+};
+/* A batch's row list: Bench 32's own, else the console's batch list. */
+static const BenchSwitch *batch_source(s32 batch) {
+    return batch == BATCH_KART_DETAIL && plat_old_3ds() ? sSwitchesKartDetail : BATCH_SOURCE;
+}
 #define BATCH_FIRST (plat_old_3ds() ? 1 : BATCH_O3DS_END)
 #define BATCH_END (plat_old_3ds() ? BATCH_O3DS_END : BATCH_COUNT)
 /* The switch bench's list, and its races a track: the usual settings, then each switch flipped. */
@@ -703,9 +727,10 @@ static s32 sBatchCount; // Rows, not counting the empty entry
 /* Picks the bench batch to race (0 or not one of this console's: the whole switch bench) and gathers its rows. */
 static void batch_select(s32 batch) {
     static const BenchSwitch sEnd = { NULL, { NULL }, 0, 0, 0, 0, 0 };
-    const BenchSwitch *list = BATCH_SOURCE;
+    const BenchSwitch *list;
     s32 i;
     sBatch = batch >= BATCH_FIRST && batch < BATCH_END ? batch : 0;
+    list = batch_source(sBatch);
     sBatchCount = 0;
     for (i = 0; sBatch > 0 && list[i].name != NULL; i++) {
         if (list[i].batch == sBatch) {
@@ -717,7 +742,7 @@ static void batch_select(s32 batch) {
 
 /* A batch's rows, and how many of them are 1-lap checks. */
 static void batch_rows(s32 batch, s32 *rows, s32 *checks) {
-    const BenchSwitch *list = BATCH_SOURCE;
+    const BenchSwitch *list = batch_source(batch);
     s32 i;
     *rows = *checks = 0;
     for (i = 0; list[i].name != NULL; i++) {
@@ -750,6 +775,8 @@ static const s8 sSpriteHudTracks[] = { 8, 29, 8 };
 static const s8 sDrawCostTracks[] = { 8, 29, 8 };
 /* Bench 28 (P53 round 3): Whale Bay (the worst start), Jungle Falls (the lightest) and the story mode's hub entry. */
 static const s8 sRaceStartTracks[] = { 8, 29, ASSET_LEVEL_CENTRALAREAHUB };
+/* Bench 32 (board L24): the plane tracks, one full race each. */
+static const s8 sKartDetailTracks[] = { ASSET_LEVEL_WINDMILLPLAINS, ASSET_LEVEL_SPACEPORTALPHA };
 static const s8 *batch_tracks(s32 batch) {
     return batch == BATCH_N3DS_INTRO_LINE ? sIntroLineTracks
            : batch >= BATCH_O3DS_END ? sN3dsBatchTracks
@@ -759,6 +786,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_LEFTOVER                         ? sLeftoverTracks
            : batch == BATCH_SPRITE_HUD                       ? sSpriteHudTracks
            : batch == BATCH_RACE_START                       ? sRaceStartTracks
+           : batch == BATCH_KART_DETAIL                      ? sKartDetailTracks
            : batch == BATCH_DRAW_COST || batch == BATCH_KART_CHUNK ? sDrawCostTracks
                                                              : sBatchTracks;
 }
@@ -772,6 +800,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_LEFTOVER                         ? (s32) ARRAY_COUNT(sLeftoverTracks)
                             : batch == BATCH_SPRITE_HUD                       ? (s32) ARRAY_COUNT(sSpriteHudTracks)
                             : batch == BATCH_RACE_START                       ? (s32) ARRAY_COUNT(sRaceStartTracks)
+                            : batch == BATCH_KART_DETAIL                      ? (s32) ARRAY_COUNT(sKartDetailTracks)
                             : batch == BATCH_DRAW_COST || batch == BATCH_KART_CHUNK ? (s32) ARRAY_COUNT(sDrawCostTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
@@ -816,7 +845,7 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
     tracks = batch_track_count(batch);
     full = rows > checks ? (rows - checks + 1) * tracks : 0; // Performance rows and the usual races
     {
-        const BenchSwitch *list = BATCH_SOURCE;
+        const BenchSwitch *list = batch_source(batch);
         s32 i;
         for (i = 0; list[i].name != NULL; i++) {
             full -= list[i].batch == batch && list[i].twice && !list[i].check ? tracks - tracks * 2 / 3 : 0;
@@ -2537,6 +2566,7 @@ s32 port_autorun_enabled(void) {
                 batch_select(mode == MODE_SWITCH && !sShort && plat_getenv("DKR_AUTORUN_SWITCH_BATCH") != NULL
                                  ? port_atoi(plat_getenv("DKR_AUTORUN_SWITCH_BATCH"))
                                  : 0);
+                sLeanRun |= sBatch == BATCH_KART_DETAIL; // Bench 32 is lean
             }
         }
         for (mode = MODE_FULL + 1; mode < MODE_COUNT && sMode == MODE_FULL; mode++) {
@@ -4432,7 +4462,8 @@ static void handle_request(void) {
         if (request == REQUEST_SWITCH_BATCH) {
             request = REQUEST_SWITCH;
         }
-        sLeanRun = request == REQUEST_SWITCH_LEAN || request == REQUEST_QUICK_LEAN || request == REQUEST_FULL_LEAN;
+        sLeanRun = request == REQUEST_SWITCH_LEAN || request == REQUEST_QUICK_LEAN || request == REQUEST_FULL_LEAN ||
+                   sBatch == BATCH_KART_DETAIL; // Bench 32 (board L24) is lean
         request = request == REQUEST_SWITCH_LEAN  ? REQUEST_SWITCH
                   : request == REQUEST_QUICK_LEAN ? REQUEST_QUICK
                   : request == REQUEST_FULL_LEAN  ? REQUEST_START
