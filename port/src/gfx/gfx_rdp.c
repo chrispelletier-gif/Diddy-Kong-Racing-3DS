@@ -3244,11 +3244,14 @@ static COLD void read_switches_now(void) {
     }
 #endif
     // P84 s7 #2: a kit kart's draws handed to the backend as one call, whose command words the 3DS backend keeps and
-    // copies the next time (gpu_kart_chunk.inc). Off until an Old 3DS bench has raced it; its check (backend) turns it on.
-    sKartChunk = plat_switch("DKR_KART_CHUNK", 0) != 0 || (PLAT_DEBUG_TOOLS && plat_switch("DKR_KART_CHUNK_CHECK", 0) != 0);
+    // copies the next time (gpu_kart_chunk.inc). Old 3DS default since Bench 30 run 97 (C + P, fit on racer triangles:
+    // core 1 -1.5 ms Whale Bay, -0.7 Jungle Falls; game core and GPU flat); its check (backend) turns it on.
+    sKartChunk = plat_switch("DKR_KART_CHUNK", plat_old_3ds()) != 0 ||
+                 (PLAT_DEBUG_TOOLS && plat_switch("DKR_KART_CHUNK_CHECK", 0) != 0);
     // ... and a two-matrix kart's one-load batches by the two-matrix program too: one program switch a kart (P84 s7 #2,
-    // host replay: ~10 switches a kart, a third of its backend cost). Off until the Old 3DS bench has raced it.
-    sKartOneProg = plat_switch("DKR_KART_ONE_PROG", 0) != 0;
+    // host replay: ~10 switches a kart, a third of its backend cost). Old 3DS default with
+    // the chunks (Bench 30 run 97).
+    sKartOneProg = plat_switch("DKR_KART_ONE_PROG", plat_old_3ds()) != 0;
     if (sKartKit) {
         sKartMtx2 = 1;
         sKartResident = 0;

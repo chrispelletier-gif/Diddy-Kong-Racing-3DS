@@ -609,17 +609,12 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // saved on both Whale Bay samples, game core and GPU not up by more than 0.3 ms, no visible change. Uncapped rows:
     // the ceiling. Checks (Whale Bay, one lap): the chunk check draws every hit live and compares ("kart chunk check:
     // N compared, 0 wrong"); its K6 row leaves the camera offset unpatched and must report wrong.
-    { "C kart chunks", { "DKR_KART_CHUNK=1", NULL }, -1, 1, 1, 0, BATCH_KART_CHUNK },
-    { "P one program a kart", { "DKR_KART_ONE_PROG=1", NULL }, -1, 1, 1, 0, BATCH_KART_CHUNK },
-    { "C + P", { "DKR_KART_CHUNK=1", "DKR_KART_ONE_PROG=1", NULL }, -1, 1, 1, 0, BATCH_KART_CHUNK },
-    { "L7 settings written once (REWRITE 0)", { "DKR_REWRITE", NULL }, -1, 0, 1, 0, BATCH_KART_CHUNK },
-    { "L7 uniforms written once (UNIF_TWICE 0)", { "DKR_UNIF_TWICE", NULL }, -1, 0, 1, 0, BATCH_KART_CHUNK },
-    { "usual, uncapped (60 cap)", { "DKR_FPS_PIN", NULL }, -1, 60, 1, 0, BATCH_KART_CHUNK },
-    { "C, uncapped (60 cap)", { "DKR_FPS_PIN", "DKR_KART_CHUNK=1", NULL }, -1, 60, 1, 0, BATCH_KART_CHUNK },
-    { "C + P, uncapped (60 cap)", { "DKR_FPS_PIN", "DKR_KART_CHUNK=1", "DKR_KART_ONE_PROG=1", NULL }, -1, 60, 1, 0,
-      BATCH_KART_CHUNK },
-    { "REWRITE 0, uncapped (60 cap)", { "DKR_FPS_PIN", "DKR_REWRITE=0", NULL }, -1, 60, 1, 0, BATCH_KART_CHUNK },
-    { "UNIF_TWICE 0, uncapped (60 cap)", { "DKR_FPS_PIN", "DKR_UNIF_TWICE=0", NULL }, -1, 60, 1, 0, BATCH_KART_CHUNK },
+    // Bench 30 run 97 (2026-12-05, 6231c37; 3ds/3ds-bench30-run97-o3ds-results.md): C + P won (core 1 -1.5 ms Whale
+    // Bay, -0.7 Jungle Falls with racer triangles fitted; game core -0.15/-0.04, GPU within noise), so DKR_KART_CHUNK
+    // and DKR_KART_ONE_PROG are the Old 3DS defaults and their rows went; REWRITE 0 and UNIF_TWICE 0 gained nothing
+    // past the noise and went too. Left: the old kart draws against the new usual, and the chunk check pair.
+    { "kart chunks and one program off (old kart draws)", { "DKR_KART_CHUNK=0", "DKR_KART_ONE_PROG=0", NULL }, -1, 1, 1,
+      0, BATCH_KART_CHUNK },
     { "C + P chunk self-check (1 lap, chk: 0 wrong)", { "DKR_KART_CHUNK_CHECK", "DKR_KART_ONE_PROG=1", NULL }, 0, 1, 1,
       1, BATCH_KART_CHUNK },
     { "chunk check broken on purpose (1 lap, K6)", { "DKR_KART_CHUNK_CHECK", "DKR_KART_ONE_PROG=1", NULL }, 0, 2, 1, 1,
@@ -695,15 +690,17 @@ static s32 sBatchCount; // Rows, not counting the empty entry
  * hitch most in run 9 (Windmill Plains 59.6 hitches a race, Spaceport Alpha 31.2), one full race each, profiler lean
  * (as the lean Switch bench). Run 9's L23 reading: the top suspect for 0.3 -> now is DKR_RACER_LOD_FAR 255
  * (full-detail karts at every distance, the Old 3DS default since 50b4705), est. +2..3 ms on core 1. Rows: the usual
- * (255), the old model swap (0), kart chunks + one program a kart (Bench 30's C + P) at 255, and the same at 0. Read
- * core 1 ms, hitches a race and 1% low per row. Its own list, so it doesn't count against the Switch bench's
- * MAX_CONFIGS (the Old 3DS list is at 62 of 96).
+ * (255), the old model swap (0), and both without kart chunks + one program a kart (C + P, the usual since Bench 30
+ * run 97). Read core 1 ms, hitches a race and 1% low per row. Its own list, so it doesn't count against the
+ * Switch bench's MAX_CONFIGS (the Old 3DS list is at 62 of 96).
  */
 static const BenchSwitch sSwitchesKartDetail[] = {
     { "LOD_FAR 0: the old model swap", { "DKR_RACER_LOD_FAR=0", NULL }, -1, 1, 1, 0, BATCH_KART_DETAIL },
-    { "C + P kart chunks at 255", { "DKR_KART_CHUNK=1", "DKR_KART_ONE_PROG=1", NULL }, -1, 1, 1, 0, BATCH_KART_DETAIL },
-    { "C + P kart chunks at LOD_FAR 0", { "DKR_KART_CHUNK=1", "DKR_KART_ONE_PROG=1", "DKR_RACER_LOD_FAR=0", NULL }, -1, 1,
-      1, 0, BATCH_KART_DETAIL },
+    // (Since Bench 30 run 97 the usual has C + P, so the grid's other half is now the old kart draws.)
+    { "old kart draws (C + P off) at 255", { "DKR_KART_CHUNK=0", "DKR_KART_ONE_PROG=0", NULL }, -1, 1, 1, 0,
+      BATCH_KART_DETAIL },
+    { "old kart draws (C + P off) at LOD_FAR 0",
+      { "DKR_KART_CHUNK=0", "DKR_KART_ONE_PROG=0", "DKR_RACER_LOD_FAR=0", NULL }, -1, 1, 1, 0, BATCH_KART_DETAIL },
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
 /* A batch's row list: Bench 32's own, else the console's batch list. */

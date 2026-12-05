@@ -104,7 +104,7 @@ static struct {
 static u32 sKcLogFrame;
 
 static void PLAT_COLD kc_read_switches(void) {
-    sKcMode = plat_switch("DKR_KART_CHUNK", 0);
+    sKcMode = plat_switch("DKR_KART_CHUNK", plat_old_3ds() ? 1 : 0); // Old 3DS default (Bench 30 run 97)
     sKcCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KART_CHUNK_CHECK", 0) : 0;
     if (sKcCheck && sKcMode == 0) {
         sKcMode = 1;
