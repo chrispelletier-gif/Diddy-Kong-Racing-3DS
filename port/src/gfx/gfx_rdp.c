@@ -13184,7 +13184,7 @@ static void load_vram_early_call(void *payload) {
 
 static void load_vram_early(void) {
     void *rec;
-    if (plat_switch("DKR_LOAD_VRAM", plat_old_3ds()) == 0 || plat_switch("DKR_LOAD_VRAM_EARLY", 0) == 0) {
+    if (plat_switch("DKR_LOAD_VRAM", plat_old_3ds()) == 0 || plat_switch("DKR_LOAD_VRAM_EARLY", plat_old_3ds()) == 0) {
         return;
     }
     rec = gfx_split_call_reserve(load_vram_early_call, 8);

@@ -685,13 +685,18 @@ VRAM_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_RECORD_TO_VRAM": "1", "DKR_LOAD_
 def check_vram(head, rec, out_dir):
     """P85 (DKR_LOAD_VRAM_BATCH / _EARLY / _CHECK): the Old 3DS levels record's loads, their VRAM copies batched and
     started during the load; the backend's copy check (each copy read back and compared with its source) must count 0
-    differ, and broken on purpose (the load's first copy job left out, rule K6) must count some. Returns (ok, lines)."""
+    differ, and broken on purpose (the load's first copy job's VRAM filled with a pattern, rule K6) must count some. Returns (ok, lines)."""
     os.makedirs(out_dir, exist_ok=True)
     lines = ["### Load VRAM copies (DKR_LOAD_VRAM_BATCH, _EARLY, _CHECK): Old 3DS, level loads", ""]
     base_env = {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "1", "DKR_LOAD_VRAM_EARLY": "1"}
-    runs = {"one by one": {"REPLAY_OLD3DS": "1"}, "batched at the end": {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "1"},
+    # (Since run 98 BATCH and EARLY are Old 3DS defaults: the old ways are named with 0.)
+    runs = {"one by one": {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "0", "DKR_LOAD_VRAM_EARLY": "0"},
+            "batched at the end": {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "1", "DKR_LOAD_VRAM_EARLY": "0"},
             "batched": dict(base_env),
-            "check": dict(base_env, DKR_LOAD_VRAM_CHECK="1"), "broken": dict(base_env, DKR_LOAD_VRAM_CHECK="2")}
+            "check": dict(base_env, DKR_LOAD_VRAM_CHECK="1"), "broken": dict(base_env, DKR_LOAD_VRAM_CHECK="2"),
+            "staged": dict(base_env, DKR_LOAD_VRAM_STAGE="1"),
+            "staged check": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="1"),
+            "staged broken": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="2")}
     res = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         jobs = {name: pool.submit(replay, head, rec, env) for name, env in runs.items()}
@@ -705,7 +710,10 @@ def check_vram(head, rec, out_dir):
     early = int(res["batched"].get("lv_early", 0))
     checked, wrong = int(res["check"].get("lv_checked", 0)), int(res["check"].get("lv_wrong", 0))
     bwrong = int(res["broken"].get("lv_wrong", 0))
+    schecked, swrong = int(res["staged check"].get("lv_checked", 0)), int(res["staged check"].get("lv_wrong", 0))
+    sbwrong = int(res["staged broken"].get("lv_wrong", 0))
     ok = copies > 0 and checked > 0 and wrong == 0 and bwrong > 0 and int(res["batched at the end"].get("lv_copies", 0)) > 0
+    ok = ok and schecked > 0 and swrong == 0 and sbwrong > 0
     lines.append("| run | textures copied | GPU jobs | started early | compared | differ |")
     lines.append("|---|---|---|---|---|---|")
     for name in runs:
@@ -719,8 +727,13 @@ def check_vram(head, rec, out_dir):
     if checked == 0 or wrong:
         lines.append("**The copy check compared %d textures, %d differ.**" % (checked, wrong))
     if bwrong == 0:
-        lines.append("**The check broken on purpose (first copy job left out) reported nothing: the check is blind.**")
+        lines.append("**The check broken on purpose (first copy job's VRAM filled with a pattern) reported nothing: the check is blind.**")
+    if schecked == 0 or swrong or sbwrong == 0:
+        lines.append("**Staged copies (DKR_LOAD_VRAM_STAGE): compared %d, %d differ; broken on purpose %d.**"
+                     % (schecked, swrong, sbwrong))
     if ok:
+        lines.append("Staged copies: %d GPU jobs (batched %d); compared %d, 0 differ, broken on purpose reported %d."
+                     % (int(res["staged"].get("lv_jobs", 0)), int(res["batched"].get("lv_jobs", 0)), schecked, sbwrong))
         lines.append("Batched copies (%d textures, %d started during the load) hold their sources' bytes: the check "
                      "compared %d, 0 differ, and broken on purpose reported %d." % (copies, early, checked, bwrong))
     return ok, lines

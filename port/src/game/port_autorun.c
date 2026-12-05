@@ -552,28 +552,23 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // load time behind black). Aims: usual start_worst < 50 ms, start_excess < 100 ms, no "VRAM copies" in a racing frame;
     // the old way must hitch again (or the bench can't tell, rule K6's spirit); with no VRAM copies at all (control) a
     // start that still hitches has another cause, which the hitch lines then name.
-    { "old way: VRAM copies in the race (LOAD_VRAM 0)", { "DKR_LOAD_VRAM", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
+    // Bench 31 run 98 (2026-12-05, 6231c37, #689, results 3ds/3ds-bench31-run98-o3ds-results.md): B+E cut the black
+    // load by ~0.5 s (WB 1576 -> 1054 ms) with the end's copy step 0.1-1.7 ms and starts as usual; S cut the bench's SD
+    // wait (~440 -> 0-183 ms); the old way hitched again (22 "VRAM copies 16" frames, 84 ms worst); the check passed (0
+    // wrong). Now defaults on an Old 3DS: BATCH, EARLY, SD_OVERLAP (bench only). Left: ST (DKR_LOAD_VRAM_STAGE), as B
+    // took 286 jobs for 298 textures (~2 ms a job, their linear copies never next to each other): VRAM neighbours are
+    // first copied by the CPU into a staging buffer, one job each; and the K6 row now fills its job's VRAM with a
+    // pattern (run 98's left-out copy found the same texture already in VRAM and reported in the next race instead).
+    // Aims: ST cuts load_vram_jobs to under 40 and load_ms by 300+ ms on Whale Bay against the usual; start_worst and
+    // start_excess as usual. Bug-check rows end after 1 lap (all rows here do).
     { "control: no VRAM copies (TEX_VRAM 0)", { "DKR_TEX_VRAM", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
-    // Bench 31 (P85, 2026-12-03, board L21; replaces Bench 28's button, whose two rows above it keeps): the black load
-    // before a race (run 9: 1.6-2.0 s; the VRAM copies at its end ~2 ms a texture, 300-900 ms a load). B
-    // (DKR_LOAD_VRAM_BATCH): the copies queued for the GPU and waited for once, neighbours in one job; E
-    // (DKR_LOAD_VRAM_EARLY): they start at each of the load's texture passes, while the load goes on; S
-    // (DKR_LOAD_SD_OVERLAP): the bench's own SD writes (the state file, 420-983 ms in run 9) run during the load instead
-    // of before it (bench only: normal play has none). Same tracks and one lap as Bench 28. Read the results' ld cells
-    // (load_ms, load_vram_ms, load_vram_jobs, load_sd_wait_ms) against the usual races, the log's "textures to VRAM at
-    // the load (batched)" and "level load" lines, and start_worst / start_excess (must not get worse). Aims: B cuts
-    // load_vram_ms to under 100 ms on Whale Bay (usual ~600-900), E leaves under 30 ms at the load's end, S's
-    // load_sd_wait_ms well under the usual's. Checks (C): 0 wrong; the K6 row (first copy job left out) 1 wrong.
-    { "B VRAM copies batched (LOAD_VRAM_BATCH)", { "DKR_LOAD_VRAM_BATCH=1", NULL }, -1, 1, 1, 0, BATCH_RACE_START },
-    { "B + E copies start during the load", { "DKR_LOAD_VRAM_BATCH=1", "DKR_LOAD_VRAM_EARLY=1", NULL }, -1, 1, 1, 0,
+    { "one copy job a texture (BATCH 0)", { "DKR_LOAD_VRAM_BATCH=0", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
+    { "ST staged copies (LOAD_VRAM_STAGE)", { "DKR_LOAD_VRAM_STAGE=1", NULL }, -1, 1, 1, 0, BATCH_RACE_START },
+    { "C copy check (1 lap, chk: 0 wrong)", { "DKR_LOAD_VRAM_CHECK", NULL }, 0, 1, 1, 1, BATCH_RACE_START },
+    { "C ST copy check (1 lap, chk: 0 wrong)", { "DKR_LOAD_VRAM_STAGE=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 1, 1, 1,
       BATCH_RACE_START },
-    { "S bench SD writes during the load", { "DKR_LOAD_SD_OVERLAP=1", NULL }, -1, 1, 1, 0, BATCH_RACE_START },
-    { "B + E + S", { "DKR_LOAD_VRAM_BATCH=1", "DKR_LOAD_VRAM_EARLY=1", "DKR_LOAD_SD_OVERLAP=1", NULL }, -1, 1, 1, 0,
-      BATCH_RACE_START },
-    { "C B + E copy check (1 lap, chk: 0 wrong)",
-      { "DKR_LOAD_VRAM_BATCH=1", "DKR_LOAD_VRAM_EARLY=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 1, 1, 1, BATCH_RACE_START },
-    { "C copy check broken on purpose (K6, 1 lap, chk: 1 wrong)",
-      { "DKR_LOAD_VRAM_BATCH=1", "DKR_LOAD_VRAM_EARLY=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 2, 1, 1, BATCH_RACE_START },
+    { "C ST copy check broken on purpose (K6, 1 lap, chk: 1+ wrong)",
+      { "DKR_LOAD_VRAM_STAGE=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 2, 1, 1, BATCH_RACE_START },
     // Bench 29 (P84, 2026-12-02, proposals/3ds-core1-draw-cost-p84-plan.md): core 1's per-draw cost. A (DKR_RAW_GROUPS):
     // a draw whose settings differ from the last draw's gets only the settings groups that changed, not the whole
     // ~102-word block (backend replay: 168 -> 136 command words a draw). B (DKR_MTX2_MEMO, default on): the kart kit's
@@ -1349,7 +1344,7 @@ static u32 sIoHeld;
 static s32 sQuiet;
 static unsigned long long sQuietUntilNs;
 /*
- * P85 (DKR_LOAD_SD_OVERLAP, default 0; 2026-12-03, black load): with the quiet window on, the title no longer waits for
+ * P85 (DKR_LOAD_SD_OVERLAP, default 1 since Bench 31 run 98, 2026-12-05; 2026-12-03, black load): with the quiet window on, the title no longer waits for
  * the writer before the load (run 9: the state file's write took 420-983 ms there, "SD writes finished before the
  * load" 467 ms, all of it black screen); the writer runs during the load, and the load's end (port_autorun_load_end,
  * still behind black) waits for what is left, so the race still starts with the state on the card. Only a freeze in
@@ -3480,7 +3475,7 @@ s32 port_autorun_title(void) {
     sQuiet = plat_switch("DKR_AUTORUN_QUIET", 1) != 0; // After the row's switches: its old-way row turns it off
     sSdWaitMs = 0;
     sSdOverlapPending = FALSE;
-    if (sQuiet && plat_switch("DKR_LOAD_SD_OVERLAP", 0)) {
+    if (sQuiet && plat_switch("DKR_LOAD_SD_OVERLAP", 1)) {
         // P85: the writes run during the load; its end waits for them (port_autorun_load_end)
         io_release();
         sSdTarget = sIoQueued;
