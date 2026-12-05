@@ -355,6 +355,9 @@ static COLD NOINLINE void ikey_switches(void) {
     if (plat_switch("DKR_INTERP60", 0) != 0) {
         sOpaqueSortSwitch = 0;
         sSpriteGs = 0;
+        // Review D (finding 6): the sprite table's program has no delta, so its sprites stood still in the in-between
+        // picture, and its set-up marked the delta uniforms without writing them (a stale index on the next frame).
+        sSpriteTable = 0;
     }
 }
 

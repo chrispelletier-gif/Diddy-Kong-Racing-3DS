@@ -31,6 +31,10 @@ s32 port_autorun_quit_race(void) {
     return FALSE;
 }
 
+s32 port_autorun_load_end(void) { // P85: no bench SD writes to wait for in a player's build
+    return FALSE;
+}
+
 void port_autorun_request(s32 start) {
     (void) start;
 }

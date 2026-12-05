@@ -14,6 +14,12 @@
 #define BASE64_PER_COMMENT 56000
 #define BASE64_LINE 76
 
+/* DKR_NET_PART_KB (config->partBytes): the base64 text per comment, at most BASE64_PER_COMMENT; a whole number of
+ * 4-character groups, so the parts' base64 joins up. The packed bytes per comment are three quarters of it. */
+static unsigned int sPartText = BASE64_PER_COMMENT, sPartPacked = BASE64_PER_COMMENT / 4 * 3;
+#define PART_GAP_NS 800000000ULL
+static unsigned long long sLastPart;
+
 /* Appends text as the inside of a JSON string. */
 static void sb_add_json(StrBuf *sb, const char *text) {
     const unsigned char *p;
@@ -112,7 +118,7 @@ static void trace_step(const char *step, const char *file, int part, int parts) 
 }
 
 static void trace_line(const BugReportConfig *config, char *line, size_t size) {
-    char extra[160];
+    char extra[360];
     extra[0] = '\0';
     if (config->traceExtra != NULL) {
         config->traceExtra(extra, sizeof(extra));
@@ -123,7 +129,7 @@ static void trace_line(const BugReportConfig *config, char *line, size_t size) {
 }
 
 static void trace_write(const BugReportConfig *config) {
-    char line[400];
+    char line[640];
     FILE *file;
     if (config->tracePath == NULL) {
         return;
@@ -183,16 +189,18 @@ static void error_log_append(const char *path, const char *text) {
 
 /* Sends JSON to apiUrl + path with method (NULL: POST). Returns the HTTP status (0 if the request failed), with the
  * response in response. */
-static long send_json(const BugReportConfig *config, const char *method, const char *path, const char *json,
-                      StrBuf *response, char *error, size_t errorSize) {
+static long send_json_once(const BugReportConfig *config, const char *method, const char *path, const char *json,
+                           StrBuf *response, char *error, size_t errorSize, int *retryable) {
     CURL *curl = curl_take();
     struct curl_slist *headers = NULL;
     char url[512], auth[512], curlError[CURL_ERROR_SIZE];
     long status = 0;
     CURLcode code;
 
+    *retryable = 0;
     if (curl == NULL) {
         snprintf(error, errorSize, "out of memory (curl)");
+        *retryable = 1;
         return 0;
     }
     if (sLimit && plat_time_ns() - sSendStart > SEND_LIMIT_NS) {
@@ -225,12 +233,56 @@ static long send_json(const BugReportConfig *config, const char *method, const c
     code = curl_easy_perform(curl);
     if (code != CURLE_OK) {
         snprintf(error, errorSize, "%s", curlError[0] != '\0' ? curlError : curl_easy_strerror(code));
+        // Failures where GitHub can't have taken the request (so a second try can't post a comment twice).
+        *retryable = code == CURLE_OUT_OF_MEMORY || code == CURLE_COULDNT_RESOLVE_HOST ||
+                     code == CURLE_COULDNT_CONNECT || code == CURLE_SSL_CONNECT_ERROR || code == CURLE_SEND_ERROR;
     } else {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     }
     curl_slist_free_all(headers);
     curl_give_back(curl);
     return status;
+}
+
+/*
+ * DKR_NET_RETRY (default 3, 0 = the old way): a request that fails before GitHub could have taken it (out of memory,
+ * no connection, the TLS handshake or the upload cut short) is tried again, up to this many times, after 2, 4 and
+ * 8 s, on a new connection (the old one and its TLS state freed first). Old 3DS Bench 26 and Bench 20 (c92e9ab,
+ * 2026-12-01): the issue went up, then the first attachment's request failed with "Out of memory" while the heap had
+ * 1.9 MB free in one block a moment later: something else held the memory for a few seconds, and every file was lost
+ * because the send stopped at the first failure. Each retry is written to the error log with the heap at that moment
+ * (send_errors.txt), so what held the memory can be found.
+ */
+static int sRetries, sRetryCount, sKeepGoing;
+static void error_log_append(const char *path, const char *text);
+static void trace_line(const BugReportConfig *config, char *line, size_t size);
+
+static void retry_log(const BugReportConfig *config, int attempt, const char *error) {
+    char where[640], line[1000];
+    trace_line(config, where, sizeof(where));
+    snprintf(line, sizeof(line), "retry %d of %d after: %s (at %s)", attempt + 1, sRetries, error, where);
+    error_log_append(config->errorLogPath, line);
+    sRetryCount++;
+}
+
+static long send_json(const BugReportConfig *config, const char *method, const char *path, const char *json,
+                      StrBuf *response, char *error, size_t errorSize) {
+    int attempt, retryable;
+    long status;
+    for (attempt = 0;; attempt++) {
+        status = send_json_once(config, method, path, json, response, error, errorSize, &retryable);
+#ifdef BUGREPORT_BREAK_RETRY
+        retryable = 0; // Rule K6: no retry; bugreport_stream_test must report the lost attachment
+#endif
+        if (status != 0 || !retryable || attempt >= sRetries ||
+            (sLimit && plat_time_ns() - sSendStart > SEND_LIMIT_NS)) {
+            return status;
+        }
+        retry_log(config, attempt, error);
+        sb_free(response); // A partial answer of the failed try is not kept
+        curl_done(); // Its connection and TLS state go; the next try makes new ones
+        plat_sleep_ns(2000000000ULL << attempt);
+    }
 }
 
 /* Copies the string value of "key" in a JSON response (the first one, which for an issue is the issue's own). */
@@ -330,6 +382,8 @@ static char *base64(const unsigned char *data, unsigned int size, size_t *outLen
     return out;
 }
 
+static void out_of_memory(char *result, size_t resultSize, const char *what, size_t bytes);
+
 static long post_comment(const BugReportConfig *config, const char *commentsPath, const char *text, char *result,
                          size_t resultSize) {
     StrBuf json = { 0 }, response = { 0 };
@@ -340,8 +394,8 @@ static long post_comment(const BugReportConfig *config, const char *commentsPath
     sb_add_json(&json, text);
     sb_add(&json, "\"}");
     if (json.failed) {
+        out_of_memory(result, resultSize, "comment JSON", json.capacity * 2);
         sb_free(&json);
-        snprintf(result, resultSize, "out of memory");
         return 0;
     }
     curlError[0] = '\0';
@@ -354,8 +408,161 @@ static long post_comment(const BugReportConfig *config, const char *commentsPath
     return status;
 }
 
+/*
+ * The moment an allocation of the send fails, what it was and the heap right then (config->traceExtra), before
+ * anything is freed: send_errors.txt said "out of memory" with 2.3 MB free in one block a moment later (run 9,
+ * c34973f), which said nothing about the failure itself. The text goes into the failure's result.
+ */
+static const BugReportConfig *sConfig;
+static char sOomText[480];
+
+static void out_of_memory(char *result, size_t resultSize, const char *what, size_t bytes) {
+    char extra[360];
+    extra[0] = '\0';
+    if (sConfig != NULL && sConfig->traceExtra != NULL) {
+        sConfig->traceExtra(extra, sizeof(extra));
+    }
+    snprintf(sOomText, sizeof(sOomText), "out of memory (%s, %lu bytes%s%s)", what, (unsigned long) bytes,
+             extra[0] != '\0' ? "; at that moment " : "", extra);
+    snprintf(result, resultSize, "%s", sOomText);
+}
+
+/*
+ * DKR_NET_FIXED (default 1, 0 = the old way): every attachment comment is made in one set of buffers, taken once (at
+ * start-up on an Old 3DS, bugreport_reserve_buffers, else at the first send) and kept: the compressor and its zlib
+ * state, the packed bytes, and the request's JSON, written in place. The old way took about 450 KB in pieces for each
+ * comment (the packed bytes, their base64, the comment text and its JSON copy, each grown by doubling), and after a
+ * long Old 3DS run those failed: run 9 (200 races, c34973f) made its issue and then lost every file over 50 KB with
+ * "out of memory" at its first part, before any network request, while the small files went (#686); Bench 20 and 26
+ * (#677, #680) lost theirs the same way inside libcurl. With the buffers kept, a part allocates nothing of its own.
+ */
+#define ZMEM_SIZE (80 * 1024) /* zlib's state for windowBits 13, memLevel 6: 71.5 KB with 64-bit pointers, less on the 3DS */
+#define JSON_MAX (BASE64_PER_COMMENT + (BASE64_PER_COMMENT / BASE64_LINE + 2) * 2 + 1024)
+#define STREAM_IN 16384
+
+typedef struct Packer {
+    z_stream z;
+    FILE *file;
+    unsigned int left; /* Bytes of the file still to read. */
+    unsigned int sinceYield; /* DKR_NET_YIELD: bytes read since the last pause */
+    int done;
+    unsigned char in[STREAM_IN];
+} Packer;
+
+typedef struct SendBuffers {
+    Packer packer;
+    unsigned char packed[BASE64_PER_COMMENT / 4 * 3];
+    char json[JSON_MAX];
+    size_t zUsed;
+    unsigned char zmem[ZMEM_SIZE] __attribute__((aligned(16)));
+} SendBuffers;
+
+static SendBuffers *sFixed; /* Kept once made */
+static int sUseFixed;
+
+int bugreport_reserve_buffers(void) {
+    if (sFixed == NULL) {
+        sFixed = malloc(sizeof(SendBuffers));
+    }
+    return sFixed != NULL ? (int) (sizeof(SendBuffers) / 1024) : 0;
+}
+
+/* zlib's memory, from the kept buffers: one compressor at a time, so each deflateInit2 starts it again. */
+static voidpf zmem_alloc(voidpf opaque, uInt items, uInt size) {
+    SendBuffers *b = (SendBuffers *) opaque;
+    size_t n = ((size_t) items * size + 15) & ~(size_t) 15;
+    voidpf p;
+    if (b->zUsed + n > ZMEM_SIZE) {
+        return Z_NULL;
+    }
+    p = b->zmem + b->zUsed;
+    b->zUsed += n;
+    return p;
+}
+
+static void zmem_free(voidpf opaque, voidpf address) {
+    (void) opaque;
+    (void) address;
+}
+
+/* Appends text to the fixed JSON buffer as the inside of a JSON string. Returns 0, or -1 if it does not fit. */
+static int fixed_add_json(size_t *at, const char *text, size_t n) {
+    char *json = sFixed->json;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char) text[i];
+        if (*at + 7 >= JSON_MAX) {
+            return -1;
+        }
+        if (c == '"' || c == '\\') {
+            json[(*at)++] = '\\';
+            json[(*at)++] = (char) c;
+        } else if (c == '\n') {
+            json[(*at)++] = '\\';
+            json[(*at)++] = 'n';
+        } else if (c < 0x20) {
+            *at += (size_t) snprintf(json + *at, 7, "\\u%04x", c);
+        } else {
+            json[(*at)++] = (char) c;
+        }
+    }
+    json[*at] = '\0';
+    return 0;
+}
+
+/* The comment's text as post_part makes it (header, base64 lines, end), written straight into the fixed buffer as
+ * the request's JSON. Returns 0, or -1 if it does not fit. */
+static int fixed_part_json(const char *header, const char *text, size_t length) {
+    size_t at = 0, offset;
+    memcpy(sFixed->json, "{\"body\":\"", 9);
+    at = 9;
+    if (fixed_add_json(&at, header, strlen(header)) != 0) {
+        return -1;
+    }
+    for (offset = 0; offset < length; offset += BASE64_LINE) {
+        size_t n = (length - offset < BASE64_LINE) ? length - offset : BASE64_LINE;
+        if (text >= sFixed->json && text < sFixed->json + JSON_MAX && sFixed->json + at + 2 > text + offset) {
+            return -1; // The JSON would catch up with the base64 it is made from (it can't at these sizes)
+        }
+        if (fixed_add_json(&at, text + offset, n) != 0 || fixed_add_json(&at, "\n", 1) != 0) {
+            return -1;
+        }
+    }
+    if (fixed_add_json(&at, "```\n\n</details>\n", 17) != 0 || at + 3 >= JSON_MAX) {
+        return -1;
+    }
+    memcpy(sFixed->json + at, "\"}", 3);
+    return 0;
+}
+
+/* Base64 of data into out (room for ((size + 2) / 3) * 4 + 1). Returns the length. */
+static size_t base64_into(const unsigned char *data, unsigned int size, char *out) {
+    static const char sDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    unsigned int i;
+    char *p = out;
+    for (i = 0; i + 2 < size; i += 3) {
+        unsigned int v = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+        *p++ = sDigits[v >> 18];
+        *p++ = sDigits[(v >> 12) & 63];
+        *p++ = sDigits[(v >> 6) & 63];
+        *p++ = sDigits[v & 63];
+    }
+    if (i < size) {
+        unsigned int v = data[i] << 16;
+        if (i + 1 < size) {
+            v |= data[i + 1] << 8;
+        }
+        *p++ = sDigits[v >> 18];
+        *p++ = sDigits[(v >> 12) & 63];
+        *p++ = (i + 1 < size) ? sDigits[(v >> 6) & 63] : '=';
+        *p++ = '=';
+    }
+    *p = '\0';
+    return (size_t) (p - out);
+}
+
 /* Posts one comment of a file's attachment: text is that part's base64 (a whole number of 4-character groups but the
- * last). Returns 0, or -1 with result saying why. */
+ * last). Returns 0, or -1 with result saying why (-2: out of memory before the request, which a retry may get past). */
 static int post_part(const BugReportConfig *config, const char *commentsPath, const BugReportFile *file, int part,
                      int parts, const char *text, size_t length, BugReportProgress progress, char *result,
                      size_t resultSize) {
@@ -368,10 +575,35 @@ static int post_part(const BugReportConfig *config, const char *commentsPath, co
         progress(line);
     }
     trace_step("attachment", file->name, part + 1, parts);
+    if (sPartText < BASE64_PER_COMMENT) {
+        // Smaller parts mean more comments: at most one each PART_GAP_NS, inside GitHub's 80 a minute for content.
+        unsigned long long now = plat_time_ns();
+        if (sLastPart != 0 && now - sLastPart < PART_GAP_NS) {
+            plat_sleep_ns(PART_GAP_NS - (now - sLastPart));
+        }
+        sLastPart = plat_time_ns();
+    }
     snprintf(line, sizeof(line),
              "<details><summary>Attachment %s, part %d of %d</summary>\n\n"
              "<!-- dkr-attachment name=%s part=%d parts=%d size=%u encoding=gzip+base64 -->\n\n```\n",
              file->name, part + 1, parts, file->name, part + 1, parts, file->size);
+    if (sUseFixed) {
+        // DKR_NET_FIXED: the JSON made in place; nothing allocated here.
+        StrBuf response = { 0 };
+        char curlError[CURL_ERROR_SIZE];
+        long status;
+        if (fixed_part_json(line, text, length) != 0) {
+            snprintf(result, resultSize, "a part of %s did not fit its buffer", file->name);
+            return -1;
+        }
+        curlError[0] = '\0';
+        status = send_json(config, NULL, commentsPath, sFixed->json, &response, curlError, sizeof(curlError));
+        if (status != 201) {
+            describe_failure(status, &response, curlError, result, resultSize);
+        }
+        sb_free(&response);
+        return status == 201 ? 0 : -1;
+    }
     sb_add(&comment, line);
     for (offset = 0; offset < length; offset += BASE64_LINE) {
         size_t n = (length - offset < BASE64_LINE) ? length - offset : BASE64_LINE;
@@ -379,15 +611,41 @@ static int post_part(const BugReportConfig *config, const char *commentsPath, co
         sb_add(&comment, "\n");
     }
     sb_add(&comment, "```\n\n</details>\n");
-    if (comment.failed || post_comment(config, commentsPath, comment.data, result, resultSize) != 201) {
-        if (comment.failed) {
-            snprintf(result, resultSize, "out of memory");
-        }
+    if (comment.failed) {
+        out_of_memory(result, resultSize, "comment text", comment.capacity * 2);
         sb_free(&comment);
-        return -1;
+        return -2;
+    }
+    if (post_comment(config, commentsPath, comment.data, result, resultSize) != 201) {
+        sb_free(&comment);
+        return strncmp(result, "out of memory", 13) == 0 ? -2 : -1;
     }
     sb_free(&comment);
     return 0;
+}
+
+/* post_part, and a part lost to out of memory before its request tried again as DKR_NET_RETRY does libcurl's
+ * failures (2, 4, 8 s, after freeing the connection). */
+static void retry_log(const BugReportConfig *config, int attempt, const char *error);
+
+static int post_part_retried(const BugReportConfig *config, const char *commentsPath, const BugReportFile *file,
+                             int part, int parts, const char *text, size_t length, BugReportProgress progress,
+                             char *result, size_t resultSize) {
+    int attempt, outcome;
+    for (attempt = 0;; attempt++) {
+        outcome = post_part(config, commentsPath, file, part, parts, text, length, progress, result, resultSize);
+#ifdef BUGREPORT_BREAK_RETRY
+        if (outcome == -2) {
+            outcome = -1; // Rule K6: no retry
+        }
+#endif
+        if (outcome != -2 || attempt >= sRetries || (sLimit && plat_time_ns() - sSendStart > SEND_LIMIT_NS)) {
+            return outcome == -2 ? -1 : outcome;
+        }
+        retry_log(config, attempt, result);
+        curl_done();
+        plat_sleep_ns(2000000000ULL << attempt);
+    }
 }
 
 /*
@@ -400,22 +658,17 @@ static int post_part(const BugReportConfig *config, const char *commentsPath, co
  * meanwhile still matches. A smaller window (8 KB, about 50 KB of zlib state instead of about 260 KB) costs a little
  * compression.
  */
-#define STREAM_IN 16384
 #define YIELD_EVERY 65536
 static int sYield;
-#define PACKED_PER_COMMENT (BASE64_PER_COMMENT / 4 * 3) /* Whole 3-byte groups, so the parts' base64 joins up. */
-
-typedef struct Packer {
-    z_stream z;
-    FILE *file;
-    unsigned int left; /* Bytes of the file still to read. */
-    unsigned int sinceYield; /* DKR_NET_YIELD: bytes read since the last pause */
-    int done;
-    unsigned char in[STREAM_IN];
-} Packer;
 
 static int packer_open(Packer *p, const BugReportFile *file) {
     memset(&p->z, 0, sizeof(p->z));
+    if (sUseFixed) {
+        sFixed->zUsed = 0;
+        p->z.zalloc = zmem_alloc;
+        p->z.zfree = zmem_free;
+        p->z.opaque = sFixed;
+    }
     p->left = file->size;
     p->sinceYield = 0;
     p->done = 0;
@@ -475,16 +728,24 @@ static int packer_read(Packer *p, unsigned char *out, unsigned int outSize, unsi
 /* Returns as post_file does. */
 static int post_file_streamed(const BugReportConfig *config, const char *commentsPath, const BugReportFile *file,
                               unsigned int *budget, BugReportProgress progress, char *result, size_t resultSize) {
-    Packer *packer = malloc(sizeof(Packer));
-    unsigned char *packed = malloc(PACKED_PER_COMMENT);
+    Packer *packer;
+    unsigned char *packed;
     unsigned int packedSize = 0, got = 0, sent = 0;
     int parts, part, outcome = 0;
 
-    if (packer == NULL || packed == NULL) {
-        free(packer);
-        free(packed);
-        snprintf(result, resultSize, "out of memory");
-        return -1;
+    if (sUseFixed) {
+        packer = &sFixed->packer;
+        packed = sFixed->packed;
+    } else {
+        packer = malloc(sizeof(Packer));
+        packed = malloc(sPartPacked);
+        if (packer == NULL || packed == NULL) {
+            free(packer);
+            free(packed);
+            out_of_memory(result, resultSize, packer == NULL ? "compressor" : "packed part",
+                          packer == NULL ? sizeof(Packer) : sPartPacked);
+            return -1;
+        }
     }
     // First pass: the compressed size, for the budget and the number of parts.
     trace_step("compressing (counting parts)", file->name, 0, 0);
@@ -494,20 +755,20 @@ static int post_file_streamed(const BugReportConfig *config, const char *comment
         goto out;
     }
     do {
-        if (packer_read(packer, packed, PACKED_PER_COMMENT, &got) != 0) {
+        if (packer_read(packer, packed, sPartPacked, &got) != 0) {
             packer_close(packer);
             outcome = 1;
             goto out;
         }
         packedSize += got;
-    } while (got == PACKED_PER_COMMENT);
+    } while (got == sPartPacked);
     packer_close(packer);
     if (packedSize > *budget) {
         outcome = 1;
         goto out;
     }
     *budget -= packedSize;
-    parts = (int) ((packedSize + PACKED_PER_COMMENT - 1) / PACKED_PER_COMMENT);
+    parts = (int) ((packedSize + sPartPacked - 1) / sPartPacked);
     if (parts == 0) {
         parts = 1;
     }
@@ -520,21 +781,29 @@ static int post_file_streamed(const BugReportConfig *config, const char *comment
     for (part = 0; part < parts; part++) {
         size_t textLength = 0;
         char *text;
-        if (packer_read(packer, packed, PACKED_PER_COMMENT, &got) != 0 ||
-            (part + 1 < parts && got != PACKED_PER_COMMENT)) {
+        if (packer_read(packer, packed, sPartPacked, &got) != 0 || (part + 1 < parts && got != sPartPacked)) {
             snprintf(result, resultSize, "%s changed while it was sent", file->name);
             outcome = -1;
             break;
         }
         sent += got;
-        text = base64(packed, got, &textLength);
-        if (text == NULL) {
-            snprintf(result, resultSize, "out of memory");
-            outcome = -1;
-            break;
+        if (sUseFixed) {
+            // The base64 goes at the end of the JSON buffer, past where the JSON written from it can reach.
+            text = sFixed->json + JSON_MAX - (BASE64_PER_COMMENT + 1);
+            textLength = base64_into(packed, got, text);
+            outcome = post_part_retried(config, commentsPath, file, part, parts, text, textLength, progress, result,
+                                        resultSize);
+        } else {
+            text = base64(packed, got, &textLength);
+            if (text == NULL) {
+                out_of_memory(result, resultSize, "base64 part", ((size_t) got + 2) / 3 * 4 + 1);
+                outcome = -1;
+                break;
+            }
+            outcome = post_part_retried(config, commentsPath, file, part, parts, text, textLength, progress, result,
+                                        resultSize);
+            free(text);
         }
-        outcome = post_part(config, commentsPath, file, part, parts, text, textLength, progress, result, resultSize);
-        free(text);
         if (outcome != 0) {
             break;
         }
@@ -545,8 +814,10 @@ static int post_file_streamed(const BugReportConfig *config, const char *comment
     }
     packer_close(packer);
 out:
-    free(packer);
-    free(packed);
+    if (!sUseFixed) {
+        free(packer);
+        free(packed);
+    }
     return outcome;
 }
 
@@ -576,17 +847,17 @@ static int post_file(const BugReportConfig *config, const char *commentsPath, co
     if (text == NULL) {
         return 1;
     }
-    parts = (int) ((textLength + BASE64_PER_COMMENT - 1) / BASE64_PER_COMMENT);
+    parts = (int) ((textLength + sPartText - 1) / sPartText);
     if (parts == 0) {
         parts = 1;
     }
     for (part = 0, offset = 0; part < parts; part++) {
-        size_t end = offset + BASE64_PER_COMMENT;
+        size_t end = offset + sPartText;
         if (end > textLength) {
             end = textLength;
         }
-        if (post_part(config, commentsPath, file, part, parts, text + offset, end - offset, progress, result,
-                      resultSize) != 0) {
+        if (post_part_retried(config, commentsPath, file, part, parts, text + offset, end - offset, progress, result,
+                              resultSize) != 0) {
             free(text);
             return -1;
         }
@@ -596,12 +867,84 @@ static int post_file(const BugReportConfig *config, const char *commentsPath, co
     return 0;
 }
 
+/*
+ * DKR_NET_RESEND_BOOT (config->pendingPath, the results sends): the files a send could not attach are listed on the SD
+ * card (send_pending.txt: the issue, then each file's name and size), and the next start sends them to that issue
+ * (bugreport_send_pending), before the game has used the heap. A send that could not make its issue lists every file
+ * with no issue, and the next start makes it. Each start counts a try; after PENDING_TRIES the list is dropped (the
+ * files stay on the card for Send test results again). A file whose size changed since (a new run wrote it) is not
+ * sent to the old issue.
+ */
+#define PENDING_TRIES 3
+static char sIssueNumber[32]; /* The issue this send made or added to ("" if none yet) */
+static int sPendingTries;     /* The tries of the pending list being sent (bugreport_send_pending) */
+#define LOST_MAX 20 /* MAX_FILES of a 3DS report is 18 */
+static unsigned char sLost[LOST_MAX]; /* send_report: the files not sent */
+
+/* CRC-32 of the last 64 KB of a file's first size bytes: a file written again by a new run won't match. */
+static unsigned long tail_crc(const char *path, unsigned int size) {
+    unsigned char buf[1024];
+    unsigned int from = size > 65536 ? size - 65536 : 0, left = size - from;
+    unsigned long crc = crc32(0L, Z_NULL, 0);
+    FILE *f = fopen(path, "rb");
+    if (f == NULL || fseek(f, (long) from, SEEK_SET) != 0) {
+        if (f != NULL) {
+            fclose(f);
+        }
+        return 0;
+    }
+    while (left > 0) {
+        size_t n = fread(buf, 1, left < sizeof(buf) ? left : sizeof(buf), f);
+        if (n == 0) {
+            crc = 0;
+            break;
+        }
+        crc = crc32(crc, buf, (uInt) n);
+        left -= (unsigned int) n;
+    }
+    fclose(f);
+    return crc;
+}
+
+static void pending_write(const BugReportConfig *config, const BugReportFile *files, int fileCount,
+                          const unsigned char *lost) {
+    FILE *f;
+    int i, any = 0;
+    if (config->pendingPath == NULL) {
+        return;
+    }
+    for (i = 0; i < fileCount && i < LOST_MAX; i++) {
+        any |= lost[i] && files[i].path != NULL;
+    }
+#ifdef BUGREPORT_BREAK_PENDING
+    any = 0; // Rule K6: the list is not kept; bugreport_longrun_test must report the files never arriving
+#endif
+    if (!any) {
+        remove(config->pendingPath);
+        return;
+    }
+    f = fopen(config->pendingPath, "w");
+    if (f == NULL) {
+        return;
+    }
+    fprintf(f, "issue=%s\ntries=%d\n", sIssueNumber, sPendingTries);
+    for (i = 0; i < fileCount && i < LOST_MAX; i++) {
+        if (lost[i] && files[i].path != NULL) {
+            // Only files on the card can be sent again: size, check, name, path.
+            fprintf(f, "file=%u %08lx %s %s\n", files[i].size, tail_crc(files[i].path, files[i].size), files[i].name,
+                    files[i].path);
+        }
+    }
+    fclose(f);
+}
+
 static int send_report(const BugReportConfig *config, const char *issue, const char *title, const char *body,
                        const BugReportFile *files, int fileCount, unsigned int maxAttachmentBytes,
                        BugReportProgress progress, char *result, size_t resultSize) {
-    StrBuf json = { 0 }, response = { 0 }, skipped = { 0 };
-    char path[256], number[32], url[256], curlError[CURL_ERROR_SIZE];
+    StrBuf json = { 0 }, response = { 0 }, skipped = { 0 }, notSent = { 0 };
+    char path[256], number[32], url[256], curlError[CURL_ERROR_SIZE], firstReason[512];
     unsigned int budget = maxAttachmentBytes;
+    int failedInRow = 0;
     long status;
     int i;
 
@@ -609,6 +952,7 @@ static int send_report(const BugReportConfig *config, const char *issue, const c
         // An issue made earlier (a long test run's progress): the body becomes a comment on it, and the title replaces
         // its title.
         snprintf(number, sizeof(number), "%s", issue);
+        snprintf(sIssueNumber, sizeof(sIssueNumber), "%s", number);
         snprintf(url, sizeof(url), "https://github.com/%s/issues/%s", config->repo, number);
         snprintf(path, sizeof(path), "/repos/%s/issues/%s/comments", config->repo, number);
         if (progress != NULL) {
@@ -644,8 +988,8 @@ static int send_report(const BugReportConfig *config, const char *issue, const c
     sb_add_json(&json, config->label);
     sb_add(&json, "\"]}");
     if (json.failed) {
+        out_of_memory(result, resultSize, "issue JSON", json.capacity * 2);
         sb_free(&json);
-        snprintf(result, resultSize, "out of memory");
         return -1;
     }
     snprintf(path, sizeof(path), "/repos/%s/issues", config->repo);
@@ -665,6 +1009,7 @@ static int send_report(const BugReportConfig *config, const char *issue, const c
     }
     sb_free(&response);
     snprintf(number, sizeof(number), "%s", strrchr(url, '/') + 1);
+    snprintf(sIssueNumber, sizeof(sIssueNumber), "%s", number);
     snprintf(path, sizeof(path), "/repos/%s/issues/%s/comments", config->repo, number);
 
 attach:
@@ -673,15 +1018,46 @@ attach:
         if (files[i].data == NULL && files[i].path == NULL) {
             continue;
         }
+        if (sKeepGoing && notSent.length > 0 && failedInRow >= 2) {
+            // Two files in a row lost even after their retries: the network is gone, not one file's bad luck.
+            if (i < LOST_MAX) {
+                sLost[i] = 1;
+            }
+            sb_add(&notSent, ", ");
+            sb_add(&notSent, files[i].name);
+            continue;
+        }
         outcome = post_file(config, path, &files[i], &budget, progress, result, resultSize);
         if (outcome < 0) {
             // The issue exists; say where, and what did not make it.
-            char reason[256];
+            char reason[512];
+            int j;
             snprintf(reason, sizeof(reason), "%s", result);
-            snprintf(result, resultSize, "%s (sending %s: %s)", url, files[i].name, reason);
-            sb_free(&skipped);
-            return 1;
+            for (j = i; j < (sKeepGoing ? i + 1 : fileCount) && j < LOST_MAX; j++) {
+                sLost[j] = 1;
+            }
+            if (!sKeepGoing) {
+                snprintf(result, resultSize, "%s (sending %s: %s)", url, files[i].name, reason);
+                sb_free(&skipped);
+                return 1;
+            }
+            // DKR_NET_KEEP_GOING (default 1): the files after it are still sent; this one is listed as not sent.
+            {
+                char where[640], line[1300];
+                trace_line(config, where, sizeof(where));
+                snprintf(line, sizeof(line), "not sent %s: %s (at %s)", files[i].name, reason, where);
+                error_log_append(config->errorLogPath, line);
+            }
+            if (notSent.length == 0) {
+                snprintf(firstReason, sizeof(firstReason), "%s", reason);
+            } else {
+                sb_add(&notSent, ", ");
+            }
+            sb_add(&notSent, files[i].name);
+            failedInRow++;
+            continue;
         }
+        failedInRow = 0;
         if (outcome > 0) {
             char line[160];
             snprintf(line, sizeof(line), "- %s (%u bytes)\n", files[i].name, files[i].size);
@@ -699,6 +1075,27 @@ attach:
         sb_free(&text);
     }
     sb_free(&skipped);
+    if (notSent.length > 0) {
+        StrBuf text = { 0 };
+        sb_add(&text, "These files could not be sent (");
+        sb_add(&text, firstReason);
+        sb_add(&text, config->pendingPath != NULL
+                          ? ") and are still on the SD card in `sdmc:/3ds/dkr/`; the next start sends them to this issue "
+                            "(DKR_NET_RESEND_BOOT), and Test run > Send test results again sends them too: "
+                          : ") and are still on the SD card in `sdmc:/3ds/dkr/`; Test run > Send test results again "
+                            "sends them: ");
+        sb_add(&text, notSent.data);
+        sb_add(&text, "\n");
+        trace_step("list of files not sent", NULL, 0, 0);
+        if (!text.failed) {
+            post_comment(config, path, text.data, curlError, sizeof(curlError));
+        }
+        sb_free(&text);
+        snprintf(result, resultSize, "%s (not sent: %s: %s)", url, notSent.data != NULL ? notSent.data : "?",
+                 firstReason);
+        sb_free(&notSent);
+        return 1;
+    }
     snprintf(result, resultSize, "%s", url);
     return 0;
 }
@@ -706,17 +1103,52 @@ attach:
 int bugreport_send_to(const BugReportConfig *config, const char *issue, const char *title, const char *body,
                       const BugReportFile *files, int fileCount, unsigned int maxAttachmentBytes,
                       BugReportProgress progress, char *result, size_t resultSize) {
-    int status;
+    unsigned int part = config->partBytes != 0 ? config->partBytes : BASE64_PER_COMMENT;
+    int status, fixed;
     sReuse = plat_switch("DKR_NET_REUSE", 1) != 0;
     sYield = plat_switch("DKR_NET_YIELD", 1) != 0;
     sLimit = plat_switch("DKR_NET_LIMIT", 1) != 0;
+    sRetries = plat_switch("DKR_NET_RETRY", 3);
+    sRetries = sRetries < 0 ? 0 : sRetries > 5 ? 5 : sRetries;
+    sRetryCount = 0;
+    sKeepGoing = plat_switch("DKR_NET_KEEP_GOING", 1) != 0;
     sSendStart = plat_time_ns();
+    sConfig = config;
+    sOomText[0] = '\0';
+    part = part > BASE64_PER_COMMENT ? BASE64_PER_COMMENT : part < 4096 ? 4096 : part;
+    sPartText = part / 4 * 4;
+    sPartPacked = sPartText / 4 * 3;
+    fixed = plat_switch("DKR_NET_FIXED", 1) != 0;
+    sUseFixed = fixed && bugreport_reserve_buffers() > 0;
+#ifdef BUGREPORT_BREAK_FIXED
+    sUseFixed = 0; // Rule K6: each part's buffers taken the old way; bugreport_longrun_test must report lost files
+#endif
+    if (fixed && !sUseFixed) {
+        char line[160];
+        snprintf(line, sizeof(line), "DKR_NET_FIXED: its %lu KB of buffers did not fit; sent the old way",
+                 (unsigned long) (sizeof(SendBuffers) / 1024));
+        error_log_append(config->errorLogPath, line);
+    }
+    snprintf(sIssueNumber, sizeof(sIssueNumber), "%s", issue != NULL ? issue : "");
+    memset(sLost, 0, sizeof(sLost));
     trace_step("start", NULL, 0, 0);
     trace_write(config);
     status = send_report(config, issue, title, body, files, fileCount, maxAttachmentBytes, progress, result, resultSize);
     curl_done();
+    if (status < 0) {
+        memset(sLost, 1, sizeof(sLost)); // Nothing attached
+    }
+    if (config->pendingPath != NULL) {
+        pending_write(config, files, fileCount, sLost);
+    }
+    if (status == 0 && sRetryCount > 0) {
+        char line[300];
+        snprintf(line, sizeof(line), "sent %s after %d retries (DKR_NET_RETRY)", title != NULL ? title : "(comment)",
+                 sRetryCount);
+        error_log_append(config->errorLogPath, line);
+    }
     if (status != 0) {
-        char line[900], where[400];
+        char line[1200], where[640];
         trace_line(config, where, sizeof(where));
         snprintf(line, sizeof(line), "%s %s: %s (at %s)", status > 0 ? "partly sent" : "not sent",
                  title != NULL ? title : "(comment)", result, where);
@@ -725,5 +1157,81 @@ int bugreport_send_to(const BugReportConfig *config, const char *issue, const ch
     if (config->tracePath != NULL) {
         remove(config->tracePath); // Ended, so not a freeze
     }
+    return status;
+}
+
+int bugreport_send_pending(const BugReportConfig *config, const char *title, const char *body,
+                           unsigned int maxAttachmentBytes, BugReportProgress progress, char *result,
+                           size_t resultSize) {
+    // Taken for the send only (at start-up the heap is nearly empty), not kept in .bss.
+    struct PendingFiles {
+        char names[LOST_MAX][64], paths[LOST_MAX][160];
+        BugReportFile files[LOST_MAX];
+    } *pending;
+    char line[300], issue[32], note[200];
+    int tries = 0, count = 0, status, i;
+    FILE *f;
+
+    if (config->pendingPath == NULL || (f = fopen(config->pendingPath, "r")) == NULL) {
+        return 2;
+    }
+    pending = calloc(1, sizeof(*pending));
+    if (pending == NULL) {
+        fclose(f);
+        snprintf(result, resultSize, "out of memory (the list of files to send again)");
+        return -1;
+    }
+    issue[0] = '\0';
+    while (fgets(line, sizeof(line), f) != NULL) {
+        unsigned int size;
+        unsigned long crc;
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, "issue=", 6) == 0) {
+            snprintf(issue, sizeof(issue), "%s", line + 6);
+        } else if (strncmp(line, "tries=", 6) == 0) {
+            tries = atoi(line + 6);
+        } else if (count < LOST_MAX &&
+                   sscanf(line, "file=%u %lx %63s %159s", &size, &crc, pending->names[count], pending->paths[count]) == 4) {
+            if (crc != 0 && tail_crc(pending->paths[count], size) == crc) {
+                pending->files[count].name = pending->names[count];
+                pending->files[count].path = pending->paths[count];
+                pending->files[count].data = NULL;
+                pending->files[count].size = size;
+                count++;
+            } else {
+                snprintf(note, sizeof(note), "resend at start: %s changed since, not sent to issue %s", pending->names[count],
+                         issue[0] != '\0' ? issue : "(none)");
+                error_log_append(config->errorLogPath, note);
+            }
+        }
+    }
+    fclose(f);
+    tries++;
+    if (count == 0 || tries > PENDING_TRIES) {
+        if (count > 0) {
+            snprintf(note, sizeof(note), "resend at start: gave up after %d starts (issue %s)", PENDING_TRIES,
+                     issue[0] != '\0' ? issue : "(none)");
+            error_log_append(config->errorLogPath, note);
+        }
+        remove(config->pendingPath);
+        snprintf(result, resultSize, "%s", count == 0 ? "nothing to send again" : "gave up");
+        free(pending);
+        return count == 0 ? 2 : -1;
+    }
+    // The try is counted before the send, so one that freezes the console still counts.
+    f = fopen(config->pendingPath, "w");
+    if (f != NULL) {
+        fprintf(f, "issue=%s\ntries=%d\n", issue, tries);
+        for (i = 0; i < count; i++) {
+            fprintf(f, "file=%u %08lx %s %s\n", pending->files[i].size, tail_crc(pending->files[i].path, pending->files[i].size),
+                    pending->files[i].name, pending->files[i].path);
+        }
+        fclose(f);
+    }
+    sPendingTries = tries;
+    status = bugreport_send_to(config, issue[0] != '\0' ? issue : NULL, issue[0] != '\0' ? NULL : title, body, pending->files,
+                               count, maxAttachmentBytes, progress, result, resultSize);
+    sPendingTries = 0;
+    free(pending);
     return status;
 }

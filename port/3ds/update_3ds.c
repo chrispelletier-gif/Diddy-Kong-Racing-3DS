@@ -108,9 +108,17 @@ static const char *channel_name(const char *label) {
 }
 static int sChosen;
 
-/* The panel: rows 1-3 are the buttons (screen rows 26-28, y 200-223). */
-#define BUTTON_TOP 200
-#define BUTTON_BOTTOM 224
+/* The button band. The grid's bar starts at 200 (bottom_grid.inc GBTN_Y0) and its buttons are found by
+ * bs_grid_button_hit. Classic's bar is BS_BUTTONS_Y to BS_STATUS_Y (bottom_screen.h; moved 200..224 -> 208..240),
+ * so its touch band follows those constants (review B, finding 7; DKR_CLASSIC_TAP_BAND=0: the old 200..224 band). */
+#define BUTTON_TOP button_top()
+#define BUTTON_BOTTOM button_bottom()
+static int button_top(void) {
+    return bs_grid_on() || !plat_switch("DKR_CLASSIC_TAP_BAND", 1) ? 200 : BS_BUTTONS_Y;
+}
+static int button_bottom(void) {
+    return plat_switch("DKR_CLASSIC_TAP_BAND", 1) ? BS_STATUS_Y : 224;
+}
 
 static volatile int sButtonCount; // Buttons now shown, each a space then a block of (40 / count - 1) characters.
 
