@@ -41,6 +41,8 @@
 /* Compressed size of all the files of one report; each 45 KB is one comment on the issue. */
 #define MAX_ATTACHMENT_BYTES (900 * 1024)
 #define MAX_FILES 18
+/* DKR_NET_RESEND_BOOT: the files a results send lost, which the next start sends (bugreport.c bugreport_send_pending). */
+#define PENDING_PATH DATA_DIR "/send_pending.txt"
 
 extern u32 __ctru_heap_size;
 int port_gfx_frame_count(void);
@@ -252,6 +254,7 @@ typedef struct Report {
     char sendTrace[400]; /* REPORT_LAST_UNENDED: the step a send froze at (last_send_trace.txt), or "". */
     BugReportFile files[MAX_FILES];
     int fileCount;
+    int keepPending; /* DKR_NET_RESEND_BOOT: a results send, whose lost files the next start sends (PENDING_PATH) */
 } Report;
 
 /* Whether a saved recent frame (width, height, then BGR8) is more than one 400-row picture. */
@@ -271,7 +274,7 @@ static int recent_frame_is_large(const char *name) {
     return header[1] > 400;
 }
 
-static void add_file(Report *report, const char *name) {
+static void add_file_in(Report *report, const char *dir, const char *name) {
     char path[256];
     unsigned int size = 0;
     unsigned char *data;
@@ -280,7 +283,7 @@ static void add_file(Report *report, const char *name) {
     if (report->fileCount >= MAX_FILES) {
         return;
     }
-    snprintf(path, sizeof(path), "%s/%s", DATA_DIR, name);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
     if (strstr(name, "_gpu.bin") == NULL && plat_switch("DKR_NET_STREAM", 1) != 0) {
         // Read from the SD card a piece at a time as it is sent (bugreport.c post_file_streamed): a long test run's
         // results files no longer have to fit in the heap at once (Old 3DS runs 52 and 54 sent nothing).
@@ -328,6 +331,10 @@ static void add_file(Report *report, const char *name) {
     file->name = strdup(name);
     file->data = data;
     file->size = size;
+}
+
+static void add_file(Report *report, const char *name) {
+    add_file_in(report, DATA_DIR, name);
 }
 
 static void free_report(Report *report) {
@@ -511,8 +518,35 @@ static unsigned long largest_block_kb(void) {
 
 /* bugreport.c's breadcrumb text (send_trace.txt, send_errors.txt). */
 static void trace_extra(char *out, size_t size) {
-    snprintf(out, size, "heap free %lu KB, largest block %lu KB, socket buffer %lu KB", heap_free_kb(),
-             largest_block_kb(), net_3ds_buffer_kb());
+    char curl[200];
+    net_3ds_mem_text(curl, sizeof(curl)); // DKR_NET_MEMLOG: what libcurl holds, and any allocation of its that failed
+    snprintf(out, size, "heap free %lu KB, largest block %lu KB, socket buffer %lu KB%s", heap_free_kb(),
+             largest_block_kb(), net_3ds_buffer_kb(), curl);
+}
+
+/*
+ * DKR_NET_PART_KB (default 56): the base64 text in each attachment comment, in
+ * thousands of characters. Every Old 3DS results send since c92e9ab (2026-12-01) lost each file whose first comment
+ * was the full 57 KB (Bench 20, 22, 26, 27, run 9, Bench 30: libcurl's "Out of memory" or "Failed sending HTTP POST
+ * request" on every try), while every comment of 20 KB or less in the same sends arrived; up to 7ce7ebd the full size
+ * went (#632-#637, #656, #665). 16 stays under what is known to go. bugreport.c spaces the comments 0.8 s apart then.
+ */
+static void send_setup(BugReportConfig *send, const ReportConfig *config, int keepPending) {
+    int partKb = plat_switch("DKR_NET_PART_KB", 56);
+    memset(send, 0, sizeof(*send));
+    send->token = config->token;
+    send->repo = config->repo;
+    send->apiUrl = config->apiUrl;
+    send->label = REPORT_LABEL;
+    send->caPem = net_3ds_ca_pem();
+    send->caFile = net_3ds_ca_file();
+    send->userAgent = "dkr-3ds/" PORT_BUILD_VERSION;
+    // Always on (plan part E): the last step before a freeze, and every failure, kept on the SD card.
+    send->tracePath = DATA_DIR "/send_trace.txt";
+    send->errorLogPath = DATA_DIR "/send_errors.txt";
+    send->traceExtra = trace_extra;
+    send->partBytes = (unsigned int) (partKb < 4 ? 4 : partKb > 56 ? 56 : partKb) * 1000u;
+    send->pendingPath = keepPending && plat_switch("DKR_NET_RESEND_BOOT", 1) != 0 ? PENDING_PATH : NULL;
 }
 
 /* Sets up the network, sends, and takes it down again. Returns 0 on success; result has the issue or the error. */
@@ -530,18 +564,7 @@ static int send_report_to(const ReportConfig *config, const char *issue, Report 
         }
         return -1;
     }
-    memset(&send, 0, sizeof(send));
-    send.token = config->token;
-    send.repo = config->repo;
-    send.apiUrl = config->apiUrl;
-    send.label = REPORT_LABEL;
-    send.caPem = net_3ds_ca_pem();
-    send.caFile = net_3ds_ca_file();
-    send.userAgent = "dkr-3ds/" PORT_BUILD_VERSION;
-    // Always on (plan part E): the last step before a freeze, and every failure, kept on the SD card.
-    send.tracePath = DATA_DIR "/send_trace.txt";
-    send.errorLogPath = DATA_DIR "/send_errors.txt";
-    send.traceExtra = trace_extra;
+    send_setup(&send, config, report->keepPending);
     status = bugreport_send_to(&send, issue, report->title, report->body, report->files, report->fileCount,
                                MAX_ATTACHMENT_BYTES, show_progress, result, resultSize);
     net_3ds_end();
@@ -622,45 +645,9 @@ static int test_run_active(void) {
 
 #endif
 
-/* Returns nonzero if anything was shown on the bottom screen. */
-int bugreport_boot(void) {
-    int lastUnended = file_exists(RUNNING_PATH);
-    FILE *marker;
-
-    // Nothing has been logged yet, so log.txt is still the last run's.
-    // So are the files a hang leaves (gfx_c3d.c and the watchdog in plat_3ds.c).
-    if (lastUnended) {
-        move_file(DATA_DIR "/log.txt", DATA_DIR "/last_log.txt");
-        move_file(DATA_DIR "/crash.txt", DATA_DIR "/last_crash.txt");
-        move_file(DATA_DIR "/hang_log.txt", DATA_DIR "/last_hang_log.txt");
-        move_file(DATA_DIR "/gpu_hang.txt", DATA_DIR "/last_gpu_hang.txt");
-        move_file(DATA_DIR "/gpu_hang_cmd.bin", DATA_DIR "/last_gpu_hang_cmd.bin");
-        move_file(DATA_DIR "/crash_rec.bin", DATA_DIR "/last_crash_rec.bin");
-        move_file(DATA_DIR "/hang_rec.bin", DATA_DIR "/last_hang_rec.bin");
-        move_file(DATA_DIR "/send_trace.txt", DATA_DIR "/last_send_trace.txt");
-    } else {
-        remove(DATA_DIR "/last_send_trace.txt");
-        remove(DATA_DIR "/crash.txt");
-        remove(DATA_DIR "/last_hang_log.txt");
-        remove(DATA_DIR "/last_gpu_hang.txt");
-        remove(DATA_DIR "/last_gpu_hang_cmd.bin");
-        remove(DATA_DIR "/last_crash_rec.bin");
-        remove(DATA_DIR "/last_hang_rec.bin");
-    }
-    remove(DATA_DIR "/crash_rec.bin");
-    remove(DATA_DIR "/hang_rec.bin");
-    remove(DATA_DIR "/send_trace.txt");
-    remove(DATA_DIR "/hang_log.txt");
-    remove(DATA_DIR "/gpu_hang.txt");
-    remove(DATA_DIR "/gpu_hang_cmd.bin");
-    marker = fopen(RUNNING_PATH, "w");
-    if (marker != NULL) {
-        fclose(marker);
-    }
-#if !PLAT_DEBUG_TOOLS
-    // A player's build keeps the last run's files, but has no bug reports to send them with.
-    return 0;
-#else
+#if PLAT_DEBUG_TOOLS
+/* The offer to report a run that did not end normally (bugreport_boot). Returns nonzero if anything was shown. */
+static int boot_last_run(int lastUnended) {
     int crashed, unattended;
     ReportConfig config;
     if (!lastUnended || !load_config(&config)) {
@@ -771,6 +758,122 @@ int bugreport_boot(void) {
         }
     }
     return 1;
+}
+
+/*
+ * DKR_NET_RESEND_BOOT (default 1): the files the last results send could not attach (send_pending.txt, bugreport.c)
+ * go now, before the game has used the heap, to the issue that send made (or, if it made none, to a new one with the
+ * title and summary kept in results_unsent.txt). Without a button: an unattended night of benches ends with every
+ * file on GitHub after the next start. Returns nonzero if anything was shown.
+ */
+#define BOOT_BODY_SIZE 4096
+static int boot_resend_pending(void) {
+    char title[160], *body;
+    ReportConfig config;
+    BugReportConfig send;
+    char result[300], line[360];
+    int status;
+    FILE *file;
+
+    if (!file_exists(PENDING_PATH) || plat_switch("DKR_NET_RESEND_BOOT", 1) == 0 || !load_config(&config)) {
+        return 0;
+    }
+    body = malloc(BOOT_BODY_SIZE); // At start-up the heap is nearly empty; not kept in .bss
+    if (body == NULL) {
+        return 0;
+    }
+    snprintf(title, sizeof(title), "[3DS test run] results sent at the next start");
+    snprintf(body, BOOT_BODY_SIZE, "Sent at the next start (DKR_NET_RESEND_BOOT): the files the end-of-run send could "
+                                   "not attach.\n");
+    {
+        // The issue the lost files go to ("issue=" with nothing after it: the send made none).
+        char first[48] = "";
+        int length = plat_load_file_start(PENDING_PATH, first, sizeof(first) - 1);
+        first[length > 0 ? length : 0] = '\0';
+        file = strncmp(first, "issue=\n", 7) == 0 ? fopen(DATA_DIR "/results_unsent.txt", "r") : NULL;
+    }
+    if (file != NULL) {
+        // A send that made no issue: its title, then its summary.
+        size_t n, used;
+        if (fgets(title, sizeof(title), file) != NULL) {
+            title[strcspn(title, "\n")] = '\0';
+        }
+        used = strlen(body);
+        n = fread(body + used, 1, BOOT_BODY_SIZE - used - 1, file);
+        body[used + n] = '\0';
+        fclose(file);
+    }
+    plat_3ds_console_line("Sending the last test run's missing files...");
+    if (net_3ds_begin(result, sizeof(result)) != 0) {
+        snprintf(line, sizeof(line), "Not sent: %s (the next start tries again)", result);
+        plat_3ds_console_line(line);
+        free(body);
+        return 1;
+    }
+    send_setup(&send, &config, 1);
+    sShow = plat_3ds_console_line;
+    status = bugreport_send_pending(&send, title, body, MAX_ATTACHMENT_BYTES, show_progress, result, sizeof(result));
+    net_3ds_end();
+    free(body);
+    (void) plat_take_game_pause(); // The hold's pause request is not for the game about to start
+    if (status == 0) {
+        const char *number = strrchr(result, '/');
+        snprintf(line, sizeof(line), "Missing files sent: issue #%s", number != NULL ? number + 1 : result);
+        remove(DATA_DIR "/results_unsent.txt");
+    } else if (status == 2) {
+        snprintf(line, sizeof(line), "Missing files: none left to send (written again since)");
+    } else {
+        snprintf(line, sizeof(line), "Missing files %s: %s", status > 0 ? "partly sent" : "not sent", result);
+    }
+    plat_3ds_console_line(line);
+    plat_log("results send at start (DKR_NET_RESEND_BOOT): %s", line);
+    return 1;
+}
+#endif
+
+/* Returns nonzero if anything was shown on the bottom screen. */
+int bugreport_boot(void) {
+    int lastUnended = file_exists(RUNNING_PATH);
+    FILE *marker;
+
+    // Nothing has been logged yet, so log.txt is still the last run's.
+    // So are the files a hang leaves (gfx_c3d.c and the watchdog in plat_3ds.c).
+    if (lastUnended) {
+        move_file(DATA_DIR "/log.txt", DATA_DIR "/last_log.txt");
+        move_file(DATA_DIR "/crash.txt", DATA_DIR "/last_crash.txt");
+        move_file(DATA_DIR "/hang_log.txt", DATA_DIR "/last_hang_log.txt");
+        move_file(DATA_DIR "/gpu_hang.txt", DATA_DIR "/last_gpu_hang.txt");
+        move_file(DATA_DIR "/gpu_hang_cmd.bin", DATA_DIR "/last_gpu_hang_cmd.bin");
+        move_file(DATA_DIR "/crash_rec.bin", DATA_DIR "/last_crash_rec.bin");
+        move_file(DATA_DIR "/hang_rec.bin", DATA_DIR "/last_hang_rec.bin");
+        move_file(DATA_DIR "/send_trace.txt", DATA_DIR "/last_send_trace.txt");
+    } else {
+        remove(DATA_DIR "/last_send_trace.txt");
+        remove(DATA_DIR "/crash.txt");
+        remove(DATA_DIR "/last_hang_log.txt");
+        remove(DATA_DIR "/last_gpu_hang.txt");
+        remove(DATA_DIR "/last_gpu_hang_cmd.bin");
+        remove(DATA_DIR "/last_crash_rec.bin");
+        remove(DATA_DIR "/last_hang_rec.bin");
+    }
+    remove(DATA_DIR "/crash_rec.bin");
+    remove(DATA_DIR "/hang_rec.bin");
+    remove(DATA_DIR "/send_trace.txt");
+    remove(DATA_DIR "/hang_log.txt");
+    remove(DATA_DIR "/gpu_hang.txt");
+    remove(DATA_DIR "/gpu_hang_cmd.bin");
+    marker = fopen(RUNNING_PATH, "w");
+    if (marker != NULL) {
+        fclose(marker);
+    }
+#if !PLAT_DEBUG_TOOLS
+    // A player's build keeps the last run's files, but has no bug reports to send them with.
+    return 0;
+#else
+    {
+        int shown = boot_last_run(lastUnended);
+        return boot_resend_pending() | shown;
+    }
 #endif
 }
 
@@ -1026,13 +1129,14 @@ static void save_run_issue(const char *url) {
 /* The full results report (every results file, the flight recorder, the recent log), sent to issue (or a new one if
  * ""), held as a results send (DKR_NET_HOLD_RUN). Returns as send_and_show_to, with result saying where or why. */
 static int send_results_report(const ReportConfig *config, const char *issue, const char *title, const char *summary,
-                               char *result, size_t resultSize) {
+                               int keepPending, char *result, size_t resultSize) {
     static char recent[16 * 1024];
     static Report report;
     int status;
 
     memset(&report, 0, sizeof(report));
     report.kind = REPORT_TEST_RUN;
+    report.keepPending = keepPending;
     report.extra = summary;
     snprintf(report.title, sizeof(report.title), "%s", title);
     add_file(&report, "autorun_results.csv");
@@ -1107,7 +1211,7 @@ static void send_test_results(void) {
         sResultsSending = 0;
         return;
     }
-    if (send_results_report(&config, issue, sTitle, sSummary, result, sizeof(result)) != 0) {
+    if (send_results_report(&config, issue, sTitle, sSummary, 1, result, sizeof(result)) != 0) {
         // Kept for "Send test results again" (bugreport_resend_results): the title, then the summary. Also when only
         // part of the report went out (its attachments missing). Why it failed is also kept in send_errors.txt,
         // which a later good send does not remove.
@@ -1166,7 +1270,7 @@ static void send_test_now(void) {
         (void) length;
         snprintf(line, sizeof(line), port_text("Send test: %d of %d"), i + 1, count);
         show_status(line);
-        status = send_results_report(&config, "", title, sSummary, result, sizeof(result));
+        status = send_results_report(&config, "", title, sSummary, 0, result, sizeof(result));
         outcomes[i] = status == 0 ? 'o' : status > 0 ? 'p' : 'x';
         sent += status >= 0;
         whole += status == 0;
@@ -1177,6 +1281,139 @@ static void send_test_now(void) {
     show_status(line);
     plat_log("%s", line);
     sSendTestCount = 0;
+}
+
+/*
+ * Test run > Long send test (owner rule: every test is a button): a results set the size of a 200-race run's (run 9,
+ * 4.5 MB in five files, made once in sdmc:/3ds/dkr/sendtest/, so the real results are not touched) sent 3 times in a
+ * row, each as a new issue, as the end of a long run sends it. Every Old 3DS results send since c92e9ab lost its big
+ * files (Bench 30 after only 35 races); with DKR_NET_FIXED and DKR_NET_PART_KB every file must arrive each time. The
+ * bottom screen ends with "Long send test: 3 of 3 sent, files complete in n (ooo)"; send_errors.txt keeps each failure
+ * with what libcurl or the sender could not get (DKR_NET_MEMLOG).
+ */
+#define LONG_TEST_DIR DATA_DIR "/sendtest"
+#define LONG_TEST_FILES 5
+#define LONG_TEST_SENDS 3
+static const char *const sLongNames[LONG_TEST_FILES] = { "autorun_results.csv", "switch_bench_results.csv",
+                                                         "autorun_drawmix.csv", "autorun_cores.txt",
+                                                         "autorun_hitches.txt" };
+static const unsigned int sLongSizes[LONG_TEST_FILES] = { 469272, 665852, 596990, 2424258, 382740 };
+static volatile int sLongTestCount;
+
+void bugreport_send_long_test(void) {
+    if (!sBusy && sLongTestCount == 0 && sSendTestCount == 0) {
+        sLongTestCount = LONG_TEST_SENDS;
+    }
+}
+
+/* Results-like rows (a race number, words, then numbers that change a little from row to row), compressing about as
+ * the real files do. Returns 0 if every file is there at its size. */
+static int long_test_files(void) {
+    char *chunk = malloc(16384);
+    unsigned int k, seed = 12345;
+    int failed = 0;
+    if (chunk == NULL) {
+        return -1;
+    }
+    mkdir(LONG_TEST_DIR, 0777);
+    for (k = 0; k < LONG_TEST_FILES; k++) {
+        char path[160];
+        struct stat st;
+        unsigned int written = 0, row = 0;
+        FILE *f;
+        snprintf(path, sizeof(path), "%s/%s", LONG_TEST_DIR, sLongNames[k]);
+        if (stat(path, &st) == 0 && (unsigned int) st.st_size == sLongSizes[k]) {
+            continue;
+        }
+        f = fopen(path, "wb");
+        if (f == NULL) {
+            failed = 1;
+            break;
+        }
+        while (written < sLongSizes[k] && !failed) {
+            unsigned int n = 0;
+            while (n < 16384 - 200) {
+                int i;
+                n += (unsigned int) snprintf(chunk + n, 16384 - n, "%u,Whale Bay,Krunch,car,", row++);
+                for (i = 0; i < 10; i++) {
+                    seed = seed * 1103515245u + 12345u;
+                    n += (unsigned int) snprintf(chunk + n, 16384 - n, "%u.%02u,", 10 + i * 3 + (seed >> 29),
+                                                 (seed >> 16) % 100);
+                }
+                chunk[n++] = '\n';
+            }
+            if (n > sLongSizes[k] - written) {
+                n = sLongSizes[k] - written;
+            }
+            failed = fwrite(chunk, 1, n, f) != n;
+            written += n;
+        }
+        fclose(f);
+        if (failed) {
+            remove(path); // Not left at a wrong size
+            break;
+        }
+    }
+    free(chunk);
+    return failed ? -1 : 0;
+}
+
+static void send_long_test_now(void) {
+    static Report report;
+    static char sSummary[600];
+    ReportConfig config;
+    char result[300], line[200], outcomes[LONG_TEST_SENDS + 1];
+    int count = sLongTestCount, i, k, sent = 0, whole = 0;
+    unsigned long long start = plat_time_ns();
+
+    if (!load_config(&config)) {
+        show_status("Long send test: no token in bugreport.txt");
+        sLongTestCount = 0;
+        return;
+    }
+    show_status("Long send test: making the files");
+    if (long_test_files() != 0) {
+        show_status("Long send test: could not write sdmc:/3ds/dkr/sendtest/");
+        sLongTestCount = 0;
+        return;
+    }
+    memset(outcomes, 0, sizeof(outcomes));
+    for (i = 0; i < count; i++) {
+        int status;
+        memset(&report, 0, sizeof(report));
+        report.kind = REPORT_TEST_RUN;
+        snprintf(report.title, sizeof(report.title), "[3DS test run] long send test %d of %d (%s)", i + 1, count,
+                 PORT_BUILD_VERSION);
+        snprintf(sSummary, sizeof(sSummary),
+                 "Long send test (Test run > Long send test): send %d of %d of a results set the size of a 200-race "
+                 "run's (4.5 MB in five files, made up), as the end of a long run sends it. Before this one: %s "
+                 "(o = all files, p = issue without all files, x = not sent). Up %llu s, heap free %lu KB, largest "
+                 "block %lu KB, socket buffer %lu KB, DKR_NET_FIXED %d, DKR_NET_PART_KB %d.\n",
+                 i + 1, count, i > 0 ? outcomes : "none", plat_time_ns() / 1000000000ULL, heap_free_kb(),
+                 largest_block_kb(), net_3ds_buffer_kb(), plat_switch("DKR_NET_FIXED", 1),
+                 plat_switch("DKR_NET_PART_KB", 56));
+        report.extra = sSummary;
+        for (k = 0; k < LONG_TEST_FILES; k++) {
+            add_file_in(&report, LONG_TEST_DIR, sLongNames[k]);
+        }
+        build_body(&report, NULL, NULL);
+        snprintf(line, sizeof(line), port_text("Long send test: %d of %d"), i + 1, count);
+        show_status(line);
+        sShow = show_status;
+        plat_3ds_net_results_send(1);
+        status = send_and_show_to(&config, "", &report, result, sizeof(result));
+        plat_3ds_net_results_send(0);
+        free_report(&report);
+        outcomes[i] = status == 0 ? 'o' : status > 0 ? 'p' : 'x';
+        sent += status >= 0;
+        whole += status == 0;
+        plat_log("long send test %d of %d: %s", i + 1, count, result);
+    }
+    snprintf(line, sizeof(line), port_text("Long send test: %d of %d sent, files complete in %d (%s), %llu s"), sent,
+             count, whole, outcomes, (plat_time_ns() - start) / 1000000000ULL);
+    show_status(line);
+    plat_log("%s", line);
+    sLongTestCount = 0;
 }
 
 /*
@@ -1235,6 +1472,13 @@ static void button_thread(void *arg) {
             net_3ds_background(0);
             sBusy = 0;
         }
+        if (sLongTestCount > 0 && !sBusy) {
+            sBusy = 1;
+            net_3ds_background(1);
+            send_long_test_now();
+            net_3ds_background(0);
+            sBusy = 0;
+        }
         if (sSendTestCount > 0 && !sBusy) {
             sBusy = 1;
             net_3ds_background(1);
@@ -1260,6 +1504,9 @@ void bugreport_start(void) {
 }
 #else
 void bugreport_request(void) {
+}
+
+void bugreport_send_long_test(void) {
 }
 
 void bugreport_send_test(int count) {

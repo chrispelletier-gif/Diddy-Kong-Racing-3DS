@@ -36,6 +36,8 @@ struct curl_blob {
 };
 
 long bugreport_test_request(const char *body);
+/* Optional (weak): a test that wants each request's address (which issue a comment goes to) defines it. */
+void bugreport_test_url(const char *url) __attribute__((weak));
 
 typedef size_t (*StubWrite)(char *, size_t, size_t, void *);
 static StubWrite sStubWrite;
@@ -66,7 +68,12 @@ static inline CURLcode curl_easy_setopt(CURL *curl, int option, ...) {
     va_list args;
     (void) curl;
     va_start(args, option);
-    if (option == CURLOPT_WRITEFUNCTION) {
+    if (option == CURLOPT_URL) {
+        const char *url = va_arg(args, const char *);
+        if (bugreport_test_url) {
+            bugreport_test_url(url);
+        }
+    } else if (option == CURLOPT_WRITEFUNCTION) {
         sStubWrite = va_arg(args, StubWrite);
     } else if (option == CURLOPT_WRITEDATA) {
         sStubWriteData = va_arg(args, void *);

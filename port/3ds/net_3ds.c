@@ -4,6 +4,7 @@
 #include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 
 #include "net_3ds.h"
@@ -93,6 +94,109 @@ unsigned long net_3ds_buffer_kb(void) {
     return (unsigned long) (sSocSize / 1024);
 }
 
+/*
+ * DKR_NET_MEMLOG (default 1): libcurl's memory goes through these (curl_global_init_mem), which count what it holds
+ * and, the moment one of its allocations fails, keep the size it asked for and the heap right then. Bench 30 (#688,
+ * 35 races) lost its big files with libcurl saying "Out of memory" or "Failed sending HTTP POST request" on every try
+ * of a file's first 57 KB part while the heap had 1.5 MB free in one block between tries, and every comment of 20 KB
+ * or less went; send_errors.txt then says what libcurl could not get (net_3ds_mem_text).
+ */
+extern u32 __ctru_heap_size;
+static volatile unsigned long sCurlHeld, sCurlPeak, sCurlFailed, sCurlFailFree, sCurlFailLargest, sCurlFailCount;
+
+static unsigned long heap_free_kb_now(void) {
+    struct mallinfo info = mallinfo();
+    return (unsigned long) ((info.fordblks + (__ctru_heap_size - info.arena)) / 1024);
+}
+
+static unsigned long largest_kb_now(void) {
+    unsigned long low = 0, high = heap_free_kb_now() + 1;
+    while (high - low > 4) {
+        unsigned long mid = (low + high) / 2;
+        void *p = malloc(mid * 1024);
+        if (p != NULL) {
+            free(p);
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    return low;
+}
+
+static void curl_counted(void *p, size_t size, int add) {
+    if (p == NULL) {
+        if (add && size > 0) {
+            sCurlFailCount++;
+            if (sCurlFailed == 0) {
+                sCurlFailed = (unsigned long) size;
+                sCurlFailFree = heap_free_kb_now();
+                sCurlFailLargest = largest_kb_now();
+            }
+        }
+        return;
+    }
+    if (add) {
+        sCurlHeld += malloc_usable_size(p);
+        if (sCurlHeld > sCurlPeak) {
+            sCurlPeak = sCurlHeld;
+        }
+    } else {
+        sCurlHeld -= malloc_usable_size(p);
+    }
+}
+
+static void *curl_mem_malloc(size_t size) {
+    void *p = malloc(size);
+    curl_counted(p, size, 1);
+    return p;
+}
+
+static void curl_mem_free(void *p) {
+    if (p != NULL) {
+        curl_counted(p, 0, 0);
+        free(p);
+    }
+}
+
+static void *curl_mem_realloc(void *old, size_t size) {
+    size_t had = old != NULL ? malloc_usable_size(old) : 0;
+    void *p = realloc(old, size);
+    if (p != NULL || size == 0) {
+        sCurlHeld -= had;
+        curl_counted(p, size, 1);
+    } else {
+        curl_counted(NULL, size, 1);
+    }
+    return p;
+}
+
+static char *curl_mem_strdup(const char *text) {
+    size_t n = strlen(text) + 1;
+    char *p = curl_mem_malloc(n);
+    if (p != NULL) {
+        memcpy(p, text, n);
+    }
+    return p;
+}
+
+static void *curl_mem_calloc(size_t count, size_t size) {
+    void *p = calloc(count, size);
+    curl_counted(p, count * size, 1);
+    return p;
+}
+
+void net_3ds_mem_text(char *out, size_t size) {
+    out[0] = '\0';
+    if (sCurlFailCount > 0) {
+        snprintf(out, size, "; libcurl holds %lu KB (most %lu KB), %lu of its allocations failed, the first %lu bytes "
+                            "with heap free %lu KB, largest block %lu KB",
+                 sCurlHeld / 1024, sCurlPeak / 1024, sCurlFailCount, sCurlFailed, sCurlFailFree, sCurlFailLargest);
+    } else if (sCurlPeak > 0) {
+        snprintf(out, size, "; libcurl holds %lu KB (most %lu KB)", sCurlHeld / 1024, sCurlPeak / 1024);
+    }
+}
+
 int net_3ds_begin(char *error, size_t errorSize) {
     static int sCurlReady;
     u32 wifi = 0;
@@ -133,9 +237,16 @@ int net_3ds_begin(char *error, size_t errorSize) {
                      made ? "new" : "kept (DKR_NET_SOC_KEEP)");
             sslcInit(0); // For the TLS library's random numbers.
             if (!sCurlReady) {
-                curl_global_init(CURL_GLOBAL_DEFAULT);
+                if (plat_switch("DKR_NET_MEMLOG", 1) != 0) {
+                    curl_global_init_mem(CURL_GLOBAL_DEFAULT, curl_mem_malloc, curl_mem_free, curl_mem_realloc,
+                                         curl_mem_strdup, curl_mem_calloc);
+                } else {
+                    curl_global_init(CURL_GLOBAL_DEFAULT);
+                }
                 sCurlReady = 1;
             }
+            sCurlPeak = sCurlHeld;
+            sCurlFailed = sCurlFailCount = 0;
         }
     }
     if (status == 0 && sUsers++ == 0) {

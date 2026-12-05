@@ -31,6 +31,11 @@ typedef struct BugReportConfig {
     const char *tracePath;
     const char *errorLogPath;
     void (*traceExtra)(char *out, size_t size);
+    /* DKR_NET_RESEND_BOOT: where the files a send could not attach are listed for bugreport_send_pending (NULL:
+     * nowhere; only the results sends keep one). */
+    const char *pendingPath;
+    /* DKR_NET_PART_KB: base64 characters per attachment comment (0: 56000, the most GitHub takes with room to spare). */
+    unsigned int partBytes;
 } BugReportConfig;
 
 /* Shown while the report is being sent ("Creating the issue", "Sending log.txt (2 of 3)"). */
@@ -46,5 +51,22 @@ typedef void (*BugReportProgress)(const char *text);
 int bugreport_send_to(const BugReportConfig *config, const char *issue, const char *title, const char *body,
                       const BugReportFile *files, int fileCount, unsigned int maxAttachmentBytes,
                       BugReportProgress progress, char *result, size_t resultSize);
+
+/*
+ * DKR_NET_FIXED: makes the buffers every attachment comment is built in (about 200 KB) and keeps them, so a send
+ * allocates nothing of its own per part. Called at start-up on an Old 3DS, before the game fills the heap; otherwise
+ * the first send makes them. Returns their size in KB, 0 if they did not fit.
+ */
+int bugreport_reserve_buffers(void);
+
+/*
+ * DKR_NET_RESEND_BOOT: sends the files listed at config->pendingPath (by an earlier send that lost them) to the issue
+ * named there, with body as its comment; if the earlier send made no issue, a new one with title and body. Returns 2
+ * if nothing was listed (or every listed file changed since), else as bugreport_send_to; the list is removed once
+ * every file went, kept with the rest otherwise, and dropped after 3 tries.
+ */
+int bugreport_send_pending(const BugReportConfig *config, const char *title, const char *body,
+                           unsigned int maxAttachmentBytes, BugReportProgress progress, char *result,
+                           size_t resultSize);
 
 #endif
