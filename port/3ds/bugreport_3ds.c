@@ -525,14 +525,14 @@ static void trace_extra(char *out, size_t size) {
 }
 
 /*
- * DKR_NET_PART_KB (default 56): the base64 text in each attachment comment, in
+ * DKR_NET_PART_KB (default 16 on an Old 3DS, 56 on a New 3DS): the base64 text in each attachment comment, in
  * thousands of characters. Every Old 3DS results send since c92e9ab (2026-12-01) lost each file whose first comment
  * was the full 57 KB (Bench 20, 22, 26, 27, run 9, Bench 30: libcurl's "Out of memory" or "Failed sending HTTP POST
  * request" on every try), while every comment of 20 KB or less in the same sends arrived; up to 7ce7ebd the full size
  * went (#632-#637, #656, #665). 16 stays under what is known to go. bugreport.c spaces the comments 0.8 s apart then.
  */
 static void send_setup(BugReportConfig *send, const ReportConfig *config, int keepPending) {
-    int partKb = plat_switch("DKR_NET_PART_KB", 56);
+    int partKb = plat_switch("DKR_NET_PART_KB", plat_old_3ds() ? 16 : 56);
     memset(send, 0, sizeof(*send));
     send->token = config->token;
     send->repo = config->repo;
@@ -1391,7 +1391,7 @@ static void send_long_test_now(void) {
                  "block %lu KB, socket buffer %lu KB, DKR_NET_FIXED %d, DKR_NET_PART_KB %d.\n",
                  i + 1, count, i > 0 ? outcomes : "none", plat_time_ns() / 1000000000ULL, heap_free_kb(),
                  largest_block_kb(), net_3ds_buffer_kb(), plat_switch("DKR_NET_FIXED", 1),
-                 plat_switch("DKR_NET_PART_KB", 56));
+                 plat_switch("DKR_NET_PART_KB", plat_old_3ds() ? 16 : 56));
         report.extra = sSummary;
         for (k = 0; k < LONG_TEST_FILES; k++) {
             add_file_in(&report, LONG_TEST_DIR, sLongNames[k]);
@@ -1494,6 +1494,11 @@ static void button_thread(void *arg) {
 /* Before the game starts (main_3ds.c): the network's buffer, kept for every send (net_3ds.c DKR_NET_SOC_KEEP). */
 void bugreport_reserve_network(void) {
     net_3ds_reserve();
+    if (plat_old_3ds() && plat_switch("DKR_NET_FIXED", 1) != 0) {
+        // DKR_NET_FIXED: the send's buffers, kept from here, before the game fills the heap (bugreport.c).
+        int kb = bugreport_reserve_buffers();
+        plat_log("bug report: send buffers %d KB kept from start-up%s", kb, kb > 0 ? "" : " (did not fit)");
+    }
 }
 
 void bugreport_start(void) {
