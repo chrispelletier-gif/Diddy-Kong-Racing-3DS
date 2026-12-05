@@ -206,7 +206,8 @@ typedef struct BenchSwitch {
     s8 check; // Checks a bug fix, not performance: raced for one lap (user rule 2026-11-01). When every row is one,
               // the usual races are one lap too.
     s8 batch; // The Old 3DS bench batch (enum BenchBatch) the row is raced in; 0 in the other lists.
-    s8 twice; // Bench 22 (P75 U3): raced in the first two of the batch's three rounds of tracks only.
+    s8 twice; // Bench 22 (P75 U3): 1 raced in the first two of the batch's three rounds of tracks only; 2 (Confirm
+              // bench) in the first round only, once a track.
 } BenchSwitch;
 
 /*
@@ -234,9 +235,11 @@ enum BenchBatch {
     BATCH_RACE_START, // 2026-12-02, Bench 28: P53 round 3, the race start's and hub entry's VRAM copies (DKR_LOAD_VRAM);
                       // 2026-12-03 Bench 31 (P85): the same with the black load's rows (DKR_LOAD_VRAM_BATCH, _EARLY, SD)
     BATCH_DRAW_COST, // 2026-12-02, Bench 29: P84 core 1 draw cost (DKR_RAW_GROUPS, DKR_MTX2_MEMO)
-    BATCH_KART_CHUNK, // 2026-12-03, Bench 30: P84 s7 #2 kart chunks (DKR_KART_CHUNK, DKR_KART_ONE_PROG) and board L7
     BATCH_KART_DETAIL, // 2026-12-03, Bench 32 (board L24): kart detail on the plane tracks, lean; its own row list
                        // (sSwitchesKartDetail), not in the Switch bench's
+    BATCH_CONFIRM,     // 2026-12-05, Confirm bench (combine build 3): build 3's Old 3DS defaults 3x on each of Whale Bay,
+                       // Jungle Falls and Windmill Plains, lean, and the old kart draws once a track; its own row list
+                       // (sSwitchesConfirm)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -258,8 +261,8 @@ static const struct {
     { "Bench 27: sprites + HUD", 0 },
     { "Bench 31: load + start", 0 }, // (P85: Bench 28's rows and the black load's)
     { "Bench 29: draw cost", 1 }, // (its memo check rows draw with the sprite table shader)
-    { "Bench 30: kart chunks", 1 }, // (the two-matrix shader draws whole karts in its one-program rows)
     { "Bench 32: kart detail", 1 }, // (its chunk rows: the two-matrix shader, as Bench 30's)
+    { "Confirm bench", 1 }, // (the usual races draw karts with the two-matrix shader: C + P are the defaults)
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
 };
@@ -612,13 +615,8 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // Bench 30 run 97 (2026-12-05, 6231c37; 3ds/3ds-bench30-run97-o3ds-results.md): C + P won (core 1 -1.5 ms Whale
     // Bay, -0.7 Jungle Falls with racer triangles fitted; game core -0.15/-0.04, GPU within noise), so DKR_KART_CHUNK
     // and DKR_KART_ONE_PROG are the Old 3DS defaults and their rows went; REWRITE 0 and UNIF_TWICE 0 gained nothing
-    // past the noise and went too. Left: the old kart draws against the new usual, and the chunk check pair.
-    { "kart chunks and one program off (old kart draws)", { "DKR_KART_CHUNK=0", "DKR_KART_ONE_PROG=0", NULL }, -1, 1, 1,
-      0, BATCH_KART_CHUNK },
-    { "C + P chunk self-check (1 lap, chk: 0 wrong)", { "DKR_KART_CHUNK_CHECK", "DKR_KART_ONE_PROG=1", NULL }, 0, 1, 1,
-      1, BATCH_KART_CHUNK },
-    { "chunk check broken on purpose (1 lap, K6)", { "DKR_KART_CHUNK_CHECK", "DKR_KART_ONE_PROG=1", NULL }, 0, 2, 1, 1,
-      BATCH_KART_CHUNK },
+    // past the noise and went too. The old kart draws row and the chunk check pair moved to the Confirm bench
+    // (sSwitchesConfirm, 2026-12-05) with Bench 30's button.
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -703,10 +701,33 @@ static const BenchSwitch sSwitchesKartDetail[] = {
       { "DKR_KART_CHUNK=0", "DKR_KART_ONE_PROG=0", "DKR_RACER_LOD_FAR=0", NULL }, -1, 1, 1, 0, BATCH_KART_DETAIL },
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
-/* A batch's row list: Bench 32's own, else the console's batch list. */
+/*
+ * Confirm bench (2026-12-05, owner: "next version we test those and do a confirmation bench"; combine build 3): build 3's
+ * Old 3DS defaults (kart chunks + one program a kart, DKR_KART_CHUNK 1 + DKR_KART_ONE_PROG 1, since Bench 30 run 97)
+ * raced three times on each of Whale Bay, Jungle Falls and Windmill Plains (sConfirmTracks, taking turns), profiler
+ * lean, against one race a track of the old kart draws (C + P off; twice 2: the first round only). Read per track the
+ * mean of the three usual races (game core and core 1 ms, GPU ms, hitches a race, 1% low) against the old-draws race:
+ * Bench 30 run 97 said core 1 -1.5 ms Whale Bay, -0.7 Jungle Falls. The chunk check pair races the first Whale Bay
+ * once, one lap: chk 0 wrong; its K6 break (camera offset unpatched) 1 wrong or more. The earlier Confirm benches
+ * (runs 77 and 81) were for other switches and went with the 2026-12-01 clean-up. Its own list, as Bench 32's.
+ */
+static const BenchSwitch sSwitchesConfirm[] = {
+    { "old kart draws (C + P off), once a track", { "DKR_KART_CHUNK=0", "DKR_KART_ONE_PROG=0", NULL }, -1, 1, 1, 0,
+      BATCH_CONFIRM, 2 },
+    { "C + P chunk self-check (1 lap, chk: 0 wrong)", { "DKR_KART_CHUNK_CHECK", "DKR_KART_ONE_PROG=1", NULL }, 0, 1, 1,
+      1, BATCH_CONFIRM },
+    { "chunk check broken on purpose (1 lap, K6)", { "DKR_KART_CHUNK_CHECK", "DKR_KART_ONE_PROG=1", NULL }, 0, 2, 1, 1,
+      BATCH_CONFIRM },
+    { NULL, { NULL }, 0, 0, 0, 0, 0 },
+};
+/* A batch's row list: Bench 32's and the Confirm bench's own, else the console's batch list. */
 static const BenchSwitch *batch_source(s32 batch) {
-    return batch == BATCH_KART_DETAIL && plat_old_3ds() ? sSwitchesKartDetail : BATCH_SOURCE;
+    return batch == BATCH_KART_DETAIL && plat_old_3ds() ? sSwitchesKartDetail
+           : batch == BATCH_CONFIRM && plat_old_3ds()   ? sSwitchesConfirm
+                                                        : BATCH_SOURCE;
 }
+/* Whether a batch's races are lean (the profiler's timing parts off): Bench 32 and the Confirm bench. */
+#define BATCH_LEAN(batch) ((batch) == BATCH_KART_DETAIL || (batch) == BATCH_CONFIRM)
 #define BATCH_FIRST (plat_old_3ds() ? 1 : BATCH_O3DS_END)
 #define BATCH_END (plat_old_3ds() ? BATCH_O3DS_END : BATCH_COUNT)
 /* The switch bench's list, and its races a track: the usual settings, then each switch flipped. */
@@ -774,6 +795,9 @@ static const s8 sDrawCostTracks[] = { 8, 29, 8 };
 static const s8 sRaceStartTracks[] = { 8, 29, ASSET_LEVEL_CENTRALAREAHUB };
 /* Bench 32 (board L24): the plane tracks, one full race each. */
 static const s8 sKartDetailTracks[] = { ASSET_LEVEL_WINDMILLPLAINS, ASSET_LEVEL_SPACEPORTALPHA };
+/* The Confirm bench: Whale Bay, Jungle Falls and Windmill Plains three times each, taking turns. */
+static const s8 sConfirmTracks[] = { 8, 29, ASSET_LEVEL_WINDMILLPLAINS, 8, 29, ASSET_LEVEL_WINDMILLPLAINS,
+                                     8, 29, ASSET_LEVEL_WINDMILLPLAINS };
 static const s8 *batch_tracks(s32 batch) {
     return batch == BATCH_N3DS_INTRO_LINE ? sIntroLineTracks
            : batch >= BATCH_O3DS_END ? sN3dsBatchTracks
@@ -784,7 +808,8 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_SPRITE_HUD                       ? sSpriteHudTracks
            : batch == BATCH_RACE_START                       ? sRaceStartTracks
            : batch == BATCH_KART_DETAIL                      ? sKartDetailTracks
-           : batch == BATCH_DRAW_COST || batch == BATCH_KART_CHUNK ? sDrawCostTracks
+           : batch == BATCH_CONFIRM                          ? sConfirmTracks
+           : batch == BATCH_DRAW_COST                        ? sDrawCostTracks
                                                              : sBatchTracks;
 }
 static s32 batch_track_count(s32 batch) {
@@ -798,7 +823,8 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_SPRITE_HUD                       ? (s32) ARRAY_COUNT(sSpriteHudTracks)
                             : batch == BATCH_RACE_START                       ? (s32) ARRAY_COUNT(sRaceStartTracks)
                             : batch == BATCH_KART_DETAIL                      ? (s32) ARRAY_COUNT(sKartDetailTracks)
-                            : batch == BATCH_DRAW_COST || batch == BATCH_KART_CHUNK ? (s32) ARRAY_COUNT(sDrawCostTracks)
+                            : batch == BATCH_CONFIRM                          ? (s32) ARRAY_COUNT(sConfirmTracks)
+                            : batch == BATCH_DRAW_COST                        ? (s32) ARRAY_COUNT(sDrawCostTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
 }
@@ -807,7 +833,9 @@ static s32 batch_track_count(s32 batch) {
 static s32 batch_skips(s32 t, s32 config) {
     return BENCH_BATCH && t > 0 && config >= 1 && config < SWITCH_CONFIGS &&
            (sSwitches[config - 1].check ||
-            (sSwitches[config - 1].twice && t >= batch_track_count(sBatch) * 2 / 3)); // (Bench 22's "twice" rows)
+            (sSwitches[config - 1].twice &&
+             t >= batch_track_count(sBatch) * (3 - sSwitches[config - 1].twice) / 3)); // (Bench 22's "twice" rows,
+                                                                                        // the Confirm bench's once)
 }
 
 /* The races of the batch picked (batch_select) as build_short_list lays them out with the default tracks. */
@@ -845,7 +873,9 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
         const BenchSwitch *list = batch_source(batch);
         s32 i;
         for (i = 0; list[i].name != NULL; i++) {
-            full -= list[i].batch == batch && list[i].twice && !list[i].check ? tracks - tracks * 2 / 3 : 0;
+            full -= list[i].batch == batch && list[i].twice && !list[i].check
+                        ? tracks - tracks * (3 - list[i].twice) / 3
+                        : 0;
         }
     }
     ones = checks + (rows > checks ? 0 : 1);                  // Checks (and an all-check batch's usual race)
@@ -2563,7 +2593,7 @@ s32 port_autorun_enabled(void) {
                 batch_select(mode == MODE_SWITCH && !sShort && plat_getenv("DKR_AUTORUN_SWITCH_BATCH") != NULL
                                  ? port_atoi(plat_getenv("DKR_AUTORUN_SWITCH_BATCH"))
                                  : 0);
-                sLeanRun |= sBatch == BATCH_KART_DETAIL; // Bench 32 is lean
+                sLeanRun |= BATCH_LEAN(sBatch); // Bench 32 and the Confirm bench are lean
             }
         }
         for (mode = MODE_FULL + 1; mode < MODE_COUNT && sMode == MODE_FULL; mode++) {
@@ -4460,7 +4490,7 @@ static void handle_request(void) {
             request = REQUEST_SWITCH;
         }
         sLeanRun = request == REQUEST_SWITCH_LEAN || request == REQUEST_QUICK_LEAN || request == REQUEST_FULL_LEAN ||
-                   sBatch == BATCH_KART_DETAIL; // Bench 32 (board L24) is lean
+                   BATCH_LEAN(sBatch); // Bench 32 (board L24) and the Confirm bench are lean
         request = request == REQUEST_SWITCH_LEAN  ? REQUEST_SWITCH
                   : request == REQUEST_QUICK_LEAN ? REQUEST_QUICK
                   : request == REQUEST_FULL_LEAN  ? REQUEST_START
