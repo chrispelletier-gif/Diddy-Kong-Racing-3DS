@@ -72,3 +72,58 @@ s32 port_list_objects(u32 *out, s32 max) {
     }
     return count;
 }
+
+/*
+ * The hovercraft at 60 fps (0.4 TODO: "turns 1-3% faster than the N64 in long turns"). On the PC (2026-12-01, 108
+ * scripted turns on Whale Bay and Darkwater Beach, 30 against 60 fps) its steady turns already match 30 fps within
+ * 0.5% (turn rate -0.2%, speed within 0.5%) since the 2026-11-09 fix in func_80046524; longer runs swing 2-3% either
+ * way because a wave can tip the craft between a fast wide circle and a slow tight one, at 30 fps as well. What 60 fps
+ * still had wrong is how it floats:
+ *
+ * func_80046524 (src/racer.c) lifts a hovercraft in water by buoyancy * unkC4 straight into its position, and the end
+ * of the function measures its vertical speed from how far it moved (distance / updateRate). At 30 fps one frame's lift
+ * L becomes L / 2 of speed. At 60 fps each half step lifted L / 2 (PORT_STEP), which became L / 2 of speed in one
+ * retrace: twice the push per 30th of a second, so it sat half as deep in the water (Darkwater Beach, full throttle
+ * turn: depth 0.85 against 1.65 at 30 fps), with less of its hull in the waves. A quarter of the lift at a half step
+ * gives the same speed per 30th as the N64's step, and the same depth (1.68). DKR_HOVER_LIFT=0 is the old half.
+ * Nothing changes at 30 fps.
+ */
+f32 port_hover_lift(f32 lift) {
+    if (!gPortHalfStep) {
+        return lift;
+    }
+    return plat_switch("DKR_HOVER_LIFT", 1) ? lift * 0.25f : lift * 0.5f;
+}
+
+/*
+ * DKR_HOVER_LIFT_CHECK (switch bench row): player 1's hovercraft's mean depth in the water over a race, logged at the
+ * race's end, and wrong (plat_check_report) when it floats as high as the old 60 fps half lift made it. 30 fps and
+ * the fixed 60 fps sit about 1.6 deep on the bench's Bumper (PC: Whale Bay 1.65 / 1.70, Darkwater Beach 1.63 / 1.68),
+ * the old half lift about 0.85. A race without a hovercraft in water reports nothing.
+ */
+#define HOVER_FLOAT_MIN 1.5f    // Wrong below this (old half lift 0.85-1.2, fixed 1.6-2.4).
+#define HOVER_FLOAT_FRAMES 120  // In water at least this many frames, or the race says nothing.
+static f32 sFloatSum;
+static s32 sFloatFrames;
+
+void port_hover_float_sample(f32 depth) {
+    sFloatSum += depth;
+    sFloatFrames++;
+}
+
+void port_hover_float_start(void) {
+    sFloatSum = 0.0f;
+    sFloatFrames = 0;
+}
+
+void port_hover_float_report(void) {
+    if (plat_switch("DKR_HOVER_LIFT_CHECK", 0) && sFloatFrames >= HOVER_FLOAT_FRAMES) {
+        f32 depth = sFloatSum / sFloatFrames;
+        s32 wrong = depth < HOVER_FLOAT_MIN;
+        port_log("hover float (DKR_HOVER_LIFT_CHECK): mean depth %.2f over %d frames in water, lift %s: %s\n",
+                 (double) depth, (int) sFloatFrames, plat_switch("DKR_HOVER_LIFT", 1) ? "on" : "off (old)",
+                 wrong ? "WRONG, floats too high" : "ok");
+        plat_check_report("hover float", wrong);
+    }
+    port_hover_float_start();
+}

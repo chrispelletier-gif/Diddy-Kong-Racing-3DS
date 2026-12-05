@@ -12,6 +12,11 @@ typedef int CURLcode;
 typedef int CURLoption;
 typedef int CURLINFO;
 #define CURLE_OK 0
+#define CURLE_COULDNT_RESOLVE_HOST 6
+#define CURLE_COULDNT_CONNECT 7
+#define CURLE_OUT_OF_MEMORY 27
+#define CURLE_SSL_CONNECT_ERROR 35
+#define CURLE_SEND_ERROR 55
 #define CURL_ERROR_SIZE 256
 #define CURL_BLOB_COPY 1
 enum {
@@ -75,6 +80,12 @@ static inline CURLcode curl_easy_perform(CURL *curl) {
     static char sAnswer[] = "{\"html_url\":\"https://github.com/o/r/issues/7\"}";
     (void) curl;
     sStubStatus = bugreport_test_request(sStubBody);
+    if (sStubStatus < 0) {
+        // A negative answer is a libcurl failure (its code): nothing reached the server.
+        CURLcode code = (CURLcode) -sStubStatus;
+        sStubStatus = 0;
+        return code;
+    }
     sStubWrite(sAnswer, 1, strlen(sAnswer), sStubWriteData);
     return CURLE_OK;
 }
@@ -85,7 +96,6 @@ static inline CURLcode curl_easy_getinfo(CURL *curl, int info, long *out) {
     return CURLE_OK;
 }
 static inline const char *curl_easy_strerror(CURLcode code) {
-    (void) code;
-    return "stub";
+    return code == CURLE_OUT_OF_MEMORY ? "Out of memory" : "stub";
 }
 #endif

@@ -139,6 +139,9 @@ WeatherData gWeather;
 SnowLimits gSnowPlane; // Uses negative values, so all distances will be checked in reverse.
 s32 gSnowVertOffset;
 s32 gSnowTriCount;
+#ifdef TARGET_PORT
+#define SNOW_PACK_TRIS 32 // P79 L2: 16 flakes, 64 vertices (a record's most)
+#endif
 s32 gSnowVertexFlip;
 Gfx *gCurrWeatherDisplayList;
 Mtx *gCurrWeatherMatrix;
@@ -331,8 +334,17 @@ void weather_reset(s32 weatherType, s32 density, s32 velX, s32 velY, s32 velZ, s
 
     width = (gSnowGfx.texture->width << 5) - 1;
     height = (gSnowGfx.texture->height << 5) - 1;
+#ifdef TARGET_PORT
+    // P79 L2 (DKR_SNOW_PACK): room for 16 flakes a record, and a second copy of that list for each frame's last record,
+    // whose count changes (its own tables, so the full records' stay as they are). The N64 path uses the first
+    // gSnowTriCount.
+    allocSize = MAX(gSnowTriCount, SNOW_PACK_TRIS * 2);
+    gSnowTriangles = (Triangle *) mempool_alloc_safe(allocSize * (sizeof(Triangle)), COLOUR_TAG_LIGHT_ORANGE);
+    for (i = 0; i < allocSize; i += 2) {
+#else
     gSnowTriangles = (Triangle *) mempool_alloc_safe(gSnowTriCount * (sizeof(Triangle)), COLOUR_TAG_LIGHT_ORANGE);
     for (i = 0; i < gSnowTriCount; i += 2) {
+#endif
         gSnowTriangles[i].flags = 0;
         gSnowTriangles[i].vi0 = (i << 1) + 3;
         gSnowTriangles[i].uv0.u = 0;
@@ -354,6 +366,11 @@ void weather_reset(s32 weatherType, s32 density, s32 velX, s32 velY, s32 velZ, s
         gSnowTriangles[i + 1].uv2.u = width;
         gSnowTriangles[i + 1].uv2.v = 0;
     }
+#ifdef TARGET_PORT
+    for (i = SNOW_PACK_TRIS; i < SNOW_PACK_TRIS * 2; i++) {
+        gSnowTriangles[i] = gSnowTriangles[i - SNOW_PACK_TRIS]; // The tail's copy: the same flakes' indices
+    }
+#endif
 
     gSnowVertexFlip = 0;
 }
@@ -547,6 +564,21 @@ void snow_render(void) {
             if (!cam_load_perspective(&gCurrWeatherDisplayList, G_MTX_DKR_INDEX_0))
             gSPMatrixDKR(gCurrWeatherDisplayList++, OS_K0_TO_PHYSICAL(mtx), G_MTX_DKR_INDEX_0);
             gSPSelectMatrixDKR(gCurrWeatherDisplayList++, G_MTX_DKR_INDEX_0);
+            if (port_native_draw() && port_snow_pack()) {
+                // P79 L2 (DKR_SNOW_PACK): 16 flakes a record, the same vertices and triangles in the same order.
+                // (DKR_SNOW_PACK=2: each full record's last flake left out, rule K6's break for the host frame test)
+                s32 packTris = port_snow_pack() == 2 ? SNOW_PACK_TRIS - 2 : SNOW_PACK_TRIS;
+                while (i + SNOW_PACK_TRIS * 2 < gSnowVertCount) {
+                    port_native_batch(&gCurrWeatherDisplayList, gSnowGfx.texture, RENDER_Z_COMPARE, 0, &gSnowVerts[i],
+                                      SNOW_PACK_TRIS * 2, gSnowTriangles, packTris, 1, 1);
+                    i += SNOW_PACK_TRIS * 2;
+                }
+                port_native_batch(&gCurrWeatherDisplayList, gSnowGfx.texture, RENDER_Z_COMPARE, 0, &gSnowVerts[i],
+                                  gSnowVertCount - i, &gSnowTriangles[SNOW_PACK_TRIS],
+                                  (s32) (gSnowVertCount - i) >> 1, 1, 1);
+                port_native_end();
+                return;
+            }
             if (port_native_draw()) {
                 while (i + gSnowVertOffset < gSnowVertCount) {
                     port_native_batch(&gCurrWeatherDisplayList, gSnowGfx.texture, RENDER_Z_COMPARE, 0, &gSnowVerts[i],

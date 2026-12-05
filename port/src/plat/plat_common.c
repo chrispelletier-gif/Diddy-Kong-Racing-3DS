@@ -350,6 +350,21 @@ static volatile struct {
 } sSwitchOverrides[MAX_SWITCH_OVERRIDES];
 volatile int gPlatSwitchEpoch;
 
+/* P75 U3: core 0's state and idle time (plat.h plat_core0_set). */
+volatile int gPlatCore0State;
+volatile long long gPlatCore0IdleNs;
+volatile int gPlatSoundBias8;
+
+void plat_core0_set(int bit, int on) {
+    int old = on ? __sync_fetch_and_or(&gPlatCore0State, bit) : __sync_fetch_and_and(&gPlatCore0State, ~bit);
+    int now = on ? (old | bit) : (old & ~bit);
+    int wasIdle = old == PLAT_C0_GAME_WAITING, isIdle = now == PLAT_C0_GAME_WAITING;
+    if (wasIdle != isIdle) {
+        long long t = (long long) plat_time_ns();
+        __sync_fetch_and_add(&gPlatCore0IdleNs, isIdle ? -t : t);
+    }
+}
+
 /*
  * The Old 3DS 60 fps mode's defaults (P55, proposals/3ds-old3ds-60-mode-integration.md section 1): while DKR_O3DS_60
  * is on, a switch with no bench override and no env.txt line takes its value here instead of its code's fallback, so
@@ -363,6 +378,9 @@ typedef struct {
 } SwitchDefault;
 static const SwitchDefault s60Defaults[] = {
     // (Speed pieces go here: { "DKR_...", 1 },)
+    // The sound callback stays on the game core at 60: core 1's 80% share is ~13 ms a 60 fps frame and the callback
+    // alone takes ~2 ms of it (Bench 18 run 78: DKR_NDSP_CORE 1 is the Old 3DS default for the 30 fps mode only).
+    { "DKR_NDSP_CORE", 0 },
     { NULL, 0 },
 };
 /* DKR_O3DS_60_LOD (needs the owner's OK to ship): the other karts at 4-player model distances, not "always the best
@@ -518,10 +536,16 @@ void plat_override_switch(const char *name, int value) {
         }
         return;
     }
-    // The value before the name, as the renderer may be reading the table on the other core.
-    sSwitchOverrides[i].value = value;
-    __sync_synchronize();
-    sSwitchOverrides[i].name = value < 0 ? NULL : name;
+    if (value < 0) {
+        // Removing: only the name is cleared, so a reader on the other core sees the old value or no entry, never -1
+        // (which "!= 0" tests take for on) under the switch's name (review F, finding 9).
+        sSwitchOverrides[i].name = NULL;
+    } else {
+        // The value before the name, as the renderer may be reading the table on the other core.
+        sSwitchOverrides[i].value = value;
+        __sync_synchronize();
+        sSwitchOverrides[i].name = name;
+    }
     gPlatSwitchEpoch++;
 }
 
@@ -809,6 +833,19 @@ void plat_trace(const char *name, const char *fmt, ...) {
 /* P59 E: the self-checks' totals (plat.h plat_check_report) */
 static unsigned sChecksRun, sChecksWrong;
 static const char *volatile sFirstWrong;
+static volatile unsigned sChecksEpoch;
+
+/* The profiler's page 1 (DKR_PROF_VERDICT): the totals so far, read without starting them again. */
+void plat_checks_peek(unsigned *run, unsigned *wrong, const char **firstWrong) {
+    const char *first = sFirstWrong;
+    *run = __atomic_load_n(&sChecksRun, __ATOMIC_RELAXED);
+    *wrong = __atomic_load_n(&sChecksWrong, __ATOMIC_RELAXED);
+    *firstWrong = first != NULL ? first : "";
+}
+
+unsigned plat_checks_epoch(void) {
+    return sChecksEpoch;
+}
 
 void plat_check_report(const char *name, int wrong) {
     __atomic_fetch_add(&sChecksRun, 1, __ATOMIC_RELAXED);
@@ -825,4 +862,5 @@ void plat_checks_take(unsigned *run, unsigned *wrong, const char **firstWrong) {
     *wrong = __atomic_exchange_n(&sChecksWrong, 0, __ATOMIC_RELAXED);
     *firstWrong = sFirstWrong != NULL ? sFirstWrong : "";
     sFirstWrong = NULL;
+    sChecksEpoch++;
 }

@@ -75,7 +75,8 @@ $(OUT)/backend/gfx_c3d.o: $(PORT)/3ds/gfx_c3d.c $(wildcard $(PORT)/3ds/*.inc $(P
 # in rules.mk's order (the DVLE numbers gfx_c3d.c expects).
 $(OUT)/shader/shader.shbin: $(PORT)/3ds/shader.v.pica $(PORT)/3ds/transform.v.pica $(PORT)/3ds/sprite.v.pica \
                            $(PORT)/3ds/sprite.g.pica $(wildcard $(PORT)/3ds/sprite_table.v.pica) $(wildcard $(PORT)/3ds/interp.v.pica) \
-                           $(wildcard $(PORT)/3ds/track.v.pica) $(wildcard $(PORT)/3ds/waves.v.pica)
+                           $(wildcard $(PORT)/3ds/track.v.pica) $(wildcard $(PORT)/3ds/waves.v.pica) \
+                           $(wildcard $(PORT)/3ds/transform2.v.pica)
 	@mkdir -p $(dir $@)
 	$(PICASSO) -o $@ $^
 

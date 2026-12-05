@@ -4050,6 +4050,39 @@ static int gterm_width(const char *t) {
     return n > 0 ? n * TERM_FONT_W - 1 : 0;
 }
 
+/* A core's bar line (BS_LINE_BAR, bottom_screen.h) on the text line from y: its label in columns 0-16 (gold when it is
+   the limit), the bar on the capitals' 7 rows from column 18 to the last pixel ink may use (lx1, the right edge of
+   "tap: page"): the graph's dim fill over the whole width (the scale), busy / (1.5 budgets) of it filled (gold for the
+   limit, else the label colour), then a 1 px white mark at the budget (2/3 of the width), over and under the bar into
+   the next bar line's so stacked bars share one line, flush with the first and last bars. */
+static void gterm_bar(const State *s, int i, int n, int lx0, int lx1, int y) {
+    const char *line = s->overlay[i] + 1, *tab = strchr(line, '\t');
+    char label[24];
+    double busy = 0.0, budget = 0.0;
+    int limit = 0, bx0 = lx0 + 18 * TERM_FONT_W, w = lx1 - bx0 + 1, len, mark;
+    snprintf(label, sizeof(label), "%.*s", tab != NULL ? (int) (tab - line) : (int) strlen(line), line);
+    if (tab != NULL) {
+        char *end;
+        busy = strtod(tab + 1, &end);
+        if (*end == '\t') {
+            budget = strtod(end + 1, &end);
+            if (*end == '\t') {
+                limit = (int) strtol(end + 1, NULL, 10);
+            }
+        }
+    }
+    gterm_text(lx0, y, lx1, label, NULL, limit ? gink_accent() : WHITE);
+    if (budget <= 0.0) {
+        return;
+    }
+    len = (int) (busy / (1.5 * budget) * w + 0.5);
+    len = len > w ? w : len < 1 ? 1 : len;
+    mark = bx0 + w * 2 / 3;
+    fill(bx0, y, lx1 + 1, y + 7, (Colour){ 0, 0, 20, 160 }); /* (fill's ends are exclusive) */
+    fill(bx0, y, bx0 + len, y + 7, limit ? gink_accent() : gink_label());
+    fill(mark, y, mark + 1, y + (i + 1 < n && s->overlay[i + 1][0] == BS_LINE_BAR ? 9 : 7), WHITE);
+}
+
 /* The readout's lines in the terminal font: the title in the accent colour (its hint on the right edge), the graph's
    key in the graph's colours, a column head line (the line under the title, words alone) in the label colour, the rest
    in white. */
@@ -4088,9 +4121,30 @@ static void gterm_lines(const State *s, int x0, int y0, int x1, int y1) {
             }
             continue;
         }
+        if (line[0] == BS_LINE_ACCENT || line[0] == BS_LINE_KEY) { /* page 1's verdict, a key line */
+            gterm_text(lx0, y, lx1, line + 1, NULL, line[0] == BS_LINE_ACCENT ? gink_accent() : gink_label());
+            continue;
+        }
+        if (line[0] == BS_LINE_BAR) {
+            gterm_bar(s, i, n, lx0, lx1, y);
+            continue;
+        }
         for (k = 0; line[k] != '\0' && k < 64; k++) {
             digits |= line[k] >= '0' && line[k] <= '9';
             each[k] = WHITE;
+        }
+        if (i == 1 && !digits && strchr(line, '^') != NULL) {
+            /* a column head line with the limit's column: "^word" draws the '^' as a space and the word in the accent */
+            char plain[64];
+            int q = 0;
+            for (k = 0; line[k] != '\0' && k < 63; k++) {
+                plain[k] = line[k] == '^' ? ' ' : line[k];
+                q = line[k] == '^' ? 1 : line[k] == ' ' ? 0 : q;
+                each[k] = q ? gink_accent() : gink_label();
+            }
+            plain[k] = '\0';
+            gterm_text(lx0, y, lx1, plain, each, WHITE);
+            continue;
         }
         if (strncmp(line, "graph:", 6) == 0) {
             /* the key: each cause in its bar colour */

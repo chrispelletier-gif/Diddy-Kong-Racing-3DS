@@ -32,6 +32,10 @@ enum RecOp {
     REC_GPU_KIND,      /* s32 kind (gfxb_gpu_kind, or the payload of gfxb_gpu_kind_call) */
     REC_GPU_KINDS_FRAME, /* s32 frame */
     REC_GPU_TRANSFORM, /* (the frame's question; the replay asks the 3DS backend the same) */
+    REC_KART,          /* P84 s7 #2 (DKR_KART_CHUNK): GfxKartHead, then numDraws x (GfxDrawState, GfxModelParams,
+                          GfxMeshPart with mesh = id) */
+    REC_TO_VRAM,       /* P85: s32 early (1 gfxb_textures_to_vram_early, 0 gfxb_textures_to_vram_now); recorded only
+                          with DKR_RECORD_TO_VRAM=1 */
     REC_END = 0xFF
 };
 
