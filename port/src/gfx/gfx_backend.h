@@ -524,6 +524,9 @@ int gfxb_wave_shader_ok(void); // The wave program can draw (found in the blob, 
 void gfxb_model_mtx2(const float m[4][4]);
 void gfxb_model_mtx2_call(void *payload);
 int gfxb_model_mtx2_ok(void);
+/* The marker file name when a hang marker left the two-matrix program off this start (DKR_MTX2_RACE_ARM, bench
+ * reports: a kit race that drew no kit karts says why), else NULL. */
+const char *gfxb_mtx2_left_off(void);
 
 /*
  * P84 s7 #2 (DKR_KART_CHUNK, gfx_kart_kit.inc): a kit kart's draws in one call, in order, instead of a mesh draw each

@@ -1145,8 +1145,22 @@ void gfxb_model_mtx2_call(void *payload) {
     gfxb_model_mtx2((const float(*)[4]) payload);
 }
 
+/* DKR_HOST_MTX2_OFF=1 (host only): the two-matrix program as if a hang marker had left it off, so that the bench's
+ * "kit drew no karts" problem can be seen on the PC. */
+static int host_mtx2_off(void) {
+    static int off = -1;
+    if (off < 0) {
+        off = plat_switch("DKR_HOST_MTX2_OFF", 0) != 0;
+    }
+    return off;
+}
+
 int gfxb_model_mtx2_ok(void) {
-    return 1;
+    return !host_mtx2_off();
+}
+
+const char *gfxb_mtx2_left_off(void) {
+    return host_mtx2_off() ? "kart_mtx2.txt (DKR_HOST_MTX2_OFF)" : NULL;
 }
 
 /* P84 s7 #2: a kit kart's draws in one call (the 3DS backend keeps their command words); here, drawn one by one. */

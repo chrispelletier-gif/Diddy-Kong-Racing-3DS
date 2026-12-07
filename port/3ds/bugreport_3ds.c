@@ -583,9 +583,24 @@ static void save_unsent(const Report *report, const char *error) {
 
 static int send_and_show_to(const ReportConfig *config, const char *issue, Report *report, char *result,
                             size_t resultSize) {
-    int status;
+    int status, fix = plat_switch("DKR_SEND_ERROR_FIX", 1) != 0;
 
+    if (fix) {
+        result[0] = '\0';
+    }
     if (report->body == NULL) {
+        // 2026-12-07 (run 100): this return left result as it was, and send_test_results' result[] still held the
+        // run before's issue address, so results_unsent.txt said the send "failed: <run 99's issue>", and nothing
+        // went in send_errors.txt. Now the reason is said and kept (DKR_SEND_ERROR_FIX).
+        if (fix) {
+            FILE *file = fopen(DATA_DIR "/send_errors.txt", "a");
+            snprintf(result, resultSize, "out of memory for the report's text");
+            if (file != NULL) {
+                fprintf(file, "not sent %s: %s (heap free %lu KB, largest block %lu KB)\n", report->title, result,
+                        heap_free_kb(), largest_block_kb());
+                fclose(file);
+            }
+        }
         sShow("Bug report: out of memory");
         return -1;
     }
@@ -1180,6 +1195,7 @@ static void send_test_results(void) {
 
     char issue[24], result[300];
     int kind = sResultsKind;
+    int fix = plat_switch("DKR_SEND_ERROR_FIX", 1) != 0;
 
     sResultsSending = 1;
     memcpy(sTitle, sResultsTitle, sizeof(sTitle));
@@ -1187,6 +1203,9 @@ static void send_test_results(void) {
     __sync_synchronize();
     sResultsRequested = 0;
     issue[0] = '\0';
+    if (fix) {
+        result[0] = '\0'; // DKR_SEND_ERROR_FIX: never an earlier send's issue address
+    }
     if (kind != PLAT_RESULTS_NEW) {
         load_run_issue(issue, sizeof(issue));
     }
@@ -1218,9 +1237,19 @@ static void send_test_results(void) {
         FILE *file = fopen(DATA_DIR "/results_unsent.txt", "w");
         if (file != NULL) {
             // The error last, so "Send test results again" carries it too.
-            fprintf(file, "%s\n%s\nThe first send failed: %s (heap free %lu KB).\n", sTitle, sSummary, result,
-                    heap_free_kb());
+            fprintf(file, "%s\n%s\nThe first send failed: %s (heap free %lu KB).\n", sTitle, sSummary,
+                    fix && result[0] == '\0' ? "no reason given" : result, heap_free_kb());
             fclose(file);
+        }
+        if (fix) {
+            // Every failed results send has its line, whichever step it stopped at (bugreport.c logs its own too).
+            file = fopen(DATA_DIR "/send_errors.txt", "a");
+            if (file != NULL) {
+                fprintf(file, "results not sent %s (issue %s): %s (heap free %lu KB, largest block %lu KB)\n", sTitle,
+                        issue[0] != '\0' ? issue : "new", result[0] != '\0' ? result : "no reason given",
+                        heap_free_kb(), largest_block_kb());
+                fclose(file);
+            }
         }
     } else {
         remove(DATA_DIR "/results_unsent.txt");

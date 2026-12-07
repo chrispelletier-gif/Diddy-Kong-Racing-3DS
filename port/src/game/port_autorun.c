@@ -122,6 +122,7 @@
 #include "plat/profile.h"
 #include "plat/recorder.h"
 #include "gfx/gfx_split.h"
+#include "gfx/gfx_backend.h" // gfxb_mtx2_left_off
 #include <string.h>
 
 #define MAX_RACES 1024
@@ -1286,6 +1287,8 @@ static ProfStats sRaceStats;
 /* The sound's gap and drop counters when the race started (roadmap P9 is judged by them). */
 static unsigned int sWalkStart[4]; // gfxb_walk_coverage at the race start (pmu_cells)
 static u32 sAudioGapsStart, sAudioDropsStart, sFlashesStart, sAaFramesStart, sAaLowStart, sLateStart, sWakesStart;
+static u32 sKitKartsStart; // PLAT_COUNTER_KIT_KARTS at the race's start (kit_race_problem)
+static s32 sKitZeroRaces;  // This run's kit bench races that drew no kit karts
 static u32 sLockWaitStart; /* P59 B: PLAT_COUNTER_SCREEN_LOCK_WAIT_US at the race's start */
 static unsigned long long sScreenNsStart; /* P59 D: the bottom screen's busy time and areas drawn at the race's start */
 static unsigned long sScreenDrawsStart;
@@ -4325,6 +4328,14 @@ static void send_results(const char *why) {
                                 aa_label(), 60 / plat_frame_retraces(),
                                 plat_render_ahead());
     }
+    if (length > 0 && length < (s32) sizeof(summary) && (gfxb_mtx2_left_off() != NULL || sKitZeroRaces > 0)) {
+        // 2026-12-07 (Confirm bench run 99): said at the top, not found later in log.txt
+        const char *file = gfxb_mtx2_left_off();
+        length += plat_snprintf(summary + length, sizeof(summary) - length,
+                                "**Two-matrix shader left off (%s)**: %d kart kit races since the game started drew no "
+                                "kit karts.\n",
+                                file != NULL ? file : "no hang marker", (int) sKitZeroRaces);
+    }
     if (length > 0 && length < (s32) sizeof(summary) && sSumFrames > 0) {
         // Steadiness and what adaptive anti-aliasing did, which the frame rate alone hides (2026-11-06: #430 drew
         // most of its frames without anti-aliasing at a steady 60).
@@ -4433,8 +4444,33 @@ s32 port_autorun_quit_race(void) {
     return FALSE;
 }
 
+/*
+ * 2026-12-07 (Confirm bench run 99): a kart kit bench race (Bench 24, Bench 32, the Confirm bench) that finished with
+ * the kit on but drew no kit karts measured the old kart draws, not the kit; a problem, not a result. Most likely a
+ * hang marker left the two-matrix shader off (gfxb_mtx2_left_off names its file). Returns the outcome to record.
+ */
+static const char *kit_race_problem(const char *outcome) {
+    static char text[160];
+    const char *file;
+    if (!str_equal(outcome, "finished") || sMode != MODE_SWITCH ||
+        (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM) ||
+        plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
+        gPlatCounters[PLAT_COUNTER_KIT_KARTS] != sKitKartsStart) {
+        return outcome;
+    }
+    sKitZeroRaces++;
+    file = gfxb_mtx2_left_off();
+    if (file != NULL) {
+        plat_snprintf(text, sizeof(text), "kit drew no karts: two-matrix shader left off (%s)", file);
+    } else {
+        plat_snprintf(text, sizeof(text), "kit drew no karts");
+    }
+    return text;
+}
+
 static void end_race(const char *outcome, s32 position) {
     prof_window_read(PROF_WINDOW_SESSION, &sRaceStats);
+    outcome = kit_race_problem(outcome);
     port_hover_float_report(); /* (its check goes in this race's chk cells) */
     sOutcome = outcome;
     record_result(outcome, position, sPhase == PHASE_RACING ? &sRaceStats : NULL);
@@ -4460,7 +4496,7 @@ static void end_race(const char *outcome, s32 position) {
         sSumJitterMs += sRaceStats.jitterUs / 1000.0 * sRaceStats.gameFrames;
         sSumPaceChanges += sRaceStats.paceChanges;
     } else {
-        char what[64];
+        char what[192]; // (64 cut "kit drew no karts: two-matrix shader left off (file)")
         plat_snprintf(what, sizeof(what), "%s after %d s", outcome, (int) (sRaceRetraces / 60));
         record_problem(what);
     }
@@ -4697,6 +4733,7 @@ void port_autorun_frame(s32 updateRate) {
                     rec_slow_take(none, sizeof(none)); // The slowest frames are listed from here, as worst_frame_ms
                 }
                 sAaFramesStart = gPlatCounters[PLAT_COUNTER_AA_FRAMES];
+                sKitKartsStart = gPlatCounters[PLAT_COUNTER_KIT_KARTS];
                 sAaLowStart = gPlatCounters[PLAT_COUNTER_AA_LOW_FRAMES];
                 set_phase(PHASE_RACING);
             } else if (plat_time_ns() - sPhaseStartNs > 120000000000ULL) {

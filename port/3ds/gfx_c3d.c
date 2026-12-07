@@ -24,6 +24,7 @@
 #include "shader_shbin.h"
 #include "gsl_shbin.h"
 #include "gs_ladder.h"
+#include "shader_marker.h" // DKR_MTX2_RACE_ARM: what a hang marker says (port/tools/shader_marker_test.c)
 
 /* v28: textures in VRAM by default on the Old 3DS in the PICA_ALL build (benches #432/#436: steadier frames on
  * Whale Bay, even elsewhere); off elsewhere, as before. DKR_TEX_VRAM=0/1 still decides. */
@@ -4607,7 +4608,9 @@ static void transform_frame_drawn(int frame) {
 #define WAVE_TEST_VERSION 1
 // 2: the "hung" Bench 24 left on the Old 3DS (mode 0, run 87) goes stale, so the kart kit draws again with no file to
 // delete; a real two-matrix hang in the first 30 frames is caught again.
-#define MTX2_TEST_VERSION 2
+// 3 (2026-12-07, DKR_MTX2_RACE_ARM): the "hung 2" a start closed before a race left (Confirm bench run 99,
+// kart_mtx2_m1.txt, no GPU hang) goes stale, so the kit draws again with no file to delete.
+#define MTX2_TEST_VERSION 3
 enum { PROG_T, PROG_K, PROG_W, PROG_2 };
 typedef struct ShaderTest {
     const char *file[3], *what; // file: the marker for each DKR_PROG_SWITCH mode (0 keeps the name it always had)
@@ -4634,6 +4637,10 @@ static unsigned int sProgStats[8];
 static unsigned int sProgFrameSwitches, sProgMaxFrame; // This frame's switches, and the most in a frame (600 frames)
 static int sProgSwitchMode;    // DKR_PROG_SWITCH (read with the frame's switches)
 static int sWaveSwitchOn, sMtx2SwitchOn; // DKR_WAVE_SHADER, DKR_KART_MTX2 (or its check): the walk may tag draws for them
+// DKR_MTX2_RACE_ARM (shader_marker.h, default 1): the two-matrix marker is armed only once the walk asks for the
+// program (gfxb_model_mtx2_ok, a race's karts), it draws only once armed, and a pass from an earlier start is kept.
+static int sMtx2RaceArm = 1;
+static volatile int sMtx2Asked; // The walk asked for the program since the last frame start (core 0 writes, core 1 reads)
 static shaderProgram_s *sProgBase = &sProgramT; // The frame's program (transform_frame_start): what PROG_T binds
 static int sInterpWanted;      // DKR_INTERP60 (defined with the frame's switches below)
 static shaderProgram_s sProgramST; // sprite_table.v.pica (defined with the sprite table below)
@@ -4667,12 +4674,16 @@ static void PLAT_COLD shader_test_read(ShaderTest *t, int mode) {
     snprintf(path, sizeof(path), "%s/%s", plat_data_dir(), t->file[mode]);
     got = plat_load_file_start(path, text, sizeof(text) - 1);
     if (got > 0) {
+        int action;
         text[got] = '\0';
-        if ((strncmp(text, "testing ", 8) == 0 && atoi(text + 8) == t->version) ||
-            (strncmp(text, "hung ", 5) == 0 && atoi(text + 5) == t->version)) {
+        action = shader_marker_action(text, t->version, t == &sMtx2Test && sMtx2RaceArm);
+        if (action == SHM_HUNG) {
             t->hung = 1;
             shader_test_write(t, "hung");
             plat_log("%s: left off, the GPU hung with it in an earlier run (%s)", t->what, t->file[mode]);
+        } else if (action == SHM_PASSED) {
+            t->testFrame = -2; // Passed in an earlier start (DKR_MTX2_RACE_ARM): drawn with no marker written
+            plat_log("%s: passed in an earlier run (%s), kept", t->what, t->file[mode]);
         }
     }
 }
@@ -4682,8 +4693,9 @@ static void PLAT_COLD shader_test_read(ShaderTest *t, int mode) {
  * before it was ever drawn. */
 static void PLAT_COLD shader_test_arm(ShaderTest *t, int wanted) {
     if (wanted && !t->armed && !t->hung && t->testFrame == -1) {
+        shader_test_write(t, "testing"); // On the SD card before the walk may draw with it (DKR_MTX2_RACE_ARM)
+        __sync_synchronize();
         t->armed = 1;
-        shader_test_write(t, "testing");
     } else if (!wanted && t->armed && t->testFrame == -1) {
         t->armed = 0;
         shader_test_write(t, "unused");
@@ -4852,6 +4864,7 @@ static void PLAT_COLD init_model_programs(void) {
     if (sProgSwitchMode < 0 || sProgSwitchMode > 2) {
         sProgSwitchMode = PROG_SWITCH_DEFAULT;
     }
+    sMtx2RaceArm = plat_switch("DKR_MTX2_RACE_ARM", 1) != 0; // (Before the marker is read: whether a pass is kept)
     shader_test_read(&sSlimTest, sProgSwitchMode);
     shader_test_read(&sWaveTest, sProgSwitchMode);
     shader_test_read(&sMtx2Test, sProgSwitchMode);
@@ -4974,7 +4987,15 @@ void gfxb_model_mtx2_call(void *payload) {
 }
 
 int gfxb_model_mtx2_ok(void) {
-    return sProgram2Usable && !sMtx2Test.hung && !sInterpWanted; // (No interpolation delta in transform2.v.pica)
+    sMtx2Asked = 1; // (DKR_MTX2_RACE_ARM: the next frame start arms the marker)
+    // (No interpolation delta in transform2.v.pica)
+    return shader_marker_may_draw(sProgram2Usable && !sInterpWanted, sMtx2Test.hung, sMtx2RaceArm, sMtx2Test.armed,
+                                  sMtx2Test.testFrame);
+}
+
+/* The two-matrix program's marker when a hang marker left it off this start (bench reports), else NULL. */
+const char *gfxb_mtx2_left_off(void) {
+    return sProgram2Usable && sMtx2Test.hung ? sMtx2Test.file[sMtx2Test.mode > 0 ? sMtx2Test.mode : 0] : NULL;
 }
 
 /* Before a two-matrix draw (model_draw_begin, after set_model_uniforms gave the camera offset): the second matrix's
@@ -5163,7 +5184,14 @@ static void model_programs_frame_start(void) {
     sSlimOn = sSlimWanted && sProgramKUsable && !sSlimTest.hung && sTransformOn && !sInterpBound;
     shader_test_arm(&sSlimTest, sSlimOn);
     shader_test_arm(&sWaveTest, sWaveSwitchOn && sProgramWUsable && sTransformOn && !sInterpWanted);
-    shader_test_arm(&sMtx2Test, sMtx2SwitchOn && sProgram2Usable && sTransformOn && !sInterpWanted);
+    {
+        // DKR_MTX2_RACE_ARM: armed only once the walk asked for it (and kept armed until drawn), not from start-up
+        int asked = sMtx2Asked || sMtx2Test.armed;
+        sMtx2Asked = 0;
+        shader_test_arm(&sMtx2Test, shader_marker_arm_wanted(sMtx2SwitchOn && sProgram2Usable && sTransformOn &&
+                                                                 !sInterpWanted,
+                                                             sMtx2RaceArm, asked));
+    }
     if (sProgFrameSwitches > sProgMaxFrame) {
         sProgMaxFrame = sProgFrameSwitches;
     }
@@ -5340,6 +5368,7 @@ static void read_switches(void) {
     sMtx2SwitchOn = plat_switch("DKR_KART_MTX2", 0) != 0 || plat_switch("DKR_KART_MTX2_CHECK", 0) != 0 ||
                     plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) != 0 || plat_switch("DKR_KART_KIT_CHECK", 0) != 0; // (P77: the kit
                     // draws its heads with the two-matrix program, so its hang test is armed as with DKR_KART_MTX2)
+    sMtx2RaceArm = plat_switch("DKR_MTX2_RACE_ARM", 1) != 0;
     raw_read_switches(); // DKR_RAW_REGS, DKR_RAW_REGS_CHECK
     sMtx2MemoOn = plat_switch("DKR_MTX2_MEMO", 1) != 0; // P84 B
 #ifndef PORT_RELEASE

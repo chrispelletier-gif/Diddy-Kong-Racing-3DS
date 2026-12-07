@@ -749,6 +749,7 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
         __builtin_memcpy(sLight, light, sizeof(sLight));
     }
     sKitStats[KIT_DRAWN]++;
+    gPlatCounters[PLAT_COUNTER_KIT_KARTS]++; // (Never cleared: port_autorun.c takes a race's difference)
     sKitStats[KIT_WRITES] += (u32) written;
     if (verdict[0] == GFX_MODEL_HIDDEN && verdict[1] == GFX_MODEL_HIDDEN) {
         sKitStats[KIT_HIDDEN]++;

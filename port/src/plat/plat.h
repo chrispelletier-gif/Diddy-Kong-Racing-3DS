@@ -462,6 +462,7 @@ enum PlatCounter {
     PLAT_COUNTER_LATE_WAKES,     /* Game threads that ran more than 3 ms after the retrace they waited for (frames.c). */
     PLAT_COUNTER_PANEL_CACHE_WRONG, /* P59 A: pixels the profiler's cached panels drew unlike the old way (_CHECK). */
     PLAT_COUNTER_SCREEN_LOCK_WAIT_US, /* P59 B: microseconds the game waited for the bottom screen's console lock. */
+    PLAT_COUNTER_KIT_KARTS,      /* Karts the kart kit drew (gfx_kart_kit.inc); a kit bench race with none is a problem. */
     PLAT_COUNTER_COUNT
 };
 extern volatile unsigned int gPlatCounters[PLAT_COUNTER_COUNT];
