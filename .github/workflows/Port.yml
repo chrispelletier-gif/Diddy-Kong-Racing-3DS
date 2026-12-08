@@ -584,6 +584,14 @@ jobs:
           # GS freeze test 2: every sprite GS cap sharing one marker file (a lock in one bench row would leave all off)
           gcc -Wall -DGS_CAP_BREAK -Iport/3ds -o "$RUNNER_TEMP/gs_cap_break" port/tools/gs_ladder_test.c
           if "$RUNNER_TEMP/gs_cap_break"; then echo "the broken cap test passed"; exit 1; fi
+      - name: Kart kit two-matrix shader marker
+        # DKR_MTX2_RACE_ARM (port/3ds/shader_marker.h): the marker is armed only at a race, a pass is kept, a real hang
+        # keeps the shader off, and run 99's menus-only start no longer reads as a hang; then broken on purpose (rule K6:
+        # a "testing" marker kept as a pass), which must fail.
+        run: |
+          gcc -Wall -Werror -std=gnu99 -Iport/3ds -o "$RUNNER_TEMP/shader_marker_test" port/tools/shader_marker_test.c && "$RUNNER_TEMP/shader_marker_test"
+          gcc -Wall -Werror -std=gnu99 -DSHADER_MARKER_BREAK -Iport/3ds -o "$RUNNER_TEMP/shader_marker_break" port/tools/shader_marker_test.c
+          if "$RUNNER_TEMP/shader_marker_break"; then echo "the broken shader marker test passed"; exit 1; fi
       - name: Bug report attachments from memory and streamed from the SD card
         # DKR_NET_STREAM: both come back intact through bugreport_fetch.py's joining, a growing file included; the
         # deflate yields (DKR_NET_YIELD); breadcrumbs: a failed send is kept in the error log, the trace removed
