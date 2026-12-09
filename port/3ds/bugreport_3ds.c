@@ -1561,6 +1561,11 @@ void bugreport_reserve_network(void) {
         int kb = bugreport_reserve_buffers();
         plat_log("bug report: send buffers %d KB kept from start-up%s", kb, kb > 0 ? "" : " (did not fit)");
     }
+    if (plat_old_3ds() && plat_switch("DKR_SEND_BODY_KEEP", 1) != 0) {
+        // DKR_SEND_BODY_KEEP: the report's text buffer too (bugreport.c); run 100 and build 4 lost theirs after a run
+        int kb = bugreport_reserve_body();
+        plat_log("bug report: text buffer %d KB kept from start-up%s", kb, kb > 0 ? "" : " (did not fit)");
+    }
 }
 
 void bugreport_start(void) {
