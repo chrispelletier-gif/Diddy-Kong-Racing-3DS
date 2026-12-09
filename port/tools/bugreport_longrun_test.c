@@ -12,8 +12,13 @@
  *   2) Two files whose comments are refused (the network gone for them) are listed on the SD card with the issue;
  *      the "next start" (bugreport_send_pending) sends them to that issue, whole, and removes the list; a listed
  *      file written again since (a new run) is not sent to the old issue (DKR_NET_RESEND_BOOT).
+ *   3) Build 4 (e21d71f, 2026-12-09) and run 100 (af62432): no issue at all, as the report's text (one malloc of
+ *      60000 bytes) failed after the run. With no block of 32 KB or more, the text still gets its 60000 bytes (kept
+ *      from start-up), a second text at the same time a smaller block; and a send that stops before any network work
+ *      lists every file, which the "next start" sends to a new issue, whole (DKR_SEND_BODY_KEEP).
  * Rule K6: built with -DBUGREPORT_BREAK_FIXED (each part's buffers taken the old way) part 1 must fail; with
- * -DBUGREPORT_BREAK_PENDING (the list not kept) part 2 must fail.
+ * -DBUGREPORT_BREAK_PENDING (the list not kept) parts 2 and 3 must fail; with -DBUGREPORT_BREAK_BODY (the text's one
+ * malloc, as before) part 3 must fail.
  *   gcc -Iport/tools/stub_curl -Iport/src/plat -o t port/tools/bugreport_longrun_test.c port/src/plat/bugreport.c -lz \
  *       -Wl,--wrap=malloc,--wrap=realloc,--wrap=calloc
  */
@@ -29,26 +34,27 @@
 /* The heap after a long run: from the issue on, nothing of LIMIT bytes or more. */
 #define LIMIT (64 * 1024)
 static int sArmed;
+static size_t sLimit = LIMIT; /* Part 3: 32 KB */
 static unsigned long sRefused;
 void *__real_malloc(size_t size);
 void *__real_realloc(void *p, size_t size);
 void *__real_calloc(size_t n, size_t size);
 void *__wrap_malloc(size_t size) {
-    if (sArmed && size >= LIMIT) {
+    if (sArmed && size >= sLimit) {
         sRefused++;
         return NULL;
     }
     return __real_malloc(size);
 }
 void *__wrap_realloc(void *p, size_t size) {
-    if (sArmed && size >= LIMIT) {
+    if (sArmed && size >= sLimit) {
         sRefused++;
         return NULL;
     }
     return __real_realloc(p, size);
 }
 void *__wrap_calloc(size_t n, size_t size) {
-    if (sArmed && n * size >= LIMIT) {
+    if (sArmed && n * size >= sLimit) {
         sRefused++;
         return NULL;
     }
@@ -262,7 +268,7 @@ int main(void) {
                                NULL, 32000 };
     BugReportFile files[FILES];
     char result[400], text[2048];
-    int i, status, failed = 0, part2 = 0;
+    int i, status, failed = 0, part2 = 0, part3 = 0;
     FILE *f;
 
     make_files();
@@ -276,8 +282,9 @@ int main(void) {
         files[i].path = sPaths[i];
         files[i].size = sSizes[i];
     }
-    // As the Old 3DS does at start-up (DKR_NET_FIXED), before the heap fills.
+    // As the Old 3DS does at start-up (DKR_NET_FIXED, DKR_SEND_BODY_KEEP), before the heap fills.
     bugreport_reserve_buffers();
+    bugreport_reserve_body();
 
     // 1) The long run's files in the post-run heap.
     // At the full part size (56000 characters, as before DKR_NET_PART_KB and still on a New 3DS).
@@ -360,11 +367,64 @@ int main(void) {
     }
     printf("%s\n", part2 ? "resend at the next start: FAILED" : "resend at the next start: ok");
 
+    // 3) The report's text in the post-run heap, and a send that made no issue.
+    printf("3) the report's text with no block of 32 KB or more, then a send that made no issue:\n");
+    make_files(); // As written by the run (part 2 changed one)
+    forget_arrivals();
+    remove(pending);
+    {
+        size_t first = 60000, second = 60000;
+        char *body, *body2;
+        sLimit = 32 * 1024;
+        sArmed = 1;
+        body = bugreport_body_take(&first);
+        body2 = bugreport_body_take(&second); // While the first is in use
+        sArmed = 0;
+        sLimit = LIMIT;
+        if (body == NULL || first != 60000) {
+            printf("  the text got %s (%lu bytes), not its 60000\n", body != NULL ? "a block" : "nothing",
+                   (unsigned long) first);
+            part3 = 1;
+        } else {
+            memset(body, 'x', first); // All of it is the caller's
+        }
+        if (body2 == NULL || second < 7500 || second >= 32 * 1024) {
+            printf("  a second text at the same time got %s (%lu bytes)\n", body2 != NULL ? "a block" : "nothing",
+                   (unsigned long) second);
+            part3 = 1;
+        }
+        bugreport_body_give(body2);
+        bugreport_body_give(body);
+        first = 60000;
+        body = bugreport_body_take(&first); // Given back, so kept again
+        if (body == NULL || first != 60000) {
+            printf("  the kept text buffer was not there for the next report\n");
+            part3 = 1;
+        }
+        bugreport_body_give(body);
+    }
+    bugreport_keep_pending(&config, files, FILES);
+    status = bugreport_send_pending(&config, "run 101", "Sent again at the start", 8u << 20, NULL, result,
+                                    sizeof(result));
+    sArmed = 0;
+    if (status != 0) {
+        printf("  the next start's send returned %d: %s\n", status, result);
+        part3 = 1;
+    }
+    for (i = 0; i < FILES; i++) {
+        part3 |= check(i, "7");
+    }
+    if (file_size(pending) >= 0) {
+        printf("  the list is still there after every file went\n");
+        part3 = 1;
+    }
+    printf("%s\n", part3 ? "report text and no-issue resend: FAILED" : "report text and no-issue resend: ok");
+
     forget_arrivals();
     for (i = 0; i < FILES; i++) {
         remove(sPaths[i]);
     }
     remove(pending);
     remove(errors);
-    return failed | part2;
+    return failed | part2 | part3;
 }

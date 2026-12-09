@@ -467,6 +467,53 @@ int bugreport_reserve_buffers(void) {
     return sFixed != NULL ? (int) (sizeof(SendBuffers) / 1024) : 0;
 }
 
+/*
+ * DKR_SEND_BODY_KEEP (default 1; build 4, 2026-12-09): the report's text (its issue body, up to 60000 bytes) is
+ * written in a buffer kept from start-up on an Old 3DS (bugreport_reserve_body), and failing that in the largest
+ * block of 60000, 30000, 15000 or 7500 bytes that malloc gives. Old 3DS run 100 (af62432, Bench 32, 2026-12-07) and
+ * build 4's Confirm bench and Bench 31 (e21d71f, 2026-12-09) made no issue at all: the text's one malloc of 60000
+ * failed the moment the results went (the game still running, before the send held it), so bugreport_3ds.c returned
+ * before any network work, and with nothing in send_errors.txt (until DKR_SEND_ERROR_FIX) and no resend list. One
+ * buffer is kept; a second report at the same time takes the malloc way.
+ */
+#define BODY_KEEP_BYTES 60000
+static char *sBodyKeep;
+static volatile int sBodyKeepBusy;
+
+int bugreport_reserve_body(void) {
+    if (sBodyKeep == NULL) {
+        sBodyKeep = malloc(BODY_KEEP_BYTES);
+    }
+    return sBodyKeep != NULL ? BODY_KEEP_BYTES / 1024 : 0;
+}
+
+char *bugreport_body_take(size_t *capacity) {
+    size_t want = *capacity, size;
+    char *body;
+#ifndef BUGREPORT_BREAK_BODY
+    if (sBodyKeep != NULL && want <= BODY_KEEP_BYTES && !__sync_lock_test_and_set(&sBodyKeepBusy, 1)) {
+        return sBodyKeep;
+    }
+    for (size = want; size >= 7500; size /= 2) {
+#else
+    for (size = want; size >= want; size /= 2) { // Rule K6: one try of the full size, as before
+#endif
+        if ((body = malloc(size)) != NULL) {
+            *capacity = size;
+            return body;
+        }
+    }
+    return NULL;
+}
+
+void bugreport_body_give(char *body) {
+    if (body != NULL && body == sBodyKeep) {
+        __sync_lock_release(&sBodyKeepBusy);
+    } else {
+        free(body);
+    }
+}
+
 /* zlib's memory, from the kept buffers: one compressor at a time, so each deflateInit2 starts it again. */
 static voidpf zmem_alloc(voidpf opaque, uInt items, uInt size) {
     SendBuffers *b = (SendBuffers *) opaque;
@@ -1158,6 +1205,13 @@ int bugreport_send_to(const BugReportConfig *config, const char *issue, const ch
         remove(config->tracePath); // Ended, so not a freeze
     }
     return status;
+}
+
+void bugreport_keep_pending(const BugReportConfig *config, const BugReportFile *files, int fileCount) {
+    unsigned char lost[LOST_MAX];
+    memset(lost, 1, sizeof(lost));
+    sIssueNumber[0] = '\0'; // No issue was made: the next start makes one
+    pending_write(config, files, fileCount, lost);
 }
 
 int bugreport_send_pending(const BugReportConfig *config, const char *title, const char *body,

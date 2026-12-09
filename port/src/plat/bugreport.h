@@ -60,6 +60,20 @@ int bugreport_send_to(const BugReportConfig *config, const char *issue, const ch
 int bugreport_reserve_buffers(void);
 
 /*
+ * DKR_SEND_BODY_KEEP: the report's text buffer. bugreport_reserve_body keeps one of 60000 bytes (Old 3DS start-up;
+ * returns its KB, 0 if it did not fit). bugreport_body_take gives the kept one if free, else the largest of *capacity,
+ * half, a quarter or an eighth that malloc gives, with *capacity set to its size (NULL if none). bugreport_body_give
+ * returns it.
+ */
+int bugreport_reserve_body(void);
+char *bugreport_body_take(size_t *capacity);
+void bugreport_body_give(char *body);
+
+/* DKR_NET_RESEND_BOOT: lists every file on the card for the next start, as a send that made no issue at all does
+ * (bugreport_3ds.c: a report whose text or network could not be set up). Nothing if config->pendingPath is NULL. */
+void bugreport_keep_pending(const BugReportConfig *config, const BugReportFile *files, int fileCount);
+
+/*
  * DKR_NET_RESEND_BOOT: sends the files listed at config->pendingPath (by an earlier send that lost them) to the issue
  * named there, with body as its comment; if the earlier send made no issue, a new one with title and body. Returns 2
  * if nothing was listed (or every listed file changed since), else as bugreport_send_to; the list is removed once

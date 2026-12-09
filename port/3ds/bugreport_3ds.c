@@ -255,6 +255,7 @@ typedef struct Report {
     BugReportFile files[MAX_FILES];
     int fileCount;
     int keepPending; /* DKR_NET_RESEND_BOOT: a results send, whose lost files the next start sends (PENDING_PATH) */
+    int bodyKept; /* DKR_SEND_BODY_KEEP: body came from bugreport_body_take (bugreport_body_give returns it) */
 } Report;
 
 /* Whether a saved recent frame (width, height, then BGR8) is more than one 400-row picture. */
@@ -345,7 +346,12 @@ static void free_report(Report *report) {
         free((void *) report->files[i].path);
         report->files[i].path = NULL;
     }
-    free(report->body);
+    if (report->bodyKept) {
+        bugreport_body_give(report->body);
+    } else {
+        free(report->body);
+    }
+    report->bodyKept = 0;
     free(report->recSummary);
     report->body = NULL;
     report->recSummary = NULL;
@@ -409,7 +415,9 @@ static void build_body(Report *report, const char *crashText, const char *recent
     };
     static const char *const sKindNames[] = { "button", "crash", "unended", "testrun", "picture" };
     size_t capacity = 60000, length = 0;
-    char *body = malloc(capacity);
+    // DKR_SEND_BODY_KEEP: the kept buffer, else the largest block that fits (bugreport.c); 0 = one malloc, as before
+    int keep = plat_switch("DKR_SEND_BODY_KEEP", 1) != 0;
+    char *body = keep ? bugreport_body_take(&capacity) : malloc(capacity);
     time_t now = time(NULL);
     struct tm *tm = gmtime(&now);
     int i;
@@ -417,6 +425,7 @@ static void build_body(Report *report, const char *crashText, const char *recent
     if (body == NULL) {
         return;
     }
+    report->bodyKept = keep;
 #define ADD(...)                                                                                                       \
     do {                                                                                                               \
         if (length < capacity) {                                                                                       \
@@ -549,6 +558,19 @@ static void send_setup(BugReportConfig *send, const ReportConfig *config, int ke
     send->pendingPath = keepPending && plat_switch("DKR_NET_RESEND_BOOT", 1) != 0 ? PENDING_PATH : NULL;
 }
 
+/*
+ * DKR_SEND_BODY_KEEP: a results send that stopped before bugreport_send_to (no text, no network) lists every file for
+ * the next start (DKR_NET_RESEND_BOOT), which makes the issue then; before, nothing was kept and nothing went again.
+ */
+static void keep_pending(const ReportConfig *config, const Report *report) {
+    BugReportConfig send;
+    if (!report->keepPending || plat_switch("DKR_SEND_BODY_KEEP", 1) == 0) {
+        return;
+    }
+    send_setup(&send, config, 1);
+    bugreport_keep_pending(&send, report->files, report->fileCount);
+}
+
 /* Sets up the network, sends, and takes it down again. Returns 0 on success; result has the issue or the error. */
 static int send_report_to(const ReportConfig *config, const char *issue, Report *report, char *result,
                           size_t resultSize) {
@@ -562,6 +584,7 @@ static int send_report_to(const ReportConfig *config, const char *issue, Report 
                     heap_free_kb(), largest_block_kb());
             fclose(file);
         }
+        keep_pending(config, report);
         return -1;
     }
     send_setup(&send, config, report->keepPending);
@@ -601,6 +624,7 @@ static int send_and_show_to(const ReportConfig *config, const char *issue, Repor
                 fclose(file);
             }
         }
+        keep_pending(config, report);
         sShow("Bug report: out of memory");
         return -1;
     }
@@ -1147,7 +1171,7 @@ static int send_results_report(const ReportConfig *config, const char *issue, co
                                int keepPending, char *result, size_t resultSize) {
     static char recent[16 * 1024];
     static Report report;
-    int status;
+    int status, early;
 
     memset(&report, 0, sizeof(report));
     report.kind = REPORT_TEST_RUN;
@@ -1178,10 +1202,19 @@ static int send_results_report(const ReportConfig *config, const char *issue, co
 #endif
     add_file(&report, "autorun_hitches.txt"); // Last: the largest after a long run.
     plat_log_recent(recent, sizeof(recent));
-    build_body(&report, NULL, recent);
     sShow = show_status;
     plat_3ds_net_results_send(1);
+    // DKR_SEND_BODY_KEEP: the game held before the text is made (not only once the network starts), so nothing it
+    // does after a run (the title's load) holds memory while the text and the request are made. Calls nest.
+    early = plat_switch("DKR_SEND_BODY_KEEP", 1) != 0;
+    if (early) {
+        plat_3ds_hold_game_for_net(1);
+    }
+    build_body(&report, NULL, recent);
     status = send_and_show_to(config, issue, &report, result, resultSize);
+    if (early) {
+        plat_3ds_hold_game_for_net(0);
+    }
     plat_3ds_net_results_send(0);
     free_report(&report);
     return status;
