@@ -7606,6 +7606,11 @@ static u8 *sVcStage[VC_STAGES_MAX];
 static int sVcStages;
 static u8 *sVcStageNow;   // The staging buffer being filled (sVcRunSize bytes so far), or NULL
 static int sVcStageOn = -1;
+/* DKR_LOAD_VRAM_CPU (0.4 loading, 2026-12-10): no GPU job at all: the CPU copies each texture into its VRAM (mapped
+ * for the application at 0x1F000000) and flushes it out of its data cache. Run 98's ~2 ms a job was fixed cost (the
+ * GSP's handling and interrupt), not bytes: ~1 MB by the CPU is est. 10-40 ms. Needs BATCH (the same lists, waits and
+ * frees, with an empty queue); the check reads the VRAM back with the GPU, so it checks this path too. */
+static int sVcCpuOn = -1;
 static int sVcCheck = -1;      // DKR_LOAD_VRAM_CHECK, read at the load's first copy
 static unsigned int sVcJobs, sVcCopies, sVcEarly, sVcBytes, sVcWaits, sVcLateWaits;
 GfxLoadVram gGfxLoadVram;
@@ -7708,6 +7713,7 @@ PLAT_COLD static unsigned int vc_queue_all(void) {
     if (sVcCheck < 0) {
         sVcCheck = plat_switch("DKR_LOAD_VRAM_CHECK", 0);
         sVcStageOn = plat_switch("DKR_LOAD_VRAM_STAGE", 0);
+        sVcCpuOn = plat_switch("DKR_LOAD_VRAM_CPU", 0);
     }
     for (t = sTextures; t != NULL && n < sToVram; t = t->next) {
         if (!t->toVram) {
@@ -7747,7 +7753,14 @@ PLAT_COLD static unsigned int vc_queue_all(void) {
         t->toVram = 0;
         sToVram--;
         linear = t->tex.data;
-        if (sVcStageNow != NULL && sVcRunDst + sVcRunSize == (u32) vram && sVcRunSize + total <= VC_STAGE_BYTES) {
+        if (sVcCpuOn > 0) {
+            if (sVcCheck == 2 && sVcCopies == 0 && copied == 0) {
+                memset(vram, 0xEF, total); // K6: the load's first texture not copied, its VRAM a pattern instead
+            } else {
+                memcpy(vram, linear, total); // DKR_LOAD_VRAM_CPU
+            }
+            gpu_flush(vram, total);
+        } else if (sVcStageNow != NULL && sVcRunDst + sVcRunSize == (u32) vram && sVcRunSize + total <= VC_STAGE_BYTES) {
             memcpy(sVcStageNow + sVcRunSize, linear, total); // DKR_LOAD_VRAM_STAGE: next in VRAM: the same job
             sVcRunSize += total;
         } else if (sVcStageNow == NULL && sVcRunSize != 0 && sVcRunSrc + sVcRunSize == (u32) linear &&
@@ -7885,6 +7898,7 @@ PLAT_COLD static void textures_to_vram_batched(unsigned long long start) {
     sVcOpen = 0;
     sVcCheck = -1;
     sVcStageOn = -1;
+    sVcCpuOn = -1;
     sVcJobs = sVcCopies = sVcEarly = sVcBytes = sVcWaits = sVcLateWaits = 0;
 }
 

@@ -578,6 +578,18 @@ static const BenchSwitch sSwitchesOld3ds[] = {
       BATCH_RACE_START },
     { "C ST copy check broken on purpose (K6, 1 lap, chk: 1+ wrong)",
       { "DKR_LOAD_VRAM_STAGE=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 2, 1, 1, BATCH_RACE_START },
+    // 0.4 loading (2026-12-10, brief F; race loads 1.05-1.2 s against 0.3's 0.63): run 100's log puts a load's texture
+    // decodes at 62 ms, frees 28 and uploads 48 for 443 textures; the rest of the textures step is the VRAM copies' GPU
+    // jobs (~2 ms each, fixed). CPU (DKR_LOAD_VRAM_CPU): no GPU job, the CPU writes each texture into its VRAM itself
+    // (est. textures step 640-780 -> under 250 ms, load ~0.5-0.6 s on Whale Bay). Last in the batch (risky: a first
+    // for CPU writes to VRAM), after its check (GPU read-back of every texture) and its K6 break (the first texture's
+    // VRAM a pattern; must report 1+ wrong in its own race). Aims: load_ms <= 650 on Whale Bay, load_vram_jobs 0,
+    // start_worst / start_excess as the usual.
+    { "CPU copies to VRAM (LOAD_VRAM_CPU)", { "DKR_LOAD_VRAM_CPU=1", NULL }, -1, 1, 1, 0, BATCH_RACE_START },
+    { "C CPU copy check (1 lap, chk: 0 wrong)", { "DKR_LOAD_VRAM_CPU=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 1, 1, 1,
+      BATCH_RACE_START },
+    { "C CPU copy check broken on purpose (K6, 1 lap, chk: 1+ wrong)",
+      { "DKR_LOAD_VRAM_CPU=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 2, 1, 1, BATCH_RACE_START },
     // Bench 29 (P84, 2026-12-02, proposals/3ds-core1-draw-cost-p84-plan.md): core 1's per-draw cost. A (DKR_RAW_GROUPS):
     // a draw whose settings differ from the last draw's gets only the settings groups that changed, not the whole
     // ~102-word block (backend replay: 168 -> 136 command words a draw). B (DKR_MTX2_MEMO, default on): the kart kit's

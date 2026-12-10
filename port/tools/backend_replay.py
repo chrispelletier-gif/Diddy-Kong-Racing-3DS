@@ -894,7 +894,10 @@ def check_vram(head, rec, out_dir):
             "check": dict(base_env, DKR_LOAD_VRAM_CHECK="1"), "broken": dict(base_env, DKR_LOAD_VRAM_CHECK="2"),
             "staged": dict(base_env, DKR_LOAD_VRAM_STAGE="1"),
             "staged check": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="1"),
-            "staged broken": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="2")}
+            "staged broken": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="2"),
+            "cpu": dict(base_env, DKR_LOAD_VRAM_CPU="1"),
+            "cpu check": dict(base_env, DKR_LOAD_VRAM_CPU="1", DKR_LOAD_VRAM_CHECK="1"),
+            "cpu broken": dict(base_env, DKR_LOAD_VRAM_CPU="1", DKR_LOAD_VRAM_CHECK="2")}
     res = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         jobs = {name: pool.submit(replay, head, rec, env) for name, env in runs.items()}
@@ -912,6 +915,10 @@ def check_vram(head, rec, out_dir):
     sbwrong = int(res["staged broken"].get("lv_wrong", 0))
     ok = copies > 0 and checked > 0 and wrong == 0 and bwrong > 0 and int(res["batched at the end"].get("lv_copies", 0)) > 0
     ok = ok and schecked > 0 and swrong == 0 and sbwrong > 0
+    cchecked, cwrong = int(res["cpu check"].get("lv_checked", 0)), int(res["cpu check"].get("lv_wrong", 0))
+    cbwrong = int(res["cpu broken"].get("lv_wrong", 0))
+    cjobs = int(res["cpu"].get("lv_jobs", 0))
+    ok = ok and cchecked > 0 and cwrong == 0 and cbwrong > 0 and cjobs == 0
     lines.append("| run | textures copied | GPU jobs | started early | compared | differ |")
     lines.append("|---|---|---|---|---|---|")
     for name in runs:
@@ -929,7 +936,11 @@ def check_vram(head, rec, out_dir):
     if schecked == 0 or swrong or sbwrong == 0:
         lines.append("**Staged copies (DKR_LOAD_VRAM_STAGE): compared %d, %d differ; broken on purpose %d.**"
                      % (schecked, swrong, sbwrong))
+    if cchecked == 0 or cwrong or cbwrong == 0 or cjobs:
+        lines.append("**CPU copies (DKR_LOAD_VRAM_CPU): %d GPU jobs, compared %d, %d differ; broken on purpose %d.**"
+                     % (cjobs, cchecked, cwrong, cbwrong))
     if ok:
+        lines.append("CPU copies: 0 GPU jobs; compared %d, 0 differ, broken on purpose reported %d." % (cchecked, cbwrong))
         lines.append("Staged copies: %d GPU jobs (batched %d); compared %d, 0 differ, broken on purpose reported %d."
                      % (int(res["staged"].get("lv_jobs", 0)), int(res["batched"].get("lv_jobs", 0)), schecked, sbwrong))
         lines.append("Batched copies (%d textures, %d started during the load) hold their sources' bytes: the check "
