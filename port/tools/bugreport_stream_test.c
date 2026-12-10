@@ -35,6 +35,16 @@ void plat_sleep_ns(unsigned long long ns) {
     sSleeps++; // DKR_NET_YIELD's pauses
 }
 
+/* P88 heap census (plat.h): nothing to walk here. */
+void plat_heap_census(const char *when) {
+    (void) when;
+}
+
+void plat_heap_name(const void *block, const char *name) {
+    (void) block;
+    (void) name;
+}
+
 static int sFailAt; // Breadcrumb test: the request number (from 1) that fails, 0 none
 static int sRequests;
 static int sOomFrom, sOomCount, sBadAt, sSecondParts; // Retry test (DKR_NET_RETRY, DKR_NET_KEEP_GOING)

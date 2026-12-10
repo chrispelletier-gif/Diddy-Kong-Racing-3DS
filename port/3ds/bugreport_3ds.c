@@ -525,6 +525,14 @@ static unsigned long largest_block_kb(void) {
     return low;
 }
 
+/* P88: the heap census's short form under a send_errors.txt line (nothing when DKR_HEAP_CENSUS=0). */
+static void census_line(FILE *file) {
+    static char text[400];
+    if (plat_heap_census_text(text, sizeof(text))) {
+        fprintf(file, "  %s\n", text);
+    }
+}
+
 /* bugreport.c's breadcrumb text (send_trace.txt, send_errors.txt). */
 static void trace_extra(char *out, size_t size) {
     char curl[200];
@@ -579,11 +587,13 @@ static int send_report_to(const ReportConfig *config, const char *issue, Report 
     BugReportConfig send;
     int status;
 
+    plat_heap_census("before a send");
     if (net_3ds_begin(result, resultSize) != 0) {
         FILE *file = fopen(DATA_DIR "/send_errors.txt", "a");
         if (file != NULL) {
             fprintf(file, "not sent %s: %s (heap free %lu KB, largest block %lu KB)\n", report->title, result,
                     heap_free_kb(), largest_block_kb());
+            census_line(file);
             fclose(file);
         }
         keep_pending(config, report);
@@ -623,6 +633,7 @@ static int send_and_show_to(const ReportConfig *config, const char *issue, Repor
             if (file != NULL) {
                 fprintf(file, "not sent %s: %s (heap free %lu KB, largest block %lu KB)\n", report->title, result,
                         heap_free_kb(), largest_block_kb());
+                census_line(file);
                 fclose(file);
             }
         }
@@ -1306,6 +1317,7 @@ static void send_test_results(void) {
                 fprintf(file, "results not sent %s (issue %s): %s (heap free %lu KB, largest block %lu KB)\n", sTitle,
                         issue[0] != '\0' ? issue : "new", result[0] != '\0' ? result : "no reason given",
                         heap_free_kb(), largest_block_kb());
+                census_line(file);
                 fclose(file);
             }
         }

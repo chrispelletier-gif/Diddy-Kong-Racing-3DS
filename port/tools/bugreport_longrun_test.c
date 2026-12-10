@@ -82,6 +82,16 @@ void plat_sleep_ns(unsigned long long ns) {
     (void) ns;
 }
 
+/* P88 heap census (plat.h): nothing to walk here. */
+void plat_heap_census(const char *when) {
+    (void) when;
+}
+
+void plat_heap_name(const void *block, const char *name) {
+    (void) block;
+    (void) name;
+}
+
 /* The files of a run 9 report over 50 KB (their sizes as sent). */
 #define FILES 5
 static const char *const sNames[FILES] = { "autorun_results.csv", "switch_bench_results.csv", "autorun_drawmix.csv",

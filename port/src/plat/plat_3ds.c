@@ -1337,10 +1337,154 @@ void plat_log_copy_to(const char *path) {
 
 void plat_log_memory(const char *when) {
     struct mallinfo info = mallinfo();
+    plat_heap_census(when);
     plat_log("memory %s: gpu free %lu KB, heap free %lu KB (in use %lu KB), texture failures %u", when,
              (unsigned long) (linearSpaceFree() / 1024),
              (unsigned long) ((info.fordblks + (__ctru_heap_size - info.arena)) / 1024),
              (unsigned long) (info.uordblks / 1024), gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED]);
+}
+
+/*
+ * P88 heap census (plat.h). newlib's malloc is dlmalloc: its chunks run without gaps from the first one (at
+ * __malloc_sbrk_base) to the "top" chunk (__malloc_av_[2]); heap_walk.h walks them, holding malloc's lock so no
+ * thread changes them meanwhile. The text is built under the lock in a static buffer (nothing allocated), then logged.
+ */
+#include "heap_walk.h"
+extern void *__malloc_av_[];
+extern char *__malloc_sbrk_base;
+extern void __malloc_lock(struct _reent *);
+extern void __malloc_unlock(struct _reent *);
+
+#define HEAP_NAMES 16
+static const void *sHeapNameBlock[HEAP_NAMES];
+static const char *sHeapNameText[HEAP_NAMES];
+
+void plat_heap_name(const void *block, const char *name) {
+    int i, empty = -1;
+    for (i = 0; i < HEAP_NAMES; i++) {
+        if (sHeapNameBlock[i] == block || (block == NULL && sHeapNameText[i] == name)) {
+            sHeapNameBlock[i] = block;
+            sHeapNameText[i] = block != NULL ? name : NULL;
+            return;
+        }
+        if (sHeapNameBlock[i] == NULL && empty < 0) {
+            empty = i;
+        }
+    }
+    if (block != NULL && empty >= 0) {
+        sHeapNameBlock[empty] = block;
+        sHeapNameText[empty] = name;
+    }
+}
+
+static const char *heap_block_name(uintptr_t data) {
+    int i;
+    for (i = 0; i < HEAP_NAMES; i++) {
+        if (sHeapNameBlock[i] != NULL && (uintptr_t) sHeapNameBlock[i] >= data &&
+            (uintptr_t) sHeapNameBlock[i] < data + 64) { /* memalign's block starts a little before what it gives */
+            return sHeapNameText[i];
+        }
+    }
+    return NULL;
+}
+
+typedef struct HeapCensus {
+    HeapWalk walk;
+    struct mallinfo info;
+    unsigned long untouchedKb; /* Heap memory malloc has not asked sbrk for yet */
+    int checked, wrong;
+} HeapCensus;
+
+static int heap_census_take(HeapCensus *c) {
+    uintptr_t base, top;
+    int check = plat_switch("DKR_HEAP_CENSUS_CHECK", 1);
+    __malloc_lock(_REENT);
+    c->info = mallinfo(); /* Takes the same (recursive) lock */
+    base = (uintptr_t) __malloc_sbrk_base;
+    top = (uintptr_t) __malloc_av_[2];
+    if (base == (uintptr_t) -1 || base == 0 || top < base) {
+        __malloc_unlock(_REENT);
+        return 0;
+    }
+    base = (base + 7) & ~(uintptr_t) 7;
+    heap_walk(base, top, check == 2, &c->walk);
+    __malloc_unlock(_REENT);
+    c->untouchedKb = (unsigned long) ((__ctru_heap_size - c->info.arena) / 1024);
+    c->checked = check != 0;
+    /* malloc's totals: arena = every byte taken from sbrk, fordblks = free (bins + top). */
+    c->wrong = c->checked && (!c->walk.ok || c->walk.freeBytes != (uint32_t) c->info.fordblks ||
+                              c->walk.usedBytes + c->walk.freeBytes != (uint32_t) c->info.arena);
+    return 1;
+}
+
+static void heap_census_biggest(const HeapCensus *c, char *out, size_t size) {
+    size_t used = 0;
+    int i;
+    out[0] = '\0';
+    for (i = 0; i < HEAP_WALK_BIG && c->walk.bigSize[i] != 0 && used + 1 < size; i++) {
+        const char *name = heap_block_name(c->walk.bigAddr[i]);
+        int n = snprintf(out + used, size - used, "%s%s %lu KB", i > 0 ? ", " : "", name != NULL ? name : "?",
+                         (unsigned long) (c->walk.bigSize[i] / 1024));
+        if (n < 0) {
+            break;
+        }
+        used += (size_t) n;
+    }
+}
+
+int plat_heap_census_text(char *out, unsigned int size) {
+    HeapCensus c;
+    char big[160];
+    if (size > 0) {
+        out[0] = '\0';
+    }
+    if (size == 0 || !plat_switch("DKR_HEAP_CENSUS", 1) || !heap_census_take(&c)) {
+        return 0;
+    }
+    heap_census_biggest(&c, big, sizeof(big));
+    snprintf(out, size, "heap walk: %lu KB in use in %lu blocks, %lu KB free in %lu pieces, largest free %lu KB, "
+                        "top %lu KB + %lu KB untouched; biggest %s%s",
+             (unsigned long) (c.walk.usedBytes / 1024), (unsigned long) c.walk.usedCount,
+             (unsigned long) (c.walk.freeBytes / 1024), (unsigned long) c.walk.freeCount,
+             (unsigned long) (c.walk.largestFree / 1024), (unsigned long) (c.walk.topBytes / 1024), c.untouchedKb, big,
+             c.wrong ? " (walk check WRONG)" : "");
+    return 1;
+}
+
+void plat_heap_census(const char *when) {
+    static const char *const sClass[HEAP_WALK_CLASSES] = { "<1K", "<16K", "<64K", "<256K", "<1M", "1M+" };
+    HeapCensus c;
+    char big[200], classes[200];
+    size_t used = 0;
+    int i;
+    if (!plat_switch("DKR_HEAP_CENSUS", 1)) {
+        return;
+    }
+    if (!heap_census_take(&c)) {
+        plat_log("heap census %s: malloc has not started", when);
+        return;
+    }
+    heap_census_biggest(&c, big, sizeof(big));
+    classes[0] = '\0';
+    for (i = 0; i < HEAP_WALK_CLASSES && used + 1 < sizeof(classes); i++) {
+        int n = snprintf(classes + used, sizeof(classes) - used, "%s%s %lu x %lu KB", i > 0 ? ", " : "", sClass[i],
+                         (unsigned long) c.walk.classCount[i], (unsigned long) (c.walk.classBytes[i] / 1024));
+        if (n < 0) {
+            break;
+        }
+        used += (size_t) n;
+    }
+    plat_log("heap census %s: %lu KB in use in %lu blocks, %lu KB free in %lu pieces, largest free %lu KB, top %lu KB "
+             "+ %lu KB untouched (could give %lu KB in one block); check: %s",
+             when, (unsigned long) (c.walk.usedBytes / 1024), (unsigned long) c.walk.usedCount,
+             (unsigned long) (c.walk.freeBytes / 1024), (unsigned long) c.walk.freeCount,
+             (unsigned long) (c.walk.largestFree / 1024), (unsigned long) (c.walk.topBytes / 1024), c.untouchedKb,
+             (unsigned long) ((c.walk.largestFree > c.walk.topBytes ? c.walk.largestFree / 1024
+                                                                    : c.walk.topBytes / 1024 + c.untouchedKb)),
+             !c.checked ? "off" : !c.wrong ? "0 wrong (walk matches malloc's totals)"
+                          : !c.walk.ok    ? "WRONG (the walk met a broken block)"
+                                          : "WRONG (the walk does not match malloc's totals)");
+    plat_log("heap census %s: in use by size %s; biggest %s", when, classes, big);
 }
 
 void plat_log(const char *fmt, ...) {

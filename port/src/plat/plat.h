@@ -257,6 +257,17 @@ void plat_log_keep(void) __attribute__((cold));
 void plat_log_copy_to(const char *path) __attribute__((cold));
 /* Logs free memory (3DS: GPU-readable and heap) or memory in use (PC), so a leak shows from load to load. */
 void plat_log_memory(const char *when) __attribute__((cold));
+/*
+ * P88 heap census (DKR_HEAP_CENSUS, default 1; 3DS only, the PC logs nothing): one walk over the C heap's blocks,
+ * logged as "heap census <when>: ..." with what is in use and free, in how many pieces, the largest free piece, use by
+ * size class and the biggest blocks (named when plat_heap_name knows them). DKR_HEAP_CENSUS_CHECK (default 1) compares
+ * the walk with malloc's own totals; 2 is rule K6's break (the walk leaves a block out) and must say WRONG.
+ * plat_heap_census_text gives a short form for send_errors.txt; it returns 0 (and leaves out empty) when off.
+ */
+void plat_heap_census(const char *when) __attribute__((cold));
+int plat_heap_census_text(char *out, unsigned int size) __attribute__((cold));
+/* Names a heap block for the census's biggest-blocks list (up to 16 names; NULL block forgets the name). */
+void plat_heap_name(const void *block, const char *name) __attribute__((cold));
 
 /*
  * 3DS only: closing the application. The game's threads keep running until the process ends, so the renderer stops

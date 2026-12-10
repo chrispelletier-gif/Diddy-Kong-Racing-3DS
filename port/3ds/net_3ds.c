@@ -83,6 +83,7 @@ void net_3ds_reserve(void) {
     LightLock_Lock(&sLock);
     if (sSocBuffer == NULL && plat_old_3ds() && soc_keep()) {
         sSocBuffer = memalign(0x1000, 0x80000);
+        plat_heap_name(sSocBuffer, "socket buffer");
         sSocSize = sSocBuffer != NULL ? 0x80000 : 0;
         plat_log("network: socket buffer %lu KB kept from start-up%s", (unsigned long) (sSocSize / 1024),
                  sSocBuffer != NULL ? "" : " (did not fit)");
@@ -217,6 +218,7 @@ int net_3ds_begin(char *error, size_t errorSize) {
         int made = sSocBuffer == NULL;
         while (sSocBuffer == NULL && socSize >= 0x40000) {
             sSocBuffer = memalign(0x1000, socSize);
+            plat_heap_name(sSocBuffer, "socket buffer");
             if (sSocBuffer == NULL) {
                 socSize /= 2;
             } else {
@@ -228,6 +230,7 @@ int net_3ds_begin(char *error, size_t errorSize) {
             status = -1;
         } else if (R_FAILED(socInit(sSocBuffer, sSocSize))) {
             free(sSocBuffer);
+            plat_heap_name(NULL, "socket buffer");
             sSocBuffer = NULL;
             sSocSize = 0;
             snprintf(error, errorSize, "could not start the network");
@@ -271,6 +274,7 @@ void net_3ds_end(void) {
         socExit();
         if (!soc_keep()) {
             free(sSocBuffer);
+            plat_heap_name(NULL, "socket buffer");
             sSocBuffer = NULL;
             sSocSize = 0;
         }

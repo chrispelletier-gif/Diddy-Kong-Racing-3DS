@@ -216,6 +216,7 @@ s32 port_rom_load(const char *path) {
         return PORT_ROM_DAMAGED;
     }
     sRomData = data;
+    plat_heap_name(data, "ROM");
     sRomSize = size;
     sAssetsLutStart = lutStart;
     sAssetsLutEnd = lutEnd;

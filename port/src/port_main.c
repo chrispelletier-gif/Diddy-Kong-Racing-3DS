@@ -48,6 +48,7 @@ void port_main_pool_init(void) {
         if (raw == NULL) {
             port_fatal("no memory for the game's pool (%u KB)", (unsigned) (gPortMainPoolSize / 1024));
         }
+        plat_heap_name(raw, "game pool");
         gPortMainPool = (u8 *) (((uintptr_t) raw + 63) & ~(uintptr_t) 63);
         bzero(gPortMainPool, gPortMainPoolSize);
     }

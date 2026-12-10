@@ -425,6 +425,7 @@ static void out_of_memory(char *result, size_t resultSize, const char *what, siz
     snprintf(sOomText, sizeof(sOomText), "out of memory (%s, %lu bytes%s%s)", what, (unsigned long) bytes,
              extra[0] != '\0' ? "; at that moment " : "", extra);
     snprintf(result, resultSize, "%s", sOomText);
+    plat_heap_census("at a send's out of memory"); /* P88: log.txt gets what held the heap */
 }
 
 /*
@@ -463,6 +464,7 @@ static int sUseFixed;
 int bugreport_reserve_buffers(void) {
     if (sFixed == NULL) {
         sFixed = malloc(sizeof(SendBuffers));
+        plat_heap_name(sFixed, "send buffers");
     }
     return sFixed != NULL ? (int) (sizeof(SendBuffers) / 1024) : 0;
 }
@@ -483,6 +485,7 @@ static volatile int sBodyKeepBusy;
 int bugreport_reserve_body(void) {
     if (sBodyKeep == NULL) {
         sBodyKeep = malloc(BODY_KEEP_BYTES);
+        plat_heap_name(sBodyKeep, "report text");
     }
     return sBodyKeep != NULL ? BODY_KEEP_BYTES / 1024 : 0;
 }
