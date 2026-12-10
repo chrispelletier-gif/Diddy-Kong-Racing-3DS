@@ -216,6 +216,47 @@ void __system_allocateHeaps(void) {
 }
 #endif
 
+/*
+ * P88 Memory saver test (Test run page, menu_3ds.c): the next start, once, runs with the memory the game holds cut
+ * down, then the quick test, whose results report carries the log's census lines. The game pool 4 MB instead of 8
+ * (DKR_POOL_KB; a full pool overflows to the C heap) with its high-water check, the ROM copy trimmed after each load
+ * (DKR_ROM_TRIM 2: the padding and, once the DSP voices hold every sample, the sound data) with its byte check, and
+ * the heap census at each load's end. Boot-only switches, so a restart; the armed file goes before anything runs, so
+ * a crash does not repeat it.
+ */
+static void memtest_path(char *out, size_t size) {
+    snprintf(out, size, "%s/memtest_armed.txt", plat_data_dir());
+}
+
+void memtest_arm(void) {
+    char path[256];
+    memtest_path(path, sizeof(path));
+    plat_save_file(path, "1\n", 2);
+    plat_log("Memory saver test: armed by the Test run button, runs at the next start");
+}
+
+void port_autorun_request(long start);
+
+static void memtest_boot(void) {
+    char path[256];
+    FILE *file;
+    memtest_path(path, sizeof(path));
+    file = fopen(path, "r");
+    if (file == NULL) {
+        return;
+    }
+    fclose(file);
+    remove(path);
+    plat_override_switch("DKR_POOL_KB", 4096);
+    plat_override_switch("DKR_POOL_HWM_CHECK", 1);
+    plat_override_switch("DKR_ROM_TRIM", 2);
+    plat_override_switch("DKR_ROM_TRIM_CHECK", 1);
+    plat_override_switch("DKR_HEAP_CENSUS", 1);
+    plat_override_switch("DKR_HEAP_CENSUS_CHECK", 1);
+    plat_log("Memory saver test: pool 4096 KB, ROM trim 2, checks on; the quick test starts at the title");
+    port_autorun_request(3);
+}
+
 int main(int argc, char **argv) {
 
     {
@@ -239,6 +280,7 @@ int main(int argc, char **argv) {
     plat_3ds_console_line("Saves and settings: sdmc:/3ds/dkr/");
     // The network's buffer, before the game fills the heap (Old 3DS, DKR_NET_SOC_KEEP; debug builds).
     bugreport_reserve_network();
+    memtest_boot();
 
     port_boot();
     // Loaded here, before the menu's thread can read or change them.

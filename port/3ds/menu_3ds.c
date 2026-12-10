@@ -452,7 +452,7 @@ static const MenuPage sScreenPage = {
  * S8 / P39, gpu_interp.inc), a setting tried in play (left / right), never an env.txt line. The slim track shader row
  * (DKR_TRACK_SLIM with DKR_PROG_SWITCH, the race 19 freeze fix) is one too: off, with the light program switch, or
  * with the command list split before each switch (the freeze diagnosis); each way has its own hang marker. */
-#define TEST_ROWS 18
+#define TEST_ROWS 19
 #define TEST_SHELVED 7
 #define TEST_GS_LADDER 11
 #define TEST_60_MODE 12
@@ -463,6 +463,8 @@ static const MenuPage sScreenPage = {
 void bugreport_send_test(int count);
 #define TEST_SEND_LONG 17 // Long send test (bugreport_3ds.c): a 200-race-sized results set sent 3 times in a row
 void bugreport_send_long_test(void);
+#define TEST_MEMORY 18 // Memory saver test (P88, main_3ds.c): restarts with the smaller pool and the trimmed ROM copy
+void memtest_arm(void);
 /* On an Old 3DS the bench batches come first (Bench 20, then Bench 1 to 12, 16 to 19 and 21, port_autorun.c enum
  * BenchBatch: the switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a
  * row's number among those, or -1 - the batch's index for a batch. */
@@ -536,7 +538,7 @@ static const char *test_label_row(int i) {
                                                    "Lean full test", "GS freeze test",
                                                    "60 fps mode (Old 3DS)", "60 fps: far karts simpler",
                                                    "60 Hz picture", "Slim track shader", "Send test 6x",
-                                                   "Long send test" };
+                                                   "Long send test", "Memory saver test" };
     if (port_autorun_enabled()) {
         return "Stop the test run";
     }
@@ -595,7 +597,8 @@ static const char *test_hint_row(int i) {
         "Old 3DS at 30 fps, 3D off: a picture every retrace",
         "Native track's shader; split = freeze diagnosis",
         "Sends the last results 6 times, ~10-20 min",
-        "200-race-size results sent 3x, ~10 min" };
+        "200-race-size results sent 3x, ~10 min",
+        "Restarts with less memory held; quick test, ~20 min" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
         return "The results so far go out as a report";
@@ -660,6 +663,13 @@ static void test_change_row(int i, int step) {
     } else if (i == TEST_SEND6) {
         // Not a test run: the button thread sends while the game waits at the title (Old 3DS, DKR_NET_HOLD_RUN).
         bugreport_send_test(6);
+    } else if (i == TEST_MEMORY) {
+        // Armed on the SD card for the next start only (main_3ds.c memtest_boot), which then runs the quick test.
+        memtest_arm();
+        if (!envIsHomebrew()) {
+            aptSetChainloaderToSelf();
+        }
+        plat_request_quit();
     } else if (i == TEST_GS_LADDER) {
         // Armed on the SD card, so it also carries on after a power-off; a .cia starts again by itself, a .3dsx goes
         // back to the Homebrew Launcher to be started again.
