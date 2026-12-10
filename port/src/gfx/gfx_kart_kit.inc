@@ -836,6 +836,7 @@ static s32 kit_page_want(KitPlan *p, s32 i, NMat *mat, KitWant *w, KitPage *pg, 
     native_gpu_params(mat, b->textured, &st, &prm);
     tex = st.textures[0];
     if (tex == NULL || st.textures[1] != NULL || (e = atlas_entry_of(tex)) == NULL || tex->pixels == NULL ||
+        tex->hdPixels != NULL || // (G8: a texture pack's picture is drawn from its own texture, not the page)
         (tex->width & (tex->width - 1)) != 0 || (tex->height & (tex->height - 1)) != 0 || tex->width < 2 ||
         tex->height < 2) {
         return FALSE;

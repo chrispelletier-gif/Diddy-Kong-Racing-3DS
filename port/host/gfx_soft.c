@@ -279,8 +279,9 @@ void gfxb_texture_upload(GfxTexture *tex) {
     static int count, sMismatches;
     const char *dir = getenv("DKR_DUMP_TEXTURES");
     unsigned int i, n = tex->width * tex->height;
-    // The 3DS renderer stores the texture in tex->format: check that it holds every pixel exactly.
-    for (i = 0; i < n; i++) {
+    // The 3DS renderer stores the texture in tex->format: check that it holds every pixel exactly. (Not a texture
+    // pack's picture, G8: that is stored as near as the format gets.)
+    for (i = 0; i < n && tex->hdPixels == NULL; i++) {
         unsigned int c = tex->pixels[i];
         if (gfx_texel_decode(gfx_texel_encode(c, tex->format), tex->format) != c) {
             if (sMismatches++ < 20) {
@@ -345,7 +346,8 @@ static void free_mips(GfxTexture *tex) {
 /* Like the 3DS (gfx_wants_mipmaps), halved down to 8 on the short side while the size stays even. */
 static void build_mips(GfxTexture *tex) {
     SoftMips *m;
-    unsigned int w = tex->width, h = tex->height;
+    unsigned int w, h;
+    const unsigned int *image = gfx_tex_image(tex, &w, &h); // (G8: a texture pack's picture, when it has one)
     read_upgrade_settings();
     free_mips(tex);
     if (!sMipmaps || !gfx_wants_mipmaps(tex)) {
@@ -354,7 +356,7 @@ static void build_mips(GfxTexture *tex) {
     m = calloc(1, sizeof(SoftMips));
     m->w[0] = w;
     m->h[0] = h;
-    m->pixels[0] = (unsigned int *) tex->pixels;
+    m->pixels[0] = (unsigned int *) image;
     while (m->levels < MAX_MIP_LEVELS && w % 2 == 0 && h % 2 == 0 && w >= 16 && h >= 16) {
         unsigned int *next = malloc((w / 2) * (h / 2) * sizeof(unsigned int));
         gfx_mip_downsample(m->pixels[m->levels], w, h, next);
@@ -447,11 +449,13 @@ static void sample(const GfxTexture *tex, float u, float v, float dudx, float dv
     int level, k;
 
     if (m == NULL) {
-        sample_level(tex, tex->pixels, tex->width, tex->height, u, v, out);
+        unsigned int w, h;
+        const unsigned int *image = gfx_tex_image(tex, &w, &h); // (G8)
+        sample_level(tex, image, w, h, u, v, out);
         return;
     }
-    x = sqrtf(dudx * dudx * tex->width * tex->width + dvdx * dvdx * tex->height * tex->height);
-    y = sqrtf(dudy * dudy * tex->width * tex->width + dvdy * dvdy * tex->height * tex->height);
+    x = sqrtf(dudx * dudx * m->w[0] * m->w[0] + dvdx * dvdx * m->h[0] * m->h[0]);
+    y = sqrtf(dudy * dudy * m->w[0] * m->w[0] + dvdy * dvdy * m->h[0] * m->h[0]);
     rho = x > y ? x : y;
     lod = (rho > 0.0f ? log2f(rho) : 0.0f) + gfx_mip_lod_bias(tex, sSignBias) + sAaBias;
     if (lod < 0.0f) {

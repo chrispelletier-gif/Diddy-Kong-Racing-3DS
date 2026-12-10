@@ -89,7 +89,24 @@ typedef struct GfxTexture {
     void *backendData; /* Owned by the backend. */
     unsigned char atlas; /* A page of small textures (gfx_rdp.c's texture atlas): never given mipmaps */
     unsigned char kartPage; /* P86: a kart's page (gfx_kart_kit.inc): 1 no mipmaps, 2 its first smaller level only */
+    unsigned char packed; /* G8: 1 when a texture pack replaced it (hdPixels), so other upgrades leave it alone */
+    /* G8 (texture packs, plat/texpack.h): a replacement picture, hdWidth x hdHeight, drawn over the same coordinates
+     * (they are normalised). width, height and pixels stay the game's texture; the backends upload gfx_tex_image's. */
+    unsigned short hdWidth, hdHeight;
+    const unsigned int *hdPixels; /* NULL: none */
 } GfxTexture;
+
+/* The picture a backend uploads for a texture: the pack's replacement when it has one, else the game's texels. */
+static inline const unsigned int *gfx_tex_image(const GfxTexture *tex, unsigned int *w, unsigned int *h) {
+    if (tex->hdPixels != NULL) {
+        *w = tex->hdWidth;
+        *h = tex->hdHeight;
+        return tex->hdPixels;
+    }
+    *w = tex->width;
+    *h = tex->height;
+    return tex->pixels;
+}
 
 typedef struct GfxVertex {
     float x, y, z, w;
@@ -663,7 +680,8 @@ static inline int gfx_wants_mipmaps(const GfxTexture *tex) {
     if (tex->kartPage) {
         return tex->kartPage == 2 && tex->filter != GFX_FILTER_POINT;
     }
-    if (tex->filter == GFX_FILTER_POINT || tex->width < 16 || tex->height < 16 || tex->atlas) {
+    if (tex->filter == GFX_FILTER_POINT || tex->atlas ||
+        (tex->hdPixels != NULL ? tex->hdWidth < 16 || tex->hdHeight < 16 : tex->width < 16 || tex->height < 16)) {
         return 0;
     }
     if (tex->wrapS != GFX_WRAP_CLAMP && tex->wrapT != GFX_WRAP_CLAMP) {

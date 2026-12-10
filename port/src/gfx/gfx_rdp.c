@@ -873,11 +873,20 @@ static s32 sTexDyingCount;
  */
 static s32 sTexDyingMax = 64;
 
+/* An entry's decoded texels, and its replacement picture (G8: a texture pack's, or an upscaled copy). */
+static void entry_pixels_free(TexCacheEntry *e) {
+    plat_free((void *) e->tex.pixels);
+    e->tex.pixels = NULL;
+    if (e->tex.hdPixels != NULL) {
+        plat_free((void *) e->tex.hdPixels);
+        e->tex.hdPixels = NULL;
+    }
+}
+
 /* A dying entry whose free the backend has done: its pixels go and it can be used again. */
 static s32 dying_try(TexCacheEntry *e) {
     if (e->dying != 0 && gfx_split_free_done(e->dying)) {
-        plat_free((void *) e->tex.pixels);
-        e->tex.pixels = NULL;
+        entry_pixels_free(e);
         e->dying = 0;
     }
     return e->dying == 0;
@@ -910,7 +919,7 @@ static void free_entry(TexCacheEntry *e) {
     }
     OPAQUE_FLUSH();
     gfx_split_texture_free(&e->tex);
-    plat_free((void *) e->tex.pixels);
+    entry_pixels_free(e);
     e->atlasState[0] = e->atlasState[1] = 0; // Its place in a page is not given out again (see atlas_place)
     e->used = FALSE;
     e->gen++;
@@ -946,7 +955,7 @@ static void free_entry_later(TexCacheEntry *e) {
         e->dying = ticket;
         sTexDying[sTexDyingCount++] = (u16) (e - sTexCache);
     } else {
-        plat_free((void *) e->tex.pixels);
+        entry_pixels_free(e);
     }
     e->atlasState[0] = e->atlasState[1] = 0;
     e->used = FALSE;
@@ -1239,6 +1248,8 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
     e->tex.wrapT = wrapT;
     e->tex.backendData = NULL;
     e->tex.atlas = 0;
+    e->tex.hdPixels = NULL;
+    e->tex.packed = 0;
     e->atlasState[0] = e->atlasState[1] = 0;
     OPAQUE_FLUSH();
     gfx_split_texture_upload(&e->tex);
@@ -1578,7 +1589,8 @@ static inline TexCacheEntry *atlas_entry_of(const GfxTexture *tex) {
 
 /* Whether a texture can go in a page at all (worked out once for each texture and filter). */
 static s32 atlas_eligible(const GfxTexture *tex) {
-    return tex->width <= ATLAS_MAX_TEX && tex->height <= ATLAS_MAX_TEX && (tex->width & (tex->width - 1)) == 0 &&
+    // (G8: a texture with a pack picture keeps its own GPU texture; a page holds the game's texels.)
+    return tex->hdPixels == NULL && tex->width <= ATLAS_MAX_TEX && tex->height <= ATLAS_MAX_TEX && (tex->width & (tex->width - 1)) == 0 &&
            (tex->height & (tex->height - 1)) == 0 && (sAtlasOn >= 2 || !gfx_wants_mipmaps(tex));
 }
 

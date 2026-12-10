@@ -6163,7 +6163,8 @@ static GPU_TEXCOLOR gpu_texcolor(int format) {
  */
 static u32 pot_texel(const GfxTexture *tex, unsigned int pw, unsigned int ph, int resample, unsigned int px,
                      unsigned int py) {
-    unsigned int w = tex->width, h = tex->height;
+    unsigned int w, h;
+    const unsigned int *image = gfx_tex_image(tex, &w, &h); // (G8: a texture pack's picture, when it has one)
     unsigned int sx, sy;
     if (resample) {
         // pw and ph are powers of two: shifts, not the ARM11's slow software divides (one per texel).
@@ -6173,7 +6174,7 @@ static u32 pot_texel(const GfxTexture *tex, unsigned int pw, unsigned int ph, in
         sx = (px < w) ? px : w - 1;
         sy = (py < h) ? py : h - 1;
     }
-    return tex->pixels[sy * w + sx];
+    return image[sy * w + sx];
 }
 
 /* The same texel in the GPU format's bits. */
@@ -6361,7 +6362,7 @@ static int sSlowUpload = -1;
             for (r = 0; r < 8; r++) {                                                                                  \
                 unsigned int py_ = ty + r;                                                                             \
                 unsigned int sy_ = resample ? (py_ * h) >> shiftH : (py_ < h ? py_ : h - 1);                          \
-                rows_[r] = tex->pixels + sy_ * w;                                                                      \
+                rows_[r] = image + sy_ * w;                                                                            \
             }                                                                                                          \
             for (tx = 0; tx < pw; tx += 8, out_ += 64) {                                                               \
                 unsigned int cols_[8];                                                                                 \
@@ -6378,7 +6379,8 @@ static int sSlowUpload = -1;
 
 static void upload_level0(u8 *data, const GfxTexture *tex, int format, unsigned int pw, unsigned int ph,
                           int resample) {
-    unsigned int w = tex->width, h = tex->height, tx, ty, r, i;
+    unsigned int w, h, tx, ty, r, i;
+    const unsigned int *image = gfx_tex_image(tex, &w, &h); // (G8)
     unsigned int shiftW = __builtin_ctz(pw), shiftH = __builtin_ctz(ph);
     switch (format) {
         case GFX_TEXFMT_RGBA5551:
@@ -6400,8 +6402,11 @@ static void upload_level0(u8 *data, const GfxTexture *tex, int format, unsigned 
 void gfxb_texture_upload(GfxTexture *tex) {
     tex_cache_dirty(); // gpu_cuts.inc
     C3DTexture *t = (C3DTexture *) tex->backendData;
-    unsigned int w = tex->width, h = tex->height;
-    unsigned int pw = next_pot(w), ph = next_pot(h);
+    unsigned int w, h;
+    unsigned int pw, ph;
+    (void) gfx_tex_image(tex, &w, &h); // (G8: the GPU copy is the size of the texture pack's picture, when it has one)
+    pw = next_pot(w);
+    ph = next_pot(h);
     int resample = (tex->wrapS != GFX_WRAP_CLAMP && pw != w) || (tex->wrapT != GFX_WRAP_CLAMP && ph != h);
     int format = gpu_format(tex);
     int levels = mip_levels(tex, pw, ph);
@@ -9498,8 +9503,7 @@ static inline void walk_tex_scales(const GfxTexture *tex, float *scaleU, float *
         *scaleV = 1.0f;
         return;
     }
-    w = tex->width;
-    h = tex->height;
+    (void) gfx_tex_image(tex, &w, &h); // (G8: as gfxb_texture_upload sized the GPU copy)
     pw = next_pot(w);
     ph = next_pot(h);
     resample = (tex->wrapS != GFX_WRAP_CLAMP && pw != w) || (tex->wrapT != GFX_WRAP_CLAMP && ph != h);

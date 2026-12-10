@@ -382,8 +382,16 @@ void __wrap_gfxb_texture_upload(GfxTexture *tex) {
         unsigned int id = map_get(tex);
         put_op(REC_TEXTURE_UPLOAD);
         put_s32((int) (id != 0 ? id : map_new(tex)));
-        put_texture(tex);
-        put(tex->pixels, 4 * (size_t) tex->width * tex->height);
+        {
+            // (G8: a texture pack's picture is recorded as the texture, at its own size.)
+            GfxTexture image = *tex;
+            unsigned int w, h;
+            image.pixels = gfx_tex_image(tex, &w, &h);
+            image.width = w;
+            image.height = h;
+            put_texture(&image);
+            put(image.pixels, 4 * (size_t) w * h);
+        }
     }
     __real_gfxb_texture_upload(tex);
 }
