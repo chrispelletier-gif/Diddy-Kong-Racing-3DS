@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "plat/bottom_screen.h"
+#include "plat/controls.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
 
@@ -514,6 +515,35 @@ void host_bottom_preview(const char *dir) {
         bs_set_buttons(sMenuButtons, 3);
     }
     save(dir, "4_controls");
+
+    {
+        /* GP2: the real Controls rows around the D-Pad steering row, with it on (Smooth): the D-Pad rows read Steering. */
+        int i, first = -1;
+        char value[48];
+        memset(&menu, 0, sizeof(menu));
+        tabs(&menu, 2, 10);
+        snprintf(menu.title, sizeof(menu.title), "Controls");
+        snprintf(menu.pages, sizeof(menu.pages), "2/2");
+        for (i = 0; i < controls_option_count(); i++) {
+            if (strcmp(controls_option_label(i), "D-Pad steering") == 0) {
+                first = i;
+            }
+        }
+        controls_option_change(first, 1); /* Off -> Smooth */
+        for (i = first - 4; i <= first; i++) {
+            controls_option_value(i, value, sizeof(value));
+            row(&menu, controls_option_label(i), value, "");
+        }
+        menu.picked = 4;
+        snprintf(menu.note, sizeof(menu.note), "Tap a value's arrows to change it");
+        bs_show_menu(&menu);
+        {
+            static const char *const sMenuButtons[3] = { "Close", "-Prev", "Next" };
+            bs_set_buttons(sMenuButtons, 3);
+        }
+        save(dir, "4_controls_dpad");
+        controls_option_change(first, -1); /* Back to Off. */
+    }
 
     memset(&menu, 0, sizeof(menu));
     tabs(&menu, 9, 10);
