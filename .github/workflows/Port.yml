@@ -542,6 +542,50 @@ jobs:
         run: |
           DKR_BENCH_OVERRIDE_CHECK=1 port/build/host/dkr
           DKR_BENCH_OVERRIDE_CHECK=1 DKR_HOST_OLD3DS=1 port/build/host/dkr
+      - name: Texture pack loader and its cache check (G8)
+        # The dumper (DKR_TEX_DUMP) writes two levels' textures under the names a pack uses; that folder is then used
+        # as a pack: every texture must find its picture again (the Rice CRC both ways), none unreadable, and
+        # DKR_TEX_PACK_CHECK makes the pictures read from the pack's cache file again from their PNG files (0 differ).
+        # Rule K6: =2 changes one texel of one cached picture, and must be reported.
+        run: |
+          d="$RUNNER_TEMP/texpack"; rm -rf "$d"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+          (cd "$d" && DKR_DATA_DIR=. DKR_LOCKSTEP=1 DKR_FRAMES=900 DKR_WARP=8,29 DKR_TEX_DUMP=1 \
+            "$GITHUB_WORKSPACE/port/build/host/dkr" > dump.txt 2>&1) || true
+          n=$(ls "$d/textures-dump" 2>/dev/null | wc -l)
+          [ "$n" -ge 200 ] || { echo "::error::The texture dumper (DKR_TEX_DUMP) wrote $n pictures, 200 or more expected."; exit 1; }
+          mkdir -p "$d/textures" && mv "$d/textures-dump" "$d/textures/ci-pack"
+          for c in 1 2; do
+            (cd "$d" && DKR_DATA_DIR=. DKR_LOCKSTEP=1 DKR_FRAMES=900 DKR_WARP=8,29 DKR_TEX_PACK=1 DKR_TEX_PACK_CHECK=$c \
+              "$GITHUB_WORKSPACE/port/build/host/dkr" > log$c.txt 2>&1) || true
+            grep -a "^texture pack: " "$d/log$c.txt" | tail -1 | tee "$d/last$c.txt"
+          done
+          grep -Eq "texture pack: [1-9][0-9]* of [0-9]+ textures replaced .* 0 unreadable.*; check [1-9][0-9]*, 0 differ" "$d/last1.txt" || { echo "::error::The texture pack cache check replaced nothing, ran no checks or found a difference."; exit 1; }
+          grep -Eq "; check [1-9][0-9]*, [1-9][0-9]* differ" "$d/last2.txt" || { echo "::error::The texture pack cache check broken on purpose (DKR_TEX_PACK_CHECK=2) reported nothing."; exit 1; }
+
+      - name: Graphics upgrades self-checks (G7-G25, New 3DS)
+        # Every upgrade on (GX_ALL=1) on Whale Bay for 1,500 frames (reflections start after ~1,300): DKR_GX_TEX_CHECK
+        # makes each upgraded texture again and compares, DKR_GX_FX_CHECK measures the reflection pieces against the
+        # slow sum; both must say 0 wrong. port/tools/gx_pixels_test.c checks the filters on flat and see-through
+        # pictures. Rule K6: =2 breaks both checks on purpose, and they must report it.
+        run: |
+          gcc -Wall -Werror -std=gnu99 -Iport/src -Iport/src/gfx -o "$RUNNER_TEMP/gx_pixels_test" port/tools/gx_pixels_test.c && "$RUNNER_TEMP/gx_pixels_test"
+          for c in 1 2; do
+            d="$RUNNER_TEMP/gxcheck$c"; mkdir -p "$d"; ln -sf "$RUNNER_TEMP/rom/baserom.z64" "$d/baserom.z64"
+            (cd "$d" && DKR_DATA_DIR=. DKR_LOCKSTEP=1 DKR_FRAMES=1500 DKR_WARP=8 GX_ALL=1 DKR_GX_TEX_CHECK=$c \
+              DKR_GX_FX_CHECK=$c "$GITHUB_WORKSPACE/port/build/host/dkr" > log.txt 2>&1) || true
+            grep -a "^gx textures: \|^gx reflections check: " "$d/log.txt" | tail -2 | tee "$d/last.txt"
+          done
+          grep -Eq "check: 0 of [1-9][0-9]* drawn" "$RUNNER_TEMP/gxcheck1/last.txt" || { echo "::error::The texture upgrade check ran no checks or found a difference."; exit 1; }
+          grep -Eq "check: [1-9][0-9]* pieces measured, 0 wrong" "$RUNNER_TEMP/gxcheck1/last.txt" || { echo "::error::The reflections check measured nothing or found a difference."; exit 1; }
+          grep -Eq "check: [1-9][0-9]* of [0-9]+ drawn" "$RUNNER_TEMP/gxcheck2/last.txt" || { echo "::error::The texture upgrade check broken on purpose (DKR_GX_TEX_CHECK=2) reported nothing."; exit 1; }
+          grep -Eq "measured, [1-9][0-9]* wrong" "$RUNNER_TEMP/gxcheck2/last.txt" || { echo "::error::The reflections check broken on purpose (DKR_GX_FX_CHECK=2) reported nothing."; exit 1; }
+
+      - name: Heap census walk (P88)
+        # port/tools/heap_walk_test.c: the census walk over a hand-made dlmalloc heap finds every block, its K6 break
+        # (a block left out) says WRONG, and a smashed header stops the walk.
+        run: |
+          gcc -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/heap_walk_test" port/tools/heap_walk_test.c && "$RUNNER_TEMP/heap_walk_test"
+
       - name: Native heap registry under two threads
         # Review F: DKR_NATIVE_HEAP's block registry is changed by the game thread and the background loader; two host
         # threads allocate and free at once and every block must stay its own. =2 (no lock) is the break that fails
