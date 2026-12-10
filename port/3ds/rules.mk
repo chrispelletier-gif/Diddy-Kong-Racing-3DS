@@ -97,13 +97,33 @@ $(BUILD_DIR)/dkr.3dsx: $(EXE) $(BUILD_DIR)/dkr.smdh
 	@echo "3DSX $@"
 	@$(TOOLS_BIN)/3dsxtool $(EXE) $@ --smdh=$(BUILD_DIR)/dkr.smdh
 
-# The HOME menu banner: a flat 256x128 picture and a short sound, both original art (port/3ds/cia/README.md).
-$(BUILD_DIR)/dkr.bnr: $(CIA_DIR)/banner.png $(CIA_DIR)/banner.wav
-	@$(BANNERTOOL) makebanner -i $(CIA_DIR)/banner.png -a $(CIA_DIR)/banner.wav -o $@
+# The HOME menu banner and its sound (port/3ds/cia/README.md). BANNER3D=1 (default): the 3D model banner.cgfx (the
+# vector logo as a solid, made by tools/banner3d/); BANNER3D=0: the old flat 256x128 picture banner.png.
+BANNER3D        ?= 1
+ifeq ($(BANNER3D),1)
+BANNER_ART      := $(CIA_DIR)/banner.cgfx
+BANNER_ARG      := -ci $(CIA_DIR)/banner.cgfx
+# The .cia's SMDH also says "allow 3D" (0x4) and "extended banner" (0x20), as the hardware-tested 3D banners do.
+CIA_SMDH_FLAGS  ?= 36
+else
+BANNER_ART      := $(CIA_DIR)/banner.png
+BANNER_ARG      := -i $(CIA_DIR)/banner.png
+CIA_SMDH_FLAGS  ?= 0
+endif
+$(BUILD_DIR)/dkr.bnr: $(BANNER_ART) $(CIA_DIR)/banner.wav
+	@$(BANNERTOOL) makebanner $(BANNER_ARG) -a $(CIA_DIR)/banner.wav -o $@
 
-$(BUILD_DIR)/dkr.cia: $(EXE) $(BUILD_DIR)/dkr.smdh $(BUILD_DIR)/dkr.bnr $(CIA_DIR)/dkr.rsf
+# The .3dsx keeps smdhtool's flags; the .cia's copy ORs CIA_SMDH_FLAGS into the flags word (u32 at 0x2028 = 8232;
+# the flags used fit in its low byte).
+$(BUILD_DIR)/dkr_cia.smdh: $(BUILD_DIR)/dkr.smdh
+	@cp $< $@.tmp
+	@f=$$(od -A n -t u1 -j 8232 -N 1 $< | tr -d ' '); f=$$((f | $(CIA_SMDH_FLAGS))); \
+		printf "$$(printf '\\%03o' $$f)" | dd of=$@.tmp bs=1 seek=8232 conv=notrunc status=none
+	@mv $@.tmp $@
+
+$(BUILD_DIR)/dkr.cia: $(EXE) $(BUILD_DIR)/dkr_cia.smdh $(BUILD_DIR)/dkr.bnr $(CIA_DIR)/dkr.rsf
 	@echo "CIA $@"
-	@$(MAKEROM) -f cia -o $@ -elf $(EXE) -rsf $(CIA_DIR)/dkr.rsf -icon $(BUILD_DIR)/dkr.smdh \
+	@$(MAKEROM) -f cia -o $@ -elf $(EXE) -rsf $(CIA_DIR)/dkr.rsf -icon $(BUILD_DIR)/dkr_cia.smdh \
 		-banner $(BUILD_DIR)/dkr.bnr -exefslogo -target t \
 		-DAPP_TITLE="$(APP_TITLE)" -DAPP_PRODUCT_CODE=$(CIA_PRODUCT) -DAPP_UNIQUE_ID=$(CIA_UNIQUE_ID) \
 		-major $(PORT_VERSION_MAJOR) -minor $(PORT_VERSION_MINOR) -micro $(PORT_VERSION_MICRO)
