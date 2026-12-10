@@ -6187,7 +6187,8 @@ static int mip_levels(const GfxTexture *tex, unsigned int pw, unsigned int ph) {
     if (!mipmaps_built() || !gfx_wants_mipmaps(tex)) {
         return 0;
     }
-    return C3D_TexCalcMaxLevel(pw, ph);
+    // (P86: a kart's page keeps only its first smaller level, the one its rectangles are laid out for)
+    return tex->kartPage ? 1 : C3D_TexCalcMaxLevel(pw, ph);
 }
 
 /* Sets the sampler: point or bilinear, with the mipmap levels in use or not, and their bias. */

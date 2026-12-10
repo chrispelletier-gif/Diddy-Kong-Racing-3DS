@@ -3033,6 +3033,12 @@ static s32 sKartKit;           // DKR_KART_KIT (P77): racers' opaque passes as o
 static s32 sKartKitCheck;      // DKR_KART_KIT_CHECK (test builds): 1 the check, 2 broken on purpose (K6), 3 K5's break
 static s32 sKartChunk;         // DKR_KART_CHUNK (P84 s7 #2): a kit kart's draws as one call (gfxb_draw_kart)
 static s32 sKartOneProg;       // DKR_KART_ONE_PROG (P84 s7 #2): a two-matrix kart's batches all by the two-matrix program
+static s32 sKartPage;          // DKR_KART_PAGE (P86): a kit kart's textures in one page: 1 a draw a run and cull
+                               // group, 2 a draw a run
+static s32 sKartPageCheck;     // DKR_KART_PAGE_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
+static s32 sKartPageMips = 1;  // DKR_KART_PAGE_MIPS: the page has its first smaller level
+static s32 sKartPageKeep;      // DKR_KART_PAGE_KEEP: a page's texels are kept after its upload (the PC's renderer
+                               // reads them)
 static void kit_drop_all(void);
 static void kit_log(void);
 static s32 sKartMtx2;          // DKR_KART_MTX2 (P68 step 5): two-load kart batches by the two-matrix shader
@@ -3252,6 +3258,34 @@ static COLD void read_switches_now(void) {
     // host replay: ~10 switches a kart, a third of its backend cost). Old 3DS default with
     // the chunks (Bench 30 run 97).
     sKartOneProg = plat_switch("DKR_KART_ONE_PROG", plat_old_3ds()) != 0;
+    // P86 (gfx_kart_kit.inc, "P86 kart page"): the textures a kit kart's batches read copied into one page, so a run
+    // of batches is one draw whatever their textures (a plane: ~23 draws become ~6). Default off until an Old 3DS
+    // bench.
+    sKartPage = plat_switch("DKR_KART_PAGE", 0);
+    sKartPage = sKartPage < 0 ? 0 : sKartPage > 2 ? 2 : sKartPage;
+    sKartPageMips = plat_switch("DKR_KART_PAGE_MIPS", 1) != 0;
+#ifdef __3DS__
+    sKartPageKeep = plat_switch("DKR_KART_PAGE_KEEP", 0) != 0;
+#else
+    sKartPageKeep = plat_switch("DKR_KART_PAGE_KEEP", 1) != 0;
+#endif
+#if PLAT_DEBUG_TOOLS
+    sKartPageCheck = plat_switch("DKR_KART_PAGE_CHECK", 0);
+    if (sKartPageCheck != 0) {
+        sKartPage = sKartPage == 0 ? 1 : sKartPage;
+        sKartPageKeep = 1; // (the check reads the page's texels)
+    }
+#endif
+    if (!sKartKit) {
+        sKartPage = 0;
+    }
+    {
+        static s32 sKartPageWas;
+        if (sKartPageWas != sKartPage + sKartPageMips * 4) {
+            sKartPageWas = sKartPage + sKartPageMips * 4;
+            kit_drop_all(); // (plans made for another setting: their lists and pages)
+        }
+    }
     if (sKartKit) {
         sKartMtx2 = 1;
         sKartResident = 0;
@@ -6465,6 +6499,17 @@ typedef struct NMat {
     u32 texOkFrame, texOkEpoch; // P61 W2: the frame and sTexFreeEpoch its textures were last found usable at
 } NMat;
 static NMat sNMats[NMAT_MAX];
+static u32 sNMatEpoch; // P86: moves when a material a paged kart draws with is captured or dropped (kit_page_pass)
+static u8 sNMatKart[NMAT_MAX];  // ... those materials (set by the kart page's looks)
+static u16 sNMatGen[NMAT_MAX];  // ... and how often each was (a kart whose own didn't move keeps its look:
+                                // kit_page_mats)
+#define NMAT_KART_MOVED(id)                                                                                            \
+    do {                                                                                                               \
+        if (sNMatKart[(id) & (NMAT_MAX - 1)]) {                                                                        \
+            sNMatGen[(id) & (NMAT_MAX - 1)]++;                                                                         \
+            sNMatEpoch++;                                                                                              \
+        }                                                                                                              \
+    } while (0)
 extern volatile unsigned char gPortNMatBad[];
 extern volatile unsigned short gPortNMatSeen[]; // Captures run, per material (obj_asm.c)
 
@@ -6497,6 +6542,7 @@ static s32 same_cache_texture(const GfxTexture *a, const GfxTexture *b) {
 static COLD void nmat_capture(u32 id) {
     NMat *m = &sNMats[id & (NMAT_MAX - 1)];
     s32 k;
+    NMAT_KART_MOVED(id);
     if (PLAT_DEBUG_TOOLS && UNLIKELY(sNMatDropCheck == 2) && sNMatDropBreakEpoch != plat_checks_epoch()) {
         // DKR_NMAT_DROPPED_CHECK=2 (rule K6), once a race: this capture is left unrun, as one in a list the renderer
         // never got; the check must count it (the game sent it). Dropped as a gone material is, so it's made again.
@@ -6732,6 +6778,7 @@ static NOINLINE s32 native_track_mat_ok(NMat *mat, u32 id) {
         return TRUE;
     }
     mat->valid = FALSE;
+    NMAT_KART_MOVED(id);
     gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
     sNDrawStats[2]++;
     sTrackNmatStats[2]++;
@@ -7876,6 +7923,7 @@ static NOINLINE HOT s32 native_rect(const Gfx *dl, u32 id) {
     }
     if (!nmat_textures_ok(mat)) { // P61 W2
         mat->valid = FALSE;
+        NMAT_KART_MOVED(id);
         gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
         sNDrawStats[2]++;
         return 3;
@@ -9943,6 +9991,7 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
     }
     if (!nmat_textures_ok(mat)) { // P61 W2
         mat->valid = FALSE;
+        NMAT_KART_MOVED(id);
         gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
         sNDrawStats[2]++;
         NR_CENSUS(dl - 1, CENSUS_RECORD_DROP, CENSUS_OP_DROP_TEXTURE);

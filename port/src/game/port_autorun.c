@@ -45,12 +45,10 @@
  *   DKR_AUTORUN_SWITCH_BATCH=n        Old 3DS: only bench batch n (enum BenchBatch: 1 Bench 20, 2 Bench 22, 3 Bench
  *                                     23 (stamp, rdp sound and material send checks), 4 Bench 24 (kart kit), 5 Bench
  *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD),
- *                                     8 Bench 31 (load time, race start and hub entry; was Bench 28), 9 Bench 29 (draw cost), 10 Bench
- *                                     30 (kart chunks), 11 Bench 32 (kart detail, lean)); New 3DS: 12 the 3D
- *                                     bench, 13 the Intro line check; the
- *                                     Test run menu's
- *                                     buttons start
- *                                     them on the console, no env.txt needed).
+ *                                     8 Bench 31 (load time, race start and hub entry; was Bench 28), 9 Bench 29
+ *                                     (draw cost), 10 Bench 32 (kart detail, lean), 11 the Confirm bench, 12 Bench
+ *                                     33 (kart page, lean)); New 3DS: 13 the 3D bench, 14 the Intro line check; the
+ *                                     Test run menu's buttons start them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
  *
@@ -241,6 +239,8 @@ enum BenchBatch {
     BATCH_CONFIRM,     // 2026-12-05, Confirm bench (combine build 3): build 3's Old 3DS defaults 3x on each of Whale Bay,
                        // Jungle Falls and Windmill Plains, lean, and the old kart draws once a track; its own row list
                        // (sSwitchesConfirm)
+    BATCH_KART_PAGE,   // 2026-12-10, Bench 33 (P86): the kart page (DKR_KART_PAGE) on the plane tracks, lean; its own
+                       // row list (sSwitchesKartPage)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -264,6 +264,7 @@ static const struct {
     { "Bench 29: draw cost", 1 }, // (its memo check rows draw with the sprite table shader)
     { "Bench 32: kart detail", 1 }, // (its chunk rows: the two-matrix shader, as Bench 30's)
     { "Confirm bench", 1 }, // (the usual races draw karts with the two-matrix shader: C + P are the defaults)
+    { "Bench 33: kart page", 1 }, // (karts are drawn with the two-matrix shader, as the usual races)
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
 };
@@ -716,14 +717,37 @@ static const BenchSwitch sSwitchesConfirm[] = {
       BATCH_CONFIRM },
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
-/* A batch's row list: Bench 32's and the Confirm bench's own, else the console's batch list. */
+/*
+ * Bench 33 (P86, 2026-12-10, proposals/3ds-full-detail-karts-p86-plan.md): the kart page on the two plane tracks, one
+ * full race each, profiler lean (as Bench 32, whose usual race is this one's too: full-detail karts, kit, C + P). A
+ * kit kart's textured batches of the usual material are drawn from one texture page made at its first draw: a kart
+ * is ~6 draws, not ~23 (host count, both tracks). Page 1 keeps the two cull groups as two draws (~15 a kart); page 2
+ * draws a run as one. The old model swap races once a track as the line to reach (Bench 32 run 100: Windmill Plains
+ * game core -4.0 ms, core 1 -6.2 ms, hitches 55 -> 9), not as a setting. Read per row: game core and core 1 ms,
+ * hitches a race, 1% low, and in log.txt the "kart page" line (karts drawn with a page, draws, KB of page texels).
+ * The check pair races the first track once, one lap: chk 0 wrong; its K6 break (a paged batch's coordinates one texel
+ * off, once a race) 1 wrong or more. Its own list, as Bench 32's.
+ */
+static const BenchSwitch sSwitchesKartPage[] = {
+    { "kart page 2: a run of batches is one draw", { "DKR_KART_PAGE=2", NULL }, -1, 1, 1, 0, BATCH_KART_PAGE },
+    { "kart page 1: a draw a cull group", { "DKR_KART_PAGE=1", NULL }, -1, 1, 1, 0, BATCH_KART_PAGE },
+    { "LOD_FAR 0: the old model swap (the line to reach)", { "DKR_RACER_LOD_FAR=0", NULL }, -1, 1, 1, 0,
+      BATCH_KART_PAGE },
+    { "kart page self-check (1 lap, chk: 0 wrong)", { "DKR_KART_PAGE_CHECK", "DKR_KART_PAGE=2", NULL }, 0, 1, 1, 1,
+      BATCH_KART_PAGE },
+    { "page check broken on purpose (1 lap, K6)", { "DKR_KART_PAGE_CHECK", "DKR_KART_PAGE=2", NULL }, 0, 2, 1, 1,
+      BATCH_KART_PAGE },
+    { NULL, { NULL }, 0, 0, 0, 0, 0 },
+};
+/* A batch's row list: Bench 32's, Bench 33's and the Confirm bench's own, else the console's batch list. */
 static const BenchSwitch *batch_source(s32 batch) {
     return batch == BATCH_KART_DETAIL && plat_old_3ds() ? sSwitchesKartDetail
            : batch == BATCH_CONFIRM && plat_old_3ds()   ? sSwitchesConfirm
+           : batch == BATCH_KART_PAGE && plat_old_3ds() ? sSwitchesKartPage
                                                         : BATCH_SOURCE;
 }
 /* Whether a batch's races are lean (the profiler's timing parts off): Bench 32 and the Confirm bench. */
-#define BATCH_LEAN(batch) ((batch) == BATCH_KART_DETAIL || (batch) == BATCH_CONFIRM)
+#define BATCH_LEAN(batch) ((batch) == BATCH_KART_DETAIL || (batch) == BATCH_CONFIRM || (batch) == BATCH_KART_PAGE)
 #define BATCH_FIRST (plat_old_3ds() ? 1 : BATCH_O3DS_END)
 #define BATCH_END (plat_old_3ds() ? BATCH_O3DS_END : BATCH_COUNT)
 /* The switch bench's list, and its races a track: the usual settings, then each switch flipped. */
@@ -803,7 +827,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_LEFTOVER                         ? sLeftoverTracks
            : batch == BATCH_SPRITE_HUD                       ? sSpriteHudTracks
            : batch == BATCH_RACE_START                       ? sRaceStartTracks
-           : batch == BATCH_KART_DETAIL                      ? sKartDetailTracks
+           : batch == BATCH_KART_DETAIL || batch == BATCH_KART_PAGE ? sKartDetailTracks
            : batch == BATCH_CONFIRM                          ? sConfirmTracks
            : batch == BATCH_DRAW_COST                        ? sDrawCostTracks
                                                              : sBatchTracks;
@@ -818,7 +842,8 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_LEFTOVER                         ? (s32) ARRAY_COUNT(sLeftoverTracks)
                             : batch == BATCH_SPRITE_HUD                       ? (s32) ARRAY_COUNT(sSpriteHudTracks)
                             : batch == BATCH_RACE_START                       ? (s32) ARRAY_COUNT(sRaceStartTracks)
-                            : batch == BATCH_KART_DETAIL                      ? (s32) ARRAY_COUNT(sKartDetailTracks)
+                            : batch == BATCH_KART_DETAIL || batch == BATCH_KART_PAGE
+                                ? (s32) ARRAY_COUNT(sKartDetailTracks)
                             : batch == BATCH_CONFIRM                          ? (s32) ARRAY_COUNT(sConfirmTracks)
                             : batch == BATCH_DRAW_COST                        ? (s32) ARRAY_COUNT(sDrawCostTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
@@ -4453,7 +4478,8 @@ static const char *kit_race_problem(const char *outcome) {
     static char text[160];
     const char *file;
     if (!str_equal(outcome, "finished") || sMode != MODE_SWITCH ||
-        (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM) ||
+        (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM &&
+         sBatch != BATCH_KART_PAGE) ||
         plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
         gPlatCounters[PLAT_COUNTER_KIT_KARTS] != sKitKartsStart) {
         return outcome;

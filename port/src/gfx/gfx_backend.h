@@ -88,6 +88,7 @@ typedef struct GfxTexture {
     unsigned char wrapS, wrapT;
     void *backendData; /* Owned by the backend. */
     unsigned char atlas; /* A page of small textures (gfx_rdp.c's texture atlas): never given mipmaps */
+    unsigned char kartPage; /* P86: a kart's page (gfx_kart_kit.inc): 1 no mipmaps, 2 its first smaller level only */
 } GfxTexture;
 
 typedef struct GfxVertex {
@@ -659,6 +660,9 @@ static inline unsigned int gfx_texel_bytes(int format) {
  */
 static inline int gfx_wants_mipmaps(const GfxTexture *tex) {
     unsigned int i, n = tex->width * tex->height;
+    if (tex->kartPage) {
+        return tex->kartPage == 2 && tex->filter != GFX_FILTER_POINT;
+    }
     if (tex->filter == GFX_FILTER_POINT || tex->width < 16 || tex->height < 16 || tex->atlas) {
         return 0;
     }

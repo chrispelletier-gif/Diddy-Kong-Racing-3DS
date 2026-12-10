@@ -30,6 +30,8 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          chunk way but never copied (=2): every draw's command words and registers must be the same and karts must
          have been copied; the backend's own check (DKR_KART_CHUNK_CHECK=1: every hit drawn live and compared) must
          compare karts and count 0 wrong, and broken on purpose (=2, rule K6: the camera offset unpatched) report wrong.
+         Once the renderer has DKR_KART_PAGE (P86) the same again on a record made with the kart page
+         (DKR_KART_PAGE=2: a kart is a few draws from its texture page; `kart --page`).
   vram   (P85, once the backend has DKR_LOAD_VRAM_BATCH) an Old 3DS levels record with the loads' VRAM copy calls
          (DKR_RECORD_TO_VRAM=1) replayed with the copies batched and started during the load: the backend's copy check
          (DKR_LOAD_VRAM_CHECK=1: each copy read back and compared with its source) must compare textures and count 0
@@ -40,6 +42,7 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
   backend_replay.py record --exe port/build/host/dkr --rom baserom.z64 --out RECORDS
   backend_replay.py check --records RECORDS --head HEAD_REPLAY [--base BASE_REPLAY] --out DIR [--expected]
   backend_replay.py prog --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
+  backend_replay.py kart --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR [--page]
   backend_replay.py vram --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py ci --deps DEPS --exe dkr --rom baserom.z64 --work DIR [--base-port OLD/port]
 
@@ -616,10 +619,15 @@ def check_prog(head, rec, out_dir):
 KART_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_KART_CHUNK": "1", "DKR_KART_ONE_PROG": "1"}
 
 
-def check_kart(head, rec, out_dir):
-    """The kart check (see the top). Returns (ok, report lines)."""
+KART_PAGE_RECORD_ENV = dict(KART_RECORD_ENV, DKR_KART_PAGE="2")
+
+
+def check_kart(head, rec, out_dir, page=False):
+    """The kart check (see the top). page (P86): the record was made with DKR_KART_PAGE=2, so each kart is a few draws
+    from its texture page; the same must hold. Returns (ok, report lines)."""
     os.makedirs(out_dir, exist_ok=True)
-    lines = ["### Kart chunks (DKR_KART_CHUNK): copied against drawn, Old 3DS, bench tracks", ""]
+    lines = ["### Kart chunks (DKR_KART_CHUNK)%s: copied against drawn, Old 3DS, bench tracks"
+             % (" with the kart page (DKR_KART_PAGE=2)" if page else ""), ""]
     runs = {"copied": {"DKR_KART_CHUNK": "1"}, "live": {"DKR_KART_CHUNK": "2"},
             "check": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "1"},
             "broken": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "2"}}
@@ -754,10 +762,16 @@ def has_kart_chunk(port_dir):
     return os.path.exists(os.path.join(port_dir, "3ds", "gpu_kart_chunk.inc"))
 
 
-def record_kart(exe, rom, out_dir, every=RECORD_EVERY):
+def record_kart(exe, rom, out_dir, every=RECORD_EVERY, page=False):
     frame_regression.prepare_scenarios()
     scenario = [s for s in frame_regression.SCENARIOS if s["name"] == "bench-tracks"][0]
-    return record_one(exe, rom, scenario, out_dir, every, KART_RECORD_ENV, "-kart")
+    return record_one(exe, rom, scenario, out_dir, every, KART_PAGE_RECORD_ENV if page else KART_RECORD_ENV,
+                      "-kartpage" if page else "-kart")
+
+
+def has_kart_page(port_dir):
+    with open(os.path.join(port_dir, "src", "gfx", "gfx_rdp.c")) as f:
+        return "DKR_KART_PAGE" in f.read()
 
 
 def has_prog_switch(port_dir):
@@ -814,6 +828,7 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--record", help="a kart record made before (else one is made)")
     p.add_argument("--every", type=int, default=RECORD_EVERY)
+    p.add_argument("--page", action="store_true", help="P86: recorded with the kart page (DKR_KART_PAGE=2)")
     p = sub.add_parser("vram")
     p.add_argument("--exe", required=True)
     p.add_argument("--rom", required=True)
@@ -846,8 +861,8 @@ def main():
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
     elif args.cmd == "kart":
-        rec = args.record or record_kart(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
-        ok, lines = check_kart(args.head, rec, args.out)
+        rec = args.record or record_kart(args.exe, args.rom, os.path.join(args.out, "records"), args.every, args.page)
+        ok, lines = check_kart(args.head, rec, args.out, args.page)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
     elif args.cmd == "vram":
@@ -881,6 +896,17 @@ def main():
         if has_kart_chunk(PORT_DIR):
             rec = record_kart(args.exe, args.rom, os.path.join(args.work, "records"), args.every)
             kart_ok, lines = check_kart(head, rec, out)
+            text = "\n".join(lines) + "\n"
+            with open(os.path.join(out, "report.md"), "a") as f:
+                f.write("\n" + text)
+            if os.environ.get("GITHUB_STEP_SUMMARY"):
+                with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                    f.write("\n" + text)
+            print(text)
+            ok = ok and kart_ok
+        if has_kart_chunk(PORT_DIR) and has_kart_page(PORT_DIR):
+            rec = record_kart(args.exe, args.rom, os.path.join(args.work, "records"), args.every, True)
+            kart_ok, lines = check_kart(head, rec, out, True)
             text = "\n".join(lines) + "\n"
             with open(os.path.join(out, "report.md"), "a") as f:
                 f.write("\n" + text)
