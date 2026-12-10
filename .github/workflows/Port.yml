@@ -1222,6 +1222,17 @@ jobs:
           python3 port/tools/backend_replay.py ci --deps "$RUNNER_TEMP/replay-deps" --exe port/build/host/dkr \
             --rom "$RUNNER_TEMP/rom/baserom.z64" --work "$RUNNER_TEMP/replay" $base
 
+      # A player's build (make RELEASE=1) must draw with the same defaults as the debug build the benches ran:
+      # the host build and the backend replay, each built debug and RELEASE, for a New and an Old 3DS; game-side
+      # record stats, renderer-side command words and the switches each one reads are compared. Found 2026-12-10:
+      # kart chunks and the native track were off in player builds. See port/tools/release_switch_check.py
+      # (rule K6: its two breaks and what they reported are in its header).
+      - name: Player's build draws as the debug build (release_switch_check.py)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 port/tools/release_switch_check.py --rom "$RUNNER_TEMP/rom/baserom.z64" \
+            --deps "$RUNNER_TEMP/replay-deps" --work "$RUNNER_TEMP/release-check" --jobs "$(nproc)"
+
       # P65 (proposals/3ds-custom-shader-plan.md): the shader blob run on a simulated PICA200 (port/tools/pica_sim.py,
       # 24-bit floats): the slim track shader (track.v.pica) must give the same outputs as transform.v.pica for unlit
       # draws, and the wave shader (waves.v.pica) the game's own sums for a wave vertex (port/tools/pica_wave_check.py).
@@ -1250,6 +1261,7 @@ jobs:
             ${{ runner.temp }}/replay/out/state-diff.txt
             ${{ runner.temp }}/replay/out/raw-diff.txt
             ${{ runner.temp }}/replay/out/walk-diff.txt
+            ${{ runner.temp }}/release-check/report.md
           if-no-files-found: ignore
           retention-days: 7
 
