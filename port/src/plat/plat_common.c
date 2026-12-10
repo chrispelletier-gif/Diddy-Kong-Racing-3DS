@@ -429,7 +429,46 @@ static int o3ds_60_default(const char *name, int *value) {
     return 0;
 }
 
+#ifndef __3DS__
+/*
+ * DKR_SWITCH_LIST=file (PC builds only): every switch read that misses plat_switch's cache is written there as
+ * "name fallback value". port/tools/release_switch_check.py runs a debug build and a player's build (RELEASE=1) with
+ * it and compares the two lists, so that a default can't be compiled out of the player's build unnoticed (as the
+ * Old 3DS's kart chunks were, 985af9a to b0bfa08).
+ */
+static void switch_list_note(const char *name, int fallback, int value) {
+    static FILE *volatile sFile;
+    static volatile int sState; // 0 not looked at, 1 off, 2 on
+    if (sState == 1) {
+        return;
+    }
+    if (sState == 0) {
+        const char *path = getenv("DKR_SWITCH_LIST");
+        FILE *f = path != NULL && path[0] != '\0' ? fopen(path, "a") : NULL;
+        if (f == NULL) {
+            sState = 1;
+            return;
+        }
+        if (!__sync_bool_compare_and_swap(&sFile, NULL, f)) {
+            fclose(f); // Another thread opened it first
+        }
+        sState = 2;
+    }
+    fprintf(sFile, "%s %d %d\n", name, fallback, value);
+    fflush(sFile);
+}
+#else
+#define switch_list_note(name, fallback, value) ((void) 0)
+#endif
+
+static int switch_read_now(const char *name, int fallback);
 static int switch_read(const char *name, int fallback) {
+    int value = switch_read_now(name, fallback);
+    switch_list_note(name, fallback, value);
+    return value;
+}
+
+static int switch_read_now(const char *name, int fallback) {
     const char *env;
     int i;
     for (i = 0; i < MAX_SWITCH_OVERRIDES; i++) {

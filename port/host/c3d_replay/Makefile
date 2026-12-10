@@ -4,6 +4,8 @@
 #
 #   make -C port/host/c3d_replay DEPS=/path/to/deps OUT=/tmp/replay-head [PORT=/other/checkout/port]
 #
+# BACKEND_EXTRA=-DPORT_RELEASE=1 builds the backend as a player's build has it (port/tools/release_switch_check.py).
+#
 # DEPS holds checkouts of libctru, citro3d and picasso at the versions the 3DS build's devkitARM image ships
 # (backend_replay.py's DEPS table) and a picasso built from its source (DEPS/picasso/picasso). PORT is the port
 # directory whose backend (3ds/gfx_c3d.c, gpu_cuts.inc, the shaders and src/ headers) is replayed: another commit's
@@ -24,7 +26,7 @@ ARCH   := -m32 -msse2 -mfpmath=sse
 CFLAGS := $(ARCH) -std=gnu11 -O2 -g -fno-math-errno -funsigned-char -fno-strict-aliasing -fwrapv -fno-common \
           -D__3DS__ -DARM11 -I$(HERE)shim -I$(CTRU)/include -I$(C3D)/include -w
 BACKEND_CFLAGS := $(CFLAGS) -DPORT_NATIVE_OPS=1 -I$(PORT)/include -I$(PORT)/src -I$(OUT)/shader \
-                  -DPORT_VERSION=\"replay\" -DPORT_BUILD_VERSION=\"replay\" -DPORT_BUILD_COMMIT=\"replay\"
+                  -DPORT_VERSION=\"replay\" -DPORT_BUILD_VERSION=\"replay\" -DPORT_BUILD_COMMIT=\"replay\" $(BACKEND_EXTRA)
 HARNESS_CFLAGS := $(CFLAGS) -I$(PORT)/src -I$(HERE)
 
 C3D_SRC  := $(wildcard $(C3D)/source/*.c) $(wildcard $(C3D)/source/maths/*.c)

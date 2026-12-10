@@ -139,8 +139,16 @@ int port_shadows_first(void) {
     return plat_old_3ds(); // As the switch's default (port_profile.c)
 }
 
+/* As port_profile.c's: the Old 3DS default since run 54 (PR #606). This returned 0 until b0bfa08, so a player's build
+ * drew the Old 3DS's track the old way while the renderer's side (gfx_rdp.c sNativeTrackSwitch) had it on; found
+ * 2026-12-10 by port/tools/release_switch_check.py's record compare. */
 int port_native_track(void) {
-    return 0; // NR4 stays off in a player's build until the switch bench puts it on by default
+    static int epoch = -1, on;
+    if (epoch != gPlatSwitchEpoch) {
+        epoch = gPlatSwitchEpoch;
+        on = plat_switch("DKR_NATIVE_TRACK", plat_old_3ds()) != 0;
+    }
+    return on;
 }
 
 /* P72 B (profile.h): the sound callback's time inside the timed walk; a player's build times nothing */
@@ -151,3 +159,61 @@ volatile unsigned long long gProfSoundInWalkNs;
 void prof_sound_in_walk(unsigned long long ns) {
     (void) ns;
 }
+
+#ifndef __3DS__
+/*
+ * The PC build's own checks and previews of the debug tools (port/host/host_main.c, bottom_preview.c, gfx_soft.c), so
+ * that `make TARGET=host RELEASE=1` links: port/tools/release_switch_check.py runs that build to list the switches a
+ * player's build reads. None of them does anything here.
+ */
+int port_autorun_override_check(char *report, int size) {
+    if (size > 0) {
+        report[0] = '\0';
+    }
+    return 0;
+}
+void port_autorun_result_cells(char *out, int size) {
+    if (size > 0) {
+        out[0] = '\0';
+    }
+}
+void port_sweep_camera(int *level, float pos[3], int *segment) {
+    (void) level;
+    (void) pos;
+    (void) segment;
+}
+int prof_core1_test(int broken, char *report, int size) {
+    (void) broken;
+    if (size > 0) {
+        report[0] = '\0';
+    }
+    return 0;
+}
+int prof_term_check(char *report, int size, int term_break) {
+    (void) term_break;
+    if (size > 0) {
+        report[0] = '\0';
+    }
+    return 0;
+}
+void prof_term_preview(int oldLayout, char *out, int size) {
+    (void) oldLayout;
+    if (size > 0) {
+        out[0] = '\0';
+    }
+}
+int prof_verdict_preview(int which, char *out, int size) {
+    (void) which;
+    if (size > 0) {
+        out[0] = '\0';
+    }
+    return 0;
+}
+int prof_verdict_test(int broken, char *report, int size) {
+    (void) broken;
+    if (size > 0) {
+        report[0] = '\0';
+    }
+    return 0;
+}
+#endif

@@ -74,6 +74,10 @@ gcc -Wall -Werror -std=gnu99 -Iport/src -o /tmp/t port/tools/frame_parts_test.c 
 # ARM assembly: compile in the image with the flags in Port.yml "Fused VFP vertex loop", then run it on the host:
 qemu-arm -cpu arm11mpcore /tmp/vertex_asm_test
 
+# Player's build (RELEASE=1) against the debug build: same draws, command words and switch defaults (about 2 min).
+# Run it when you touch #ifndef PORT_RELEASE blocks, src/release/debug_stubs.c, or a default read in port_profile.c.
+python3 port/tools/release_switch_check.py --rom R.z64 --deps /tmp/replay-deps --work /tmp/release-check
+
 # Shaders: picasso in the image (SHADER_SRC from 3ds/rules.mk), then on the host:
 python3 port/tools/pica_sim.py check /tmp/shader-check.shbin
 

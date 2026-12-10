@@ -5373,8 +5373,11 @@ static void read_switches(void) {
     sMtx2MemoOn = plat_switch("DKR_MTX2_MEMO", 1) != 0; // P84 B
 #ifndef PORT_RELEASE
     sMtx2MemoCheck = plat_switch("DKR_MTX2_MEMO_CHECK", 0);
-    kc_read_switches(); // P84 s7 #2: DKR_KART_CHUNK, DKR_KART_CHUNK_CHECK
 #endif
+    // P84 s7 #2: DKR_KART_CHUNK, DKR_KART_CHUNK_CHECK. In a player's build too: this call sat inside the #ifndef
+    // above from 985af9a to b0bfa08, so RELEASE=1 builds never turned the Old 3DS's default kart chunks on
+    // (found 2026-12-10; port/tools/release_switch_check.py now compares the switches the two builds read).
+    kc_read_switches();
     sStereoOnce = plat_switch("DKR_STEREO_ONCE", plat_stereo_once_setting()) != 0;
 #ifdef PICA_ALL
     // Off in the PICA_ALL build (user 2026-11-06): test run #430 (4x, 800 pixels) spent 80-100% of its frames at the
