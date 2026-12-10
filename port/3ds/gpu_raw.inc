@@ -28,7 +28,12 @@
  * stay on the citro3d path, and so do frames in 3D unless DKR_RAW_STEREO=1 (P62 R3D, default 0 until the New 3DS 3D
  * bench): then each eye's draw is raw too (draw_prims_stereo: both eyes share one draw state, so the first eye writes
  * the block and the second only the draw words, as citro3d does with its groups clean). Stereo frames made once
- * (DKR_STEREO_ONCE) stay on citro3d either way.
+ * (DKR_STEREO_ONCE) stay on citro3d unless DKR_RAW_ONCE=1 (G5g, Old 3DS 3D at 30 fps, default 0 until the Old 3DS 3D
+ * bench): the frame's words are then raw as in 2D and the GPU runs them for each eye. The second run starts from the
+ * settings the first ended on, so the frame must write everything a draw reads before that draw: the first draw
+ * writes its block, the fog table and the uniforms it uses (raw_frame_start forgets them, before the frame's first
+ * clear too), and citro3d's groups are all marked (C3D_ONCE_FLAGS). The backend replay's "once" check compares the
+ * registers at every draw of both runs with the citro3d frame made once.
  *
  * The raw functions are out of line and not in .text.hot, so the default path's per-draw code (the Old 3DS hot-code
  * budget, port/tools/hot_size.py) only gains the tests that call them; if the bench keeps raw words, they move into
@@ -258,6 +263,8 @@ static void PLAT_COLD raw_read_switches(void) {
     sRawCheck = plat_switch("DKR_RAW_REGS_CHECK", 0);
 #endif
     sRawStereo = plat_switch("DKR_RAW_STEREO", 0) != 0;
+    // G5g; DKR_STEREO_FAST is its default. 2 (rule K6, the replay's "once" check): nothing forgotten at a frame's start
+    sRawOnce = plat_switch("DKR_RAW_ONCE", plat_switch("DKR_STEREO_FAST", 0) != 0);
     // P84 A: settings written group by group (default 0 until the Old 3DS bench decides)
     sRawGroups = plat_switch("DKR_RAW_GROUPS", 0) != 0 && plat_old_3ds();
 #ifndef PORT_RELEASE
@@ -299,7 +306,8 @@ static void PLAT_COLD raw_read_switches(void) {
         raw_flush(); // A switch may change what set_all_state makes of a state
     }
     plat_log("switches: GPU settings as %s%s%s", sRawWanted && !sRawNoRoom ? "raw register words" : "citro3d calls",
-             sRawWanted && sRawStereo ? ", in 3D too" : "",
+             !sRawWanted ? "" : sRawStereo && sRawOnce ? ", in 3D too (frames made once as well)"
+                               : sRawStereo ? ", in 3D too" : sRawOnce ? ", in 3D frames made once too" : "",
              !sRawWanted || !sRawCheck ? "" : sRawCheck == 2 ? " (checked, cache broken on purpose)"
                                                              : " (each reuse checked against citro3d)");
 }
@@ -322,8 +330,10 @@ static void PLAT_COLD raw_log_stats(void) {
 /* At the end of gfxb_start_frame: whether this frame's draws are raw, and whether the blocks still hold. */
 static void raw_frame_start(void) {
     float nearPlane;
-    // In 3D only with DKR_RAW_STEREO, and never for a stereo frame made once (DKR_STEREO_ONCE: not benched raw).
-    sRawDraw = sRawWanted && sRawBlocks != NULL && (!sStereo || (sRawStereo && !sStereoOnce));
+    // In 3D only with DKR_RAW_STEREO (each eye's draw, never with DKR_STEREO_ONCE set) or, for a stereo frame made
+    // once, DKR_RAW_ONCE (G5g, Old 3DS 3D at 30 fps: the frame's words are run for each eye, see stereo_once_lists).
+    sRawDraw = sRawWanted && sRawBlocks != NULL &&
+               (!sStereo || (sOnceFrame ? sRawOnce : (sRawStereo && !sStereoOnce)));
     if (!sRawDraw) {
         return;
     }
@@ -346,9 +356,14 @@ static void raw_frame_start(void) {
     }
     // The GPU's state isn't assumed across frames (the HOME menu, another frame's citro3d groups): the first draw
     // writes its block, the fog table and the uniforms again, and citro3d's pending groups are written first.
-    sRawLast = NULL;
-    sRawLutMul = RAW_LUT_UNKNOWN;
-    sUnifKnown = 0;
+    if (__builtin_expect(sRawOnce == 2 && sStereo && sOnceFrame, 0)) {
+        // Rule K6: broken on purpose. The right eye's run then starts with the block and uniforms the left one ended
+        // on while its first draws were written for the ones the last frame ended on.
+    } else {
+        sRawLast = NULL;
+        sRawLutMul = RAW_LUT_UNKNOWN;
+        sUnifKnown = 0;
+    }
     sRawSynced = 0;
     if (++sRawLogFrame % 600 == 0) {
         raw_log_stats();

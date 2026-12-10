@@ -32,6 +32,17 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          compare karts and count 0 wrong, and broken on purpose (=2, rule K6: the camera offset unpatched) report wrong.
          Once the renderer has DKR_KART_PAGE (P86) the same again on a record made with the kart page
          (DKR_KART_PAGE=2: a kart is a few draws from its texture page; `kart --page`).
+  once   (G5g, once the backend has DKR_RAW_ONCE) the kart record in forced 3D (DKR_STEREO3D=2) with each frame made
+         once and run for both eyes (DKR_STEREO_ONCE=1): the fast frame (DKR_STEREO_FAST = DKR_RAW_ONCE, DKR_KC_ONCE,
+         DKR_STEREO_LEAN, DKR_STEREO_NEAR: raw words, kart chunks, the lean draw, auto convergence noting only what
+         can change it)
+         against the citro3d frame made once. Raw words must leave the same registers at every draw of both eyes; the
+         lean draw and the short noting the same words and registers, eye uniform included; karts copied the same
+         words and registers as karts drawn; the eye uniform of the fast frame must equal the citro3d frame's at
+         every draw; the backend's own raw and kart checks must count 0 wrong; and within each frame the right
+         eye's run must find, at every draw, the registers the left eye's had (but the target, the eye uniform, and
+         registers the draw doesn't read: the fog table with fog off, the second matrix outside its program). Broken
+         on purpose (DKR_RAW_ONCE=2, rule K6: the frame's start forgets nothing) the last must report.
   vram   (P85, once the backend has DKR_LOAD_VRAM_BATCH) an Old 3DS levels record with the loads' VRAM copy calls
          (DKR_RECORD_TO_VRAM=1) replayed with the copies batched and started during the load: the backend's copy check
          (DKR_LOAD_VRAM_CHECK=1: each copy read back and compared with its source) must compare textures and count 0
@@ -252,12 +263,14 @@ def read_states(path):
         yield frame, draw, pairs
 
 
-def compare_states(full_path, cached_path, label, diff_out, names=("all-set", "cached"), raw=False):
+def compare_states(full_path, cached_path, label, diff_out, names=("all-set", "cached"), raw=False, fog_off=False):
     """At every draw, every register and port word either run has set. Returns (draws, differing, shown).
     raw (the DKR_RAW_REGS check): the fog colour (0x0E1) is left out while both runs have fog off (0x0E0's low bits
     0): citro3d writes its last fog colour with the fog mode either way, and a raw block keeps the one it was made with.
     So is the float uniform index (0x2C0), the uniform port's write position: the raw path writes each changed uniform
-    by itself (and all of them at a frame's first draw), citro3d in runs; the uniforms' values are compared."""
+    by itself (and all of them at a frame's first draw), citro3d in runs; the uniforms' values are compared.
+    fog_off (the once check): the fog table too is left out while both runs have fog off. In a frame made once citro3d
+    writes the table with the frame's first draw, the raw path with the first draw that has fog."""
     va, vb, bad = {}, {}, set()
     draws = differing = 0
     shown = []
@@ -282,7 +295,8 @@ def compare_states(full_path, cached_path, label, diff_out, names=("all-set", "c
             for i in range(0, len(pairs), 2):
                 vals[pairs[i]] = pairs[i + 1]
         for k in set(a[2][0::2]) | set(b[2][0::2]) | (bad if raw else set()):
-            if raw and (k == 0x2C0 or (k == 0x0E1 and va.get(0x0E0, 0) & 7 == 0 and vb.get(0x0E0, 0) & 7 == 0)):
+            if raw and (k == 0x2C0 or ((k == 0x0E1 or (fog_off and k >> 16 == 1)) and
+                                       va.get(0x0E0, 0) & 7 == 0 and vb.get(0x0E0, 0) & 7 == 0)):
                 bad.discard(k)
                 continue
             if va.get(k, 0) != vb.get(k, 0):
@@ -687,6 +701,182 @@ def check_kart(head, rec, out_dir, page=False):
     return ok, lines
 
 
+ONCE_3D = {"REPLAY_OLD3DS": "1", "DKR_STEREO3D": "2", "DKR_STEREO_ONCE": "1"}
+ONCE_FAST = {"DKR_STEREO_FAST": "1"}  # DKR_RAW_ONCE, DKR_KC_ONCE, DKR_STEREO_LEAN and DKR_STEREO_NEAR together
+EYE_UNIFORM = 0  # shader.v.pica / transform*.v.pica: "eye" is c0 in every program a 3D frame draws with
+MTX2_UNIFORMS = range(65, 69)  # transform2.v.pica's second matrix
+VS_UNIFORMS_PORT = PORTS.index("vs uniforms") + 1
+FOG_TABLE_PORT = PORTS.index("fog table") + 1
+
+
+def eyes_compare(path, label, diff_out):
+    """A stereo frame made once: its draws come twice in the state file, the left eye's run then the right's. At every
+    draw of the right eye's run the registers must be the left's, except the render target (0x11C, 0x11D), the uniform
+    write position (0x2C0), the early depth clear trigger (0x063), the eye uniform, and what the draw can't read: the
+    fog table and colour while fog is off,
+    and the second matrix under an entry point no draw has written it under (the karts' program writes it before
+    its draws). Returns (draw pairs, differing, shown, odd frames)."""
+    state, mtx2_entries = {}, set()
+    pairs = differing = odd = 0
+    shown = []
+
+    def harmless(k, left):
+        if k in (0x11C, 0x11D, 0x2C0, 0x063):  # 0x063 EARLYDEPTH_CLEAR: a trigger, not a setting
+            return True
+        if k >> 16 == VS_UNIFORMS_PORT:
+            c = (k & 0xFFFF) // 4
+            if c == EYE_UNIFORM:
+                return True
+            if c in MTX2_UNIFORMS:
+                return state.get(0x2BA) not in mtx2_entries and left.get(0x2BA) not in mtx2_entries
+        if k == 0x0E1 or k >> 16 == FOG_TABLE_PORT:
+            return left.get(0x0E0, 0) & 7 == 0 and state.get(0x0E0, 0) & 7 == 0
+        return False
+
+    def one_frame(frame, draws):
+        nonlocal pairs, differing, odd
+        if len(draws) % 2:
+            odd += 1
+        half = len(draws) // 2
+        snaps = []
+        for i, p in enumerate(draws):
+            for k in range(0, len(p), 2):
+                state[p[k]] = p[k + 1]
+                if p[k] >> 16 == VS_UNIFORMS_PORT and (p[k] & 0xFFFF) // 4 in MTX2_UNIFORMS:
+                    mtx2_entries.add(state.get(0x2BA))
+            if i < half:
+                snaps.append(dict(state))
+                continue
+            left = snaps[i - half]
+            bad = sorted(k for k in set(left) | set(state)
+                         if left.get(k, 0) != state.get(k, 0) and not harmless(k, left))
+            pairs += 1
+            if bad:
+                differing += 1
+                text = "%s: frame %d draw %d: %s" % (label, frame, i - half, "; ".join(
+                    "%s left 0x%08x, right 0x%08x" % (key_name(k), left.get(k, 0), state.get(k, 0)) for k in bad[:6]))
+                if len(shown) < MAX_SHOWN:
+                    shown.append(text)
+                if differing <= MAX_DIFF_LINES:
+                    diff_out.write(text + "\n")
+
+    cur, draws = None, []
+    for frame, _draw, p in read_states(path):
+        if frame != cur:
+            if draws:
+                one_frame(cur, draws)
+            cur, draws = frame, []
+        draws.append(p)
+    if draws:
+        one_frame(cur, draws)
+    return pairs, differing, shown, odd
+
+
+def eye_uniform_compare(path_a, path_b):
+    """The eye uniform (auto convergence's answer) at every draw of two runs. Returns (draws, differing)."""
+    va, vb = {}, {}
+    draws = differing = 0
+    for a, b in zip(read_states(path_a), read_states(path_b)):
+        for vals, pairs in ((va, a[2]), (vb, b[2])):
+            for i in range(0, len(pairs), 2):
+                if pairs[i] >> 16 == VS_UNIFORMS_PORT and (pairs[i] & 0xFFFF) // 4 == EYE_UNIFORM:
+                    vals[pairs[i]] = pairs[i + 1]
+        draws += 1
+        differing += va != vb
+    return draws, differing
+
+
+def check_once(head, rec, out_dir):
+    """The once check (see the top). Returns (ok, report lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = ["### 3D frames made once with the 2D frame's fast paths (DKR_RAW_ONCE, DKR_KC_ONCE, DKR_STEREO_LEAN, "
+             "DKR_STEREO_NEAR): Old 3DS, bench tracks, forced 3D", ""]
+    runs = {"2D": {"REPLAY_OLD3DS": "1"},
+            "each eye": {"REPLAY_OLD3DS": "1", "DKR_STEREO3D": "2", "DKR_STEREO_ONCE": "0"},
+            "once": dict(ONCE_3D),
+            "once raw": dict(ONCE_3D, DKR_RAW_ONCE="1"),
+            "once lean near": dict(ONCE_3D, DKR_STEREO_LEAN="1", DKR_STEREO_NEAR="1"),
+            "fast": dict(ONCE_3D, **ONCE_FAST),
+            "fast live": dict(ONCE_3D, DKR_KART_CHUNK="2", **ONCE_FAST),
+            "fast check": dict(ONCE_3D, DKR_KART_CHUNK_CHECK="1", DKR_RAW_REGS_CHECK="1", **ONCE_FAST),
+            "broken": dict(ONCE_3D, DKR_RAW_ONCE="2", **ONCE_FAST)}
+    files = {"once", "once raw", "once lean near", "fast", "fast live", "broken"}
+    res = {}
+
+    def path(name, ext):
+        return os.path.join(out_dir, "once-%s.%s" % (name.replace(" ", "-"), ext))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
+        jobs = {name: pool.submit(replay, head, rec, env, path(name, "words") if name in files else None,
+                                  path(name, "state") if name in files else None) for name, env in runs.items()}
+        for name, j in jobs.items():
+            try:
+                res[name] = j.result()
+            except RuntimeError as e:
+                lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
+                return False, lines
+    with open(os.path.join(out_dir, "once-diff.txt"), "w") as d:
+        rdraws, rdiff, rshown = compare_states(path("once", "state"), path("once raw", "state"), "once raw registers",
+                                               d, ("citro3d", "raw"), raw=True, fog_off=True)
+        _, lwdiff, lwshown = compare_words(path("once", "words"), path("once lean near", "words"), "lean near words", d)
+        _, lsdiff, lsshown = compare_states(path("once", "state"), path("once lean near", "state"),
+                                            "lean near registers", d, ("full", "lean near"))
+        _, kwdiff, kwshown = compare_words(path("fast live", "words"), path("fast", "words"), "once kart words", d)
+        _, ksdiff, ksshown = compare_states(path("fast live", "state"), path("fast", "state"), "once kart registers",
+                                            d, ("drawn", "copied"), raw=True)
+        edraws, ediff = eye_uniform_compare(path("once", "state"), path("fast", "state"))
+        eyes = {name: eyes_compare(path(name, "state"), "eyes (%s)" % name, d)
+                for name in ("once", "once raw", "fast", "broken")}
+    fast, chk = res["fast"], res["fast check"]
+    hits = int(fast.get("kc_hits", 0))
+    kchecked, kwrong = int(chk.get("kc_checked", 0)), int(chk.get("kc_wrong", 0))
+    rchecked, rwrong = int(chk.get("raw_checked", 0)), int(chk.get("raw_differ", 0))
+    eyes_ok = all(eyes[n][1] == 0 and eyes[n][3] == 0 and eyes[n][0] > 0 for n in ("once", "once raw", "fast"))
+    ok = (rdiff == 0 and lwdiff == 0 and lsdiff == 0 and kwdiff == 0 and ksdiff == 0 and ediff == 0 and edraws > 0 and
+          hits > 0 and fast.get("raw_draws", 0) > 0 and kchecked > 0 and kwrong == 0 and rchecked > 0 and
+          rwrong == 0 and eyes_ok and eyes["broken"][1] > 0)
+    lines.append("| run | draws | words | raw draws | karts copied | GPU jobs |")
+    lines.append("|---|---|---|---|---|---|")
+    for name in runs:
+        r = res[name]
+        lines.append("| %s | %d | %d | %d | %d | %d |" % (name, r.get("draws", 0), r.get("words", 0),
+                                                         r.get("raw_draws", 0), r.get("kc_hits", 0), r.get("jobs", 0)))
+    lines.append("")
+    lines.append("Raw against citro3d, frame made once: %d draws, %d with other registers. Lean draw and short noting "
+                 "against the full draw: %d draw lines with other words, %d draws with other registers. Karts copied "
+                 "against drawn: %d and %d. Eye uniform, fast against citro3d: %d of %d draws differ."
+                 % (rdraws, rdiff, lwdiff, lsdiff, kwdiff, ksdiff, ediff, edraws))
+    lines.append("Right eye's run against the left's: " + "; ".join(
+        "%s %d of %d draws differ" % (n, eyes[n][1], eyes[n][0]) for n in ("once", "once raw", "fast", "broken")) + ".")
+    lines.append("The backend's own checks in the fast frame: raw blocks %d compared, %d differ; karts %d compared, "
+                 "%d wrong." % (rchecked, rwrong, kchecked, kwrong))
+    shown = rshown + lwshown + lsshown + kwshown + ksshown
+    for n in ("once", "once raw", "fast"):
+        shown += eyes[n][2]
+    if hits == 0 or fast.get("raw_draws", 0) == 0:
+        lines.append("**The fast frame copied no kart or drew nothing raw: the check saw nothing.**")
+    if not eyes_ok or rdiff or lwdiff or lsdiff or kwdiff or ksdiff or ediff:
+        lines.append("**The fast 3D frame is not the citro3d frame made once.**")
+        lines += ["```"] + shown[:MAX_SHOWN] + ["```"]
+    if eyes["broken"][1] == 0:
+        lines.append("**Broken on purpose (DKR_RAW_ONCE=2: nothing forgotten at the frame's start) the eyes compare "
+                     "reported nothing: the check is blind.**")
+    if ok:
+        lines.append("The fast 3D frame leaves the registers of the citro3d frame made once for both eyes; broken on "
+                     "purpose the eyes compare reported %d draws (first: %s)."
+                     % (eyes["broken"][1], eyes["broken"][2][0] if eyes["broken"][2] else "-"))
+    for name in files:
+        for ext in ("words", "state"):
+            if os.path.exists(path(name, ext)):
+                os.remove(path(name, ext))
+    return ok, lines
+
+
+def has_raw_once(port_dir):
+    with open(os.path.join(port_dir, "3ds", "gpu_raw.inc")) as f:
+        return "DKR_RAW_ONCE" in f.read()
+
+
 VRAM_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_RECORD_TO_VRAM": "1", "DKR_LOAD_VRAM_EARLY": "1"}
 
 
@@ -829,6 +1019,13 @@ def main():
     p.add_argument("--record", help="a kart record made before (else one is made)")
     p.add_argument("--every", type=int, default=RECORD_EVERY)
     p.add_argument("--page", action="store_true", help="P86: recorded with the kart page (DKR_KART_PAGE=2)")
+    p = sub.add_parser("once")
+    p.add_argument("--exe", required=True)
+    p.add_argument("--rom", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", help="a kart record made before (else one is made)")
+    p.add_argument("--every", type=int, default=RECORD_EVERY)
     p = sub.add_parser("vram")
     p.add_argument("--exe", required=True)
     p.add_argument("--rom", required=True)
@@ -863,6 +1060,11 @@ def main():
     elif args.cmd == "kart":
         rec = args.record or record_kart(args.exe, args.rom, os.path.join(args.out, "records"), args.every, args.page)
         ok, lines = check_kart(args.head, rec, args.out, args.page)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
+    elif args.cmd == "once":
+        rec = args.record or record_kart(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
+        ok, lines = check_once(args.head, rec, args.out)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
     elif args.cmd == "vram":
@@ -904,6 +1106,16 @@ def main():
                     f.write("\n" + text)
             print(text)
             ok = ok and kart_ok
+            if has_raw_once(PORT_DIR):
+                once_ok, lines = check_once(head, rec, out)  # G5g: the same record in forced 3D
+                text = "\n".join(lines) + "\n"
+                with open(os.path.join(out, "report.md"), "a") as f:
+                    f.write("\n" + text)
+                if os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                        f.write("\n" + text)
+                print(text)
+                ok = ok and once_ok
         if has_kart_chunk(PORT_DIR) and has_kart_page(PORT_DIR):
             rec = record_kart(args.exe, args.rom, os.path.join(args.work, "records"), args.every, True)
             kart_ok, lines = check_kart(head, rec, out, True)

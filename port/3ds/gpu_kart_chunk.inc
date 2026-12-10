@@ -27,8 +27,8 @@
  * block cache does (sKcEpoch: raw_flush and raw_groups_flush end every chunk). A chunk is kept only when its draws made
  * no new raw block with groups on (a made block is written whole where a known one would be written by groups), left
  * no citro3d setting pending, and all its draws share one matrix and lit draws one non-zero light. Karts the backend
- * can't keep (3D, interpolated frames, the GPU draw timing frame, flush or split modes, DKR_REWRITE=3, raw words off,
- * no room) are drawn one by one, as before. Chunks live in a ring of words: a new one writes over the oldest.
+ * can't keep (3D, but for a stereo frame made once with DKR_KC_ONCE and DKR_RAW_ONCE, G5g; interpolated frames, the
+ * GPU draw timing frame, flush or split modes, DKR_REWRITE=3, raw words off, no room) are drawn one by one, as before. Chunks live in a ring of words: a new one writes over the oldest.
  *
  * Backend replay (bench tracks, Old 3DS, with DKR_KART_ONE_PROG): 76% of karts copied, every copied kart's words and
  * registers the same as drawn (=1 against =2), groups on or off; vs one by one only buffer addresses differ.
@@ -621,7 +621,8 @@ void gfxb_draw_kart(const GfxKartHead *head) {
         sKcLogFrame = sFrameCount;
         kc_log();
     }
-    if (sKcMode == 0 || sStereo || !sRawDraw || !sTransformOn || sInterpFrame || sDpFrame[sRec] || sClearing ||
+    if (sKcMode == 0 || (sStereo && !(sOnceFrame && sKcOnce)) || !sRawDraw || !sTransformOn || sInterpFrame ||
+        sDpFrame[sRec] || sClearing ||
         sDepthOnly || sScissorClamp || sDiagAlpha != 0 || sFlushMode != 0 || sSplitMode != 0 || sRewrite == 3 ||
         sMtx2MemoCheck || sMeshArena == NULL || sKcNoRoom) {
         kc_one_by_one(head, KCW_MODE);
@@ -687,6 +688,17 @@ void gfxb_draw_kart(const GfxKartHead *head) {
         }
         if (kc_play(head, c, &cur)) {
             sKcStats.hits++;
+            if (__builtin_expect(sStereo, 0) && sTuning[STEREO_AUTO]) {
+                // DKR_KC_ONCE: auto convergence's nearest vertices, which the copied draws did not note
+                // (gfxb_draw_meshes does for a kart drawn live).
+                const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+                for (i = 0; i < head->numDraws; i++) {
+                    const C3DMesh *m = d[i].part.mesh;
+                    if (!d[i].state.flat && d[i].part.numTriangles > 0) {
+                        near_depth_note_model(&d[i].params, &sMeshArena[m->base], m->numVerts);
+                    }
+                }
+            }
         } else {
             sKcStats.live++;
             sKcStats.why[KCW_PROG]++;

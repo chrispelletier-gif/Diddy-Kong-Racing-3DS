@@ -47,7 +47,8 @@
  *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD),
  *                                     8 Bench 31 (load time, race start and hub entry; was Bench 28), 9 Bench 29
  *                                     (draw cost), 10 Bench 32 (kart detail, lean), 11 the Confirm bench, 12 Bench
- *                                     33 (kart page, lean)); New 3DS: 13 the 3D bench, 14 the Intro line check; the
+ *                                     33 (kart page, lean), 13 Bench 35 (Old 3DS 3D, lean)); New 3DS: 14 the 3D
+ *                                     bench, 15 the Intro line check; the
  *                                     Test run menu's buttons start them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -241,6 +242,8 @@ enum BenchBatch {
                        // (sSwitchesConfirm)
     BATCH_KART_PAGE,   // 2026-12-10, Bench 33 (P86): the kart page (DKR_KART_PAGE) on the plane tracks, lean; its own
                        // row list (sSwitchesKartPage)
+    BATCH_STEREO3D,    // 2026-12-10, Bench 35 (G5g; 34 is P87's): the Old 3DS in 3D, 2D against each eye drawn, made
+                       // once and the fast frame (DKR_STEREO_FAST), lean; its own row list (sSwitchesStereo3d)
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -265,6 +268,7 @@ static const struct {
     { "Bench 32: kart detail", 1 }, // (its chunk rows: the two-matrix shader, as Bench 30's)
     { "Confirm bench", 1 }, // (the usual races draw karts with the two-matrix shader: C + P are the defaults)
     { "Bench 33: kart page", 1 }, // (karts are drawn with the two-matrix shader, as the usual races)
+    { "Bench 35: Old 3DS 3D", 1 }, // (the same)
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
 };
@@ -739,15 +743,63 @@ static const BenchSwitch sSwitchesKartPage[] = {
       BATCH_KART_PAGE },
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
-/* A batch's row list: Bench 32's, Bench 33's and the Confirm bench's own, else the console's batch list. */
+/*
+ * Bench 35 (G5g, 2026-12-10, thread "Get Old 3DS stereo 3D to 30 fps"): the Old 3DS in stereo 3D on Whale Bay, Jungle
+ * Falls and Windmill Plains, one full race each, profiler lean; the usual race is 2D. DKR_STEREO3D=2 draws in 3D
+ * whatever the slider says, and every row pins how the stereo frame is made, so the player's Settings don't decide it.
+ * 3D today draws everything once for each eye through citro3d with none of the 2D frame's fast paths (Bench 3, before
+ * the kart kit: Whale Bay 26.5 fps); on the backend replay of the bench tracks that is 4.4x a 2D frame's renderer work,
+ * the frame made once 3.2x, and the fast frame 1.3x (DKR_STEREO_FAST: made once with raw words DKR_RAW_ONCE, kart
+ * chunks DKR_KC_ONCE, the lean draw DKR_STEREO_LEAN, and auto convergence noting only vertices that can change its
+ * answer DKR_STEREO_NEAR). The GPU draws both eyes in every row, so read the GPU ms beside core 1: run 9's 2D frames
+ * took it 10-13 ms. Walk culls (DKR_STEREO_CULL) is the game core's part. Stop line for 0.4: the best row holds 30 fps
+ * (1% low 27 or more, hitches no more than twice the 2D race's) on Whale Bay and Jungle Falls; else 3D stays a 0.5
+ * item.
+ * The check pairs race the first Whale Bay once, one lap, in the fast frame: chk 0 wrong; their K6 breaks (a raw
+ * block reused out of key; a copied kart's camera offset unpatched) 1 wrong or more, and that lap's picture may be
+ * wrong.
+ * Its own list, as Bench 32's.
+ */
+static const BenchSwitch sSwitchesStereo3d[] = {
+    { "3D today: drawn for each eye", { "DKR_STEREO3D", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=0" },
+      0, 2, 1, 0, BATCH_STEREO3D },
+    { "3D made once (SO)", { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=0" }, 0, 2, 1,
+      0, BATCH_STEREO3D },
+    { "3D made once, walk culls (SO + SC)",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=0" }, 0, 2, 1, 0, BATCH_STEREO3D },
+    { "fast 3D: once + raw, chunks, lean, near",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1" }, 0, 2, 1, 0, BATCH_STEREO3D },
+    { "fast 3D, walk culls (+ SC)", { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1" },
+      0, 2, 1, 0, BATCH_STEREO3D },
+    { "fast 3D without raw words and chunks",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_RAW_ONCE=0" }, 0, 2, 1, 0,
+      BATCH_STEREO3D },
+    { "fast 3D raw words self-check (1 lap, chk: 0 wrong)",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_RAW_REGS_CHECK=1" }, 0, 2,
+      1, 1, BATCH_STEREO3D },
+    { "raw words check broken on purpose (1 lap, K6)",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_RAW_REGS_CHECK=2" }, 0, 2,
+      1, 1, BATCH_STEREO3D },
+    { "fast 3D chunk self-check (1 lap, chk: 0 wrong)",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_KART_CHUNK_CHECK=1" }, 0,
+      2, 1, 1, BATCH_STEREO3D },
+    { "chunk check broken on purpose (1 lap, K6)",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_KART_CHUNK_CHECK=2" }, 0,
+      2, 1, 1, BATCH_STEREO3D },
+    { NULL, { NULL }, 0, 0, 0, 0, 0 },
+};
+/* A batch's row list: Bench 32's, Bench 33's, Bench 35's and the Confirm bench's own, else the console's batch list. */
 static const BenchSwitch *batch_source(s32 batch) {
     return batch == BATCH_KART_DETAIL && plat_old_3ds() ? sSwitchesKartDetail
            : batch == BATCH_CONFIRM && plat_old_3ds()   ? sSwitchesConfirm
            : batch == BATCH_KART_PAGE && plat_old_3ds() ? sSwitchesKartPage
+           : batch == BATCH_STEREO3D && plat_old_3ds()  ? sSwitchesStereo3d
                                                         : BATCH_SOURCE;
 }
 /* Whether a batch's races are lean (the profiler's timing parts off): Bench 32 and the Confirm bench. */
-#define BATCH_LEAN(batch) ((batch) == BATCH_KART_DETAIL || (batch) == BATCH_CONFIRM || (batch) == BATCH_KART_PAGE)
+#define BATCH_LEAN(batch)                                                                                              \
+    ((batch) == BATCH_KART_DETAIL || (batch) == BATCH_CONFIRM || (batch) == BATCH_KART_PAGE ||                         \
+     (batch) == BATCH_STEREO3D)
 #define BATCH_FIRST (plat_old_3ds() ? 1 : BATCH_O3DS_END)
 #define BATCH_END (plat_old_3ds() ? BATCH_O3DS_END : BATCH_COUNT)
 /* The switch bench's list, and its races a track: the usual settings, then each switch flipped. */
@@ -818,6 +870,8 @@ static const s8 sKartDetailTracks[] = { ASSET_LEVEL_WINDMILLPLAINS, ASSET_LEVEL_
 /* The Confirm bench: Whale Bay, Jungle Falls and Windmill Plains three times each, taking turns. */
 static const s8 sConfirmTracks[] = { 8, 29, ASSET_LEVEL_WINDMILLPLAINS, 8, 29, ASSET_LEVEL_WINDMILLPLAINS,
                                      8, 29, ASSET_LEVEL_WINDMILLPLAINS };
+/* Bench 35 (Old 3DS 3D): Whale Bay, Jungle Falls and Windmill Plains, one full race each. */
+static const s8 sStereo3dTracks[] = { 8, 29, ASSET_LEVEL_WINDMILLPLAINS };
 static const s8 *batch_tracks(s32 batch) {
     return batch == BATCH_N3DS_INTRO_LINE ? sIntroLineTracks
            : batch >= BATCH_O3DS_END ? sN3dsBatchTracks
@@ -829,6 +883,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_RACE_START                       ? sRaceStartTracks
            : batch == BATCH_KART_DETAIL || batch == BATCH_KART_PAGE ? sKartDetailTracks
            : batch == BATCH_CONFIRM                          ? sConfirmTracks
+           : batch == BATCH_STEREO3D                         ? sStereo3dTracks
            : batch == BATCH_DRAW_COST                        ? sDrawCostTracks
                                                              : sBatchTracks;
 }
@@ -845,6 +900,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_KART_DETAIL || batch == BATCH_KART_PAGE
                                 ? (s32) ARRAY_COUNT(sKartDetailTracks)
                             : batch == BATCH_CONFIRM                          ? (s32) ARRAY_COUNT(sConfirmTracks)
+                            : batch == BATCH_STEREO3D                         ? (s32) ARRAY_COUNT(sStereo3dTracks)
                             : batch == BATCH_DRAW_COST                        ? (s32) ARRAY_COUNT(sDrawCostTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
@@ -4479,7 +4535,7 @@ static const char *kit_race_problem(const char *outcome) {
     const char *file;
     if (!str_equal(outcome, "finished") || sMode != MODE_SWITCH ||
         (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM &&
-         sBatch != BATCH_KART_PAGE) ||
+         sBatch != BATCH_KART_PAGE && sBatch != BATCH_STEREO3D) ||
         plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
         gPlatCounters[PLAT_COUNTER_KIT_KARTS] != sKitKartsStart) {
         return outcome;

@@ -236,6 +236,8 @@ void C3Di_DirtyUniforms(GPU_SHADER_TYPE type);
 #define C3D_FLAG_FOG_LUT (1u << 17)
 static int sRawWanted;            // DKR_RAW_REGS
 static int sRawDraw;              // This frame's settings and draws are written as raw words
+static int sRawOnce;              // DKR_RAW_ONCE (G5g): raw words in a stereo frame made once (DKR_STEREO_ONCE) too
+static int sKcOnce;               // DKR_KC_ONCE (G5g): kart chunks (DKR_KART_CHUNK) in such a frame too
 static int sRawSynced;            // citro3d has nothing pending beyond what its flags say (gpu_raw.inc raw_sync)
 static const struct RawBlock *sRawLast; // The block the GPU has from the last draw, NULL if unknown
 static int raw_set_all_state(const GfxDrawState *state, float *su0, float *sv0, float *su1, float *sv1);
@@ -1704,24 +1706,57 @@ void plat_3ds_step_stereo_tuning(int which, int step) {
  * comfort target: a percentage of how far the farthest things go into it. The CPU path's vertices are already
  * transformed; for draws the GPU transforms (P30 models and meshes) near_depth_note_model transforms a sample of their
  * vertices on the CPU, so nothing has to be read back from the GPU.
+ *
+ * DKR_STEREO_NEAR (G5g, Old 3DS 3D at 30 fps; default 0 until the Old 3DS 3D bench): noting every vertex of the CPU's
+ * draws and 32 of each GPU draw's was, on the backend replay of the Old 3DS bench tracks, more than half of what a
+ * whole 2D frame's draws cost the renderer's core (two divides a vertex). With 1 a vertex no nearer than the second
+ * nearest patch so far (sNearReject, once three patches have something) is left out before any divide: it can lower
+ * neither of the two nearest patches, and the second nearest only ever comes nearer during a frame, so
+ * near_depth_take's answer is the same to the bit (the replay's "once" check compares the eye uniform at every draw).
  */
 #define NEAR_COLS 8
 #define NEAR_ROWS 4
+#define NEAR_SAMPLES_MAX 32
+#define NEAR_NO_REJECT 3.0e38f
 static float sNear[NEAR_COLS * NEAR_ROWS];
+static float sNearReject = NEAR_NO_REJECT; // DKR_STEREO_NEAR: vertices this far or farther can't change the answer
+static int sNearFast;                      // DKR_STEREO_NEAR
+static int sStereoLean; // DKR_STEREO_LEAN (G5g): the lean draw in 3D with auto convergence too (it notes its vertices)
 
 static void near_depth_clear(void) {
     int i;
     for (i = 0; i < NEAR_COLS * NEAR_ROWS; i++) {
         sNear[i] = 0.0f;
     }
+    sNearReject = NEAR_NO_REJECT;
+}
+
+/* DKR_STEREO_NEAR, after a patch came nearer: the second nearest patch, once three have something. */
+static void __attribute__((noinline)) near_depth_reject_update(void) {
+    float a = NEAR_NO_REJECT, b = NEAR_NO_REJECT;
+    int i, n = 0;
+    for (i = 0; i < NEAR_COLS * NEAR_ROWS; i++) {
+        float w = sNear[i];
+        if (w > 0.0f) {
+            n++;
+            if (w < a) {
+                b = a;
+                a = w;
+            } else if (w < b) {
+                b = w;
+            }
+        }
+    }
+    sNearReject = n >= 3 ? b : NEAR_NO_REJECT;
 }
 
 static void near_depth_note(const GfxVertex *verts, int numVerts) {
-    int i, col, row;
+    int i, col, row, lowered = 0;
+    const float reject = sNearReject; // Only comes nearer in this call; a late one costs divides, not the answer
     for (i = 0; i < numVerts; i++) {
         const GfxVertex *v = &verts[i];
         float w = v->w, x, y;
-        if (!(w > 1.0f)) {
+        if (!(w > 1.0f) || w >= reject) {
             continue;
         }
         // Over x -0.9..0.9 and y -0.5..0.9 of the screen (+y up).
@@ -1734,23 +1769,37 @@ static void near_depth_note(const GfxVertex *verts, int numVerts) {
         row = (int) y;
         if (sNear[row * NEAR_COLS + col] == 0.0f || w < sNear[row * NEAR_COLS + col]) {
             sNear[row * NEAR_COLS + col] = w;
+            lowered = 1;
         }
+    }
+    if (lowered && sNearFast) {
+        near_depth_reject_update();
     }
 }
 
 /* A GPU-transformed draw's vertices for auto convergence: up to 32 of them, spread over the model, transformed here. */
 static void near_depth_note_model(const GfxModelParams *params, const GfxModelVertex *verts, int numVerts) {
-    GfxVertex sample[32];
-    int n = 0, step = numVerts > 32 ? (numVerts + 31) / 32 : 1, i;
-    for (i = 0; i < numVerts && n < 32; i += step) {
+    GfxVertex sample[NEAR_SAMPLES_MAX];
+    const float reject = sNearReject;
+    const int step = numVerts > NEAR_SAMPLES_MAX ? (numVerts + NEAR_SAMPLES_MAX - 1) / NEAR_SAMPLES_MAX : 1;
+    int n = 0, taken = 0, i;
+    for (i = 0; i < numVerts && taken < NEAR_SAMPLES_MAX; i += step) {
         const GfxModelVertex *in = &verts[i];
-        float x = in->x, y = in->y, z = in->z;
-        GfxVertex *v = &sample[n++];
+        float x = in->x, y = in->y, z = in->z, w;
+        GfxVertex *v;
+        taken++;
+        w = x * params->mtx[0][3] + y * params->mtx[1][3] + z * params->mtx[2][3] + params->mtx[3][3];
+        if (w >= reject) {
+            continue; // DKR_STEREO_NEAR (near_depth_note would leave it out)
+        }
+        v = &sample[n++];
         v->x = x * params->mtx[0][0] + y * params->mtx[1][0] + z * params->mtx[2][0] + params->mtx[3][0];
         v->y = x * params->mtx[0][1] + y * params->mtx[1][1] + z * params->mtx[2][1] + params->mtx[3][1];
-        v->w = x * params->mtx[0][3] + y * params->mtx[1][3] + z * params->mtx[2][3] + params->mtx[3][3];
+        v->w = w;
     }
-    near_depth_note(sample, n);
+    if (n > 0) {
+        near_depth_note(sample, n);
+    }
 }
 
 static float near_depth_take(void) {
@@ -5379,6 +5428,15 @@ static void read_switches(void) {
     // (found 2026-12-10; port/tools/release_switch_check.py now compares the switches the two builds read).
     kc_read_switches();
     sStereoOnce = plat_switch("DKR_STEREO_ONCE", plat_stereo_once_setting()) != 0;
+    // G5g (Old 3DS 3D at 30 fps), all default 0 until the Old 3DS 3D bench: a stereo frame made once keeps the 2D
+    // frame's fast paths. DKR_RAW_ONCE is read with the raw switches (raw_read_switches).
+    // DKR_STEREO_FAST is the four together (each one's default; the Old 3DS 3D bench's rows set it, then one off).
+    {
+        const int fast = plat_switch("DKR_STEREO_FAST", 0) != 0;
+        sKcOnce = plat_switch("DKR_KC_ONCE", fast) != 0;
+        sStereoLean = plat_switch("DKR_STEREO_LEAN", fast) != 0;
+        sNearFast = plat_switch("DKR_STEREO_NEAR", fast) != 0;
+    }
 #ifdef PICA_ALL
     // Off in the PICA_ALL build (user 2026-11-06): test run #430 (4x, 800 pixels) spent 80-100% of its frames at the
     // low resolution after only 0-6 slow anti-aliased frames in 600, the doubled holds keeping it there.
@@ -5411,6 +5469,12 @@ static void read_switches(void) {
     plat_log("switches: GPU vertex maths %s%s, stereo frames %s", sTransformWanted ? "on" : "off",
              sTransformHung ? " (but it hung before: left off)" : !sProgramTUsable ? " (shader not usable)" : "",
              sStereoOnce ? "made once, drawn twice" : "made for each eye");
+    if (sKcOnce || sStereoLean || sNearFast || sRawOnce) {
+        plat_log("switches: 3D frames made once: raw words %s, kart chunks %s; in 3D the lean draw %s, auto "
+                 "convergence notes %s",
+                 sRawOnce ? "on" : "off", sKcOnce ? "on" : "off", sStereoLean ? "on" : "off",
+                 sNearFast ? "only vertices that can change it" : "every vertex");
+    }
     plat_log("switches: adaptive anti-aliasing %s, top screen buffers %d (in 3D %d%s), queue wake-ups %s, depth %s, "
              "sky %s",
              sAdaptive ? "on" : "off", sTripleWanted ? 3 : 2, sTripleWanted && sTripleStereo ? 3 : 2,
@@ -5454,6 +5518,7 @@ void gfxb_frame_parts_totals(unsigned long long ticks[GFXB_FPART_COUNT], unsigne
 
 void gfxb_start_frame(void) {
     FrameSlot *slot;
+    int rawEarly;
     mtx2_memo_frame(); // P84 B
     sFpOn = gGfxbFramePartsOn && plat_switch("DKR_FRAME_PARTS", 1) != 0;
     if (sFpOn) {
@@ -5550,13 +5615,22 @@ void gfxb_start_frame(void) {
     dp_frame_start();
     sKindParts[sRec] = 0;
     sProbe[sRec].after = -1;
+    // DKR_RAW_ONCE (G5g): a stereo frame made once runs its words a second time for the right eye, which finds the
+    // GPU as the first run left it. So nothing in it may rely on what an earlier frame left, the clear below included
+    // (it would draw with the uniforms and block the last frame ended on): the raw path forgets them first.
+    rawEarly = sOnceFrame && sStereo && sRawOnce;
+    if (rawEarly) {
+        raw_frame_start();
+    }
     if (sFrameStarted < 0) {
         static const short sFullScreen[4] = { 0, 0, GFX_SCREEN_WIDTH, GFX_SCREEN_HEIGHT };
         gfxb_clear_depth(sFullScreen);
     }
     sFrameStarted = 1;
     walk_publish_consts(); // DKR_WALK_VERTS: this frame's settings, for the walk
-    raw_frame_start();     // DKR_RAW_REGS
+    if (!rawEarly) {
+        raw_frame_start(); // DKR_RAW_REGS
+    }
     fpart(GFXB_FPART_START_REST);
 }
 
@@ -8623,9 +8697,11 @@ PLAT_HOT void gfxb_draw_indexed(const GfxDrawState *state, const GfxVertex *vert
     // Coordinates for a second texture only when the draw binds one (else it is the white texture).
     fmt = state->textures[1] != NULL ? VFMT_LONG : VFMT_SHORT;
     stride = sVfmtStride[fmt];
-    // In 3D with auto convergence the full draw notes each draw's nearest vertices first (near_depth_note).
+    // In 3D with auto convergence the full draw notes each draw's nearest vertices first (near_depth_note); with
+    // DKR_STEREO_LEAN the lean draw does that itself, below.
     if (!sDrawLean || sVfmtOld || !indexed_enabled() || !sGuardBandFrame ||
-        (sStereo && sTuning[STEREO_AUTO]) || numVerts > GFX_MAX_BATCH_VERTICES || numTriangles > GFX_MAX_BATCH_TRIANGLES ||
+        (sStereo && sTuning[STEREO_AUTO] && !sStereoLean) || numVerts > GFX_MAX_BATCH_VERTICES ||
+        numTriangles > GFX_MAX_BATCH_TRIANGLES ||
         // Room for the most that cutting can add (the full draw checks what it really needs, and may still draw).
         sVboUsed + 15 + (numVerts + numTriangles * 15) * stride > VBO_BYTES ||
         sIboUsed + numTriangles * 15 > (IBO_BYTES / (int) sizeof(u16) - 8) ||
@@ -8638,6 +8714,9 @@ PLAT_HOT void gfxb_draw_indexed(const GfxDrawState *state, const GfxVertex *vert
         t0 = draw_reading(0, -1, 0);
     }
     flat = gfx_flat_mode(state);
+    if (__builtin_expect(sStereo, 0) && !flat && sTuning[STEREO_AUTO]) {
+        near_depth_note(verts, numVerts); // DKR_STEREO_LEAN: as the full draw does, before any cutting
+    }
     texture_scales(state->textures[0], &su0, &sv0);
     texture_scales(state->textures[1], &su1, &sv1);
     // Where use_vertex_format will start the vertices: the same format carries on, a new one starts 16-byte aligned.
