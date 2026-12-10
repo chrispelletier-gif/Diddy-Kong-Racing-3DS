@@ -22,6 +22,9 @@ enum {
     PORT_DRAW_HUD,     /* The race HUD */
     PORT_DRAW_KINDS
 };
+/* Graphics upgrades (port/src/gfx/gx_fx.h): with a kind tag, the draws that follow are a water surface (the level's
+ * RENDER_WATER batches and the waves). The bit is above the object bits (4-11). */
+#define PORT_DRAW_WATER 0x1000
 #ifdef PORT_OBJ_VIEW_COUNT
 /*
  * DKR_OBJ_VIEW_COUNT=1 (host only, P71 candidate 1's first experiment, port/src/game/obj_view_count.c): a tag before

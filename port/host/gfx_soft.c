@@ -147,6 +147,10 @@ void gfxb_start_frame(void) {
     ip_frame_start(); // DKR_INTERP60
 }
 
+unsigned int gfxb_texture_room_kb(void) { // Graphics upgrades: a PC has room (DKR_GX_ROOM_KB pretends otherwise)
+    return (unsigned int) plat_switch("DKR_GX_ROOM_KB", 1 << 20);
+}
+
 /* The level and the active camera, for the sweep's lines (port_autorun.c). */
 extern void port_sweep_camera(int *level, float pos[3], int *segment);
 
@@ -205,10 +209,36 @@ static void sweep_frame(void) {
     sTagMaxArea = 0.0f;
 }
 
+/* Graphics upgrades: this frame's picture, at GFX_SCREEN_W x GFX_SCREEN_H, for the next frame's effects. */
+static void screen_sample(void) {
+    unsigned int *out = gfx_screen_begin();
+    int x, y, i, j, k;
+    if (out == NULL) {
+        return;
+    }
+    for (y = 0; y < GFX_SCREEN_H; y++) {
+        for (x = 0; x < GFX_SCREEN_W; x++) {
+            int sx = x * W / GFX_SCREEN_W, sy = y * H / GFX_SCREEN_H;
+            unsigned int sum[3] = { 0, 0, 0 };
+            for (j = 0; j < 2; j++) {
+                for (i = 0; i < 2; i++) {
+                    const uint8_t *p = &sColor[((sy + j < H ? sy + j : H - 1) * W + (sx + i < W ? sx + i : W - 1)) * 4];
+                    for (k = 0; k < 3; k++) {
+                        sum[k] += p[k];
+                    }
+                }
+            }
+            out[y * GFX_SCREEN_TEX_W + x] = (sum[0] / 4) | ((sum[1] / 4) << 8) | ((sum[2] / 4) << 16) | 0xFF000000u;
+        }
+    }
+    gfx_screen_end();
+}
+
 void gfxb_end_frame(void) {
     sFramesRendered++;
     ip_frame_end(); // DKR_INTERP60: the in-between picture
     frag_frame_end();
+    screen_sample();
     if (sSweep != NULL) {
         sweep_frame();
     }
@@ -720,7 +750,7 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
                 sFragTrackMask[y * W + x] |= sFragKind == 1; // PORT_DRAW_TRACK (occl_count.c's check)
 #endif
                 sDrawRaster++;
-                sFragBlend[sFragKind] += st->blend == GFX_BLEND_ALPHA || st->blend == GFX_BLEND_ADD;
+                sFragBlend[sFragKind] += st->blend == GFX_BLEND_ALPHA || st->blend == GFX_BLEND_ADD || st->blend >= GFX_BLEND_GAIN;
                 sFragNoDepth[sFragKind] += !st->depthTest;
                 if (sFragKind == PORT_DRAW_SKY_KIND && sFragSky[y * W + x] < 255) {
                     sFragSky[y * W + x]++;
@@ -838,6 +868,18 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
                         out[k] = d > 1.0f ? 1.0f : d;
                     }
                     break;
+                case GFX_BLEND_GAIN:
+                    for (k = 0; k < 3; k++) {
+                        float d = dst[k] / 255.0f * (1.0f + out[k]);
+                        out[k] = d > 1.0f ? 1.0f : d;
+                    }
+                    break;
+                case GFX_BLEND_SUB:
+                    for (k = 0; k < 3; k++) {
+                        float d = dst[k] / 255.0f - out[k] * out[3];
+                        out[k] = d < 0.0f ? 0.0f : d;
+                    }
+                    break;
                 default:
                     break;
             }
@@ -848,7 +890,7 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
             if (sFragStats > 0) {
                 uint8_t *last = &sFragLast[y * W + x];
                 sFragPass[sFragKind]++;
-                if (st->blend != GFX_BLEND_ALPHA && st->blend != GFX_BLEND_ADD && *last != 0) {
+                if (st->blend != GFX_BLEND_ALPHA && st->blend != GFX_BLEND_ADD && st->blend < GFX_BLEND_GAIN && *last != 0) {
                     sFragHidden[*last - 1]++;
                 }
                 *last = (uint8_t) (sFragKind + 1);

@@ -2529,6 +2529,57 @@ static void find_recent_screen(void) {
     sShownScreen = sRecentScreen == sScreenSeen[0] ? sScreenSeen[1] : sScreenSeen[0];
 }
 
+/*
+ * Graphics upgrades (gfx_backend.h, "the last finished picture"): the picture shown last, read from its screen buffer
+ * by the CPU at half size (a quarter across in the 800 pixel mode), the left eye's in 3D. Called once the last
+ * frame's picture has reached its buffer (after the wait for its swap) and before this frame's is queued, so the
+ * buffer read is whole. A screen buffer is 240 pixels a row, a row for each screen column from the left, each row
+ * from the screen's bottom up. Nothing here when the buffers are in VRAM (DKR_VRAM_SCREEN, DKR_FB_VRAM: too slow to
+ * read) or in a format other than the two libctru modes the port uses: the effects that need the picture then stay
+ * off (gGfxScreenReady 0).
+ */
+static void screen_sample(void) {
+    const u8 *src = sTripleFrame && sTriplePresented >= 0 ? sTriple[sTriplePresented] : sShownScreen;
+    const int rows = sRecentScreenRows, bpp = sRecentScreenBpp, step = rows / GFX_SCREEN_W;
+    unsigned int *out;
+    int x, y;
+    if ((gGfxScreenWant & 3) == 0 && gGfxScreenReady == 0) {
+        return;
+    }
+    if (src == NULL || bpp == 0 || step < 2 || in_vram(src)) {
+        gGfxScreenReady = 0;
+        return;
+    }
+    out = gfx_screen_begin();
+    if (out == NULL) {
+        return;
+    }
+    svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, (u32) src, rows * TOP_HEIGHT * bpp);
+    for (x = 0; x < GFX_SCREEN_W; x++) {
+        const u8 *a = src + (x * step) * TOP_HEIGHT * bpp, *b = a + (step / 2) * TOP_HEIGHT * bpp;
+        for (y = 0; y < GFX_SCREEN_H; y++) {
+            const u8 *p[4] = { a + (TOP_HEIGHT - 1 - y * 2) * bpp, a + (TOP_HEIGHT - 2 - y * 2) * bpp,
+                               b + (TOP_HEIGHT - 1 - y * 2) * bpp, b + (TOP_HEIGHT - 2 - y * 2) * bpp };
+            unsigned int r = 0, g = 0, bl = 0;
+            int k;
+            for (k = 0; k < 4; k++) {
+                if (bpp == 3) { // BGR8
+                    bl += p[k][0];
+                    g += p[k][1];
+                    r += p[k][2];
+                } else { // RGB565
+                    unsigned int c = p[k][0] | (p[k][1] << 8);
+                    r += (c >> 11) << 3;
+                    g += ((c >> 5) & 0x3F) << 2;
+                    bl += (c & 0x1F) << 3;
+                }
+            }
+            out[y * GFX_SCREEN_TEX_W + x] = (r / 4) | ((g / 4) << 8) | ((bl / 4) << 16) | 0xFF000000u;
+        }
+    }
+    gfx_screen_end();
+}
+
 static void record_timing(void) {
     static unsigned int lastSwaps, lastReplaced;
     static int cleared;
@@ -5519,10 +5570,18 @@ void gfxb_frame_parts_totals(unsigned long long ticks[GFXB_FPART_COUNT], unsigne
     *listParts = sFpListParts;
 }
 
+/* Graphics upgrades: the linear memory left, for the walk's larger texture copies (read once a frame here, on the
+ * renderer's thread, so the walk's thread never walks the allocator's lists). */
+static volatile unsigned int sTextureRoomKb = ~0u;
+unsigned int gfxb_texture_room_kb(void) {
+    return sTextureRoomKb;
+}
+
 void gfxb_start_frame(void) {
     FrameSlot *slot;
     int rawEarly;
     mtx2_memo_frame(); // P84 B
+    sTextureRoomKb = (unsigned int) (linearSpaceFree() / 1024);
     sFpOn = gGfxbFramePartsOn && plat_switch("DKR_FRAME_PARTS", 1) != 0;
     if (sFpOn) {
         sFpLast = plat_ticks();
@@ -6056,6 +6115,7 @@ void gfxb_end_frame(void) {
         }
         fpart(GFXB_FPART_PRESENT);
         find_recent_screen();
+        screen_sample(); // Graphics upgrades: the last finished picture as a texture
         history_sample();
         watch_for_line();
         sTripleGet = sTripleFrame; // citro3d's display transfer goes to our buffer (see sTripleFrame)
@@ -7245,7 +7305,7 @@ static void __attribute__((noinline)) set_scissor(const short rect[4], int flat)
  */
 #define MAX_DRAIN_SPLITS 24
 #define SMALL_DRAWS_ONLY 16
-#define IS_BLENDED(blend) ((blend) == GFX_BLEND_ALPHA || (blend) == GFX_BLEND_ADD)
+#define IS_BLENDED(blend) ((blend) == GFX_BLEND_ALPHA || (blend) == GFX_BLEND_ADD || (blend) >= GFX_BLEND_GAIN)
 
 /*
  * The kart shadow still came out as a black square in the hub with the split above. Testing on a New 3DS showed that
@@ -7389,6 +7449,12 @@ PLAT_HOT static void set_draw_state(const GfxDrawState *state) {
                 break;
             case GFX_BLEND_ADD:
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_ONE, GPU_ZERO);
+                break;
+            case GFX_BLEND_GAIN: // Graphics upgrades (gfx_backend.h)
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_DST_COLOR, GPU_ONE, GPU_ZERO, GPU_ONE);
+                break;
+            case GFX_BLEND_SUB:
+                C3D_AlphaBlend(GPU_BLEND_REVERSE_SUBTRACT, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_ZERO, GPU_ONE);
                 break;
             default:
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);

@@ -19,6 +19,7 @@
 #include "exbanner_3ds.h"
 #include "menu_3ds.h"
 #include "plat/bottom_screen.h"
+#include "plat/gx_settings.h"
 #include "plat/options.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
@@ -347,8 +348,47 @@ static void picture_change(int i, int step) {
     row_change(picture_row(i), step);
 }
 
-static const MenuPage sPicturePage = { "Picture", picture_count, picture_label, picture_value,
-                                       picture_change, picture_hint, NULL };
+/*
+ * The bottom screen's Picture page also lists the graphics upgrades (plat/gx_settings.h; a New 3DS's only, none on an
+ * Old 3DS) after its own rows. They are not in the game's own Video options (sVideo below keeps the plain functions).
+ */
+/* One list: the upgrades follow the page's own rows directly. */
+static int picture_page_own(void) {
+    return picture_count();
+}
+
+static int picture_page_count(void) {
+    return picture_page_own() + gx_option_count();
+}
+
+static const char *picture_page_label(int i) {
+    return i < picture_count() ? picture_label(i) : i < picture_page_own() ? NULL : gx_option_label(i - picture_page_own());
+}
+
+static void picture_page_value(int i, char *out, int size) {
+    if (i < picture_count()) {
+        picture_value(i, out, size);
+    } else if (i >= picture_page_own()) {
+        gx_option_value(i - picture_page_own(), out, size);
+    } else if (size > 0) {
+        out[0] = '\0';
+    }
+}
+
+static const char *picture_page_hint(int i) {
+    return i < picture_count() ? picture_hint(i) : i < picture_page_own() ? NULL : gx_option_hint(i - picture_page_own());
+}
+
+static void picture_page_change(int i, int step) {
+    if (i < picture_count()) {
+        picture_change(i, step);
+    } else if (i >= picture_page_own()) {
+        gx_option_change(i - picture_page_own(), step);
+    }
+}
+
+static const MenuPage sPicturePage = { "Picture", picture_page_count, picture_page_label, picture_page_value,
+                                       picture_page_change, picture_page_hint, NULL };
 
 /* The Tools page (a debug build's only): the profiler, updates, bug reports, sending test results again and the
  * texture dumper (G8: a pack author's file names), and on an Old 3DS where its renderer runs. */
@@ -828,8 +868,12 @@ static void draw(void) {
     for (slot = 0; slot < ROWS_PER_PAGE && sFirst + slot < count; slot++) {
         BsMenuRow *row = &menu.rows[slot];
         int i = sFirst + slot;
-        const char *hint = sPage->hint != NULL ? sPage->hint(i) : NULL;
-        snprintf(row->label, sizeof(row->label), "%s", sPage->label(i));
+        const char *hint, *label = sPage->label(i);
+        if (label == NULL) {
+            break; // An empty slot: the rest of this page stays empty (the Picture page's upgrades start a new one)
+        }
+        hint = sPage->hint != NULL ? sPage->hint(i) : NULL;
+        snprintf(row->label, sizeof(row->label), "%s", label);
         sPage->value(i, row->value, sizeof(row->value));
         snprintf(row->hint, sizeof(row->hint), "%s", hint != NULL ? hint : "");
         menu.rowCount++;
@@ -919,7 +963,7 @@ int menu_3ds_tap(int x, int y) {
         return MENU_STAY;
     }
     i = sFirst + slot;
-    if (slot >= ROWS_PER_PAGE || i >= sPage->count()) {
+    if (slot >= ROWS_PER_PAGE || i >= sPage->count() || sPage->label(i) == NULL) {
         return MENU_STAY;
     }
     sPage->value(i, value, sizeof(value));

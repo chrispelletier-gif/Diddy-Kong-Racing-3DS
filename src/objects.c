@@ -50,6 +50,7 @@ extern Object *gSkydomeSegment;
 #ifdef TARGET_PORT
 #include "port.h"
 #include "plat/plat.h"
+#include "plat/gx_settings.h"
 #endif
 #include "port_step.h"
 #ifdef TARGET_PORT

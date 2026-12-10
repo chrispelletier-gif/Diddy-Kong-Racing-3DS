@@ -268,6 +268,8 @@ void plat_heap_census(const char *when) __attribute__((cold));
 int plat_heap_census_text(char *out, unsigned int size) __attribute__((cold));
 /* Names a heap block for the census's biggest-blocks list (up to 16 names; NULL block forgets the name). */
 void plat_heap_name(const void *block, const char *name) __attribute__((cold));
+/* The heap memory left, in KB (a PC says plenty). */
+unsigned int plat_heap_free_kb(void);
 
 /*
  * 3DS only: closing the application. The game's threads keep running until the process ends, so the renderer stops

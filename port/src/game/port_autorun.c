@@ -252,6 +252,7 @@ enum BenchBatch {
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
     BATCH_N3DS_TEX_PACK,   // 2026-12-10 (G8): a texture pack from the SD card on against off, and its cache check
+    BATCH_N3DS_GX,         // 2026-12-10: the graphics upgrades (plat/gx_settings.h), each alone for a lap of Whale Bay
     BATCH_COUNT
 };
 /* The Test run buttons' labels (at most 24 characters: the menu's row) and whether the batch has a shader that can
@@ -278,6 +279,7 @@ static const struct {
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
     { "Texture pack test", 0 }, // New 3DS (needs a pack in sdmc:/3ds/dkr/textures/)
+    { "Graphics upgrades", 0 }, // New 3DS (no shader of their own; the hint is the plain one)
 };
 
 /* Command list splits (P19) are off by default (#153), early depth (P20) was dropped (#155), the white-line
@@ -429,6 +431,35 @@ static const BenchSwitch sSwitchesNew3dsBatches[] = {
       BATCH_N3DS_TEX_PACK },
     { "cache check broken on purpose (1 lap, K6)", { "DKR_TEX_PACK_CHECK", NULL }, 0, 2, 1, 1,
       BATCH_N3DS_TEX_PACK },
+    // Graphics upgrades (2026-12-10, roadmap Phase 8b, plat/gx_settings.h): each upgrade alone for one lap of Whale Bay
+    // (water, sky, shadows, zippers), against a lap with all of them off, then all together, then the texture
+    // upgrades' self-check and its K6 break. Also the freeze ladder for the first version's freeze (2026-11-07): the
+    // rows go from what asks least of the renderer (textures made larger when decoded; the game's own settings) to
+    // what asks most (extra draws; the two new blends; the last picture read back by the CPU and uploaded as a
+    // texture every frame), so a console that stops says which step did it by the row it stopped in. Judge the looks
+    // by eye and the cost by each row's GPU time and frames at 60 against the usual lap.
+    { "world textures 2x", { "GX_UPSCALE" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "world textures 4x", { "GX_UPSCALE" }, 0, 2, 1, 1, BATCH_N3DS_GX },
+    { "HUD textures 2x", { "GX_UPSCALE_HUD" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "smooth sky", { "GX_HD_SKY" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "soft shadows", { "GX_SOFT_SHADOWS" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "sharpness: sharper", { "GX_SHARPNESS" }, 0, 2, 1, 1, BATCH_N3DS_GX },
+    { "kart detail: highest", { "GX_KART_DETAIL" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "draw distance: far", { "GX_DRAW_DIST" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "drifting clouds", { "GX_CLOUDS" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "water sparkles (extra draws)", { "GX_SPARKLE" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "water ripples (extra draws)", { "GX_RIPPLES" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "cinematic look (two new blends)", { "GX_CINEMATIC" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "bloom: soft (picture read back)", { "GX_BLOOM" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "bloom: strong", { "GX_BLOOM" }, 0, 2, 1, 1, BATCH_N3DS_GX },
+    { "boost blur (picture as a texture)", { "GX_BOOST_BLUR" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "reflections: subtle", { "GX_REFLECT" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "reflections: strong", { "GX_REFLECT" }, 0, 2, 1, 1, BATCH_N3DS_GX },
+    { "every upgrade at once", { "GX_ALL" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "every upgrade, self-checks (chk: 0 wrong)", { "GX_ALL", "DKR_GX_TEX_CHECK=1", "DKR_GX_FX_CHECK=1" }, 0, 1, 1, 1,
+      BATCH_N3DS_GX },
+    { "texture check broken on purpose (K6)", { "GX_ALL", "DKR_GX_TEX_CHECK=2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "reflection check broken on purpose (K6)", { "GX_REFLECT", "DKR_GX_FX_CHECK=2" }, 0, 2, 1, 1, BATCH_N3DS_GX },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -914,6 +945,8 @@ static const s8 sN3dsBatchTracks[] = { ASSET_LEVEL_HAUNTEDWOODS, ASSET_LEVEL_CRE
 static const s8 sCostTracks[] = { 8, 29, 8 };
 /* The Intro line check: Jungle Falls only (every row is a 1-lap check, so one track). */
 static const s8 sIntroLineTracks[] = { ASSET_LEVEL_JUNGLEFALLS };
+/* Graphics upgrades: Whale Bay only (every row is a 1-lap check): water, an open sky, shadows and zippers. */
+static const s8 sGxTracks[] = { 8 };
 /* Bench 26 (P79 leftover records): Whale Bay twice, Jungle Falls, EverFrost Peak (the snow). */
 static const s8 sLeftoverTracks[] = { 8, 29, 13, 8 };
 /* Bench 27 (P80 sprites and HUD): Whale Bay, Jungle Falls, Whale Bay again. */
@@ -934,6 +967,7 @@ static const s8 sStereo3dTracks[] = { 8, 29, ASSET_LEVEL_WINDMILLPLAINS };
 static const s8 *batch_tracks(s32 batch) {
     return batch == BATCH_N3DS_INTRO_LINE ? sIntroLineTracks
            : batch == BATCH_AUDIT ? sAuditTracks
+           : batch == BATCH_N3DS_GX ? sGxTracks
            : batch >= BATCH_O3DS_END ? sN3dsBatchTracks
            : batch == BATCH_UNISON || batch == BATCH_BALANCE ? sUnisonTracks
            : batch == BATCH_KART_KIT                         ? sKitTracks
@@ -1119,6 +1153,7 @@ static const BenchPin sBenchRender[] = {
     { "BENCH_WIDE800", 0 },     { "BENCH_MIPMAPS", 1 },  { "BENCH_COLOUR", 0 },    { "BENCH_GUARD_BAND", 1 },
     { "DKR_STEREO3D", 0 },      { "DKR_GPU_TRANSFORM", 0 }, { "DKR_TRACK_MESH", 0 }, { "DKR_MODEL_MESH", 0 },
     { "DKR_TEX_PACK", 0 }, // (G8: the Texture pack setting has no say; the Texture pack test's row turns it on)
+    { "BENCH_GX", 0 }, // The graphics upgrades (plat/gx_settings.h) all off, whatever the player's settings say
 };
 static const BenchPin sBenchRenderBoth[] = {
     { "BENCH_RENDER_AHEAD", 1 }, { "BENCH_WIDESCREEN", 2 }, { "BENCH_AA", PLAT_AA_2X },
@@ -5058,10 +5093,10 @@ int port_autorun_override_check(char *report, int size) {
     // An Old 3DS's two lists: the switch bench's, then the 60 fps bench's (sShort; the Shelved switches button). A New
     // 3DS's: the switch bench's, then its 3D bench and its Intro line check (the batches' rows, which the Switch bench
     // doesn't race).
-    for (pass = 0; pass < (plat_old_3ds() ? 2 : 4); pass++) {
+    for (pass = 0; pass < (plat_old_3ds() ? 2 : 5); pass++) {
         sShort = plat_old_3ds() ? pass : 0;
         batch_select(plat_old_3ds() || pass == 0 ? 0 : pass == 1 ? BATCH_N3DS_3D
-                     : pass == 2 ? BATCH_N3DS_INTRO_LINE : BATCH_N3DS_TEX_PACK);
+                     : pass == 2 ? BATCH_N3DS_INTRO_LINE : pass == 3 ? BATCH_N3DS_TEX_PACK : BATCH_N3DS_GX);
         configs = config_count();
         rows += SWITCH_CONFIGS - 1;
         races += configs;

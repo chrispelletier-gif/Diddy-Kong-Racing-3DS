@@ -49,7 +49,8 @@ PORT_GAME_SRC := $(wildcard src/*.c src/os/*.c src/game/*.c src/gfx/*.c src/audi
 # Port sources that use the platform's own headers.
 PORT_SYS_SRC := src/plat/plat_common.c src/plat/input_script.c $(wildcard src/gfx/sys/*.c src/audio/sys/*.c)
 PORT_SYS_SRC += src/plat/settings.c src/plat/controls.c src/plat/bottom_screen.c src/plat/options.c \
-                src/plat/save_backups.c src/plat/recorder.c src/plat/pgo.c src/plat/texpack.c
+                src/plat/save_backups.c src/plat/recorder.c src/plat/pgo.c src/plat/texpack.c \
+                src/plat/gx_settings.c
 
 ifeq ($(TARGET),3ds)
   PORT_SYS_SRC += src/plat/plat_3ds.c src/plat/bugreport.c $(wildcard 3ds/*.c)

@@ -584,6 +584,10 @@ void plat_heap_name(const void *block, const char *name) {
     (void) name;
 }
 
+unsigned int plat_heap_free_kb(void) {
+    return 1u << 20;
+}
+
 void plat_log_memory(const char *when) {
 #if defined(__GLIBC__)
     struct mallinfo2 info = mallinfo2();

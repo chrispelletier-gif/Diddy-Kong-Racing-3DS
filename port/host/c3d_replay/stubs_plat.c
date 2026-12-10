@@ -287,3 +287,13 @@ void plat_vfp_frame(const char *thread) {
 void rec_event(const char *fmt, ...) {
     (void) fmt;
 }
+
+/* Graphics upgrades (gfx_backend.h): the walk's sharpness bias and the last finished picture (src/gfx/gx_screen.c),
+ * neither of which a replay has: no bias, and the picture never wanted. */
+float gGfxSharpBias;
+volatile int gGfxScreenWant, gGfxScreenReady;
+unsigned int *gfx_screen_begin(void) {
+    return NULL;
+}
+void gfx_screen_end(void) {
+}

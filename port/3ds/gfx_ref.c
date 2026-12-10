@@ -4,6 +4,7 @@
  */
 #define gfxb_init refb_init
 #define gfxb_start_frame refb_start_frame
+#define gfxb_texture_room_kb refb_texture_room_kb
 #define gfxb_end_frame refb_end_frame
 #define gfxb_clear_color refb_clear_color
 #define gfxb_clear_depth refb_clear_depth

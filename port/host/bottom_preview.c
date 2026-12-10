@@ -10,6 +10,7 @@
 
 #include "plat/bottom_screen.h"
 #include "plat/controls.h"
+#include "plat/gx_settings.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
 
@@ -528,6 +529,44 @@ void host_bottom_preview(const char *dir) {
             bs_show_menu(&menu);
             bs_set_buttons(sPageButtons[pages == 1 ? 3 : page == 0 ? 0 : page == pages - 1 ? 2 : 1], pages == 1 ? 1 : 3);
             snprintf(name, sizeof(name), pick < 5 ? "3_picture_pack_r%d" : "3_picture_pack_off", pick + 1);
+            save(dir, name);
+        }
+    }
+
+    // The Picture page on a New 3DS with a pack on the card: its own five rows, then the graphics upgrades
+    // (plat/gx_settings.h), one list as menu_3ds.c pages it.
+    {
+        static const char *const sOwn[5][3] = {
+            { "Anti-aliasing", "4x", "Smoother edges: each pixel drawn 4 times" },
+            { "Frame rate", "30 fps", "60 when a frame fits (try AA off)" },
+            { "Mipmaps", "On", "No shimmer on distant textures" },
+            { "Colour boost", "Medium", "Richer colours on the 3DS screen" },
+            { "Texture pack", "smooth4x", "HD textures, from the next load" },
+        };
+        static const char *const sFirst[3] = { "Close", "-Prev", "Next" };
+        static const char *const sLast[3] = { "Close", "Prev", "-Next" };
+        static const char *const sMiddle[3] = { "Close", "Prev", "Next" };
+        int rows = bs_menu_rows(), own = 5, first, total = own + gx_option_count(), pages = (total + rows - 1) / rows, i;
+        for (first = 0; first < total; first += rows) {
+            char value[40], name[32];
+            memset(&menu, 0, sizeof(menu));
+            tabs(&menu, 0, 8);
+            snprintf(menu.title, sizeof(menu.title), "Picture");
+            snprintf(menu.pages, sizeof(menu.pages), "%d/%d", first / rows + 1, pages);
+            for (i = first; i < first + rows && i < total; i++) {
+                const char *hint = i < own ? sOwn[i][2] : gx_option_hint(i - own);
+                if (i < own) {
+                    snprintf(value, sizeof(value), "%s", sOwn[i][1]);
+                } else {
+                    gx_option_value(i - own, value, sizeof(value));
+                }
+                row(&menu, i < own ? sOwn[i][0] : gx_option_label(i - own), value, hint != NULL ? hint : "");
+            }
+            menu.picked = 0;
+            snprintf(menu.note, sizeof(menu.note), "Tap a value's arrows to change it");
+            bs_show_menu(&menu);
+            bs_set_buttons(first == 0 ? sFirst : first + rows >= total ? sLast : sMiddle, 3);
+            snprintf(name, sizeof(name), "3_menu_upgrades_%d", first / rows + 1);
             save(dir, name);
         }
     }

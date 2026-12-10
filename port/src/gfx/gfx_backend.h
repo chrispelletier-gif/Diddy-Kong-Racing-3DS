@@ -58,7 +58,10 @@ enum GfxBlendMode {
     GFX_BLEND_OPAQUE,
     GFX_BLEND_ALPHA,    /* src * a + dst * (1 - a) */
     GFX_BLEND_ADD,      /* src * a + dst */
-    GFX_BLEND_ALPHA_CVG /* opaque, alpha tested (cutout) */
+    GFX_BLEND_ALPHA_CVG, /* opaque, alpha tested (cutout) */
+    /* Graphics upgrades (gx_fx.inc), only on screen-sized draws the walk adds itself: */
+    GFX_BLEND_GAIN,     /* dst + dst * src: brightens what is there by the source colour */
+    GFX_BLEND_SUB       /* dst - src * a */
 };
 
 /* GfxDrawState.decal: every pixel at the farthest depth, behind whatever was drawn. Nothing sets it now; it goes with the next simplify batch. */
@@ -220,6 +223,29 @@ static inline int gfx_draw_invisible(const GfxDrawState *st) {
     return (st->blend == GFX_BLEND_ALPHA || st->blend == GFX_BLEND_ADD) && !st->depthWrite &&
            st->combiner.numCycles >= 1 && gfx_cc_alpha_const(st) == 0.0f;
 }
+
+/*
+ * Graphics upgrades (gx_fx.inc: reflections, boost blur, bloom): the last finished picture as two ordinary textures
+ * (gx_screen.c). The renderer copies the picture it showed last, at half size, into the buffer gfx_screen_begin
+ * returns (GFX_SCREEN_W x GFX_SCREEN_H pixels at the top left of a GFX_SCREEN_TEX_W wide buffer of RGBA8888, top row
+ * first) and calls gfx_screen_end, which makes the glow picture from it (the parts brighter than the threshold,
+ * blurred, at an eighth of the size) and uploads both like any texture. Nothing is asked of the GPU but those
+ * uploads: no copy between its buffers, no second render target, no split of a frame's command list (the freeze of
+ * the first version, 2026-11-07). The walk asks with gGfxScreenWant (bit 0 the picture, bit 1 the glow, bits 8-15
+ * the glow's threshold) and draws with them once gGfxScreenReady isn't 0.
+ */
+#define GFX_SCREEN_W 200
+#define GFX_SCREEN_H 120
+#define GFX_SCREEN_TEX_W 256
+#define GFX_SCREEN_TEX_H 128
+#define GFX_GLOW_W 50
+#define GFX_GLOW_H 30
+#define GFX_GLOW_TEX_W 64
+#define GFX_GLOW_TEX_H 32
+extern volatile int gGfxScreenWant, gGfxScreenReady;
+extern GfxTexture gGfxScreenTex, gGfxGlowTex;
+unsigned int *gfx_screen_begin(void);
+void gfx_screen_end(void);
 
 /* Backend entry points. */
 void gfxb_init(void) __attribute__((cold));
@@ -704,9 +730,13 @@ static inline int gfx_wants_mipmaps(const GfxTexture *tex) {
  * switch to each smaller level `signBias` levels later (the backends' setting, -1 by default); textures that repeat
  * (ground, walls, water), where shimmer is what mipmaps are for, keep the plain choice.
  */
+extern float gGfxSharpBias; /* Graphics upgrades (G19 sharpness, gx_tex.inc): added to every texture's bias; 0 = off */
 static inline float gfx_mip_lod_bias(const GfxTexture *tex, float signBias) {
-    return (tex->wrapS == GFX_WRAP_CLAMP && tex->wrapT == GFX_WRAP_CLAMP) ? signBias : 0.0f;
+    return ((tex->wrapS == GFX_WRAP_CLAMP && tex->wrapT == GFX_WRAP_CLAMP) ? signBias : 0.0f) + gGfxSharpBias;
 }
+
+/* Graphics upgrades: the memory left for textures' GPU copies, in KB (as of the frame's start). */
+unsigned int gfxb_texture_room_kb(void);
 
 /*
  * The next smaller mipmap level: each 2x2 block of src (w x h, RGBA8888) averaged into one pixel of

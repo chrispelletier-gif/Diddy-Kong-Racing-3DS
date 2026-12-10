@@ -1335,6 +1335,11 @@ void plat_log_copy_to(const char *path) {
     }
 }
 
+unsigned int plat_heap_free_kb(void) {
+    struct mallinfo info = mallinfo();
+    return (unsigned int) ((info.fordblks + (__ctru_heap_size - info.arena)) / 1024);
+}
+
 void plat_log_memory(const char *when) {
     struct mallinfo info = mallinfo();
     plat_heap_census(when);

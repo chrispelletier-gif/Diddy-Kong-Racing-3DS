@@ -532,6 +532,7 @@ typedef struct TexCacheEntry {
     u32 dying; // Freed through the backend's queue, kept (with its pixels) until this ticket is done; 0 = not
     u32 hdBytes; // G8: what the texture pack charged for tex.hdPixels (texpack_release)
     u32 seq;   // R3: the texture queue's position when it was decoded or last loaded again (see sTexFreeLater)
+    u8 gxClass, gxWanted; // Graphics upgrades (gx_tex.inc): what it is drawn as, and the copy that was wanted for it
 } TexCacheEntry;
 
 static TexCacheEntry sTexCache[TEX_CACHE_SIZE];
@@ -877,10 +878,12 @@ static s32 sTexDyingCount;
 static s32 sTexDyingMax = 64;
 
 /* An entry's decoded texels, and its texture pack picture (G8) with what that was charged. */
+static void gx_tex_freed(const TexCacheEntry *e);
 static void entry_pixels_free(TexCacheEntry *e) {
     plat_free((void *) e->tex.pixels);
     e->tex.pixels = NULL;
     if (e->tex.hdPixels != NULL) {
+        gx_tex_freed(e);
         plat_free((void *) e->tex.hdPixels);
         e->tex.hdPixels = NULL;
         texpack_release(e->hdBytes);
@@ -1190,6 +1193,8 @@ static inline void tex_memo_note(TexMemoEntry *k, const TexCacheEntry *e, u32 he
     }
 }
 
+#include "gx_tex.inc" // Graphics upgrades, round two: larger, smoother copies of textures
+
 /*
  * G8 (texture packs from the SD card, plat/texpack.h; Settings > Picture > Texture pack, DKR_TEX_PACK): a texture just
  * decoded gets the pack's picture when the pack has a file under its Rice name, the name N64 emulators give it. The
@@ -1357,6 +1362,11 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
     if (UNLIKELY(sTexPackOn)) {
         texpack_replace(e, load, tile, width, height, tlut);
     }
+    if (UNLIKELY(sGxTexOn)) {
+        gx_tex_make(e); // (After a texture pack's picture, which wins: tex.packed)
+    } else {
+        e->gxClass = e->gxWanted = 0;
+    }
     OPAQUE_FLUSH();
     gfx_split_texture_upload(&e->tex);
     if (!sBetweenFrames) {
@@ -1457,9 +1467,13 @@ __attribute__((noinline)) static GfxTexture *find_texture(s32 tileIndex, const G
         if (e->used && e->addr == load->addr && e->width == width && e->height == height && e->fmt == tile->fmt &&
             e->siz == tile->siz && e->tlut == tlut && e->hash == hash && e->lineSwapped == load->lineSwapped &&
             e->wrapS == wrapS && e->wrapT == wrapT && e->tlutType == tlutType) {
-            e->lastFrame = sFrameCount;
-            tex_memo_note(memo, e, height);
-            return texture_with_filter(e, filter);
+            s32 stale = UNLIKELY(sGxTexOn) ? gx_tex_stale(e, pinned) : 0;
+            if (stale != 1) {
+                e->lastFrame = sFrameCount;
+                tex_memo_note(stale == 2 ? NULL : memo, e, height);
+                return texture_with_filter(e, filter);
+            }
+            free_entry_later(e); // Graphics upgrades: decoded again below, as its class wants it now
         }
         if (!e->used) {
             if (e->dying != 0 && !dying_try(e)) {
@@ -2387,8 +2401,16 @@ static s32 sTrackPending;
 static void track_flush(void);
 static s32 sOpaqueSortSwitch; // (Defined with the opaque sort, below)
 #include "gfx_interp.inc" // DKR_INTERP60 (S8 / P39): the 60 Hz picture's deltas
+/* Graphics upgrades, round two (gx_fx.inc, included further down): an effect is on; the water tag is in force; which
+ * water effects are on (bit 0 sparkles, 1 ripples, 2 reflections). */
+static s32 sGxFxOn, sGxWater, sGxWaterFx;
+static void gx_fx_kind(u32 tag);
+static void gx_water_passes(void);
 static inline void kind_switch(u32 tag) {
     u32 obj = ((tag >> 4) & 0xFF) - 1; // No object (0) wraps round to a big number
+    if (UNLIKELY(sGxFxOn)) {
+        gx_fx_kind(tag);
+    }
     if (UNLIKELY(sTrackPending) && (tag & (PROF_KINDS - 1)) != PORT_DRAW_TRACK) {
         track_flush(); // The sorted opaque track ends with its kind
     }
@@ -2880,6 +2902,7 @@ static void opaque_append_call(void *p) {
 /* Holds the CPU batch in a bucket; FALSE if it is to be drawn now. */
 static s32 opaque_hold(void) {
     if (!sOpaqueSortSwitch || !opaque_sortable(&sBatchState) || sDrawKind == PORT_DRAW_SKY || REF_ACTIVE() || UNLIKELY(sTracing) ||
+        UNLIKELY(sGxWater & (sGxWaterFx != 0)) || // (Graphics upgrades: water's extra passes follow its own draw)
         (sBatchState.textures[0] != NULL && sBatchState.textures[0]->atlas)) {
         return FALSE;
     }
@@ -3005,6 +3028,9 @@ static NOINLINE HOT void flush_cpu_batch(void) {
         sMix.kinds[sDrawKind].draws++;
         sMix.kinds[sDrawKind].tris += sBatchCount;
         REF_CALL(refb_draw_indexed(&sBatchState, sBatchVerts, sBatchVertices, sBatchIndices, sBatchCount));
+        if (UNLIKELY(sGxWater) && sGxWaterFx) {
+            gx_water_passes(); // Graphics upgrades (gx_fx.inc): sparkles, ripples, reflections
+        }
         walk_switch(part);
         sBatchCount = 0;
         sBatchVertices = 0;
@@ -8508,6 +8534,7 @@ static inline s32 ordered_remote_ok(const GfxDrawState *st) {
            (st->textures[0] == NULL || !st->textures[0]->atlas);
 }
 
+#include "gx_fx.inc" // Graphics upgrades, round two: water and screen effects
 #include "gfx_governor_rule.h"
 #include "gfx_governor.inc" // P75 U3: the remote share and the frame governor (DKR_REMOTE_AUTO, DKR_NDSP_CORE 2)
 
@@ -13719,6 +13746,11 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     REF_CALL(refb_start_frame());
     sTracing = sFrameCount == sTraceFrame;
     read_switches();
+    gx_tex_frame();
+    gx_fx_frame();
+    if (UNLIKELY(sGxTexCheck)) {
+        gx_tex_check(sFrameCount);
+    }
     STALL_MARK("frame set-up: native maths hand-over", 0, 0);
     {
         // The buckets change threads only with the queue empty (see sRemote).
@@ -13807,6 +13839,9 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     track_flush();
     STALL_MARK("batch flush", 0, 0);
     flush_batch();
+    if (UNLIKELY(sGxFxOn)) {
+        gx_fx_frame_end(); // Graphics upgrades: the screen effects, when no HUD followed the scene
+    }
     if (UNLIKELY(sCensusOn > 0) && !sCensusSkip) {
         CENSUS_FRAME_END();
     }
