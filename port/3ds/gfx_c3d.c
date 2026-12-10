@@ -6419,6 +6419,23 @@ void gfxb_texture_upload(GfxTexture *tex) {
         gfxb_texture_free(tex); // Uploaded again in another format or with other levels: start afresh.
         t = NULL;
     }
+    if (t == NULL && tex->hdPixels != NULL && !tex->hdFailed) {
+        // G8: a texture pack's picture only goes up while the GPU's memory keeps room for the game's own textures
+        // (DKR_TEX_PACK_RESERVE_KB of linear memory, 3 MB); else the game's texels do, and the log counts it.
+        static int sReserveKb = -1, sRefused;
+        if (sReserveKb < 0) {
+            sReserveKb = plat_switch("DKR_TEX_PACK_RESERVE_KB", 3072);
+        }
+        if (linearSpaceFree() < pw * ph * bytes * 4 / 3 + (u32) sReserveKb * 1024u) {
+            tex->hdFailed = 1;
+            if ((sRefused++ % 50) == 0) {
+                plat_log("texture pack: no GPU memory for a %ux%u picture (%d refused, linear free %lu KB)", w, h,
+                         sRefused, (unsigned long) linearSpaceFree() / 1024);
+            }
+            gfxb_texture_upload(tex); // Again, as the game's own texture
+            return;
+        }
+    }
     if (t == NULL) {
         t = calloc(1, sizeof(C3DTexture));
         if (t != NULL && levels > 0 &&

@@ -23,6 +23,7 @@
 #include "plat/plat.h"
 #include "plat/profile.h"
 #include "plat/settings.h"
+#include "plat/texpack.h"
 
 void plat_3ds_menu_draw(const BsMenu *menu);
 void plat_3ds_set_antialias_setting(int aa);
@@ -109,7 +110,9 @@ enum {
     MAIN_PICTURE_DELAY,
     MAIN_PICTURE,
     MAIN_RESEND_RESULTS,
-    MAIN_O3DS_RENDER
+    MAIN_TEX_DUMP,
+    MAIN_O3DS_RENDER,
+    MAIN_TEX_PACK // (the Picture page's; after the Tools page's rows, which are numbered from MAIN_PROFILER)
 };
 
 /* The Old 3DS renderer row (plat_init): the game's core, or the system core with a share of its time. */
@@ -131,6 +134,11 @@ static const char *const sMipmapModes[3] = { "Off", "On", "Show" };
 /* The performance switches and the debug tools: the profiler, updates (which install test builds) and bug reports
  * (which need a GitHub token). */
 static int main_hidden(int row) {
+    if (row == MAIN_TEX_PACK) {
+        // G8: New 3DS first (an Old 3DS has DKR_TEX_PACK_OLD3DS until its memory is known, P88), and only with a
+        // pack on the card (looked for at start-up), so a player without one keeps the four-row page.
+        return is_old_3ds() || texpack_count() == 0;
+    }
     return !PLAT_DEBUG_TOOLS && (row == MAIN_AHEAD || row >= MAIN_GPU_MATHS);
 }
 
@@ -176,6 +184,10 @@ static const char *row_label(int i) {
         return "Renderer (restart)";
     } else if (i == MAIN_RESEND_RESULTS) {
         return "Send test results again";
+    } else if (i == MAIN_TEX_PACK) {
+        return "Texture pack";
+    } else if (i == MAIN_TEX_DUMP) {
+        return "Dump textures (HD pack)";
     }
     return "Send a bug report";
 }
@@ -202,6 +214,13 @@ static void row_value(int i, char *out, int size) {
         snprintf(out, size, "%s", prof_user_enabled() ? "On" : "Off");
     } else if (i == MAIN_O3DS_RENDER) {
         snprintf(out, size, "%s", sO3dsRender[settings_get("o3ds_render", 0) & 3]);
+    } else if (i == MAIN_TEX_PACK) {
+        // The pack's folder name, cut to what a chip as wide as the page's others holds (bottom_screen.c stepper: 8
+        // letters; a longer value would widen its chip past its neighbours' left edge).
+        int pack = texpack_setting();
+        snprintf(out, size < 9 ? size : 9, "%s", pack >= 0 ? texpack_name(pack) : "Off");
+    } else if (i == MAIN_TEX_DUMP) {
+        snprintf(out, size, "%s", texpack_dumping() ? "On" : "Off");
     } else {
         out[0] = '\0';
     }
@@ -237,6 +256,10 @@ static const char *row_hint(int i) {
         return "Old 3DS: lend it the system core";
     } else if (i == MAIN_RESEND_RESULTS) {
         return "The last run's results, from the SD card";
+    } else if (i == MAIN_TEX_PACK) {
+        return "HD textures, from the next load";
+    } else if (i == MAIN_TEX_DUMP) {
+        return "PNG files, named for packs, in textures-dump";
     }
     return "Log and snapshot (also SELECT+touch)";
 }
@@ -281,25 +304,31 @@ static void row_change(int i, int step) {
         settings_set("o3ds_render", ((settings_get("o3ds_render", 0) & 3) + step + 4) % 4);
     } else if (i == MAIN_RESEND_RESULTS) {
         sResult = MENU_RESEND_RESULTS;
+    } else if (i == MAIN_TEX_PACK) {
+        // Off, then each pack on the card.
+        int at = texpack_setting(), n = texpack_count() + 1;
+        texpack_set_setting((at + 1 + step + n) % n - 1);
+    } else if (i == MAIN_TEX_DUMP) {
+        texpack_set_dumping(!texpack_dumping());
     } else {
         sResult = MENU_BUGREPORT;
     }
 }
 
 /* The Picture page: the players' settings first, then the performance switches. */
-static const int sPictureRows[7] = { MAIN_AA,    MAIN_FPS,       MAIN_MIPMAPS,    MAIN_COLOUR,
-                                     MAIN_AHEAD, MAIN_GPU_MATHS, MAIN_STEREO_ONCE };
+static const int sPictureRows[8] = { MAIN_AA,       MAIN_FPS,   MAIN_MIPMAPS,   MAIN_COLOUR,
+                                     MAIN_TEX_PACK, MAIN_AHEAD, MAIN_GPU_MATHS, MAIN_STEREO_ONCE };
 
 static int picture_hidden(int row) {
     return main_hidden(sPictureRows[row]);
 }
 
 static int picture_row(int i) {
-    return sPictureRows[options_visible_row(7, picture_hidden, i)];
+    return sPictureRows[options_visible_row(8, picture_hidden, i)];
 }
 
 static int picture_count(void) {
-    return options_visible_count(7, picture_hidden);
+    return options_visible_count(8, picture_hidden);
 }
 
 static const char *picture_label(int i) {
@@ -321,10 +350,10 @@ static void picture_change(int i, int step) {
 static const MenuPage sPicturePage = { "Picture", picture_count, picture_label, picture_value,
                                        picture_change, picture_hint, NULL };
 
-/* The Tools page (a debug build's only): the profiler, updates, bug reports and sending test results again, and on an
- * Old 3DS where its renderer runs. */
+/* The Tools page (a debug build's only): the profiler, updates, bug reports, sending test results again and the
+ * texture dumper (G8: a pack author's file names), and on an Old 3DS where its renderer runs. */
 static int tools_count(void) {
-    return is_old_3ds() ? 7 : 6;
+    return is_old_3ds() ? 8 : 7;
 }
 
 static const char *tools_label(int i) {

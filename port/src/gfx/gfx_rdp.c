@@ -18,6 +18,7 @@
 #include "port_drawtag.h"
 #include "gfx_internal.h"
 #include "gfx_waves.h"
+#include "plat/texpack.h"
 
 #define MAX_VERTICES 64
 #define MAX_BATCH_TRIANGLES GFX_MAX_BATCH_TRIANGLES
@@ -64,6 +65,7 @@ typedef struct TmemLoad {
     u32 tmemLine;   // LoadTile: bytes between rows in TMEM (the load tile's line)
     u8 lineSwapped; // LoadBlock without dxt: odd rows are stored pre-swapped
     u8 valid;
+    u16 dxt;        // LoadBlock's dxt (G8: the row stride emulators derive from it, texpack_replace)
 } TmemLoad;
 
 static struct {
@@ -528,6 +530,7 @@ typedef struct TexCacheEntry {
     u8 atlasState[2];       // For each filter: ATLAS_UNKNOWN, ATLAS_NEVER, ATLAS_UNPLACED or ATLAS_PAGE0 + a page
     u8 atlasX[2], atlasY[2]; // For each filter: where the texture's first texel sits in its page
     u32 dying; // Freed through the backend's queue, kept (with its pixels) until this ticket is done; 0 = not
+    u32 hdBytes; // G8: what the texture pack charged for tex.hdPixels (texpack_release)
     u32 seq;   // R3: the texture queue's position when it was decoded or last loaded again (see sTexFreeLater)
 } TexCacheEntry;
 
@@ -873,13 +876,15 @@ static s32 sTexDyingCount;
  */
 static s32 sTexDyingMax = 64;
 
-/* An entry's decoded texels, and its replacement picture (G8: a texture pack's, or an upscaled copy). */
+/* An entry's decoded texels, and its texture pack picture (G8) with what that was charged. */
 static void entry_pixels_free(TexCacheEntry *e) {
     plat_free((void *) e->tex.pixels);
     e->tex.pixels = NULL;
     if (e->tex.hdPixels != NULL) {
         plat_free((void *) e->tex.hdPixels);
         e->tex.hdPixels = NULL;
+        texpack_release(e->hdBytes);
+        e->hdBytes = 0;
     }
 }
 
@@ -1186,6 +1191,102 @@ static inline void tex_memo_note(TexMemoEntry *k, const TexCacheEntry *e, u32 he
 }
 
 /*
+ * G8 (texture packs from the SD card, plat/texpack.h; Settings > Picture > Texture pack, DKR_TEX_PACK): a texture just
+ * decoded gets the pack's picture when the pack has a file under its Rice name, the name N64 emulators give it. The
+ * checksum is taken over the rows and row stride GLideN64 derives for a block load (the draw tile's mask and clamp
+ * sizes; the stride from the tile's line, or from dxt), so a pack made for the emulators names the same textures here.
+ * With the dumper on (DKR_TEX_DUMP, Tools > Dump textures) the decoded texels are written under that name.
+ */
+static s32 sTexPackOn; // A pack is open or the dumper is on (read at a frame's and a load pass's start)
+
+static u32 rice_reverse_dxt(u32 dxt, u32 width, u32 siz) {
+    u32 low, high, words, i;
+    if (dxt == 0x800) {
+        return 1;
+    }
+    low = 2047 / dxt;
+    if (((1u << 11) + low - 1) / (low ? low : 1) > dxt) {
+        low++;
+    }
+    high = 2047 / (dxt - 1);
+    if (low == high) {
+        return low;
+    }
+    words = siz == G_IM_SIZ_4b ? width / 16 : (width << (siz - 1)) / 8;
+    if (words == 0) {
+        words = 1;
+    }
+    for (i = low; i <= high; i++) {
+        if (words == i) {
+            return i;
+        }
+    }
+    return (low + high) / 2;
+}
+
+static NOINLINE COLD void texpack_replace(TexCacheEntry *e, const TmemLoad *load, const Tile *tile, u32 width,
+                                          u32 height, const u8 *tlut) {
+    TexPackKey key;
+    u32 rw = width, rh = height, bpl, rowBytes;
+    unsigned int *hd, hw = 0, hh = 0, bytes = 0;
+    int binary = 0;
+    if (load->rowStride != 0) {
+        bpl = load->rowStride; // A tile load: the image's own rows
+    } else {
+        u32 tw = ((tile->lrs >> 2) - (tile->uls >> 2) + 1) & 0x3FF, th = ((tile->lrt >> 2) - (tile->ult >> 2) + 1) & 0x3FF;
+        u32 mw = tile->masks ? 1u << tile->masks : tw, mh = tile->maskt ? 1u << tile->maskt : th;
+        rw = ((tile->cms & G_TX_CLAMP) && tw <= 256) ? (mw < tw ? mw : tw) : mw;
+        rh = (((tile->cmt & G_TX_CLAMP) && th <= 256) || mh > 256) ? (mh < th ? mh : th) : mh;
+        if (tile->siz == G_IM_SIZ_32b) {
+            bpl = (u32) tile->line << 4;
+        } else if (load->dxt == 0) {
+            bpl = (u32) tile->line << 3;
+        } else {
+            bpl = (load->dxt > 1 ? rice_reverse_dxt(load->dxt, rw, tile->siz) : load->dxt) << 3;
+        }
+    }
+    rowBytes = ((rw << tile->siz) + 1) >> 1;
+    if (rw == 0 || rh == 0 || bpl == 0 || (rh - 1) * bpl + rowBytes > load->size) {
+        return; // The emulators would read past what was loaded: no dependable name
+    }
+    key.crc = texpack_rice_crc(load->addr, (int) rw, (int) rh, tile->siz, (int) bpl);
+    key.fmt = tile->fmt;
+    key.siz = tile->siz;
+    key.hasPal = 0;
+    key.palCrc = 0;
+    if (tile->fmt == G_IM_FMT_CI) {
+        const u8 *palette;
+        u32 paletteBytes;
+        s32 ciMax;
+        if (tlut == NULL || tile->siz > G_IM_SIZ_8b || !tile_palette(tile, &palette, &paletteBytes)) {
+            return;
+        }
+        ciMax = texpack_ci_max(load->addr, (int) rw, (int) rh, tile->siz, (int) bpl);
+        if ((u32) (ciMax + 1) * 2 > paletteBytes) {
+            return;
+        }
+        key.palCrc = texpack_rice_crc(palette, ciMax + 1, 1, 2, tile->siz == G_IM_SIZ_4b ? 32 : 512);
+        key.hasPal = 1;
+    }
+    if (texpack_dumping() && rw == width && rh == height) {
+        texpack_dump(&key, e->tex.pixels, width, height);
+    }
+    if (!texpack_active()) {
+        return;
+    }
+    hd = texpack_load(&key, width, height, &hw, &hh, &binary, &bytes);
+    if (hd == NULL) {
+        return;
+    }
+    e->tex.hdPixels = hd;
+    e->tex.packed = 1;
+    e->tex.hdWidth = (u16) hw;
+    e->tex.hdHeight = (u16) hh;
+    e->tex.format = binary ? GFX_TEXFMT_RGBA5551 : GFX_TEXFMT_RGBA8;
+    e->hdBytes = bytes;
+}
+
+/*
  * Decodes a tile's texture into a cache entry (freeing what it held) and uploads it, or returns NULL when there is no
  * memory for it. Out of line, and with the backend's upload inlined into it rather than into find_texture: a lookup
  * that misses the memo but hits the cache then only fetches find_texture's own code (roadmap O8).
@@ -1249,8 +1350,13 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
     e->tex.backendData = NULL;
     e->tex.atlas = 0;
     e->tex.hdPixels = NULL;
+    e->tex.hdFailed = 0;
     e->tex.packed = 0;
+    e->hdBytes = 0;
     e->atlasState[0] = e->atlasState[1] = 0;
+    if (UNLIKELY(sTexPackOn)) {
+        texpack_replace(e, load, tile, width, height, tlut);
+    }
     OPAQUE_FLUSH();
     gfx_split_texture_upload(&e->tex);
     if (!sBetweenFrames) {
@@ -11856,6 +11962,7 @@ static void load_block(u32 tile, u32 uls, u32 lastTexel, u32 dxt) {
     load->size = bytes;
     load->rowStride = 0;
     load->lineSwapped = (dxt == 0);
+    load->dxt = (u16) dxt;
     load->valid = TRUE;
     forget_covered_loads(t->tmem, bytes);
 }
@@ -13413,6 +13520,11 @@ void port_gfx_textures_between_frames(int drain) {
         // P85: a new load's VRAM copy figures (the old way, LOAD_VRAM 0, leaves them 0)
         gGfxLoadVram.us = gGfxLoadVram.copies = gGfxLoadVram.early = gGfxLoadVram.jobs = gGfxLoadVram.kb = 0;
     }
+    texpack_frame(); // G8: the pack the setting names, opened before the load's textures are decoded
+    if (sLoadPasses == 0) {
+        texpack_load_begin();
+    }
+    sTexPackOn = texpack_active() || texpack_dumping();
     sBetweenFrames = TRUE;
     prewarm_textures();
     sBetweenFrames = FALSE;
@@ -13453,6 +13565,7 @@ void port_gfx_textures_between_frames(int drain) {
                      (int) sLoadPasses, sLoadDecodeNs / 1e6, sLoadFreeNs / 1e6, sweepNs / 1e6,
                      sLoadUploadWaitNs / 1e6, (int) sFrameCount, (unsigned) sTexQueueDropped, (int) laterFrees);
         }
+        texpack_load_end(); // G8: the pack's cache file reaches the card; its line in the log
         sLoadDecoded = sLoadFreed = sLoadPasses = 0;
         sLoadDecodeNs = sLoadFreeNs = sLoadPrewarmNs = sLoadUploadWaitNs = 0;
     }
@@ -13557,6 +13670,8 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     port_gfx_init();
     plat_vfp_frame("walk"); // P60 A2: logs the VFP mode once; DKR_VFP_RUNFAST
     sFrameCount++;
+    texpack_frame(); // G8: follows the Texture pack setting (a compare when nothing changed)
+    sTexPackOn = texpack_active() || texpack_dumping();
     if (UNLIKELY(sFogSkip) && sFrameCount % 600 == 0) {
         fog_skip_log_600();
     }

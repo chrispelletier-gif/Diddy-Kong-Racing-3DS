@@ -498,6 +498,40 @@ void host_bottom_preview(const char *dir) {
     }
     save(dir, "3_menu");
 
+    {
+        /* G8: the Picture page of a New 3DS player's build with a pack on the card (5 rows: the grid's second page
+         * holds the Texture pack row alone), one sheet a row picked so every tip is seen, then the row at Off. */
+        static const char *const sRows[5][3] = {
+            { "Anti-aliasing", "4x", "Smoother edges: each pixel drawn 4 times" },
+            { "Frame rate", "30 fps", "60 when a frame fits (try AA off)" },
+            { "Mipmaps", "On", "No shimmer on distant textures" },
+            { "Colour boost", "Medium", "Richer colours on the 3DS screen" },
+            { "Texture pack", "smooth4x", "HD textures, from the next load" },
+        };
+        static const char *const sPageButtons[4][3] = { { "Close", "-Prev", "Next" }, { "Close", "Prev", "Next" },
+                                                        { "Close", "Prev", "-Next" }, { "Close", "-Prev", "-Next" } };
+        int rows = bs_menu_rows(), pages = (5 + rows - 1) / rows, pick, i;
+        char name[40];
+        for (pick = 0; pick < 6; pick++) {
+            int at = pick < 5 ? pick : 4, page = at / rows;
+            memset(&menu, 0, sizeof(menu));
+            tabs(&menu, 0, 8);
+            snprintf(menu.title, sizeof(menu.title), "Picture");
+            if (pages > 1) {
+                snprintf(menu.pages, sizeof(menu.pages), "%d/%d", page + 1, pages);
+            }
+            for (i = page * rows; i < (page + 1) * rows && i < 5; i++) {
+                row(&menu, sRows[i][0], pick == 5 && i == 4 ? "Off" : sRows[i][1], sRows[i][2]);
+            }
+            menu.picked = at - page * rows;
+            snprintf(menu.note, sizeof(menu.note), "Tap a value's arrows to change it");
+            bs_show_menu(&menu);
+            bs_set_buttons(sPageButtons[pages == 1 ? 3 : page == 0 ? 0 : page == pages - 1 ? 2 : 1], pages == 1 ? 1 : 3);
+            snprintf(name, sizeof(name), pick < 5 ? "3_picture_pack_r%d" : "3_picture_pack_off", pick + 1);
+            save(dir, name);
+        }
+    }
+
     memset(&menu, 0, sizeof(menu));
     tabs(&menu, 2, 10);
     snprintf(menu.title, sizeof(menu.title), "Controls");

@@ -315,6 +315,8 @@ static const PortText sFrench[] = {
     { "Richer colours on the 3DS screen", "Couleurs plus riches sur l'ecran 3DS" },
     { "Fewer dropped frames, a frame more lag", "Moins d'images perdues, une de retard" },
     { "The N64's timing", "Le rythme de la N64" },
+    { "Texture pack", "Pack de textures" },
+    { "HD textures, from the next load", "Textures HD, au prochain chargement" },
 
     // SCREEN OPTIONS (port/3ds/menu_3ds.c Screen page, port/src/game/port_race_hud.c).
     { "Widescreen", "Ecran large" },

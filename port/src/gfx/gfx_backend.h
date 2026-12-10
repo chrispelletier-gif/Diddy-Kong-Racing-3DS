@@ -94,11 +94,12 @@ typedef struct GfxTexture {
      * (they are normalised). width, height and pixels stay the game's texture; the backends upload gfx_tex_image's. */
     unsigned short hdWidth, hdHeight;
     const unsigned int *hdPixels; /* NULL: none */
+    unsigned char hdFailed; /* Set by a backend with no memory for the replacement: it uploaded the game's texels */
 } GfxTexture;
 
 /* The picture a backend uploads for a texture: the pack's replacement when it has one, else the game's texels. */
 static inline const unsigned int *gfx_tex_image(const GfxTexture *tex, unsigned int *w, unsigned int *h) {
-    if (tex->hdPixels != NULL) {
+    if (tex->hdPixels != NULL && !tex->hdFailed) {
         *w = tex->hdWidth;
         *h = tex->hdHeight;
         return tex->hdPixels;

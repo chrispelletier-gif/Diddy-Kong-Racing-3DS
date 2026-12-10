@@ -47,8 +47,9 @@
  *                                     25 (cost finder), 6 Bench 26 (leftover draws), 7 Bench 27 (sprites and HUD),
  *                                     8 Bench 31 (load time, race start and hub entry; was Bench 28), 9 Bench 29
  *                                     (draw cost), 10 Bench 32 (kart detail, lean), 11 the Confirm bench, 12 Bench
- *                                     33 (kart page, lean), 13 Bench 35 (Old 3DS 3D, lean)); New 3DS: 14 the 3D
- *                                     bench, 15 the Intro line check; the
+ *                                     33 (kart page, lean), 13 Bench 34 (audit frame, lean), 14 Bench 35 (Old
+ *                                     3DS 3D, lean)); New 3DS: 15 the 3D bench, 16 the Intro line check, 17 the
+ *                                     Texture pack test; the
  *                                     Test run menu's buttons start them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -122,6 +123,7 @@
 #include "plat/recorder.h"
 #include "gfx/gfx_split.h"
 #include "gfx/gfx_backend.h" // gfxb_mtx2_left_off
+#include "plat/texpack.h" // texpack_check_take
 #include <string.h>
 
 #define MAX_RACES 1024
@@ -249,6 +251,7 @@ enum BenchBatch {
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
+    BATCH_N3DS_TEX_PACK,   // 2026-12-10 (G8): a texture pack from the SD card on against off, and its cache check
     BATCH_COUNT
 };
 /* The Test run buttons' labels (at most 24 characters: the menu's row) and whether the batch has a shader that can
@@ -274,6 +277,7 @@ static const struct {
     { "Bench 35: Old 3DS 3D", 1 }, // (the same)
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
+    { "Texture pack test", 0 }, // New 3DS (needs a pack in sdmc:/3ds/dkr/textures/)
 };
 
 /* Command list splits (P19) are off by default (#153), early depth (P20) was dropped (#155), the white-line
@@ -413,6 +417,18 @@ static const BenchSwitch sSwitchesNew3dsBatches[] = {
       BATCH_N3DS_INTRO_LINE },
     { "fills finished first (fix, chk: 0 raced)", { "DKR_FILL_WAIT", "DKR_FILL_RACE=1", NULL }, -1, 1, 1, 1,
       BATCH_N3DS_INTRO_LINE },
+    // Texture pack test (G8, 2026-12-10, thread "Load texture packs from the SD card", plat/texpack.h): the four tracks
+    // with the pack picked in Settings > Picture (or the first pack on the card) against the same races without it.
+    // Read GPU ms, fps and 1% low (bigger textures cost the GPU's texture cache), load_ms, and in log.txt the
+    // "texture pack:" lines (textures replaced, KB against the budget, pictures refused for GPU memory). With no pack
+    // on the card both races are the same. The check pair races the first track once, one lap: every picture read
+    // from the pack's cache file is made again from its PNG (chk 0 wrong); its K6 break changes one texel of one
+    // cached picture a race and must say wrong.
+    { "texture pack on (the pack picked, or the first)", { "DKR_TEX_PACK", NULL }, 0, 1, 1, 0, BATCH_N3DS_TEX_PACK },
+    { "pack cache self-check (1 lap, chk: 0 wrong)", { "DKR_TEX_PACK_CHECK", NULL }, 0, 1, 1, 1,
+      BATCH_N3DS_TEX_PACK },
+    { "cache check broken on purpose (1 lap, K6)", { "DKR_TEX_PACK_CHECK", NULL }, 0, 2, 1, 1,
+      BATCH_N3DS_TEX_PACK },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*
@@ -1102,6 +1118,7 @@ typedef struct BenchPin {
 static const BenchPin sBenchRender[] = {
     { "BENCH_WIDE800", 0 },     { "BENCH_MIPMAPS", 1 },  { "BENCH_COLOUR", 0 },    { "BENCH_GUARD_BAND", 1 },
     { "DKR_STEREO3D", 0 },      { "DKR_GPU_TRANSFORM", 0 }, { "DKR_TRACK_MESH", 0 }, { "DKR_MODEL_MESH", 0 },
+    { "DKR_TEX_PACK", 0 }, // (G8: the Texture pack setting has no say; the Texture pack test's row turns it on)
 };
 static const BenchPin sBenchRenderBoth[] = {
     { "BENCH_RENDER_AHEAD", 1 }, { "BENCH_WIDESCREEN", 2 }, { "BENCH_AA", PLAT_AA_2X },
@@ -4853,6 +4870,13 @@ void port_autorun_frame(s32 updateRate) {
                         // P85: the load's VRAM copy check ran before the race's checks start; counted in its race
                         plat_check_report("load VRAM copies", vramWrong != 0);
                     }
+                    {
+                        // G8: the texture pack's cache check ran at the load's end, before the race's checks start
+                        int packWrong, packRan = texpack_check_take(&packWrong);
+                        if (packRan > 0) {
+                            plat_check_report("texture pack cache", packWrong != 0);
+                        }
+                    }
                 }
                 port_hover_float_start();
                 {
@@ -5034,9 +5058,10 @@ int port_autorun_override_check(char *report, int size) {
     // An Old 3DS's two lists: the switch bench's, then the 60 fps bench's (sShort; the Shelved switches button). A New
     // 3DS's: the switch bench's, then its 3D bench and its Intro line check (the batches' rows, which the Switch bench
     // doesn't race).
-    for (pass = 0; pass < (plat_old_3ds() ? 2 : 3); pass++) {
+    for (pass = 0; pass < (plat_old_3ds() ? 2 : 4); pass++) {
         sShort = plat_old_3ds() ? pass : 0;
-        batch_select(plat_old_3ds() || pass == 0 ? 0 : pass == 1 ? BATCH_N3DS_3D : BATCH_N3DS_INTRO_LINE);
+        batch_select(plat_old_3ds() || pass == 0 ? 0 : pass == 1 ? BATCH_N3DS_3D
+                     : pass == 2 ? BATCH_N3DS_INTRO_LINE : BATCH_N3DS_TEX_PACK);
         configs = config_count();
         rows += SWITCH_CONFIGS - 1;
         races += configs;
