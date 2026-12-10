@@ -517,34 +517,34 @@ void host_bottom_preview(const char *dir) {
     save(dir, "4_controls");
 
     {
-        /* GP2: the real Controls rows with D-Pad steering on (Smooth): the row itself, then the D-Pad rows it changes. */
-        int i, sheet, first = -1, from;
-        char value[48];
-        for (i = 0; i < controls_option_count(); i++) {
+        /* GP2: every page of the real Controls list with D-Pad steering on (Smooth), true page counter and buttons.
+           The host list has no Tilt rows (they are 3DS only), so the console has 2 more rows at the end. */
+        int i, page, rows = bs_menu_rows(), count = controls_option_count(), pages = (count + rows - 1) / rows;
+        int first = -1;
+        char value[48], name[48];
+        for (i = 0; i < count; i++) {
             if (strcmp(controls_option_label(i), "D-Pad steering") == 0) {
                 first = i;
             }
         }
         controls_option_change(first, 1); /* Off -> Smooth */
-        for (sheet = 0; sheet < 2; sheet++) {
-            /* Sheet 0 ends on the D-Pad steering row; sheet 1 is the four D-Pad rows (up, down, left, right). */
-            from = sheet == 0 ? first - bs_menu_rows() + 1 : first - 4 - 3;
+        for (page = 0; page < pages; page++) {
+            static const char *const sButtons[4][3] = { { "Close", "-Prev", "Next" }, { "Close", "Prev", "Next" },
+                                                        { "Close", "Prev", "-Next" }, { "Close", "-Prev", "-Next" } };
             memset(&menu, 0, sizeof(menu));
             tabs(&menu, 2, 10);
             snprintf(menu.title, sizeof(menu.title), "Controls");
-            snprintf(menu.pages, sizeof(menu.pages), "2/2");
-            for (i = from; i < from + bs_menu_rows() && i <= first; i++) {
+            snprintf(menu.pages, sizeof(menu.pages), "%d/%d", page + 1, pages);
+            for (i = page * rows; i < (page + 1) * rows && i < count; i++) {
                 controls_option_value(i, value, sizeof(value));
                 row(&menu, controls_option_label(i), value, "");
             }
-            menu.picked = sheet == 0 ? bs_menu_rows() - 1 : 0;
+            menu.picked = first >= page * rows && first < (page + 1) * rows ? first - page * rows : 0;
             snprintf(menu.note, sizeof(menu.note), "Tap a value's arrows to change it");
             bs_show_menu(&menu);
-            {
-                static const char *const sMenuButtons[3] = { "Close", "-Prev", "Next" };
-                bs_set_buttons(sMenuButtons, 3);
-            }
-            save(dir, sheet == 0 ? "4_controls_dpad" : "4_controls_dpad_keys");
+            bs_set_buttons(sButtons[pages == 1 ? 3 : page == 0 ? 0 : page == pages - 1 ? 2 : 1], 3);
+            snprintf(name, sizeof(name), "4_controls_pad_p%d", page + 1);
+            save(dir, name);
         }
         controls_option_change(first, -1); /* Back to Off. */
     }
