@@ -25,6 +25,8 @@ const unsigned char *port_rom_data(void);
 unsigned long port_rom_size(void);
 unsigned long port_assets_lut_start(void);
 unsigned long port_assets_lut_end(void);
+void port_rom_read(unsigned long romOffset, void *dst, unsigned long size); /* P88: reads that see the ROM trim */
+const unsigned char *port_rom_ptr(unsigned long romOffset, unsigned long size);
 long port_inflate(const unsigned char *in, unsigned char *out);
 
 /*
@@ -100,20 +102,42 @@ static unsigned read_be16(const unsigned char *p) {
 }
 
 /* An asset section of the ROM, or NULL. */
+/* P88: with DKR_ROM_TRIM the sections before the audio stay where they are, so the pointer stays good; a section
+ * that was copied out (the fonts) is read with section_copy instead. */
 static const unsigned char *section(int index, unsigned long *size) {
-    const unsigned char *rom = port_rom_data();
+    unsigned char words[8];
     unsigned long start, end, base;
-    if (rom == NULL) {
+    if (port_rom_data() == NULL) {
         return NULL;
     }
     base = port_assets_lut_end();
-    start = read_be32(rom + port_assets_lut_start() + 4 + index * 4);
-    end = read_be32(rom + port_assets_lut_start() + 8 + index * 4);
+    port_rom_read(port_assets_lut_start() + 4 + index * 4, words, 8);
+    start = read_be32(words);
+    end = read_be32(words + 4);
     if (end < start || base + end > port_rom_size()) {
         return NULL;
     }
     *size = end - start;
-    return rom + base + start;
+    return port_rom_ptr(base + start, end - start);
+}
+
+/* A malloc'd copy of an asset section (free it), or NULL. */
+static unsigned char *section_copy(int index, unsigned long *size) {
+    unsigned char words[8], *copy;
+    unsigned long start, end, base;
+    if (port_rom_data() == NULL) {
+        return NULL;
+    }
+    base = port_assets_lut_end();
+    port_rom_read(port_assets_lut_start() + 4 + index * 4, words, 8);
+    start = read_be32(words);
+    end = read_be32(words + 4);
+    if (end < start || base + end > port_rom_size() || (copy = malloc(end - start + 1)) == NULL) {
+        return NULL;
+    }
+    port_rom_read(base + start, copy, end - start);
+    *size = end - start;
+    return copy;
 }
 
 /* Decodes a 2D texture of the game (textures_sprites.c, load_texture) into RGBA. */
@@ -243,10 +267,12 @@ static int load_texture(int id, Picture *out) {
 /* A font of the game (font.c, load_fonts and load_font). */
 static int load_font(int index, Font *font) {
     unsigned long size;
-    const unsigned char *fonts = section(ASSET_FONTS, &size), *f;
+    unsigned char *fonts = section_copy(ASSET_FONTS, &size); // P88: the fonts are a piece that moves at the trim
+    const unsigned char *f;
     int i;
 
     if (fonts == NULL || size < 4 || index >= (int) read_be32(fonts) || 4 + (index + 1) * 0x400UL > size) {
+        free(fonts);
         return 0;
     }
     f = fonts + 4 + index * 0x400;
@@ -258,6 +284,7 @@ static int load_font(int index, Font *font) {
             break;
         }
         if (!load_texture(id, &font->textures[i])) {
+            free(fonts);
             return 0;
         }
     }
@@ -279,6 +306,7 @@ static int load_font(int index, Font *font) {
         }
     }
     font->loaded = 1;
+    free(fonts);
     return 1;
 }
 

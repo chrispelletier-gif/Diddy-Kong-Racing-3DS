@@ -69,6 +69,8 @@ enum {
     PORT_ROM_DAMAGED = -4
 };
 s32 port_rom_load(const char *path);
+/* P88: whether address starts a native block of the C heap (a big buffer or a pool overflow, native_heap.c). */
+s32 port_native_heap_owns(const void *address);
 /* Why port_rom_load last turned a ROM down, as a sentence naming the file. */
 const char *port_rom_problem(void);
 /* The release this build plays, such as "US 1.0". */
@@ -76,6 +78,15 @@ const char *port_rom_supported_release(void);
 const u8 *port_rom_data(void);
 u32 port_rom_size(void);
 void port_rom_read(u32 romOffset, void *dst, u32 size);
+/* P88 ROM trim (os_pi.c): a pointer into the ROM's copy when the range is in memory, else NULL; hold the lock while
+ * using it. port_rom_trim runs at load ends. */
+const u8 *port_rom_ptr(u32 romOffset, u32 size);
+void port_rom_lock(void);
+void port_rom_unlock(void);
+void port_rom_trim(void);
+s32 port_rom_trim_level(void);
+u32 port_rom_prefix(void);
+void port_rom_trim_stats(u32 *keptBytes, u32 *sdReads, u32 *sdBytes, u32 *checkWrong, u32 *checkBytes);
 u32 port_assets_lut_start(void);
 u32 port_assets_lut_end(void);
 

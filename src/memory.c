@@ -21,6 +21,8 @@ void port_heap_unlock(u32 flags);
 #ifdef TARGET_PORT
 void port_main_pool_init(void);
 void *port_native_heap_alloc(s32 size);
+void *port_pool_overflow_alloc(s32 size);
+void port_pool_note(u8 *data, s32 size, s32 fixed);
 s32 port_native_heap_free(const void *address);
 #endif
 
@@ -112,6 +114,58 @@ MemoryPoolSlot *mempool_init(MemoryPoolSlot *slots, s32 poolSize, s32 numSlots) 
 #ifdef TARGET_PORT
 u32 gPortPoolPeakUsed; // The most the pool has had in use at a level load
 
+/*
+ * P88: how much of the pool the game has ever needed, for sizing DKR_POOL_KB. Best-fit allocations fill it from the
+ * bottom (gPortPoolHighWater: the furthest one has reached from the pool's start); allocations at a fixed address near
+ * its end (the audio manager's frames at RAM_END, which move down with a smaller pool) are counted from the end
+ * (gPortPoolTopReserve), with any allocation in the top 512 KB. A pool needs at least the two together.
+ * gPortPoolNoteBreak is the K6 break of the check below (DKR_POOL_HWM_CHECK=2: the best-fit allocations are left out).
+ */
+u32 gPortPoolHighWater, gPortPoolTopReserve;
+s32 gPortPoolNoteBreak;
+#define POOL_TOP_ZONE (512 * 1024)
+
+void port_pool_note(u8 *data, s32 size, s32 fixed) {
+    u8 *start = (u8 *) gMemoryPools[POOL_MAIN].slots;
+    u32 poolBytes = (u32) gMemoryPools[POOL_MAIN].size;
+    u32 from = (u32) (data - start), end = from + (u32) size;
+    if (gPortPoolNoteBreak && !fixed) {
+        return; // K6 break: the best-fit allocations are left out
+    }
+    // Anything in the top zone (the fixed frames, and the small gap above them that best fit hands out) moves down
+    // with the pool's end.
+    if (from + POOL_TOP_ZONE >= poolBytes) {
+        if (poolBytes - from > gPortPoolTopReserve) {
+            gPortPoolTopReserve = poolBytes - from;
+        }
+    } else if (end > gPortPoolHighWater) {
+        gPortPoolHighWater = end;
+    }
+}
+
+/*
+ * DKR_POOL_HWM_CHECK: the slow way, every used slot now, must lie under the high-water mark or inside the top reserve.
+ * Returns the number of slots that don't (0 when the tracking is right).
+ */
+u32 port_pool_hwm_check(void) {
+    MemoryPoolSlot *slots = gMemoryPools[POOL_MAIN].slots;
+    u8 *start = (u8 *) slots;
+    u32 poolBytes = (u32) gMemoryPools[POOL_MAIN].size;
+    u32 wrong = 0;
+    s32 i = 0;
+    while (i != MEMSLOT_NONE) {
+        if (slots[i].flags != SLOT_FREE && slots[i].size > 0) {
+            u32 from = (u32) ((u8 *) slots[i].data - start), end = from + (u32) slots[i].size;
+            // The slot table itself sits at the start: slot 0's data begins after it.
+            if (end > gPortPoolHighWater && from < poolBytes - gPortPoolTopReserve) {
+                wrong++;
+            }
+        }
+        i = slots[i].nextIndex;
+    }
+    return wrong;
+}
+
 /* Bytes in use, the largest free block and the slots used in the main pool (the load log line, port_loadtime.c). */
 void port_mempool_stats(u32 *used, u32 *largestFree, u32 *slotsUsed) {
     MemoryPoolSlot *slots = gMemoryPools[POOL_MAIN].slots;
@@ -186,7 +240,15 @@ MemoryPoolSlot *mempool_slot_find(MemoryPools poolIndex, s32 size, u32 colourTag
     }
     pool = &gMemoryPools[poolIndex];
     if (pool->maxNumSlots == pool->curNumSlots + 1) {
+#ifdef TARGET_PORT
+        void *spill = (poolIndex == POOL_MAIN) ? port_pool_overflow_alloc(size) : NULL;
         interrupts_enable(intFlags);
+        if (spill != NULL) {
+            return (MemoryPoolSlot *) spill;
+        }
+#else
+        interrupts_enable(intFlags);
+#endif
         stubbed_printf("*** mm Error *** ---> No more slots available.\n");
         return NULL;
     }
@@ -210,9 +272,24 @@ MemoryPoolSlot *mempool_slot_find(MemoryPools poolIndex, s32 size, u32 colourTag
     } while (nextIndex != MEMSLOT_NONE);
     if (currIndex != MEMSLOT_NONE) {
         mempool_slot_assign(poolIndex, (s32) currIndex, size, 1, 0, colourTag);
+#ifdef TARGET_PORT
+        if (poolIndex == POOL_MAIN) {
+            port_pool_note((u8 *) (slots + currIndex)->data, size, FALSE);
+        }
+#endif
         interrupts_enable(intFlags);
         return (MemoryPoolSlot *) (slots + currIndex)->data;
     }
+#ifdef TARGET_PORT
+    // P88: a pool made smaller with DKR_POOL_KB overflows to the C heap rather than failing (native_heap.c).
+    if (poolIndex == POOL_MAIN) {
+        void *spill = port_pool_overflow_alloc(size);
+        if (spill != NULL) {
+            interrupts_enable(intFlags);
+            return (MemoryPoolSlot *) spill;
+        }
+    }
+#endif
     interrupts_enable(intFlags);
     stubbed_printf("\n*** mm Error *** ---> No suitble block found for allocation.\n");
     return NULL;
@@ -262,11 +339,17 @@ void *mempool_alloc_fixed(s32 size, u8 *address, u32 colorTag) {
                     (u32) address + size <= (u32) curSlot->data + curSlot->size) {
                     if (address == (u8 *) curSlot->data) {
                         mempool_slot_assign(POOL_MAIN, i, size, 1, 0, colorTag);
+#ifdef TARGET_PORT
+                        port_pool_note(address, size, TRUE);
+#endif
                         interrupts_enable(intFlags);
                         return curSlot->data;
                     } else {
                         i = mempool_slot_assign(POOL_MAIN, i, (u32) address - (u32) curSlot->data, 0, 1, colorTag);
                         mempool_slot_assign(POOL_MAIN, i, size, 1, 0, colorTag);
+#ifdef TARGET_PORT
+                        port_pool_note(address, size, TRUE);
+#endif
                         interrupts_enable(intFlags);
                         return (slots + i)->data;
                     }

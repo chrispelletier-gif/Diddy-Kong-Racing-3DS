@@ -200,7 +200,10 @@ unsigned int plat_saves_failed(void);
 int plat_append_file(const char *path, const void *data, unsigned int size);
 /* Reads up to size bytes from the start of a file. Returns the number read, or -1 if it cannot be opened. */
 int plat_load_file_start(const char *path, void *data, unsigned int size);
+/* P88: size bytes from offset on (the ROM trim's dropped bytes); returns the bytes read or -1. */
+int plat_load_file_part(const char *path, unsigned long offset, void *data, unsigned int size);
 void *plat_malloc(size_t size);
+void *plat_realloc(void *ptr, size_t size);
 void plat_free(void *ptr);
 int plat_snprintf(char *buf, size_t size, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 

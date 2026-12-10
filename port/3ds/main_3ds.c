@@ -153,6 +153,69 @@ static void add_game_menu_options(void) {
     options_add(OPTIONS_CONTROLS, &sControls);
 }
 
+#ifndef PORT_POOL_IN_BSS
+#include <3ds/allocator/mappable.h>
+#define P88_POOL_BYTES (8U * 1024 * 1024) /* PORT_MAIN_POOL_SIZE; port_main.c checks they match */
+/*
+ * P88: the game pool (8 MB) used to be a .bss array; it is now malloc'd from the C heap (port_main.c). libctru splits
+ * the memory left after the program in two, half C heap and half linear (GPU) memory, so without this the 8 MB the .bss
+ * no longer takes would go half to each. This is libctru's own __system_allocateHeaps with one change: the linear
+ * size is worked out as if the 8 MB were still taken, so the linear memory is exactly as before and the C heap gets
+ * the whole 8 MB back (the pool lands in it). PORT_POOL_IN_BSS=1 keeps the array and libctru's own function.
+ */
+extern char *fake_heap_start, *fake_heap_end;
+extern u32 __ctru_heap, __ctru_heap_size, __ctru_linear_heap, __ctru_linear_heap_size;
+
+static u32 libctru_auto_linear(u32 remaining) { /* libctru's split when neither size is set */
+    u32 linear = (remaining / 2) & ~0xFFFU;
+    u32 heap = remaining - linear;
+    if (heap > 24U * 1024 * 1024) {
+        linear = remaining - 24U * 1024 * 1024;
+        if (linear > 32U * 1024 * 1024) {
+            linear = 32U * 1024 * 1024;
+        }
+    }
+    return linear;
+}
+
+void __system_allocateHeaps(void) {
+    Handle reslimit = 0;
+    ResourceLimitType type = RESLIMIT_COMMIT;
+    s64 maxCommit = 0, currentCommit = 0;
+    u32 remaining;
+    if (R_FAILED(svcGetResourceLimit(&reslimit, CUR_PROCESS_HANDLE))) {
+        svcBreak(USERBREAK_PANIC);
+    }
+    svcGetResourceLimitLimitValues(&maxCommit, reslimit, &type, 1);
+    svcGetResourceLimitCurrentValues(&currentCommit, reslimit, &type, 1);
+    svcCloseHandle(reslimit);
+    remaining = (u32) (maxCommit - currentCommit) & ~0xFFFU;
+    if (__ctru_heap_size + __ctru_linear_heap_size > remaining) {
+        svcBreak(USERBREAK_PANIC);
+    }
+    if (__ctru_heap_size == 0 && __ctru_linear_heap_size == 0) {
+        u32 pool = P88_POOL_BYTES;
+        __ctru_linear_heap_size = libctru_auto_linear(remaining > pool ? remaining - pool : remaining);
+        __ctru_heap_size = remaining - __ctru_linear_heap_size;
+    } else if (__ctru_heap_size == 0) {
+        __ctru_heap_size = remaining - __ctru_linear_heap_size;
+    } else if (__ctru_linear_heap_size == 0) {
+        __ctru_linear_heap_size = remaining - __ctru_heap_size;
+    }
+    if (R_FAILED(svcControlMemory(&__ctru_heap, OS_HEAP_AREA_BEGIN, 0x0, __ctru_heap_size, MEMOP_ALLOC,
+                                  MEMPERM_READ | MEMPERM_WRITE))) {
+        svcBreak(USERBREAK_PANIC);
+    }
+    if (R_FAILED(svcControlMemory(&__ctru_linear_heap, 0x0, 0x0, __ctru_linear_heap_size, MEMOP_ALLOC_LINEAR,
+                                  MEMPERM_READ | MEMPERM_WRITE))) {
+        svcBreak(USERBREAK_PANIC);
+    }
+    mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+    fake_heap_start = (char *) __ctru_heap;
+    fake_heap_end = fake_heap_start + __ctru_heap_size;
+}
+#endif
+
 int main(int argc, char **argv) {
 
     {

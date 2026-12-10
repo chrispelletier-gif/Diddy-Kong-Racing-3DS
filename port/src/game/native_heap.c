@@ -15,11 +15,12 @@
 #include "types.h"
 #include "port.h"
 #include "plat/plat.h"
+#include "memory.h"
 
 u32 port_heap_lock(void);
 void port_heap_unlock(u32 flags);
 
-#define NATIVE_BLOCKS 128
+#define NATIVE_BLOCKS 512 /* P88: 128 before; pool overflows (DKR_POOL_KB) take entries too */
 #define NATIVE_ALIGN 64
 /* Smaller allocations stay in the pool: a native block costs a registry slot and its own heap header. */
 #define NATIVE_MIN_SIZE (8 * 1024)
@@ -48,7 +49,12 @@ s32 port_native_heap_on(void) {
 u32 port_native_heap_pool_size(void) {
     s32 kb;
     if (!port_native_heap_on()) {
-        return PORT_MAIN_POOL_SIZE;
+        // P88 DKR_POOL_KB (default 8192, the old size): the pool without the native blocks. A level uses at most ~2.9
+        // MB of it (200-race Old 3DS run 9, load ends); what a smaller pool can't fit overflows to the C heap
+        // (memory.c port_pool_overflow), so a too-small size costs speed, never a crash. Read once, at boot.
+        kb = plat_switch("DKR_POOL_KB", PORT_MAIN_POOL_SIZE / 1024);
+        kb = kb < 2048 ? 2048 : kb > (s32) (PORT_MAIN_POOL_SIZE / 1024) ? (s32) (PORT_MAIN_POOL_SIZE / 1024) : kb;
+        return (u32) kb * 1024;
     }
     kb = plat_switch("DKR_NATIVE_HEAP_POOL_KB", NATIVE_POOL_KB_DEFAULT);
     if (kb < 1024) {
@@ -74,17 +80,57 @@ static void heap_unlock(u32 flags) {
     }
 }
 
+static u32 sOverflows, sOverflowBytes, sOverflowFailed;
+
+static void *native_alloc(s32 size, s32 overflow);
+
 /* A zeroed native block, or NULL (switch off, too small, no registry slot or no memory: the caller uses the pool). */
 void *port_native_heap_alloc(s32 size) {
-    s32 i;
-    u8 *raw, *data;
-    u32 flags;
     if (!port_native_heap_on() || size < NATIVE_MIN_SIZE || sCount >= NATIVE_BLOCKS) {
         return NULL;
     }
+    return native_alloc(size, FALSE);
+}
+
+/*
+ * P88: what a pool made smaller with DKR_POOL_KB could not fit (memory.c mempool_slot_find), as a native block of the
+ * C heap, freed by the usual mempool_free. Only when the pool is smaller than the old 8 MB, so with the default nothing
+ * changes. Each one is logged: a size that overflows in a bench is too small.
+ */
+void *port_pool_overflow_alloc(s32 size) {
+    void *data;
+    if (gPortMainPoolSize >= PORT_MAIN_POOL_SIZE || size <= 0 || sCount >= NATIVE_BLOCKS) {
+        return NULL;
+    }
+    data = native_alloc(size, TRUE);
+    if (data != NULL) {
+        sOverflows++;
+        sOverflowBytes += (u32) size;
+        if (sOverflows <= 8 || sOverflows % 100 == 0) { // The load line counts them all
+            plat_log("game pool: full, %d bytes from the C heap instead (%lu so far, %lu KB)", (int) size,
+                     (unsigned long) sOverflows, (unsigned long) (sOverflowBytes / 1024));
+        }
+    } else {
+        sOverflowFailed++;
+    }
+    return data;
+}
+
+void port_pool_overflow_stats(u32 *count, u32 *bytes, u32 *failed) {
+    *count = sOverflows;
+    *bytes = sOverflowBytes;
+    *failed = sOverflowFailed;
+}
+
+static void *native_alloc(s32 size, s32 overflow) {
+    s32 i;
+    u8 *raw, *data;
+    u32 flags;
     raw = (u8 *) plat_malloc((size_t) size + NATIVE_ALIGN);
     if (raw == NULL) {
-        plat_log("native heap: no memory for %d KB, using the pool", (int) (size / 1024));
+        plat_log(overflow ? "game pool: full, and no memory for %d KB on the C heap either"
+                          : "native heap: no memory for %d KB, using the pool",
+                 (int) ((size + 1023) / 1024));
         return NULL;
     }
     data = (u8 *) (((uintptr_t) raw + NATIVE_ALIGN - 1) & ~(uintptr_t) (NATIVE_ALIGN - 1));
@@ -110,6 +156,20 @@ void *port_native_heap_alloc(s32 size) {
     }
     heap_unlock(flags);
     return data;
+}
+
+s32 port_native_heap_owns(const void *address) {
+    s32 i, found = FALSE;
+    u32 flags;
+    if (sCount == 0 || address == NULL) {
+        return FALSE;
+    }
+    flags = heap_lock();
+    for (i = 0; i < NATIVE_BLOCKS && !found; i++) {
+        found = sBlocks[i].raw != NULL && sBlocks[i].data == (const u8 *) address;
+    }
+    heap_unlock(flags);
+    return found;
 }
 
 /* Frees the native block that starts at address, if there is one. Returns whether there was. */

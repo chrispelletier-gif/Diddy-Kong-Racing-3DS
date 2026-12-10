@@ -265,15 +265,51 @@ void port_load_frame_done(void) {
         } else {
             plat_log("%s; first frame +%d ms", sLine, (int) ((now - sLoadEndNs) / 1000000ULL));
         }
+        port_rom_trim(); // P88 DKR_ROM_TRIM: once the DSP voices hold every sample (os_pi.c)
         plat_log_memory("after the load");
+        if (port_rom_trim_level() != 0) {
+            u32 kept, sdReads, sdBytes, wrong, checked;
+            port_rom_trim_stats(&kept, &sdReads, &sdBytes, &wrong, &checked);
+            char check[64];
+            check[0] = '\0';
+            if (checked != 0) {
+                plat_snprintf(check, sizeof(check), "; check: %lu %s, %lu KB checked", (unsigned long) wrong,
+                              wrong ? "WRONG" : "wrong", (unsigned long) (checked / 1024));
+            }
+            plat_log(
+                "ROM after the load: %lu KB kept (trim %d), %lu reads of dropped bytes from the SD card (%lu KB)%s",
+                (unsigned long) (kept / 1024), (int) port_rom_trim_level(), (unsigned long) sdReads,
+                (unsigned long) (sdBytes / 1024), check);
+        }
         {
             u32 used, big, slots;
             port_mempool_stats(&used, &big, &slots);
             extern u32 gPortPoolPeakUsed;
+            extern u32 gPortPoolHighWater, gPortPoolTopReserve, gPortMainPoolSize;
+            u32 port_pool_hwm_check(void);
+            void port_pool_overflow_stats(u32 *count, u32 *bytes, u32 *failed);
+            u32 spills, spillBytes, spillFailed;
+            static s32 sHwmCheck = -1;
+            char check[48];
+            if (sHwmCheck < 0) {
+                sHwmCheck = plat_switch("DKR_POOL_HWM_CHECK", 0); // 2 is the K6 break (port_main.c)
+            }
+            check[0] = '\0';
+            if (sHwmCheck != 0) {
+                u32 wrong = port_pool_hwm_check();
+                plat_snprintf(check, sizeof(check), "; check: %lu %s", (unsigned long) wrong,
+                              wrong ? "WRONG" : "wrong");
+            }
+            port_pool_overflow_stats(&spills, &spillBytes, &spillFailed);
             plat_log("game pool after the load: %lu KB used, largest free block %lu KB, %lu slots; most used at a load "
-                     "%lu KB",
+                     "%lu KB; needs %lu KB of %lu (high water %lu + top %lu), %lu overflowed to the heap (%lu KB, %lu "
+                     "failed)%s",
                      (unsigned long) (used / 1024), (unsigned long) (big / 1024), (unsigned long) slots,
-                     (unsigned long) (gPortPoolPeakUsed / 1024));
+                     (unsigned long) (gPortPoolPeakUsed / 1024),
+                     (unsigned long) ((gPortPoolHighWater + gPortPoolTopReserve + 1023) / 1024),
+                     (unsigned long) (gPortMainPoolSize / 1024), (unsigned long) (gPortPoolHighWater / 1024),
+                     (unsigned long) (gPortPoolTopReserve / 1024), (unsigned long) spills,
+                     (unsigned long) (spillBytes / 1024), (unsigned long) spillFailed, check);
             if (port_native_heap_on()) {
                 u32 blocks, bytes, peakBytes, peakBlocks;
                 port_native_heap_stats(&blocks, &bytes, &peakBytes, &peakBlocks);

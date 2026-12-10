@@ -1571,7 +1571,12 @@ void *port_native_heap_alloc(s32 size);
  * native block of exactly that size (the old one is already freed, so nothing has to stay at its address). */
 static void *dl_resize_alloc(s32 size, u8 *oldAddress, u32 colourTag) {
     void *native = port_native_heap_alloc(size);
-    return (native != NULL) ? native : mempool_alloc_fixed(size, oldAddress, colourTag);
+    if (native == NULL) {
+        native = mempool_alloc_fixed(size, oldAddress, colourTag);
+    }
+    // P88: an old set that had overflowed a smaller pool to the C heap (DKR_POOL_KB) has no place in the pool to take
+    // again; any place does.
+    return (native != NULL) ? native : mempool_alloc_safe(size, colourTag);
 }
 #else
 #define dl_resize_alloc mempool_alloc_fixed

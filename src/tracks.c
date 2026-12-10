@@ -3421,10 +3421,18 @@ void generate_track(s32 modelId) {
     if (temp_s4 > LEVEL_MODEL_MAX_SIZE) {
         rmonPrintf("ERROR!! TrackMem overflow .. %d\n", temp_s4);
     }
+#ifdef TARGET_PORT
+    // P88: a track heap that overflowed a smaller pool to the C heap (DKR_POOL_KB) is kept whole: it can't be shrunk
+    // in place by freeing it and taking its start again.
+    if (!port_native_heap_owns(gTrackModelHeap)) {
+#endif
     mempool_free_timer(0);
     mempool_free(gTrackModelHeap);
     mempool_alloc_fixed(temp_s4, (u8 *) gTrackModelHeap, COLOUR_TAG_YELLOW);
     mempool_free_timer(2);
+#ifdef TARGET_PORT
+    }
+#endif
     minimap_init(gCurrentLevelModel);
 
     for (i = 0; i < gCurrentLevelModel->numberOfSegments; i++) {

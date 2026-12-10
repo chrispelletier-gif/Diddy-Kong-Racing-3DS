@@ -205,6 +205,19 @@ int plat_load_file_start(const char *path, void *data, unsigned int size) {
     return (int) got;
 }
 
+int plat_load_file_part(const char *path, unsigned long offset, void *data, unsigned int size) {
+    FILE *f = fopen(path, "rb");
+    size_t got = 0;
+    if (f == NULL) {
+        return -1;
+    }
+    if (fseek(f, (long) offset, SEEK_SET) == 0) {
+        got = fread(data, 1, size, f);
+    }
+    fclose(f);
+    return (int) got;
+}
+
 /*
  * Written to a temporary file which then replaces the old one, so that losing power or crashing part way leaves either
  * the old file or the new one, never a cut-off one. Returns 0 if anything failed: the old file is then kept, or if it
@@ -264,6 +277,10 @@ int plat_append_file(const char *path, const void *data, unsigned int size) {
 
 void *plat_malloc(size_t size) {
     return malloc(size);
+}
+
+void *plat_realloc(void *ptr, size_t size) {
+    return realloc(ptr, size);
 }
 
 void plat_free(void *ptr) {
