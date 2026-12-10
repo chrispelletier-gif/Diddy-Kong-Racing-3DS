@@ -359,11 +359,27 @@ controls) work there, as do these renderer switches:
   (transform, slim track, waves, two-matrix; and the sprite table's) is written. `0` as before, citro3d's whole program
   set-up right after the previous draw; `1` light: only the entry point, constants and bool uniforms (the programs
   share one DVLP and their outputs, checked at start-up: log `program switch: light for track 1, ...`); `2` the command
-  list split before each switch, then the old set-up (freeze diagnosis). Each mode has its own hang markers
-  (`track_slim_m1.txt`, `wave_shader_m2.txt`, ...; mode 0 keeps the old names), written at a frame start or once a
-  frame is done, never mid-list. The `slim shaders:` log line adds the most switches in a frame and the light / split
-  counts. Test run > Slim track shader (Off / Light switch / Split list) sets both switches.
+  list split before each switch, then the old set-up (freeze diagnosis); `3` (2026-12-10, the fix for `0` and `2`,
+  not raced on a console yet; proposals/3ds-o3ds-gpu-freeze-root.md) the whole set-up twice as in `0`, but each time
+  in citro3d's own order, the program set-up and then the attribute set-up. libctru's program set-up ends by telling
+  the fourth shader unit (the geometry shader's, which shades vertices beside the other three when no geometry shader
+  is in use) to expect one input attribute, and only the attribute set-up after it gives the real number; `0` and `2`
+  wrote the program set-up once more by itself, so their draws ran with that unit expecting one attribute and fed
+  four. All four races that ever wrote such a switch on a console locked it (race 19, run 57 race 54, Bench 14
+  race 4, Bench 24 race 2); `1` writes none of the program set-up. `4` is `3` written once: word for word what
+  citro3d writes for a program change before a draw, the form that has a console's pass behind it (the GS hang
+  ladder's switches), raced first by the ladder below. Each mode has its own hang markers
+  (`track_slim_m1.txt`, `wave_shader_m2.txt`, `kart_mtx2_m3.txt`, ...; mode 0 keeps the old names), written at a frame
+  start or once a frame is done, never mid-list. The `slim shaders:` log line adds the most switches in a frame and
+  the light / split counts. Test run > Slim track shader (Off / Light switch / Split list) sets both switches.
   `DKR_PROG_SWITCH_BREAK=1` (host replay check only, rule K6) leaves the light switch's entry point out.
+- `DKR_GS_GUARD=1` (2026-12-10, off by default, not raced on a console yet): with the sprite geometry shader
+  (`DKR_SPRITE_GS=2`) the GPU finishes what it is drawing before the fourth shader unit changes its job: a flush before
+  the geometry shader's program set-up when the list already has a draw, and citro3d's two dummy
+  `GPUREG_PRIMITIVE_CONFIG` writes and a flush after the geometry shader's draw, before the main program's set-up.
+  Whether that order is what locked run 50 is not known; the ladder's rows below find out. Guarded rows have hang
+  markers of their own (`sprite_gs_guard.txt`, `sprite_gs_guard_capN.txt`). The `sprite points:` log line adds the
+  guard's flushes.
 - `DKR_WAVE_SHADER=1` (custom shader plan P65 rank 3, off by default: the see-through water's high detail tiles get
   their heights and colours from `3ds/waves.v.pica` instead of the game's per-vertex loop. Each tile's mesh (grid,
   height table indices as the level started, colour bytes) is made once a level; a frame sends each tile's offset,
@@ -546,7 +562,29 @@ Step 10 is in a race: the Old 3DS switch bench's last three rows race the sprite
 for one lap with `DKR_SPRITE_GS_CAP=1` (only the first sprite batch of a frame through it), `4`, and every batch (run
 50's row). Each cap has its own marker (`sprite_gs_capN.txt`, `sprite_gs.txt` for every batch): `testing` from its
 first geometry shader draw until 600 frames, then `passed`. A start that finds `testing` logs that cap as `LEFT OFF`
-and draws its sprites the usual way.
+and draws its sprites the usual way. Those three rows never tested it: with the Old 3DS's GPU vertex maths on, every
+batch is left to the CPU (log `not GS: GPU maths/format`), so they finished with 0 geometry shader batches.
+
+Test run > **GPU freeze ladder 2** (Old 3DS, 2026-12-10; proposals/3ds-o3ds-gpu-freeze-root.md) races the fixes for
+the program switch freezes: the usual settings once, then twelve one-lap rows on Whale Bay, safest first. Rows 1 to 7
+race the full switch in citro3d's order: written once with the usual kart draws (`DKR_PROG_SWITCH=4`), then twice
+(`=3`, the form meant to stay) with the usual kart draws, with two programs a kart (Bench 24's locked row, after its
+control with the light switch), with the slim track shader (race 19's locked row), the wave shader and the sprite
+table shader. Rows 8 to 12 turn the GPU vertex maths off so that the sprite geometry shader really draws: a control
+with the points made by the CPU, the geometry shader with `DKR_GS_GUARD=1` for 1 batch a frame, 4, and every batch,
+and last the geometry shader as run 50 raced it (no guard; it may lock). A row counts only when its shader really
+drew: the race's counters (`freeze ladder: ...` in the log: full program switches, switches to each program, sprite
+table draws, geometry shader batches) must have moved and every fixed switch must read back in the race, else the
+row's result is `not tested: ...` with the reason (a marker that left the shader off, a switch that did not hold). A
+console that locks is switched off and started again: the start records `the console LOCKED or was closed in this
+ladder row: ...` for the race it was in and goes on with the next row. A lock costs a power-off, so rows that would
+lock for the same reason are not raced after one: each row has its risks (the full switch: rows 1, 2 and 4 to 7; two
+programs a kart: 3 and 4; GPU vertex maths off with sprite points: 8 to 12), and a row that shares one with a row
+that locked in this run, or that an earlier lock's hang marker left off, is recorded as `not raced: ...`. That is
+three locks at worst, none expected before row 12. The report sent at the end opens with a table of the rows (passed
+/ LOCKED / not tested / not raced). On the PC the same batch is
+`DKR_AUTORUN=1 DKR_AUTORUN_SWITCH=1 DKR_AUTORUN_SWITCH_BATCH=15 DKR_HOST_OLD3DS=1`; the host has no shader programs,
+so its rows 7 to 12 read `not tested` (the proof check's standing negative control).
 
 ## Profiler (debug build only)
 
@@ -893,6 +931,23 @@ python3 port/tools/backend_replay.py ci --deps /tmp/replay-deps --exe port/build
 It doesn't see timing or ordering against the GPU (a hang from texture registers written right after a draw), stereo
 3D, or the GPU vertex maths' model and mesh draws (off by default, so not in the records). CI runs it after the frame
 regression.
+
+One ordering it does see: `port/tools/pica_switch_lint.py` reads a replay's command words (`c3d_replay --words`) and
+follows the fourth shader unit through them. It reports a draw made while that unit expects another number of input
+attributes than the other three (`unit4`: the cause of the program switch freezes, see `DKR_PROG_SWITCH`), a change
+of that unit's job (geometry stage or fourth vertex unit) written right behind a draw with no flush between
+(`role`), and a vertex uniform a program reads that was last written for a geometry shader program (`stale`, with
+`--shbin`). `--show N` prints the first N reports, `--explain K` the program words of the K-th one, and
+`--no-forward` breaks the model on purpose (rule K6: every draw is then reported). That the attribute set-up reaches
+the fourth unit while no geometry shader is in use is inferred from libctru's and citro3d's order and from the four
+locked races, not measured on a console; the lint's own text says so.
+`backend_replay.py switch` (part of `ci`) runs it on the Old 3DS levels record with the slim track shader on: the
+light switch (`DKR_PROG_SWITCH=1`) and the full one in citro3d's order (`=3` twice, `=4` once) must have no unsafe
+draw, `=3` and `=4` must still write the program set-up in the middle of a frame and leave every register as `=0`
+does, and `=0` must be reported. It also replays 300 frames of the plain levels record with the sprite geometry
+shader drawing (`REPLAY_GS_PROBE=7`, harness only: four sprite points after every seventh single-texture draw, since
+no record has sprite points with the GPU vertex maths off): without `DKR_GS_GUARD` the `role` rule must report, with
+it no draw is unsafe.
 
 `port/tools/n64_compare/` checks the renderer against a real N64 instead: an accurate emulator (ares, running the
 game's own F3DDKR microcode on its emulated RSP and paraLLEl-RDP for the RDP) plays the ROM and saves chosen frames'

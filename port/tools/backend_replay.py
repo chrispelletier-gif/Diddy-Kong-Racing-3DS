@@ -43,6 +43,15 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          eye's run must find, at every draw, the registers the left eye's had (but the target, the eye uniform, and
          registers the draw doesn't read: the fog table with fog off, the second matrix outside its program). Broken
          on purpose (DKR_RAW_ONCE=2, rule K6: the frame's start forgets nothing) the last must report.
+  switch (once the backend has DKR_GS_GUARD: GPU freeze ladder 2, proposals/3ds-o3ds-gpu-freeze-root.md)
+         pica_switch_lint.py over the command words of each way a program switch is written (the prog check's record,
+         slim track shader on): the light switch (DKR_PROG_SWITCH=1) and the full one in citro3d's order (=3 twice,
+         =4 once) must have no unsafe draw, =3 and =4 must still write the program set-up in the middle of a frame and
+         leave every register as the old full switch (=0) does, and =0, which locked the console in 4 races of 4, must
+         be reported (the fourth shader unit left expecting one input attribute). The sprite geometry shader, fed by
+         the harness (REPLAY_GS_PROBE: the records hold no sprite points), must be reported without DKR_GS_GUARD (the
+         fourth unit's job changed right behind a draw) and clean with it. The lint's model broken on purpose (rule
+         K6: vertex shader writes no longer reach the fourth unit) must report the light run.
   vram   (P85, once the backend has DKR_LOAD_VRAM_BATCH) an Old 3DS levels record with the loads' VRAM copy calls
          (DKR_RECORD_TO_VRAM=1) replayed with the copies batched and started during the load: the backend's copy check
          (DKR_LOAD_VRAM_CHECK=1: each copy read back and compared with its source) must compare textures and count 0
@@ -54,10 +63,11 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
   backend_replay.py check --records RECORDS --head HEAD_REPLAY [--base BASE_REPLAY] --out DIR [--expected]
   backend_replay.py prog --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py kart --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR [--page]
+  backend_replay.py switch --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py vram --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py ci --deps DEPS --exe dkr --rom baserom.z64 --work DIR [--base-port OLD/port]
 
-`ci` does all four (the "Backend replay" step in .github/workflows/Port.yml). Writes DIR/report.md (also appended to
+`ci` does them all (the "Backend replay" step in .github/workflows/Port.yml). Writes DIR/report.md (also appended to
 $GITHUB_STEP_SUMMARY), DIR/words-diff.txt, DIR/state-diff.txt, DIR/raw-diff.txt and DIR/walk-diff.txt. Exit 1 when a check fails or something breaks.
 """
 import argparse
@@ -201,8 +211,9 @@ def record(exe, rom, out_dir, every=RECORD_EVERY):
         return [j.result() for j in jobs]
 
 
-def replay(exe, rec, env, words=None, state=None):
+def replay(exe, rec, env, words=None, state=None, frames=0):
     cmd = [exe, rec] + (["--words", words] if words else []) + (["--state", state] if state else [])
+    cmd += ["--frames", str(frames)] if frames else []
     full_env = dict(os.environ)
     full_env.update(REPLAY_ENV)
     full_env.update(env)
@@ -630,6 +641,121 @@ def check_prog(head, rec, out_dir):
     return ok, lines
 
 
+# The switch check (GPU freeze ladder 2). The sprite geometry shader's runs: a plain levels record (no GPU vertex maths
+# in it, which the geometry shader's vertex format can't take) as an Old 3DS with GPU maths off, the harness feeding the
+# backend a sprite point batch after every seventh textured draw; the first 300 frames are enough.
+SWITCH_GS_REPLAY = {"REPLAY_OLD3DS": "1", "DKR_NATIVE_GPU": "0", "DKR_NATIVE_TRACK": "0", "DKR_SPRITE_GS": "2",
+                    "REPLAY_GS_PROBE": "7"}
+SWITCH_GS_FRAMES = 300
+
+
+def lint_words(job):
+    """(for a process pool) pica_switch_lint.lint's counts for one words file."""
+    import pica_switch_lint
+    path, shbin, forward = job
+    r = pica_switch_lint.lint(path, shbin, forward)
+    return {"draws": r["draws"], "unsafe": r["unsafe"], "switches": r["switches"], "gs": r["gs"],
+            "unit4": r["counts"]["unit4"], "role": r["counts"]["role"], "stale": r["counts"]["stale"],
+            "shown": r["shown"]}
+
+
+def check_switch(head, rec, plain_rec, out_dir):
+    """The switch check (see the top). rec: the prog check's Old 3DS levels record; plain_rec: the plain levels
+    record. Returns (ok, report lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = ["### Program switch order (pica_switch_lint.py): the fourth shader unit at every draw", ""]
+    shbin = os.path.join(os.path.dirname(head), "shader", "shader.shbin")
+    shbin = shbin if os.path.exists(shbin) else None
+    runs = {"old": (rec, dict(PROG_REPLAY, DKR_PROG_SWITCH="0"), 0),
+            "light": (rec, dict(PROG_REPLAY, DKR_PROG_SWITCH="1"), 0),
+            "fixed": (rec, dict(PROG_REPLAY, DKR_PROG_SWITCH="3"), 0),
+            "once": (rec, dict(PROG_REPLAY, DKR_PROG_SWITCH="4"), 0),
+            "gs": (plain_rec, dict(SWITCH_GS_REPLAY, DKR_GS_GUARD="0"), SWITCH_GS_FRAMES),
+            "gs-guard": (plain_rec, dict(SWITCH_GS_REPLAY, DKR_GS_GUARD="1"), SWITCH_GS_FRAMES)}
+    words = {name: os.path.join(out_dir, "switch-%s.words" % name) for name in runs}
+    state = {name: os.path.join(out_dir, "switch-%s.state" % name) for name in ("old", "fixed", "once")}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {name: pool.submit(replay, head, r, env, words[name], state.get(name), frames)
+                for name, (r, env, frames) in runs.items()}
+        for name, j in jobs.items():
+            try:
+                j.result()
+            except RuntimeError as e:
+                lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
+                return False, lines
+    order = ["old", "light", "once", "fixed", "gs", "gs-guard", "broken"]
+    lint_jobs = [(words[name], shbin, True) for name in order[:6]] + [(words["light"], None, False)]
+    with concurrent.futures.ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as pool:
+        res = dict(zip(order, pool.map(lint_words, lint_jobs)))
+    full = {"fixed": "DKR_PROG_SWITCH=3", "once": "DKR_PROG_SWITCH=4"}
+    setup, draws, differ = {}, 0, {}
+    with open(os.path.join(out_dir, "switch-diff.txt"), "w") as d:
+        for name in full:
+            draws, diff, shown = compare_states(state["old"], state[name], "levels, Old 3DS, %s" % full[name], d,
+                                                ("old full", name))
+            differ[name] = (diff, shown)
+            setup[name], _, _ = scan_setup(words[name])
+    names = {"old": "old full switch (DKR_PROG_SWITCH 0; must be reported)", "light": "light switch (1)",
+             "once": "full switch in citro3d's order, once (4)",
+             "fixed": "full switch in citro3d's order, twice (3)",
+             "gs": "sprite geometry shader, no guard (must be reported)",
+             "gs-guard": "sprite geometry shader with DKR_GS_GUARD",
+             "broken": "light switch, the lint's model broken on purpose (K6; must be reported)"}
+    lines.append("| run | draws | unsafe | fourth unit's input count | job change behind a draw | stale uniforms | "
+                 "switches | geometry shader draws |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for name in order:
+        r = res[name]
+        lines.append("| %s | %d | %d | %d | %d | %d | %d | %d |" % (names[name], r["draws"], r["unsafe"], r["unit4"],
+                                                                r["role"], r["stale"], r["switches"], r["gs"]))
+    lines.append("")
+    problems = []
+    if res["old"]["unit4"] == 0:
+        problems.append("The old full switch, which locked the console in 4 races of 4, was not reported: the check is "
+                        "blind (or the record has no program switches).")
+    for name in ("light", "once", "fixed"):
+        if res[name]["unsafe"]:
+            problems.append("The %s has %d unsafe draws:" % (names[name], res[name]["unsafe"]))
+            problems += ["```"] + res[name]["shown"] + ["```"]
+        if res[name]["switches"] == 0:
+            problems.append("The %s run has no program switch: the check saw nothing." % names[name])
+    for name in full:
+        if setup[name] == 0:
+            problems.append("%s wrote no program set-up after a frame's first draw: it is not the full switch."
+                            % full[name])
+        if differ[name][0]:
+            problems.append("%s leaves different registers or uniforms than the old full switch (%d draws):"
+                            % (full[name], differ[name][0]))
+            problems += ["```"] + differ[name][1][:MAX_SHOWN] + ["```"]
+    if res["gs"]["role"] == 0 or res["gs"]["gs"] == 0:
+        problems.append("The sprite geometry shader without the guard was not reported (%d geometry shader draws): "
+                        "the check is blind." % res["gs"]["gs"])
+    if res["gs-guard"]["unsafe"] or res["gs-guard"]["gs"] == 0:
+        problems.append("The sprite geometry shader with DKR_GS_GUARD: %d unsafe draws, %d geometry shader draws:"
+                        % (res["gs-guard"]["unsafe"], res["gs-guard"]["gs"]))
+        problems += ["```"] + res["gs-guard"]["shown"] + ["```"]
+    if res["broken"]["unsafe"] == 0:
+        problems.append("The lint's model broken on purpose was not reported: the check is blind.")
+    if problems:
+        lines += ["**%s**" % problems[0]] + problems[1:]
+    else:
+        lines.append("The light switch and the full switch in citro3d's order (written once or twice) have no unsafe "
+                     "draw; the full ones write the program set-up after a frame's first draw (%d draws) and leave "
+                     "every register as the old full switch does at all %d draws. The old full switch is reported at "
+                     "%d draws (the fourth unit left expecting one input attribute), the unguarded geometry shader at "
+                     "%d, and the broken model at %d." % (setup["fixed"], draws, res["old"]["unit4"],
+                                                          res["gs"]["role"], res["broken"]["unsafe"]))
+    for path in list(words.values()) + list(state.values()):
+        if os.path.exists(path):
+            os.remove(path)
+    return not problems, lines
+
+
+def has_switch_lint(port_dir):
+    with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
+        return "DKR_GS_GUARD" in f.read()
+
+
 KART_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_KART_CHUNK": "1", "DKR_KART_ONE_PROG": "1"}
 
 
@@ -986,6 +1112,12 @@ def record_prog(exe, rom, out_dir, every=RECORD_EVERY):
     return record_one(exe, rom, scenario, out_dir, every, PROG_RECORD_ENV, "-old3ds")
 
 
+def record_plain(exe, rom, out_dir, every=RECORD_EVERY):
+    frame_regression.prepare_scenarios()
+    scenario = [s for s in frame_regression.SCENARIOS if s["name"] == "levels"][0]
+    return record_one(exe, rom, scenario, out_dir, every)
+
+
 def expected_change():
     text = os.environ.get("PR_BODY", "")
     try:
@@ -1037,6 +1169,13 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--record", help="a kart record made before (else one is made)")
     p.add_argument("--every", type=int, default=RECORD_EVERY)
+    p = sub.add_parser("switch")
+    p.add_argument("--exe", required=True)
+    p.add_argument("--rom", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", help="an Old 3DS levels record made before (else one is made)")
+    p.add_argument("--plain", help="a plain levels record made before (else one is made)")
     p = sub.add_parser("vram")
     p.add_argument("--exe", required=True)
     p.add_argument("--rom", required=True)
@@ -1078,6 +1217,12 @@ def main():
         ok, lines = check_once(args.head, rec, args.out)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
+    elif args.cmd == "switch":
+        rec = args.record or record_prog(args.exe, args.rom, os.path.join(args.out, "records"))
+        plain = args.plain or record_plain(args.exe, args.rom, os.path.join(args.out, "records"))
+        ok, lines = check_switch(args.head, rec, plain, args.out)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
     elif args.cmd == "vram":
         rec = args.record or record_vram(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
         ok, lines = check_vram(args.head, rec, args.out)
@@ -1106,6 +1251,18 @@ def main():
                     f.write("\n" + text)
             print(text)
             ok = ok and prog_ok
+            if has_switch_lint(PORT_DIR):
+                plain = [r for r in recs if os.path.basename(r) == "levels.rec"]
+                switch_ok, lines = check_switch(head, rec, plain[0], out) if plain else (False, [
+                    "### Program switch order", "", "**No plain levels record: the switch check did not run.**"])
+                text = "\n".join(lines) + "\n"
+                with open(os.path.join(out, "report.md"), "a") as f:
+                    f.write("\n" + text)
+                if os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                        f.write("\n" + text)
+                print(text)
+                ok = ok and switch_ok
         if has_kart_chunk(PORT_DIR):
             rec = record_kart(args.exe, args.rom, os.path.join(args.work, "records"), args.every)
             kart_ok, lines = check_kart(head, rec, out)

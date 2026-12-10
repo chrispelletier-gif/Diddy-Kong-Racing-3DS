@@ -1209,6 +1209,11 @@ const char *gfxb_mtx2_left_off(void) {
     return host_mtx2_off() ? "kart_mtx2.txt (DKR_HOST_MTX2_OFF)" : NULL;
 }
 
+/* GPU freeze ladder 2: the shaders are the 3DS backend's; here only the two-matrix stand-in can be left off. */
+const char *gfxb_shader_left_off(int which) {
+    return which == GFX_SHADER_MTX2 ? gfxb_mtx2_left_off() : NULL;
+}
+
 /* P84 s7 #2: a kit kart's draws in one call (the 3DS backend keeps their command words); here, drawn one by one. */
 void gfxb_draw_kart(const GfxKartHead *head) {
     const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
@@ -1225,6 +1230,33 @@ void gfxb_draw_kart_call(void *payload) {
     gfxb_draw_kart((const GfxKartHead *) payload);
 }
 
+#ifndef GFX_SOFT_HEAP_BUFFERS
+/*
+ * GPU freeze ladder 2 on the PC (port_autorun.c ladder_race_problem): the 3DS backend counts its switches to each model
+ * program; this renderer has no programs, so it counts the draws the walk tagged for one, and a full switch with each
+ * while DKR_PROG_SWITCH is 3 or 4. That lets the ladder's proof be run on the host: the model programs' rows pass, and
+ * the rows whose shaders only the 3DS has (the sprite table's and the sprite geometry shader's) are reported as not
+ * tested.
+ * Host only: the 3DS's copy of this file (gfx_ref.c) draws the profiler's audited frames, which must not count as the
+ * shaders' own draws.
+ */
+static void host_ladder_count(int tag) {
+    static int sEpoch = -1, sSlim, sFull;
+    if (sEpoch != gPlatSwitchEpoch) {
+        sEpoch = gPlatSwitchEpoch;
+        sSlim = plat_switch("DKR_TRACK_SLIM", 0) != 0;
+        sFull = plat_switch("DKR_PROG_SWITCH", 1) >= 3;
+    }
+    if (tag == GFX_MODEL_PROG_TRACK && !sSlim) {
+        return;
+    }
+    gPlatCounters[tag == GFX_MODEL_PROG_TRACK   ? PLAT_COUNTER_PROG_SLIM
+                  : tag == GFX_MODEL_PROG_WAVES ? PLAT_COUNTER_PROG_WAVES
+                                                : PLAT_COUNTER_PROG_MTX2]++;
+    gPlatCounters[PLAT_COUNTER_PROG_FULL] += sFull;
+}
+#endif
+
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
                      const unsigned short *indices, int numTriangles) {
     static GfxVertex sConverted[GFX_MAX_BATCH_VERTICES];
@@ -1233,6 +1265,11 @@ void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, co
     if (numVerts > GFX_MAX_BATCH_VERTICES) {
         numVerts = GFX_MAX_BATCH_VERTICES;
     }
+#ifndef GFX_SOFT_HEAP_BUFFERS
+    if (params->pad[1] != GFX_MODEL_PROG_ANY) {
+        host_ladder_count(params->pad[1]);
+    }
+#endif
     if (params->pad[1] == GFX_MODEL_PROG_MTX2) {
         second = *params;
         memcpy(second.mtx, sMtx2, sizeof(sMtx2));

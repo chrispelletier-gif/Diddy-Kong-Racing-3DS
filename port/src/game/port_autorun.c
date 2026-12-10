@@ -48,8 +48,8 @@
  *                                     8 Bench 31 (load time, race start and hub entry; was Bench 28), 9 Bench 29
  *                                     (draw cost), 10 Bench 32 (kart detail, lean), 11 the Confirm bench, 12 Bench
  *                                     33 (kart page, lean), 13 Bench 34 (audit frame, lean), 14 Bench 35 (Old
- *                                     3DS 3D, lean)); New 3DS: 15 the 3D bench, 16 the Intro line check, 17 the
- *                                     Texture pack test; the
+ *                                     3DS 3D, lean), 15 GPU freeze ladder 2); New 3DS: 16 the 3D bench, 17 the
+ *                                     Intro line check, 18 the Texture pack test, 19 the Graphics upgrades; the
  *                                     Test run menu's buttons start them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -248,6 +248,9 @@ enum BenchBatch {
                        // Windmill Plains, lean; its own row list (sSwitchesAudit)
     BATCH_STEREO3D,    // 2026-12-10, Bench 35 (G5g; 34 is P87's): the Old 3DS in 3D, 2D against each eye drawn, made
                        // once and the fast frame (DKR_STEREO_FAST), lean; its own row list (sSwitchesStereo3d)
+    BATCH_FREEZE_LADDER, // 2026-12-10, GPU freeze ladder 2: the fixed full program switch (DKR_PROG_SWITCH 4 and 3),
+                         // then each shelved shader on top of it, one lap each, safest first; its own row list
+                         // (sSwitchesFreezeLadder). The last batch: its last row may lock the console
     BATCH_O3DS_END,    // The New 3DS's batches from here (sSwitchesNew3dsBatches)
     BATCH_N3DS_3D = BATCH_O3DS_END, // P76 (2026-11-30): 3D at 60 fps, the third screen buffer and raw words in 3D
     BATCH_N3DS_INTRO_LINE, // 2026-12-01: the fill race behind the title intro's flashing line (DKR_FILL_WAIT, _RACE)
@@ -276,6 +279,7 @@ static const struct {
     { "Bench 33: kart page", 1 }, // (karts are drawn with the two-matrix shader, as the usual races)
     { "Bench 34: audit frame", 1 }, // (the same)
     { "Bench 35: Old 3DS 3D", 1 }, // (the same)
+    { "GPU freeze ladder 2", 1 }, // (every row is a shader that locked the console before, or its fix)
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
     { "Texture pack test", 0 }, // New 3DS (needs a pack in sdmc:/3ds/dkr/textures/)
@@ -875,13 +879,110 @@ static const BenchSwitch sSwitchesStereo3d[] = {
       2, 1, 1, BATCH_STEREO3D },
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
-/* A batch's row list: Bench 32's, Bench 33's, Bench 34's, Bench 35's and the Confirm bench's own, else the console's batch list. */
+/*
+ * GPU freeze ladder 2 (2026-12-10, proposals/3ds-o3ds-gpu-freeze-root.md; Test run > GPU freeze ladder 2, Old 3DS):
+ * does the Old 3DS still lock when shader programs change in the middle of a frame, now that the cause of the slim
+ * track's and the two-matrix shader's locks is known? Every lock of a full program switch (race 19 on 2faee86, run 57
+ * race 54, Bench 14 race 4, Bench 24 race 2: 4 of 4) drew with the program set-up written once more with no attribute
+ * set-up after it, which leaves the fourth shader unit expecting one input attribute (gfx_c3d.c DKR_PROG_SWITCH).
+ * DKR_PROG_SWITCH=3 is the same full switch in citro3d's order (4: written once instead of twice). One lap of Whale
+ * Bay a row after the usual settings' lap, safest first, each row one step further than the rows before it:
+ *   1     the full switch written once, word for word as citro3d writes a program change before a draw (and as the
+ *         GS ladder's switches, which passed on the console): the usual kart draws, each switch to and from the
+ *         two-matrix program;
+ *   2     the fix as it is meant to stay: the same written twice, as every other setting behind a draw is. If 1
+ *         passes and 2 locks, the second writing is at fault, not the order;
+ *   3, 4  two programs a kart (about ten switches a kart instead of two): the light switch as the control, then
+ *         Bench 24's locked row fixed;
+ *   5     race 19's locked row fixed: the slim track shader;
+ *   6, 7  the wave shader and the sprite table shader with the full switch (they have only run the light way);
+ *   8     the control for the sprite geometry shader's rows: sprite points made by the CPU with GPU vertex maths off
+ *         (the geometry shader's vertex format has no GPU maths; run 50's settings);
+ *   9-11  the sprite geometry shader with DKR_GS_GUARD (the GPU finishes its draws before the fourth unit changes its
+ *         job): 1 batch a frame, 4, every batch. Run 50 locked with every batch and no guard; why is NOT known, so
+ *         these rows are an experiment, not a fix on trial;
+ *   12    run 50's way, no guard. It may lock: it is last, so a lock loses nothing (start the game again; the result
+ *         goes out as the run ends).
+ * A row counts only when its shader drew (ladder_race_problem: Bench 15's sprite GS rows "passed" with every batch left
+ * to the CPU): the outcome says "not tested" otherwise, with the hang marker that left the shader off when there is
+ * one. A lock is on the SD card before it happens: the run's state file names the race being run (save_state, written
+ * as the race loads), and each shader's own marker says "testing" until it has drawn its frames; the next start records
+ * the row as locked, sends the report it was working on and goes on with the next row. The report's first table is the
+ * ladder's answer (ladder_summary). Every row is a 1-lap check; no row changes a default.
+ * A lock costs the owner a power-off, so the rows that would lock for the same reason are not raced after one
+ * (ladder_skip_locked): each row has the risks it takes (sLadderProof's risk: the full switch, two programs a kart, GPU
+ * vertex maths off with sprite points), and a row that shares a risk with a row that locked the console in this run,
+ * or that an earlier lock's hang marker left off, is recorded as "not raced". At most one lock a risk: three at worst.
+ */
+static const BenchSwitch sSwitchesFreezeLadder[] = {
+    { "1 full switch once, as citro3d writes it", { "DKR_PROG_SWITCH=4", NULL }, -1, 1, 1, 1, BATCH_FREEZE_LADDER },
+    { "2 full switch twice in citro3d's order (the fix)", { "DKR_PROG_SWITCH=3", NULL }, -1, 1, 1, 1,
+      BATCH_FREEZE_LADDER },
+    { "3 control: two programs a kart, light switch", { "DKR_KART_ONE_PROG=0", "DKR_KART_CHUNK=0", NULL }, -1, 1, 1, 1,
+      BATCH_FREEZE_LADDER },
+    { "4 Bench 24's locked row, fixed: two programs a kart",
+      { "DKR_KART_ONE_PROG=0", "DKR_KART_CHUNK=0", "DKR_PROG_SWITCH=3", NULL }, -1, 1, 1, 1, BATCH_FREEZE_LADDER },
+    { "5 race 19's locked row, fixed: slim track shader",
+      { "DKR_TRACK_SLIM=1", "DKR_NATIVE_TRACK=1", "DKR_PROG_SWITCH=3", NULL }, -1, 1, 1, 1, BATCH_FREEZE_LADDER },
+    { "6 wave shader, full switch", { "DKR_WAVE_SHADER=1", "DKR_PROG_SWITCH=3", NULL }, -1, 1, 1, 1,
+      BATCH_FREEZE_LADDER },
+    { "7 sprite table shader, full switch", { "DKR_SPRITE_TABLE=2", "DKR_PROG_SWITCH=3", NULL }, -1, 1, 1, 1,
+      BATCH_FREEZE_LADDER },
+    { "8 control: sprite points by the CPU, GPU maths off",
+      { "DKR_SPRITE_GS=1", "DKR_NATIVE_GPU=0", "DKR_NATIVE_TRACK=0", NULL }, -1, 1, 1, 1, BATCH_FREEZE_LADDER },
+    { "9 sprite GS with the guard, 1 batch a frame",
+      { "DKR_SPRITE_GS=2", "DKR_SPRITE_GS_CAP=1", "DKR_GS_GUARD=1", "DKR_NATIVE_GPU=0", "DKR_NATIVE_TRACK=0", NULL },
+      -1, 1, 1, 1, BATCH_FREEZE_LADDER },
+    { "10 sprite GS with the guard, 4 batches a frame",
+      { "DKR_SPRITE_GS=2", "DKR_SPRITE_GS_CAP=4", "DKR_GS_GUARD=1", "DKR_NATIVE_GPU=0", "DKR_NATIVE_TRACK=0", NULL },
+      -1, 1, 1, 1, BATCH_FREEZE_LADDER },
+    { "11 sprite GS with the guard, every batch",
+      { "DKR_SPRITE_GS=2", "DKR_SPRITE_GS_CAP=0", "DKR_GS_GUARD=1", "DKR_NATIVE_GPU=0", "DKR_NATIVE_TRACK=0", NULL },
+      -1, 1, 1, 1, BATCH_FREEZE_LADDER },
+    { "12 sprite GS as run 50, no guard (may lock)",
+      { "DKR_SPRITE_GS=2", "DKR_SPRITE_GS_CAP=0", "DKR_GS_GUARD=0", "DKR_NATIVE_GPU=0", "DKR_NATIVE_TRACK=0", NULL },
+      -1, 1, 1, 1, BATCH_FREEZE_LADDER },
+    { NULL, { NULL }, 0, 0, 0, 0, 0 },
+};
+/* What each ladder row must have drawn for its lap to count (ladder_race_problem): the proof counter that must have
+ * moved in the race, the shader whose hang marker is named when it did not (GFX_SHADER_*, -1 none), whether full
+ * program switches must have been written too (the DKR_PROG_SWITCH 3 and 4 rows), and the risks the row takes
+ * (LADDER_RISK_*: a later row that shares one with a locked row is not raced, ladder_skip_locked). In the rows'
+ * order. */
+enum { LADDER_FULL, LADDER_SLIM, LADDER_WAVES, LADDER_MTX2, LADDER_TABLE, LADDER_GS, LADDER_POINTS, LADDER_COUNTS };
+static const u8 sLadderCounters[LADDER_COUNTS] = {
+    PLAT_COUNTER_PROG_FULL,   PLAT_COUNTER_PROG_SLIM,  PLAT_COUNTER_PROG_WAVES,       PLAT_COUNTER_PROG_MTX2,
+    PLAT_COUNTER_TABLE_DRAWS, PLAT_COUNTER_GS_BATCHES, PLAT_COUNTER_POINT_BATCHES_CPU,
+};
+enum { LADDER_RISK_FULL = 1, LADDER_RISK_TWO_PROGS = 2, LADDER_RISK_POINTS = 4 };
+static const struct {
+    s8 count, shader, full;
+    u8 risk;
+    const char *what;
+} sLadderProof[] = {
+    { LADDER_MTX2, GFX_SHADER_MTX2, 1, LADDER_RISK_FULL, "two-matrix shader" },                         // 1
+    { LADDER_MTX2, GFX_SHADER_MTX2, 1, LADDER_RISK_FULL, "two-matrix shader" },                         // 2
+    { LADDER_MTX2, GFX_SHADER_MTX2, 0, LADDER_RISK_TWO_PROGS, "two-matrix shader" },                    // 3
+    { LADDER_MTX2, GFX_SHADER_MTX2, 1, LADDER_RISK_FULL | LADDER_RISK_TWO_PROGS, "two-matrix shader" }, // 4
+    { LADDER_SLIM, GFX_SHADER_SLIM, 1, LADDER_RISK_FULL, "slim track shader" },                         // 5
+    { LADDER_WAVES, GFX_SHADER_WAVES, 1, LADDER_RISK_FULL, "wave shader" },                             // 6
+    { LADDER_TABLE, GFX_SHADER_TABLE, 1, LADDER_RISK_FULL, "sprite table shader" },                     // 7
+    { LADDER_POINTS, -1, 0, LADDER_RISK_POINTS, "sprite point path" },                                  // 8
+    { LADDER_GS, GFX_SHADER_GS, 0, LADDER_RISK_POINTS, "sprite geometry shader" },                      // 9
+    { LADDER_GS, GFX_SHADER_GS, 0, LADDER_RISK_POINTS, "sprite geometry shader" },                      // 10
+    { LADDER_GS, GFX_SHADER_GS, 0, LADDER_RISK_POINTS, "sprite geometry shader" },                      // 11
+    { LADDER_GS, GFX_SHADER_GS, 0, LADDER_RISK_POINTS, "sprite geometry shader" },                      // 12
+};
+_Static_assert(ARRAY_COUNT(sLadderProof) + 1 == ARRAY_COUNT(sSwitchesFreezeLadder), "a proof for each ladder row");
+/* A batch's row list: Bench 32's, Bench 33's, Bench 34's, Bench 35's, the Confirm bench's and the freeze ladder's
+ * own, else the console's batch list. */
 static const BenchSwitch *batch_source(s32 batch) {
     return batch == BATCH_KART_DETAIL && plat_old_3ds() ? sSwitchesKartDetail
            : batch == BATCH_CONFIRM && plat_old_3ds()   ? sSwitchesConfirm
            : batch == BATCH_KART_PAGE && plat_old_3ds() ? sSwitchesKartPage
            : batch == BATCH_AUDIT && plat_old_3ds()     ? sSwitchesAudit
            : batch == BATCH_STEREO3D && plat_old_3ds()  ? sSwitchesStereo3d
+           : batch == BATCH_FREEZE_LADDER && plat_old_3ds() ? sSwitchesFreezeLadder
                                                         : BATCH_SOURCE;
 }
 /* Whether a batch's races are lean (the profiler's timing parts off): Bench 32 and the Confirm bench. */
@@ -1080,7 +1181,7 @@ static s32 switch_all_config(void) {
  */
 #define BENCH_VAR_PLAIN (-32768)
 static const char *bench_var(const char *entry, s32 *fixed) {
-    static char sNames[32][40]; // (11 names in use 2026-11-23: room for the lists to grow)
+    static char sNames[48][40]; // (24 names in the Old 3DS's lists, 2026-12-10: room for the lists to grow)
     const char *eq = strchr(entry, '=');
     s32 i, n;
     *fixed = BENCH_VAR_PLAIN;
@@ -1112,7 +1213,7 @@ static const char *bench_var(const char *entry, s32 *fixed) {
             }
         }
     }
-    return entry; /* (more than 32 names: a list to fix; the override check reports it) */
+    return entry; /* (more than 48 names: a list to fix; the override check reports it) */
 }
 
 /* Laps for a switch bench race in config (0 = the usual settings): one for a bug check row, and for the usual races
@@ -1467,6 +1568,14 @@ static unsigned int sWalkStart[4]; // gfxb_walk_coverage at the race start (pmu_
 static u32 sAudioGapsStart, sAudioDropsStart, sFlashesStart, sAaFramesStart, sAaLowStart, sLateStart, sWakesStart;
 static u32 sKitKartsStart; // PLAT_COUNTER_KIT_KARTS at the race's start (kit_race_problem)
 static s32 sKitZeroRaces;  // This run's kit bench races that drew no kit karts
+static u32 sLadderStart[LADDER_COUNTS]; // GPU freeze ladder 2: the proof counters at the race's start
+// The risks (LADDER_RISK_*) of the rows that locked the console in this run, or that a hang marker left off: rows that
+// share one are not raced (ladder_skip_locked). In the state file ("ladder"), so it outlives the power-off.
+static s32 sLadderLocked;
+
+static s32 ladder_risk(s32 config) {
+    return config >= 1 && config <= (s32) ARRAY_COUNT(sLadderProof) ? sLadderProof[config - 1].risk : 0;
+}
 static u32 sLockWaitStart; /* P59 B: PLAT_COUNTER_SCREEN_LOCK_WAIT_US at the race's start */
 static unsigned long long sScreenNsStart; /* P59 D: the bottom screen's busy time and areas drawn at the race's start */
 static unsigned long sScreenDrawsStart;
@@ -1477,6 +1586,14 @@ static s32 str_equal(const char *a, const char *b) {
         b++;
     }
     return *a == *b;
+}
+
+static s32 str_starts(const char *text, const char *start) {
+    while (*start && *text == *start) {
+        text++;
+        start++;
+    }
+    return *start == '\0';
 }
 
 static void make_path(char *out, s32 size, const char *name) {
@@ -1966,10 +2083,10 @@ static void save_state_recorded(s32 running, s32 recorded) {
     char text[200];
     plat_snprintf(text, sizeof(text),
                   "active=%d\nconfig=%08x\nrun=%d\nnext=%d\nrunning=%d\nrecorded=%d\nfinished=%d\nproblems=%d\n"
-                  "short=%d\nreported=%d\nlean=%d\nbatch=%d\n",
+                  "short=%d\nreported=%d\nlean=%d\nbatch=%d\nladder=%d\n",
                   (int) (sEnabled > 0), (unsigned int) sConfigHash, (int) sRun, (int) sNext, (int) running,
                   (int) recorded, (int) sFinished, (int) sProblems, (int) sShort, (int) sReportedAt, (int) sLeanRun,
-                  (int) sBatch);
+                  (int) sBatch, (int) sLadderLocked);
     io_queue(state_file(), text, NULL, FALSE);
 }
 
@@ -2855,6 +2972,7 @@ static void init(void) {
     sNext = 0;
     sFinished = 0;
     sProblems = 0;
+    sLadderLocked = 0;
     sFpsSum = 0.0;
     sFpsCount = 0;
     sSumAaFrames = sSumAaLow = sSumFrames = sSumPaceChanges = 0;
@@ -2880,6 +2998,7 @@ static void init(void) {
             sFinished = state_value(text, "finished", 0);
             sProblems = state_value(text, "problems", 0);
             sReportedAt = state_value(text, "reported", -1);
+            sLadderLocked = state_value(text, "ladder", 0);
             if (running >= 0 && running < sNumRaces && state_value(text, "recorded", 0)) {
                 // The last launch stopped after the race's result was written (the results screen): carry on after it.
                 make_path(path, sizeof(path), HANG_FILE);
@@ -2909,8 +3028,19 @@ static void init(void) {
                     record_problem(what);
                     plat_free(hang);
                     plat_save_file(path, "", 0);
+                } else if (sMode == MODE_SWITCH && BENCH_BATCH && sBatch == BATCH_FREEZE_LADDER) {
+                    // GPU freeze ladder 2: the race the state file named never ended, which is what a lock leaves
+                    char what[160];
+                    plat_snprintf(what, sizeof(what), "the console LOCKED or was closed in this ladder row: %s",
+                                  config_name(sRaces[sNext].config));
+                    record_problem(what);
                 } else {
                     record_problem("the game crashed or was closed during this race");
+                }
+                if (sMode == MODE_SWITCH && BENCH_BATCH && sBatch == BATCH_FREEZE_LADDER) {
+                    // GPU freeze ladder 2: the rows that share a risk with this one are not raced (ladder_skip_locked),
+                    // whether the console locked or the GPU stopped and the watchdog wrote its file
+                    sLadderLocked |= ladder_risk(sRaces[sNext].config);
                 }
                 record_result(outcome, 0, NULL);
                 sNext = running + 1;
@@ -2928,6 +3058,7 @@ static void init(void) {
                 sRun++;
                 sFinished = 0;
                 sProblems = 0;
+                sLadderLocked = 0;
             }
         } else {
             sRun = state_value(text, "run", 0) + 1;
@@ -3622,6 +3753,33 @@ s32 port_autorun_load_end(void) {
 }
 
 /*
+ * GPU freeze ladder 2, before a race starts: a row that shares a risk (sLadderProof's risk) with a row that locked the
+ * console in this run, or that a hang marker of an earlier lock left off, would lock it for the same reason, and each
+ * lock is a power-off for the owner. Such rows are recorded as "not raced" (a problem each, so the report shows them)
+ * and the run goes on with the next row. Returns nonzero when that ended the run.
+ */
+static s32 ladder_skip_locked(void) {
+    static const char sWhy[] = "not raced: an earlier row with the same risk locked the console";
+    if (sMode != MODE_SWITCH || !BENCH_BATCH || sBatch != BATCH_FREEZE_LADDER) {
+        return FALSE;
+    }
+    while (sNext < sNumRaces && (ladder_risk(sRaces[sNext].config) & sLadderLocked) != 0) {
+        sRaceRetraces = 0; // (No lap: the results line has no time of the race before)
+        sLoadNs = 0;
+        record_problem(sWhy);
+        record_result(sWhy, 0, NULL);
+        sNext++;
+    }
+    if (sNext >= sNumRaces) {
+        port_log("autorun: all %d races done, %d finished, %d problems", (int) sNumRaces, (int) sFinished,
+                 (int) sProblems);
+        turn_off("finished");
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/*
  * Title screen: returns the menu result that starts the next race (as the tracks menu would), or 0. Waits a moment
  * first, so the title screen's own loading is over.
  */
@@ -3644,6 +3802,9 @@ s32 port_autorun_title(void) {
         return 0;
     }
     sTitleFrames = 0;
+    if (ladder_skip_locked()) {
+        return 0; // (No row was left to race: the run is over)
+    }
     race = &sRaces[sNext];
     port_log("autorun: race %d/%d: %s, %s, %s", (int) sNext + 1, (int) sNumRaces, stop_name(race),
              sCharacterNames[(s32) race->character], sVehicleNames[(s32) race->vehicle]);
@@ -4397,6 +4558,60 @@ static const char *whole_title(void) {
     return sShort ? "whole game (short)" : "whole game";
 }
 
+/*
+ * GPU freeze ladder 2's answer, first in its report: every row with what became of its lap in this run, from the
+ * results file (so a row whose lap locked the console in an earlier start is there too). Returns the length written.
+ */
+static s32 ladder_summary(char *out, s32 size) {
+    static char outcomes[ARRAY_COUNT(sSwitchesFreezeLadder)][128]; // (the usual lap, then the rows)
+    const char *fields[MAX_FIELDS];
+    char *text = load_results(), *line, *next;
+    s32 length, k, bad = 0, done = 0;
+    bzero(outcomes, sizeof(outcomes));
+    for (line = text; line != NULL && *line; line = next) {
+        next = strchr(line, '\n');
+        if (next != NULL) {
+            *next++ = '\0';
+        }
+        if (split_fields(line, fields) < COL_COUNT || port_atoi(fields[COL_RUN]) != sRun) {
+            continue; // The header, or another run
+        }
+        k = port_atoi(fields[COL_EXTRA]);
+        if (k >= 0 && k <= sBatchCount && k < (s32) ARRAY_COUNT(outcomes)) {
+            plat_snprintf(outcomes[k], sizeof(outcomes[k]), "%s", fields[COL_OUTCOME]);
+        }
+    }
+    plat_free(text);
+    length = plat_snprintf(out, size, "\n### GPU freeze ladder 2\n\n| row | lap |\n|---|---|\n");
+    for (k = 0; k <= sBatchCount && k < (s32) ARRAY_COUNT(outcomes) && length < size; k++) {
+        const char *o = outcomes[k];
+        char cell[160];
+        if (o[0] == '\0') {
+            plat_snprintf(cell, sizeof(cell), "not raced yet");
+        } else if (str_equal(o, "finished")) {
+            plat_snprintf(cell, sizeof(cell), "%s",
+                          k == 0 ? "finished" : "passed: its shader drew and the lap finished");
+        } else if (str_equal(o, "crash_or_closed") || str_equal(o, "hang")) {
+            plat_snprintf(cell, sizeof(cell), "**LOCKED** (or the console was closed)");
+        } else {
+            plat_snprintf(cell, sizeof(cell), "**%s**", o);
+        }
+        done += o[0] != '\0' && !str_starts(o, "not raced");
+        bad += o[0] != '\0' && !str_equal(o, "finished");
+        length += plat_snprintf(out + length, size - length, "| %s | %s |\n", config_name(k), cell);
+    }
+    if (length < size) {
+        length += plat_snprintf(out + length, size - length,
+                                "\n%d of %d laps raced, %d rows not passed (locked, not tested or not raced). Rows 1, "
+                                "2 and 4 to 7 passing: the full switch in citro3d's order is safe on this console "
+                                "(row 1 written once, the others twice). Rows 9 to 11: the sprite geometry shader "
+                                "with the guard. Row 12 is run 50's way and may lock. After a lock the rows that "
+                                "share its risk are not raced.\n",
+                                (int) done, (int) sBatchCount + 1, (int) bad);
+    }
+    return length < size ? length : size - 1;
+}
+
 /* A progress report of the whole game run: the stops from..to-1, under heading, and the run so far. */
 static void send_progress(s32 from, s32 to, const char *heading) {
     char title[128];
@@ -4513,6 +4728,10 @@ static void send_results(const char *why) {
                                 "**Two-matrix shader left off (%s)**: %d kart kit races since the game started drew no "
                                 "kit karts.\n",
                                 file != NULL ? file : "no hang marker", (int) sKitZeroRaces);
+    }
+    if (length > 0 && length < (s32) sizeof(summary) - 2048 && sMode == MODE_SWITCH && BENCH_BATCH &&
+        sBatch == BATCH_FREEZE_LADDER) {
+        length += ladder_summary(summary + length, 2048); // First: the tables below are often cut short
     }
     if (length > 0 && length < (s32) sizeof(summary) && sSumFrames > 0) {
         // Steadiness and what adaptive anti-aliasing did, which the frame rate alone hides (2026-11-06: #430 drew
@@ -4647,9 +4866,70 @@ static const char *kit_race_problem(const char *outcome) {
     return text;
 }
 
+/*
+ * GPU freeze ladder 2: a row's lap counts only when its shader drew (Bench 15's sprite GS rows "passed" with every
+ * batch left to the CPU). Returns the outcome to record: a finished ladder race whose settings did not read back at the
+ * row's values, or whose proof counter (sLadderProof) did not move in the race, is "not tested: ...", a problem, with
+ * the hang marker that left the shader off when there is one (gfxb_shader_left_off). The counts go to the log.
+ * No commas in the text: it is a cell of the results file.
+ */
+static const char *ladder_race_problem(const char *outcome) {
+    static char text[160];
+    u32 d[LADDER_COUNTS];
+    s32 c, k, config = sRaces[sNext].config;
+    if (sMode != MODE_SWITCH || !BENCH_BATCH || sBatch != BATCH_FREEZE_LADDER) {
+        return outcome;
+    }
+    for (c = 0; c < LADDER_COUNTS; c++) {
+        d[c] = gPlatCounters[sLadderCounters[c]] - sLadderStart[c];
+    }
+    port_log("freeze ladder: %s (%s): %u full program switches; switches to the slim track program %u, wave %u, "
+             "two-matrix %u; %u sprite table draws, %u sprite GS batches, %u sprite point batches by the CPU",
+             config_name(config), outcome, (unsigned) d[LADDER_FULL], (unsigned) d[LADDER_SLIM],
+             (unsigned) d[LADDER_WAVES], (unsigned) d[LADDER_MTX2], (unsigned) d[LADDER_TABLE], (unsigned) d[LADDER_GS],
+             (unsigned) d[LADDER_POINTS]);
+    if (!str_equal(outcome, "finished") || config < 1) {
+        return outcome; // (the usual settings' lap needs no proof; a race that did not finish has its own outcome)
+    }
+    if (config > sBatchCount || sBatchCount != (s32) ARRAY_COUNT(sLadderProof)) {
+        plat_snprintf(text, sizeof(text), "not tested: the ladder has %d rows and %d proofs", (int) sBatchCount,
+                      (int) ARRAY_COUNT(sLadderProof));
+        return text;
+    }
+    for (k = 0; k < BENCH_SWITCH_VARS && sSwitches[config - 1].env[k] != NULL; k++) {
+        s32 fixed, value;
+        const char *name = bench_var(sSwitches[config - 1].env[k], &fixed);
+        value = plat_switch(name, -12345);
+        if (fixed != BENCH_VAR_PLAIN && value != fixed) {
+            plat_snprintf(text, sizeof(text), "not tested: %s read %d in the race not the row's %d", name, (int) value,
+                          (int) fixed);
+            return text;
+        }
+    }
+    c = sLadderProof[config - 1].count;
+    if (d[c] == 0) {
+        const char *file = sLadderProof[config - 1].shader >= 0 ? gfxb_shader_left_off(sLadderProof[config - 1].shader)
+                                                               : NULL;
+        if (file != NULL) {
+            plat_snprintf(text, sizeof(text), "not tested: %s left off by %s (the console locked with it before)",
+                          sLadderProof[config - 1].what, file);
+            sLadderLocked |= ladder_risk(config); // (the rows that share its risk would lock too: not raced)
+        } else {
+            plat_snprintf(text, sizeof(text), "not tested: the %s drew nothing", sLadderProof[config - 1].what);
+        }
+        return text;
+    }
+    if (sLadderProof[config - 1].full && d[LADDER_FULL] == 0) {
+        plat_snprintf(text, sizeof(text), "not tested: no full program switch was written");
+        return text;
+    }
+    return outcome;
+}
+
 static void end_race(const char *outcome, s32 position) {
     prof_window_read(PROF_WINDOW_SESSION, &sRaceStats);
     outcome = kit_race_problem(outcome);
+    outcome = ladder_race_problem(outcome);
     port_hover_float_report(); /* (its check goes in this race's chk cells) */
     sOutcome = outcome;
     record_result(outcome, position, sPhase == PHASE_RACING ? &sRaceStats : NULL);
@@ -4920,6 +5200,12 @@ void port_autorun_frame(s32 updateRate) {
                 }
                 sAaFramesStart = gPlatCounters[PLAT_COUNTER_AA_FRAMES];
                 sKitKartsStart = gPlatCounters[PLAT_COUNTER_KIT_KARTS];
+                {
+                    s32 c;
+                    for (c = 0; c < LADDER_COUNTS; c++) {
+                        sLadderStart[c] = gPlatCounters[sLadderCounters[c]];
+                    }
+                }
                 sAaLowStart = gPlatCounters[PLAT_COUNTER_AA_LOW_FRAMES];
                 set_phase(PHASE_RACING);
             } else if (plat_time_ns() - sPhaseStartNs > 120000000000ULL) {
@@ -5090,13 +5376,18 @@ int port_autorun_override_check(char *report, int size) {
     s32 config, k, at = 0, failures = 0, configs;
     s32 savedMode = sMode, pass, rows = 0, races = 0;
     sMode = MODE_SWITCH;
-    // An Old 3DS's two lists: the switch bench's, then the 60 fps bench's (sShort; the Shelved switches button). A New
-    // 3DS's: the switch bench's, then its 3D bench and its Intro line check (the batches' rows, which the Switch bench
-    // doesn't race).
-    for (pass = 0; pass < (plat_old_3ds() ? 2 : 5); pass++) {
-        sShort = plat_old_3ds() ? pass : 0;
-        batch_select(plat_old_3ds() || pass == 0 ? 0 : pass == 1 ? BATCH_N3DS_3D
-                     : pass == 2 ? BATCH_N3DS_INTRO_LINE : pass == 3 ? BATCH_N3DS_TEX_PACK : BATCH_N3DS_GX);
+    // An Old 3DS's lists: the switch bench's, then the 60 fps bench's (sShort; the Shelved switches button), then GPU
+    // freeze ladder 2's own (each row's switches must reach its lap, or the lap proves nothing). A New 3DS's: the
+    // switch bench's, then its 3D bench, its Intro line check, its Texture pack test and its Graphics upgrades (the
+    // batches' rows, which the Switch bench doesn't race).
+    for (pass = 0; pass < (plat_old_3ds() ? 3 : 5); pass++) {
+        sShort = plat_old_3ds() ? pass == 1 : 0;
+        batch_select(plat_old_3ds() ? (pass == 2 ? BATCH_FREEZE_LADDER : 0)
+                     : pass == 0    ? 0
+                     : pass == 1    ? BATCH_N3DS_3D
+                     : pass == 2    ? BATCH_N3DS_INTRO_LINE
+                     : pass == 3    ? BATCH_N3DS_TEX_PACK
+                                    : BATCH_N3DS_GX);
         configs = config_count();
         rows += SWITCH_CONFIGS - 1;
         races += configs;
@@ -5205,9 +5496,7 @@ int port_autorun_override_check(char *report, int size) {
         s32 count = 0;
         lists[count++] = plat_old_3ds() ? sSwitchesOld3ds : sSwitchesNew3ds;
         lists[count++] = plat_old_3ds() ? sSwitches60 : sSwitchesShelved;
-        if (!plat_old_3ds()) {
-            lists[count++] = sSwitchesNew3dsBatches;
-        }
+        lists[count++] = plat_old_3ds() ? sSwitchesFreezeLadder : sSwitchesNew3dsBatches;
         for (l = 0; l < count; l++) {
             n = bench_conflicts(lists[l], plat_old_3ds(), lines, (s32) sizeof(lines));
             at += plat_snprintf(report + at, size - at, "%s", lines);

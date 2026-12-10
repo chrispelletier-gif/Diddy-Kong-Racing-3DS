@@ -572,6 +572,9 @@ int gfxb_model_mtx2_ok(void);
 /* The marker file name when a hang marker left the two-matrix program off this start (DKR_MTX2_RACE_ARM, bench
  * reports: a kit race that drew no kit karts says why), else NULL. */
 const char *gfxb_mtx2_left_off(void);
+/* The same for any of the shaders GPU freeze ladder 2 races (a row whose shader a marker left off proved nothing). */
+enum { GFX_SHADER_SLIM, GFX_SHADER_WAVES, GFX_SHADER_MTX2, GFX_SHADER_TABLE, GFX_SHADER_GS };
+const char *gfxb_shader_left_off(int which);
 
 /*
  * P84 s7 #2 (DKR_KART_CHUNK, gfx_kart_kit.inc): a kit kart's draws in one call, in order, instead of a mesh draw each

@@ -59,6 +59,34 @@ extern void gfxb_textures_to_vram_early(void) __attribute__((weak));
 extern void gfxb_load_vram_stats(unsigned int out[5]) __attribute__((weak));
 static int sWalk; // REPLAY_WALK=1 and the backend has the walk's side
 
+/*
+ * REPLAY_GS_PROBE=N (GPU freeze ladder 2; port/tools/pica_switch_lint.py's "role" rule and backend_replay.py's switch
+ * check): the records hold no sprite points (the host backend takes none, so the frontend expands them into indexed
+ * draws), so every Nth textured indexed draw is followed by a batch of four points made from its first vertex, drawn
+ * with its state by gfxb_draw_sprites. With DKR_SPRITE_GS=2 and no GPU vertex maths the geometry shader draws them,
+ * between two ordinary draws as in a race, so the words show how the backend turns the geometry stage on and off
+ * around a draw. Not a picture of anything: only the words count.
+ */
+static int sGsProbe, sGsProbeCount;
+static void gs_probe(const GfxDrawState *state, const GfxVertex *v) {
+    GfxSpritePoint pts[4];
+    int i;
+    memset(pts, 0, sizeof(pts));
+    for (i = 0; i < 4; i++) {
+        pts[i].p[0] = v->x + 8.0f * (float) i;
+        pts[i].p[1] = v->y;
+        pts[i].p[2] = v->z;
+        pts[i].p[3] = v->w;
+        pts[i].e1[0] = 4.0f;
+        pts[i].e2[1] = 4.0f;
+        pts[i].uv[2] = 1.0f;
+        pts[i].uv[5] = 1.0f;
+        memset(pts[i].rgba, 255, 4);
+        memset(pts[i].alpha, 255, 3);
+    }
+    gfxb_draw_sprites(state, pts, 4);
+}
+
 /******** GPU register model ********/
 
 #define NUM_REGS 0x400
@@ -538,6 +566,7 @@ int main(int argc, char **argv) {
     }
 
     sKindWords = getenv("REPLAY_KIND_WORDS") != NULL && atoi(getenv("REPLAY_KIND_WORDS")) != 0;
+    sGsProbe = getenv("REPLAY_GS_PROBE") != NULL ? atoi(getenv("REPLAY_GS_PROBE")) : 0;
     while ((op = fgetc(sIn)) != EOF) {
         GfxDrawState state;
         GfxModelParams params;
@@ -597,6 +626,10 @@ int main(int argc, char **argv) {
                 read_bytes(idx, 6 * (size_t) m);
                 if (!sWalk || !gfxb_walk_draw_indexed(&state, v, n, idx, m)) {
                     gfxb_draw_indexed(&state, v, n, idx, m);
+                }
+                if (sGsProbe > 0 && n > 0 && state.textures[0] != NULL && state.textures[1] == NULL &&
+                    ++sGsProbeCount % sGsProbe == 0) {
+                    gs_probe(&state, v);
                 }
                 break;
             }

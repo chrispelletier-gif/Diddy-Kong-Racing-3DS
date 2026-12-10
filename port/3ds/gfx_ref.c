@@ -39,6 +39,7 @@
 #define gfxb_model_mtx2_call refb_model_mtx2_call
 #define gfxb_model_mtx2_ok refb_model_mtx2_ok
 #define gfxb_mtx2_left_off refb_mtx2_left_off
+#define gfxb_shader_left_off refb_shader_left_off
 #define gfxb_draw_kart refb_draw_kart
 #define gfxb_draw_kart_call refb_draw_kart_call
 #define gfxb_interp_frame refb_interp_frame

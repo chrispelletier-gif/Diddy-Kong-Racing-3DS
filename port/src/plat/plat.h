@@ -479,6 +479,15 @@ enum PlatCounter {
     PLAT_COUNTER_PANEL_CACHE_WRONG, /* P59 A: pixels the profiler's cached panels drew unlike the old way (_CHECK). */
     PLAT_COUNTER_SCREEN_LOCK_WAIT_US, /* P59 B: microseconds the game waited for the bottom screen's console lock. */
     PLAT_COUNTER_KIT_KARTS,      /* Karts the kart kit drew (gfx_kart_kit.inc); a kit bench race with none is a problem. */
+    /* GPU freeze ladder 2 (never cleared; port_autorun.c takes a race's difference: a row whose shader or switch
+     * never ran is a problem, not a pass): */
+    PLAT_COUNTER_PROG_FULL,      /* Program switches written whole in citro3d's order (DKR_PROG_SWITCH=3 or 4). */
+    PLAT_COUNTER_PROG_SLIM,      /* Switches to the slim track program (DKR_TRACK_SLIM), */
+    PLAT_COUNTER_PROG_WAVES,     /* to the wave program (DKR_WAVE_SHADER), */
+    PLAT_COUNTER_PROG_MTX2,      /* and to the two-matrix program (the kart kit's). */
+    PLAT_COUNTER_TABLE_DRAWS,    /* Draws by the sprite table program (DKR_SPRITE_TABLE). */
+    PLAT_COUNTER_GS_BATCHES,     /* Sprite point batches the geometry shader drew (DKR_SPRITE_GS=2), */
+    PLAT_COUNTER_POINT_BATCHES_CPU, /* and those the backend's CPU made the corners of. */
     PLAT_COUNTER_COUNT
 };
 extern volatile unsigned int gPlatCounters[PLAT_COUNTER_COUNT];

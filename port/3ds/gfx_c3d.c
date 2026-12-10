@@ -4696,15 +4696,35 @@ static void transform_frame_drawn(int frame) {
  *     so only the entry point, the program's constants and bool uniforms are written (each twice); nothing that
  *     reconfigures the shader units while the previous draw's vertices may still be in them;
  *  2: diagnosis: the command list split before each switch (the GPU finishes everything before it), then the old way.
+ *     It froze too (run 57 race 54, Bench 14 race 4), with the GPU idle at every switch: so not a timing matter;
+ *  3: the fix for 0 and 2 (2026-12-10, proposals/3ds-o3ds-gpu-freeze-root.md): the whole set-up twice as in 0, but
+ *     each time in citro3d's own order, the program set-up and then the attribute set-up. libctru's program set-up
+ *     ends with GPUREG_GSH_INPUTBUFFER_CONFIG = 0xA0000000: the fourth shader unit (the geometry shader's, which
+ *     shades vertices beside the other three when there is no geometry shader) told to expect ONE input attribute.
+ *     Only the attribute set-up after it (GPUREG_VSH_INPUTBUFFER_CONFIG, which reaches all four units while no
+ *     geometry shader is in use) tells it the real number. C3D_BindProgram always marks both, in that order; modes 0
+ *     and 2 wrote the program set-up "once more" by itself, so every draw until the next attribute set-up ran with
+ *     the fourth unit expecting one attribute and being fed four. Every freeze of a model program switch had that
+ *     (4 of 4), and nothing else did: the frame start's bind and the GS ladder's 20 switches a frame (steps 4 and 6,
+ *     which passed) are in citro3d's order. port/tools/pica_switch_lint.py follows the fourth unit through a
+ *     replay's command words and reports such draws (CI: backend_replay.py's switch check);
+ *  4: as 3 but once: the program set-up and the attribute set-up a single time, word for word what citro3d writes
+ *     for C3D_BindProgram before a draw, and what the GS ladder's switches wrote. It is the form with a console's
+ *     pass behind it, so GPU freeze ladder 2 races it first: if 4 passes and 3 locks, the second writing is at fault
+ *     and not the order. 3 is the one meant to stay (a setting written once right behind a draw can be missed, which
+ *     is why every other setting is written twice).
  * Each mode has its own marker files (track_slim_m1.txt ...), so a freeze in one mode leaves the others to be tried.
  * The marker is written at the start of a frame that wants the shader (before any draw) or once a frame is done, never
  * from the middle of building a frame's command list.
  * The default is 1 (2026-12-01): Old 3DS Bench 24 (run 87, c92e9ab) froze the console at its two-matrix row, the first
  * two-matrix race ever run with mode 0 (Bench 13 and the Confirm bench, which it passed, both set mode 1). Mode 0 froze
- * the slim track (race 19) and the sprite GS (run 50) before; mode 1 passed every time it ran. DKR_PROG_SWITCH=0 is the
- * old way, to be raced only on purpose.
+ * the slim track (race 19) before; mode 1 passed every time it ran, and by construction: it writes none of the
+ * program set-up, so the fourth unit keeps the attribute count the frame start gave it. DKR_PROG_SWITCH=0 is the old
+ * way, to be raced only on purpose. (The sprite GS's freeze, run 50, was not this: its binds are in citro3d's order.
+ * See DKR_GS_GUARD at draw_sprites_gs.) Modes 3 and 4 stay off until Test run > GPU freeze ladder 2 has raced them.
  */
 #define PROG_SWITCH_DEFAULT 1
+#define PROG_SWITCH_LAST 4 // The highest mode (file[] of ShaderTest has a marker for each)
 #define SLIM_TEST_VERSION 1
 #define WAVE_TEST_VERSION 1
 // 2: the "hung" Bench 24 left on the Old 3DS (mode 0, run 87) goes stale, so the kart kit draws again with no file to
@@ -4714,18 +4734,21 @@ static void transform_frame_drawn(int frame) {
 #define MTX2_TEST_VERSION 3
 enum { PROG_T, PROG_K, PROG_W, PROG_2 };
 typedef struct ShaderTest {
-    const char *file[3], *what; // file: the marker for each DKR_PROG_SWITCH mode (0 keeps the name it always had)
+    const char *file[5], *what; // file: the marker for each DKR_PROG_SWITCH mode (0 keeps the name it always had)
     int version, hung, testFrame; // testFrame: the first frame drawn with it, -1 before, -2 once it passed
     int mode;    // The DKR_PROG_SWITCH mode file[] was read for, -1 before
     int armed;   // "testing" is on the SD card for this mode (written at a frame start that wanted the shader)
     int pending; // Drawn before it was armed: "testing" written once a frame is done (model_programs_frame_drawn)
 } ShaderTest;
-static ShaderTest sSlimTest = { { "track_slim.txt", "track_slim_m1.txt", "track_slim_m2.txt" }, "slim track shader",
-                                SLIM_TEST_VERSION, 0, -1, -1, 0, 0 };
-static ShaderTest sWaveTest = { { "wave_shader.txt", "wave_shader_m1.txt", "wave_shader_m2.txt" }, "wave shader",
-                                WAVE_TEST_VERSION, 0, -1, -1, 0, 0 };
-static ShaderTest sMtx2Test = { { "kart_mtx2.txt", "kart_mtx2_m1.txt", "kart_mtx2_m2.txt" }, "two-matrix shader",
-                                MTX2_TEST_VERSION, 0, -1, -1, 0, 0 };
+static ShaderTest sSlimTest = { { "track_slim.txt", "track_slim_m1.txt", "track_slim_m2.txt", "track_slim_m3.txt",
+                                  "track_slim_m4.txt" },
+                                "slim track shader", SLIM_TEST_VERSION, 0, -1, -1, 0, 0 };
+static ShaderTest sWaveTest = { { "wave_shader.txt", "wave_shader_m1.txt", "wave_shader_m2.txt", "wave_shader_m3.txt",
+                                  "wave_shader_m4.txt" },
+                                "wave shader", WAVE_TEST_VERSION, 0, -1, -1, 0, 0 };
+static ShaderTest sMtx2Test = { { "kart_mtx2.txt", "kart_mtx2_m1.txt", "kart_mtx2_m2.txt", "kart_mtx2_m3.txt",
+                                  "kart_mtx2_m4.txt" },
+                                "two-matrix shader", MTX2_TEST_VERSION, 0, -1, -1, 0, 0 };
 static shaderProgram_s sProgramK, sProgramW, sProgram2;
 static int sProgramKUsable, sProgramWUsable, sProgram2Usable;
 static int sProgCur = PROG_T;  // The model program citro3d has bound while sTransformOn
@@ -4761,7 +4784,7 @@ static void shader_test_write(const ShaderTest *t, const char *what) {
 static void PLAT_COLD shader_test_read(ShaderTest *t, int mode) {
     char path[256], text[32];
     int got;
-    if (mode < 0 || mode > 2) {
+    if (mode < 0 || mode > PROG_SWITCH_LAST) {
         mode = 0;
     }
     if (t->mode >= 0 && t->armed && t->testFrame == -1) {
@@ -4962,7 +4985,7 @@ static void PLAT_COLD init_model_programs(void) {
     plat_log("slim shaders: track %s, waves %s, two matrices %s (stab row %d)", sProgramKUsable ? "found" : "NOT usable",
              sProgramWUsable ? "found" : "NOT usable", sProgram2Usable ? "found" : "NOT usable", sMtx2Loc);
     sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", PROG_SWITCH_DEFAULT);
-    if (sProgSwitchMode < 0 || sProgSwitchMode > 2) {
+    if (sProgSwitchMode < 0 || sProgSwitchMode > PROG_SWITCH_LAST) {
         sProgSwitchMode = PROG_SWITCH_DEFAULT;
     }
     sMtx2RaceArm = plat_switch("DKR_MTX2_RACE_ARM", 1) != 0; // (Before the marker is read: whether a pass is kept)
@@ -5075,7 +5098,10 @@ static void PLAT_COLD prog_bind_now(shaderProgram_s *p) {
         C3D_BindProgram(p);
     }
     if (r <= 0) {
-        C3Di_UpdateContext();
+        C3Di_UpdateContext(); // (citro3d's order: the program set-up, then the attribute set-up)
+        if (sProgSwitchMode >= 3) {
+            gPlatCounters[PLAT_COUNTER_PROG_FULL]++;
+        }
     }
 }
 
@@ -5097,6 +5123,25 @@ int gfxb_model_mtx2_ok(void) {
 /* The two-matrix program's marker when a hang marker left it off this start (bench reports), else NULL. */
 const char *gfxb_mtx2_left_off(void) {
     return sProgram2Usable && sMtx2Test.hung ? sMtx2Test.file[sMtx2Test.mode > 0 ? sMtx2Test.mode : 0] : NULL;
+}
+
+static const char *sprite_table_left_off(void);
+static const char *sprite_gs_left_off(void);
+
+/* GPU freeze ladder 2 (port_autorun.c ladder_race_problem): the marker file that left a shader off (a console lock
+ * in an earlier run of this DKR_PROG_SWITCH mode, or of this sprite GS cap), else NULL. which: GFX_SHADER_*. */
+const char *gfxb_shader_left_off(int which) {
+    const ShaderTest *t = which == GFX_SHADER_SLIM ? &sSlimTest : which == GFX_SHADER_WAVES ? &sWaveTest : NULL;
+    if (which == GFX_SHADER_MTX2) {
+        return gfxb_mtx2_left_off();
+    }
+    if (which == GFX_SHADER_TABLE) {
+        return sprite_table_left_off();
+    }
+    if (which == GFX_SHADER_GS) {
+        return sprite_gs_left_off();
+    }
+    return t != NULL && t->hung ? t->file[t->mode > 0 ? t->mode : 0] : NULL;
 }
 
 /* Before a two-matrix draw (model_draw_begin, after set_model_uniforms gave the camera offset): the second matrix's
@@ -5229,8 +5274,22 @@ static void PLAT_COLD model_program(int prog) {
             C3D_BindProgram(p);
         }
         C3Di_UpdateContext();
-        __C3D_Context.flags |= 1u << 8; // citro3d's C3DiF_Program: the program's settings (not its code) once more
-        C3Di_UpdateContext();
+        if (sProgSwitchMode != 4) { // (4: once, as citro3d writes it)
+            // citro3d's C3DiF_Program: the program's settings (not its code) once more. Mode 3 marks C3DiF_AttrInfo
+            // with it, as C3D_BindProgram does, so that the attribute set-up follows the program set-up again: by
+            // itself the program set-up leaves the fourth shader unit expecting one input attribute (DKR_PROG_SWITCH
+            // above), which is what modes 0 and 2 drew with.
+            __C3D_Context.flags |= sProgSwitchMode == 3 ? (1u << 8) | (1u << 2) : 1u << 8;
+            C3Di_UpdateContext();
+        }
+        if (sProgSwitchMode >= 3) {
+            gPlatCounters[PLAT_COUNTER_PROG_FULL]++;
+        }
+    }
+    if (prog != PROG_T) {
+        // (GPU freeze ladder 2: a row whose shader was never switched to proved nothing, port_autorun.c)
+        gPlatCounters[prog == PROG_K ? PLAT_COUNTER_PROG_SLIM : prog == PROG_W ? PLAT_COUNTER_PROG_WAVES
+                                                                              : PLAT_COUNTER_PROG_MTX2]++;
     }
     sProgCur = prog;
     sProgFirst = 1;
@@ -5464,7 +5523,7 @@ static void read_switches(void) {
     sSlimWanted = plat_switch("DKR_TRACK_SLIM", 0) != 0; // P65 5b: the native track's slim shader (model_program_for)
     // How a program switch is written (model_program)
     sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", PROG_SWITCH_DEFAULT);
-    if (sProgSwitchMode < 0 || sProgSwitchMode > 2) {
+    if (sProgSwitchMode < 0 || sProgSwitchMode > PROG_SWITCH_LAST) {
         sProgSwitchMode = PROG_SWITCH_DEFAULT;
     }
     sWaveSwitchOn = plat_switch("DKR_WAVE_SHADER", 0) != 0;
@@ -8913,20 +8972,23 @@ static int sSpriteGsHung;      // It hung the GPU in an earlier run (sprite_gs.t
 static int sSpriteGsTestFrame = -1; // The first frame drawn with it this run, until it is known to work
 static int sSpriteGsEpoch = -1, sSpriteGsMode;
 static int sSpriteGsCap, sSpriteGsCapLoaded = -1; // DKR_SPRITE_GS_CAP (0 every batch), the cap whose marker is read
+static int sSpriteGsGuardLoaded; // DKR_GS_GUARD when that marker was read (the guard's rows have markers of their own)
 static int sSpriteGsFrameSeen = -1, sSpriteGsFrameBatches; // GS batches drawn in that frame
 static unsigned long sSpriteGsStats[4]; // Batches by the geometry shader, points, batches drawn the first way, why not
+static int sGsGuard;            // DKR_GS_GUARD (gs_guard_drain)
+static unsigned long sGsGuardDrains; // Its flushes written (600 frames)
 
 /* The marker of a cap (DKR_SPRITE_GS_CAP; 0, every batch: sprite_gs.txt, as P60 D's), so each bench row of GS freeze
- * test 2 gets its own answer. */
-static void sprite_gs_marker_path(char *out, size_t size, int cap) {
+ * test 2 gets its own answer; and of the guard (DKR_GS_GUARD: sprite_gs_guard... , GPU freeze ladder 2's rows). */
+static void sprite_gs_marker_path(char *out, size_t size, int cap, int guard) {
     char name[40];
-    sprite_gs_marker_name(name, sizeof(name), cap);
+    sprite_gs_marker_name(name, sizeof(name), cap, guard);
     snprintf(out, size, "%s/%s", plat_data_dir(), name);
 }
 
 static void sprite_gs_marker_write(const char *what) {
     char path[256], text[32];
-    sprite_gs_marker_path(path, sizeof(path), sSpriteGsCapLoaded);
+    sprite_gs_marker_path(path, sizeof(path), sSpriteGsCapLoaded, sSpriteGsGuardLoaded);
     snprintf(text, sizeof(text), "%s %d\n", what, SPRITE_GS_TEST_VERSION);
     plat_save_file(path, text, strlen(text));
 }
@@ -8938,15 +9000,16 @@ static PLAT_COLD void sprite_gs_init(void) {
     plat_log("sprite geometry shader: %s", sSpriteGsUsable ? "found" : "NOT usable");
 }
 
-/* The cap's marker, read when DKR_SPRITE_GS=2 first comes with that cap (a bench row's start): "testing" (the console
- * locked in that row before) or "hung" leaves the geometry shader off for this cap; anything else tests it again. */
-static PLAT_COLD void sprite_gs_load_marker(int cap) {
+/* The cap's marker, read when DKR_SPRITE_GS=2 first comes with that cap and guard (a bench row's start): "testing" (the
+ * console locked in that row before) or "hung" leaves the geometry shader off for it; anything else tests it again. */
+static PLAT_COLD void sprite_gs_load_marker(int cap, int guard) {
     char path[256], text[32];
     int got;
     sSpriteGsCapLoaded = cap;
+    sSpriteGsGuardLoaded = guard;
     sSpriteGsHung = 0;
     sSpriteGsTestFrame = -1;
-    sprite_gs_marker_path(path, sizeof(path), cap);
+    sprite_gs_marker_path(path, sizeof(path), cap, guard);
     got = plat_load_file_start(path, text, sizeof(text) - 1);
     if (got > 0) {
         text[got] = '\0';
@@ -8956,11 +9019,11 @@ static PLAT_COLD void sprite_gs_load_marker(int cap) {
         sprite_gs_marker_write("hung");
     }
     if (cap > 0) {
-        plat_log("sprite geometry shader, first %d batches a frame: %s", cap,
+        plat_log("sprite geometry shader, first %d batches a frame%s: %s", cap, guard ? ", guard on" : "",
                  sSpriteGsHung ? "LEFT OFF: the console locked with this cap in an earlier run" : "testing");
     } else {
-        plat_log("sprite geometry shader, every batch: %s",
-                 sSpriteGsHung ? "LEFT OFF: the console locked with it in an earlier run (sprite_gs.txt)" : "testing");
+        plat_log("sprite geometry shader, every batch%s: %s", guard ? ", guard on" : "",
+                 sSpriteGsHung ? "LEFT OFF: the console locked with it in an earlier run" : "testing");
     }
 }
 
@@ -9004,6 +9067,48 @@ static int sprite_points_in_band(const GfxSpritePoint *pts, int n) {
     return 1;
 }
 
+static const char *sprite_gs_left_off(void) {
+    static char sName[40];
+    if (!sSpriteGsUsable || !sSpriteGsHung) {
+        return NULL;
+    }
+    sprite_gs_marker_name(sName, sizeof(sName), sSpriteGsCapLoaded, sSpriteGsGuardLoaded);
+    return sName;
+}
+
+/*
+ * DKR_GS_GUARD (default 0; GPU freeze ladder 2's sprite GS rows, proposals/3ds-o3ds-gpu-freeze-root.md): the GPU
+ * finishes what it is drawing before the fourth shader unit changes its job. A program with a geometry shader turns
+ * that unit from a fourth vertex unit into the geometry stage (GPUREG_GEOSTAGE_CONFIG, GPUREG_VSH_COM_MODE) and the
+ * main program turns it back, and citro3d writes both changes right behind the draw before them: C3D_DrawArrays has
+ * neither the two dummy GPUREG_PRIMITIVE_CONFIG writes that citro3d's own freeze fix put after C3D_DrawElements
+ * (46117ec, "Fix some cases of GPU freezing when changing programs") nor the GPUREG_FRAMEBUFFER_FLUSH the standard
+ * driver writes after every draw. So the way in (behind an indexed draw) has citro3d's fix and the way back (the main
+ * program's set-up, first word GPUREG_GEOSTAGE_CONFIG, right behind the geometry shader's own C3D_DrawArrays) does
+ * not; citro3d's issue 56 ("GPU hangs if one shader program has a geo component and the other doesn't", open) is the
+ * same pattern. With the guard: a flush (as drain_before_draw's) before the geometry shader's program set-up when the
+ * list has a draw before it, and the two dummy writes and a flush after the geometry shader's draw, before the main
+ * program's set-up. Whether that order is what locked run 50 (within 30 frames of its first geometry shader draw) is
+ * NOT known: the GS ladder's 20 switches a frame (one point each, steps 4 and 6) passed without it, and the geometry
+ * shader has not drawn in a race since run 50 (Bench 15's rows left every batch to the CPU, "not GS: GPU maths"). The
+ * ladder's rows find out; pica_switch_lint.py's "role" rule checks the order on the PC. One more difference from the
+ * ladder's steps is left untested: sprite.g.pica is in the game's one shader blob (361 words; C3D_BindProgram sends
+ * a geometry shader's code to the fourth unit only when its blob is not the vertex shader's, or has 512 words or
+ * more), so the fourth unit runs it from the copy the vertex shader's upload left there, where the ladder's own blob
+ * was sent to it directly at step 1. If the guarded rows lock, that is next (Test run > GS freeze test, step 9).
+ */
+static void PLAT_COLD gs_guard_drain(int afterGs) {
+    if (afterGs) {
+        GPUCMD_AddMaskedWrite(GPUREG_PRIMITIVE_CONFIG, 0x8, 0);
+        GPUCMD_AddMaskedWrite(GPUREG_PRIMITIVE_CONFIG, 0x8, 0);
+    } else if ((__C3D_Context.flags & (1u << 1)) == 0) { // citro3d's C3DiF_DrawUsed: no draw in this list yet
+        return;
+    }
+    GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH, 1);
+    GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_INVALIDATE, 1);
+    sGsGuardDrains++;
+}
+
 /* The batch drawn by the geometry shader; 0: it can't be (nothing done). */
 static int __attribute__((noinline)) draw_sprites_gs(const GfxDrawState *state, const GfxSpritePoint *pts, int n) {
     HangDraw *hangDraw;
@@ -9037,6 +9142,9 @@ static int __attribute__((noinline)) draw_sprites_gs(const GfxDrawState *state, 
     if (first) {
         write_settings_twice(state, &su0, &sv0, &su1, &sv1);
     }
+    if (__builtin_expect(sGsGuard, 0)) {
+        gs_guard_drain(0);
+    }
     C3D_BindProgram(&sProgramS);
     if (sVfmtBound != VFMT_SPRITE) {
         bind_vertex_format(VFMT_SPRITE);
@@ -9060,6 +9168,9 @@ static int __attribute__((noinline)) draw_sprites_gs(const GfxDrawState *state, 
         memcpy(o[i].alpha, s->alpha, 4);
     }
     C3D_DrawArrays(GPU_GEOMETRY_PRIM, vertex, n);
+    if (__builtin_expect(sGsGuard, 0)) {
+        gs_guard_drain(1);
+    }
     if (hangDraw != NULL) {
         hangDraw->cmdEnd = cmd_position();
     }
@@ -9073,6 +9184,7 @@ static int __attribute__((noinline)) draw_sprites_gs(const GfxDrawState *state, 
     sProgCur = PROG_T; // (Only drawn without GPU vertex maths, where sProgBase is sProgram)
     sSpriteGsStats[0]++;
     sSpriteGsStats[1] += (unsigned long) n;
+    gPlatCounters[PLAT_COUNTER_GS_BATCHES]++; // (GPU freeze ladder 2: a GS row that drew none proved nothing)
     if (sSpriteGsTestFrame == -1) {
         sSpriteGsTestFrame = sFrameCount;
         sprite_gs_marker_write("testing");
@@ -9093,12 +9205,14 @@ void gfxb_draw_sprites(const GfxDrawState *state, const GfxSpritePoint *pts, int
     if (sSpriteGsEpoch != gPlatSwitchEpoch) {
         sSpriteGsEpoch = gPlatSwitchEpoch;
         sSpriteGsMode = plat_switch("DKR_SPRITE_GS", 0);
+        sGsGuard = plat_switch("DKR_GS_GUARD", 0) != 0;
         sSpriteGsCap = plat_switch("DKR_SPRITE_GS_CAP", 0);
         if (sSpriteGsCap < 0) {
             sSpriteGsCap = 0;
         }
-        if (sSpriteGsMode == 2 && sSpriteGsUsable && sSpriteGsCap != sSpriteGsCapLoaded) {
-            sprite_gs_load_marker(sSpriteGsCap);
+        if (sSpriteGsMode == 2 && sSpriteGsUsable &&
+            (sSpriteGsCap != sSpriteGsCapLoaded || sGsGuard != sSpriteGsGuardLoaded)) {
+            sprite_gs_load_marker(sSpriteGsCap, sGsGuard);
         }
     }
     if (sSpriteGsMode == 2 && sSpriteGsUsable && !sSpriteGsHung) {
@@ -9119,6 +9233,7 @@ void gfxb_draw_sprites(const GfxDrawState *state, const GfxSpritePoint *pts, int
         }
     }
     sSpriteGsStats[2]++;
+    gPlatCounters[PLAT_COUNTER_POINT_BATCHES_CPU]++;
     gfx_sprite_expand(pts, numPoints, sVerts, sIdx);
     gfxb_draw_indexed(state, sVerts, numPoints * 4, sIdx, numPoints * 2);
 }
@@ -9128,12 +9243,15 @@ static PLAT_COLD void sprite_gs_log(void) {
     if (sSpriteGsStats[0] + sSpriteGsStats[2] == 0) {
         return;
     }
-    plat_log("sprite points: %lu batches (%lu points) by the geometry shader, %lu by the CPU (not GS:%s%s%s%s%s%s)",
+    plat_log("sprite points: %lu batches (%lu points) by the geometry shader, %lu by the CPU (not GS:%s%s%s%s%s%s); "
+             "guard %s, %lu flushes",
              sSpriteGsStats[0], sSpriteGsStats[1], sSpriteGsStats[2],
              sSpriteGsMode != 2 ? " mode" : "", (sSpriteGsStats[3] & 2) ? " 3D" : "",
              (sSpriteGsStats[3] & 4) ? " GPU maths/format" : "", (sSpriteGsStats[3] & 8) ? " band" : "",
-             (sSpriteGsStats[3] & 16) ? " room" : "", (sSpriteGsStats[3] & 32) ? " cap" : "");
+             (sSpriteGsStats[3] & 16) ? " room" : "", (sSpriteGsStats[3] & 32) ? " cap" : "",
+             sGsGuard ? "on" : "off", sGsGuardDrains);
     memset(sSpriteGsStats, 0, sizeof(sSpriteGsStats));
+    sGsGuardDrains = 0;
 }
 
 /******************************** Sprite tables (P65 rank 1) ********************************/
@@ -9163,6 +9281,10 @@ static unsigned long sStabStats[5]; // Draws by the shader, vertices, draws by t
 
 static void sprite_table_marker_path(char *out, size_t size) {
     snprintf(out, size, "%s/sprite_table.txt", plat_data_dir());
+}
+
+static const char *sprite_table_left_off(void) {
+    return sSpriteTableUsable && sSpriteTableHung ? "sprite_table.txt" : NULL;
 }
 
 static void sprite_table_marker_write(const char *what) {
@@ -9326,6 +9448,7 @@ static int __attribute__((noinline)) draw_table_gpu(const GfxDrawState *state, c
     // Back to the frame's program, set on the GPU now (transform.v.pica, or interp.v.pica in a 60 Hz picture frame).
     prog_bind_now(sProgBase);
     sProgCur = PROG_T; // A slim program bound before the table draw is no longer bound
+    gPlatCounters[PLAT_COUNTER_TABLE_DRAWS]++; // (GPU freeze ladder 2: a table row that drew none proved nothing)
     sStabStats[0]++;
     sStabStats[1] += (unsigned long) numVerts;
     if (sSpriteTableTestFrame == -1) {

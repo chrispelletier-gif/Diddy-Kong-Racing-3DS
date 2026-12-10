@@ -52,15 +52,25 @@ static inline int gs_ladder_marker_action(const char *text, int version, int rer
  * GS freeze test 2, step 10 (gfx_c3d.c gfxb_draw_sprites, DKR_SPRITE_GS_CAP): the marker file of a cap, in the data
  * directory. Each cap (each Old 3DS bench row) has its own, so a lock in one row doesn't leave the others off; 0
  * (every batch) keeps P60 D's sprite_gs.txt. -DGS_CAP_BREAK gives every cap the same file (K6).
+ * GPU freeze ladder 2 (2026-12-10): the rows drawn with DKR_GS_GUARD have markers of their own (sprite_gs_guard.txt,
+ * sprite_gs_guard_capN.txt), so a lock in the ladder's last row (run 50's way, no guard) doesn't leave the guarded
+ * rows off, nor the other way round. -DGS_GUARD_BREAK gives both the same file (K6).
  */
-static inline void sprite_gs_marker_name(char *out, size_t size, int cap) {
+static inline void sprite_gs_marker_name(char *out, size_t size, int cap, int guard) {
+    const char *g = "";
+    (void) guard;
+#ifndef GS_GUARD_BREAK
+    if (guard) {
+        g = "_guard";
+    }
+#endif
 #ifndef GS_CAP_BREAK
     if (cap > 0) {
-        snprintf(out, size, "sprite_gs_cap%d.txt", cap);
+        snprintf(out, size, "sprite_gs%s_cap%d.txt", g, cap);
         return;
     }
 #endif
-    snprintf(out, size, "sprite_gs.txt");
+    snprintf(out, size, "sprite_gs%s.txt", g);
 }
 
 /* Whether the sprite geometry shader stays off for a cap: its marker (NULL: none) says the console locked in it
