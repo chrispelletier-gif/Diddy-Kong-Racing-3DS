@@ -568,7 +568,9 @@ static void keep_pending(const ReportConfig *config, const Report *report) {
         return;
     }
     send_setup(&send, config, 1);
-    bugreport_keep_pending(&send, report->files, report->fileCount);
+    // Its own title and text (the summary, if the text could not be made), kept with its files (DKR_NET_PENDING_QUEUE)
+    bugreport_keep_pending(&send, report->title, report->body != NULL ? report->body : report->extra, report->files,
+                           report->fileCount);
 }
 
 /* Sets up the network, sends, and takes it down again. Returns 0 on success; result has the issue or the error. */
@@ -806,12 +808,14 @@ static int boot_last_run(int lastUnended) {
  * file on GitHub after the next start. Returns nonzero if anything was shown.
  */
 #define BOOT_BODY_SIZE 4096
-static int boot_resend_pending(void) {
+/* atBoot: at the start, on the bottom screen's console; else before a run's own results (sShow, the game held). */
+static int resend_pending(int atBoot) {
     char title[160], *body;
     ReportConfig config;
     BugReportConfig send;
     char result[300], line[360];
-    int status;
+    int status, queue = plat_switch("DKR_NET_PENDING_QUEUE", 1) != 0;
+    void (*show)(const char *text) = atBoot ? plat_3ds_console_line : sShow;
     FILE *file;
 
     if (!file_exists(PENDING_PATH) || plat_switch("DKR_NET_RESEND_BOOT", 1) == 0 || !load_config(&config)) {
@@ -821,11 +825,14 @@ static int boot_resend_pending(void) {
     if (body == NULL) {
         return 0;
     }
-    snprintf(title, sizeof(title), "[3DS test run] results sent at the next start");
-    snprintf(body, BOOT_BODY_SIZE, "Sent at the next start (DKR_NET_RESEND_BOOT): the files the end-of-run send could "
-                                   "not attach.\n");
-    {
-        // The issue the lost files go to ("issue=" with nothing after it: the send made none).
+    snprintf(title, sizeof(title), "[3DS test run] results %ssent %s", queue ? "of an earlier run, " : "",
+             atBoot ? "at the next start" : "before a later run's");
+    snprintf(body, BOOT_BODY_SIZE, "Sent %s (DKR_NET_RESEND_BOOT): the files an earlier results send could not "
+                                   "attach.\n", atBoot ? "at the next start" : "at the end of a later run");
+    file = NULL;
+    if (!queue) {
+        // The issue the lost files go to ("issue=" with nothing after it: the send made none). The old way: the title
+        // and summary of the last failed send, which may be a later run's than the list's (issue #700).
         char first[48] = "";
         int length = plat_load_file_start(PENDING_PATH, first, sizeof(first) - 1);
         first[length > 0 ? length : 0] = '\0';
@@ -842,31 +849,41 @@ static int boot_resend_pending(void) {
         body[used + n] = '\0';
         fclose(file);
     }
-    plat_3ds_console_line("Sending the last test run's missing files...");
+    show(atBoot ? "Sending the last test run's missing files..." : "Sending earlier runs' missing files first...");
     if (net_3ds_begin(result, sizeof(result)) != 0) {
         snprintf(line, sizeof(line), "Not sent: %s (the next start tries again)", result);
-        plat_3ds_console_line(line);
+        show(line);
         free(body);
         return 1;
     }
     send_setup(&send, &config, 1);
-    sShow = plat_3ds_console_line;
+    if (atBoot) {
+        sShow = plat_3ds_console_line;
+    }
     status = bugreport_send_pending(&send, title, body, MAX_ATTACHMENT_BYTES, show_progress, result, sizeof(result));
     net_3ds_end();
     free(body);
-    (void) plat_take_game_pause(); // The hold's pause request is not for the game about to start
+    if (atBoot) {
+        (void) plat_take_game_pause(); // The hold's pause request is not for the game about to start
+    }
     if (status == 0) {
         const char *number = strrchr(result, '/');
         snprintf(line, sizeof(line), "Missing files sent: issue #%s", number != NULL ? number + 1 : result);
-        remove(DATA_DIR "/results_unsent.txt");
+        if (!queue) {
+            remove(DATA_DIR "/results_unsent.txt");
+        }
     } else if (status == 2) {
         snprintf(line, sizeof(line), "Missing files: none left to send (written again since)");
     } else {
         snprintf(line, sizeof(line), "Missing files %s: %s", status > 0 ? "partly sent" : "not sent", result);
     }
-    plat_3ds_console_line(line);
-    plat_log("results send at start (DKR_NET_RESEND_BOOT): %s", line);
+    show(line);
+    plat_log("results send %s (DKR_NET_RESEND_BOOT): %s", atBoot ? "at start" : "before a run's own", line);
     return 1;
+}
+
+static int boot_resend_pending(void) {
+    return resend_pending(1);
 }
 #endif
 
@@ -1262,6 +1279,14 @@ static void send_test_results(void) {
         free_report(&report);
         sResultsSending = 0;
         return;
+    }
+    if (plat_switch("DKR_NET_PENDING_QUEUE", 1) != 0) {
+        // DKR_NET_PENDING_QUEUE: earlier runs' lost results go first, oldest first, each to its own issue; this run's
+        // own report follows (and, if it fails, becomes the newest entry)
+        sShow = show_status;
+        plat_3ds_net_results_send(1);
+        resend_pending(0);
+        plat_3ds_net_results_send(0);
     }
     if (send_results_report(&config, issue, sTitle, sSummary, 1, result, sizeof(result)) != 0) {
         // Kept for "Send test results again" (bugreport_resend_results): the title, then the summary. Also when only

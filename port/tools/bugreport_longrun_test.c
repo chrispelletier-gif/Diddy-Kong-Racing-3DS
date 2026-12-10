@@ -16,6 +16,12 @@
  *      60000 bytes) failed after the run. With no block of 32 KB or more, the text still gets its 60000 bytes (kept
  *      from start-up), a second text at the same time a smaller block; and a send that stops before any network work
  *      lists every file, which the "next start" sends to a new issue, whole (DKR_SEND_BODY_KEEP).
+ *   4) Issue #700 (build 5, 2026-12-09): runs 101, 102 and 103 each lose their send before the issue (101 and 103
+ *      at the issue's request, 102 with no report text); the files grow by each run's rows in between. The "next start"
+ *      makes three issues, oldest first, each with its own run's title and text, and sends every file whole at its
+ *      size now to each; nothing is left listed (DKR_NET_PENDING_QUEUE).
+ * Rule K6: built with -DBUGREPORT_BREAK_QUEUE (one list, the newest send's) or -DBUGREPORT_BREAK_SIZE_NOW (the files
+ * at their listed size) part 4 must fail.
  * Rule K6: built with -DBUGREPORT_BREAK_FIXED (each part's buffers taken the old way) part 1 must fail; with
  * -DBUGREPORT_BREAK_PENDING (the list not kept) parts 2 and 3 must fail; with -DBUGREPORT_BREAK_BODY (the text's one
  * malloc, as before) part 3 must fail.
@@ -80,7 +86,7 @@ void plat_sleep_ns(unsigned long long ns) {
 #define FILES 5
 static const char *const sNames[FILES] = { "autorun_results.csv", "switch_bench_results.csv", "autorun_drawmix.csv",
                                            "autorun_cores.txt", "autorun_hitches.txt" };
-static const unsigned int sSizes[FILES] = { 469272, 665852, 596990, 2424258, 382740 };
+static unsigned int sSizes[FILES] = { 469272, 665852, 596990, 2424258, 382740 };
 static char sPaths[FILES][64];
 
 #define MAX_PARTS 256
@@ -90,11 +96,38 @@ typedef struct Arrived {
     char issue[16]; /* The issue its comments went to */
 } Arrived;
 static Arrived sArrived[FILES];
+/* Part 4: each of the next start's issues (201-203) by itself, their titles and bodies in the order made */
+#define RUNS 3
+static Arrived sArrivedBy[RUNS][FILES];
+static int sFailIssue, sNextIssue;
+static char sMadeTitles[RUNS][64], sMadeBodies[RUNS][64];
+static int sMade;
+static char sAnswerText[128];
 static char sUrl[256];
 static const char *sRefuse[2]; /* Files whose comments GitHub "refuses" (502) */
 
 void bugreport_test_url(const char *url) {
     snprintf(sUrl, sizeof(sUrl), "%s", url);
+}
+
+const char *bugreport_test_answer(void) {
+    return sAnswerText[0] != '\0' ? sAnswerText : NULL;
+}
+
+/* A JSON string's value after key, to its closing quote (no escapes expected here). */
+static void json_value(const char *json, const char *key, char *out, size_t size) {
+    const char *at = strstr(json, key);
+    size_t n = 0;
+    out[0] = '\0';
+    if (at == NULL) {
+        return;
+    }
+    at += strlen(key);
+    while (at[n] != '\0' && at[n] != '"' && n + 1 < size) {
+        n++;
+    }
+    memcpy(out, at, n);
+    out[n] = '\0';
 }
 
 static int file_index(const char *name) {
@@ -114,8 +147,19 @@ long bugreport_test_request(const char *body) {
     size_t n = 0;
     char *text;
 
+    sAnswerText[0] = '\0';
     if (strstr(sUrl, "/comments") == NULL && marker == NULL) {
+        if (sFailIssue) {
+            return 502; // Part 4: the run's send lost before its issue
+        }
         sArmed = 1; // The issue: from here on the heap is the post-run one
+        if (sNextIssue > 0 && sMade < RUNS) {
+            json_value(body, "\"title\":\"", sMadeTitles[sMade], sizeof(sMadeTitles[0]));
+            json_value(body, "\"body\":\"", sMadeBodies[sMade], sizeof(sMadeBodies[0]));
+            snprintf(sAnswerText, sizeof(sAnswerText), "{\"html_url\":\"https://github.com/o/r/issues/%d\"}",
+                     sNextIssue + sMade);
+            sMade++;
+        }
         return 201;
     }
     if (marker == NULL) {
@@ -140,13 +184,20 @@ long bugreport_test_request(const char *body) {
         text[n++] = *start;
     }
     text[n] = '\0';
-    free(sArrived[which].parts[part - 1]);
-    sArrived[which].parts[part - 1] = text;
-    sArrived[which].count++;
-    sArrived[which].declared = parts;
     issue = strstr(sUrl, "/issues/");
-    snprintf(sArrived[which].issue, sizeof(sArrived[which].issue), "%s", issue != NULL ? issue + 8 : "?");
-    sArrived[which].issue[strcspn(sArrived[which].issue, "/")] = '\0';
+    {
+        Arrived *a = &sArrived[which];
+        int number = issue != NULL ? atoi(issue + 8) : 0;
+        if (sNextIssue > 0 && number >= sNextIssue && number < sNextIssue + RUNS) {
+            a = &sArrivedBy[number - sNextIssue][which];
+        }
+        free(a->parts[part - 1]);
+        a->parts[part - 1] = text;
+        a->count++;
+        a->declared = parts;
+        snprintf(a->issue, sizeof(a->issue), "%s", issue != NULL ? issue + 8 : "?");
+        a->issue[strcspn(a->issue, "/")] = '\0';
+    }
     return 201;
 }
 
@@ -181,10 +232,9 @@ static int decode_base64(const char *in, size_t length, unsigned char *out) {
 }
 
 /* Joins a file's parts as bugreport_fetch.py does and compares them with the file. Returns 0 if intact. */
-static int check(int which, const char *issue) {
+static int check_arrived(Arrived *a, int which, const char *issue) {
     static char joined[4 << 20];
     static unsigned char packed[3 << 20], unpacked[4 << 20], original[4 << 20];
-    Arrived *a = &sArrived[which];
     size_t length = 0;
     int i, packedSize;
     z_stream z;
@@ -235,6 +285,23 @@ static int check(int which, const char *issue) {
     return 0;
 }
 
+static int check(int which, const char *issue) {
+    return check_arrived(&sArrived[which], which, issue);
+}
+
+/* Part 4: a run's rows added to the end of every results file (they only grow between runs). */
+static void add_run_rows(int run) {
+    unsigned int k, i, extra = 20000u + (unsigned int) run * 37u;
+    for (k = 0; k < FILES; k++) {
+        FILE *f = fopen(sPaths[k], "ab");
+        for (i = 0; i < extra; i++) {
+            fputc(i % 50 == 49 ? '\n' : '0' + (int) ((i * 7u + (unsigned int) run + k) % 10u), f);
+        }
+        fclose(f);
+        sSizes[k] += extra;
+    }
+}
+
 /* Results-like text: rows of numbers, compressing about as the real files do (a few parts each). */
 static void make_files(void) {
     unsigned int seed = 7, i, k;
@@ -268,7 +335,7 @@ int main(void) {
                                NULL, 32000 };
     BugReportFile files[FILES];
     char result[400], text[2048];
-    int i, status, failed = 0, part2 = 0, part3 = 0;
+    int i, status, failed = 0, part2 = 0, part3 = 0, part4 = 0;
     FILE *f;
 
     make_files();
@@ -403,7 +470,7 @@ int main(void) {
         }
         bugreport_body_give(body);
     }
-    bugreport_keep_pending(&config, files, FILES);
+    bugreport_keep_pending(&config, "run 101", "body", files, FILES);
     status = bugreport_send_pending(&config, "run 101", "Sent again at the start", 8u << 20, NULL, result,
                                     sizeof(result));
     sArmed = 0;
@@ -420,11 +487,78 @@ int main(void) {
     }
     printf("%s\n", part3 ? "report text and no-issue resend: FAILED" : "report text and no-issue resend: ok");
 
+    // 4) Runs 101, 102 and 103 lost in a row, then the next start (issue #700).
+    printf("4) runs 101, 102 and 103 each lost before their issue, then the next start:\n");
+    forget_arrivals();
+    remove(pending);
+    {
+        static const char *const titles[RUNS] = { "run 101", "run 102", "run 103" };
+        static const char *const bodies[RUNS] = { "body of run 101", "body of run 102", "body of run 103" };
+        int r, k;
+        for (r = 0; r < RUNS; r++) {
+            add_run_rows(101 + r);
+            for (i = 0; i < FILES; i++) {
+                files[i].size = sSizes[i];
+            }
+            if (r == 1) {
+                bugreport_keep_pending(&config, titles[r], bodies[r], files, FILES); // Build 4: no report text
+            } else {
+                sFailIssue = 1;
+                status = bugreport_send_to(&config, NULL, titles[r], bodies[r], files, FILES, 8u << 20, NULL, result,
+                                           sizeof(result));
+                sFailIssue = 0;
+                sArmed = 0;
+                if (status >= 0) {
+                    printf("  run %d's send should have failed before its issue: %d\n", 101 + r, status);
+                    part4 = 1;
+                }
+            }
+        }
+        sNextIssue = 201;
+        sMade = 0;
+        status = bugreport_send_pending(&config, "plain title", "plain body", 8u << 20, NULL, result, sizeof(result));
+        sArmed = 0;
+        if (status != 0) {
+            printf("  the next start's send returned %d: %s\n", status, result);
+            part4 = 1;
+        }
+        if (sMade != RUNS) {
+            printf("  %d issues made, not %d\n", sMade, RUNS);
+            part4 = 1;
+        }
+        for (r = 0; r < RUNS && r < sMade; r++) {
+            char number[8];
+            if (strcmp(sMadeTitles[r], titles[r]) != 0 || strncmp(sMadeBodies[r], bodies[r], strlen(bodies[r])) != 0) {
+                printf("  issue %d: title \"%s\", text \"%s\", not run %d's\n", 201 + r, sMadeTitles[r],
+                       sMadeBodies[r], 101 + r);
+                part4 = 1;
+            }
+            snprintf(number, sizeof(number), "%d", 201 + r);
+            for (k = 0; k < FILES; k++) {
+                part4 |= check_arrived(&sArrivedBy[r][k], k, number);
+            }
+        }
+        if (file_size(pending) >= 0) {
+            printf("  the list is still there after every run went\n");
+            part4 = 1;
+        }
+        for (r = 0; r < RUNS; r++) {
+            for (k = 0; k < FILES; k++) {
+                for (i = 0; i < MAX_PARTS; i++) {
+                    free(sArrivedBy[r][k].parts[i]);
+                    sArrivedBy[r][k].parts[i] = NULL;
+                }
+            }
+        }
+        sNextIssue = 0;
+    }
+    printf("%s\n", part4 ? "runs 101-103 sent at the next start: FAILED" : "runs 101-103 sent at the next start: ok");
+
     forget_arrivals();
     for (i = 0; i < FILES; i++) {
         remove(sPaths[i]);
     }
     remove(pending);
     remove(errors);
-    return failed | part2 | part3;
+    return failed | part2 | part3 | part4;
 }

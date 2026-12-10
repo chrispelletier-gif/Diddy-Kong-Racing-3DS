@@ -38,6 +38,8 @@ struct curl_blob {
 long bugreport_test_request(const char *body);
 /* Optional (weak): a test that wants each request's address (which issue a comment goes to) defines it. */
 void bugreport_test_url(const char *url) __attribute__((weak));
+/* The test's own answer to the request just made (an issue address), or NULL for the fixed one. */
+const char *bugreport_test_answer(void) __attribute__((weak));
 
 typedef size_t (*StubWrite)(char *, size_t, size_t, void *);
 static StubWrite sStubWrite;
@@ -93,7 +95,13 @@ static inline CURLcode curl_easy_perform(CURL *curl) {
         sStubStatus = 0;
         return code;
     }
-    sStubWrite(sAnswer, 1, strlen(sAnswer), sStubWriteData);
+    {
+        const char *answer = bugreport_test_answer ? bugreport_test_answer() : NULL;
+        if (answer == NULL) {
+            answer = sAnswer;
+        }
+        sStubWrite((char *) answer, 1, strlen(answer), sStubWriteData);
+    }
     return CURLE_OK;
 }
 static inline CURLcode curl_easy_getinfo(CURL *curl, int info, long *out) {

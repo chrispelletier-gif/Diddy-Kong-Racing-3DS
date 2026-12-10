@@ -928,6 +928,33 @@ static int sPendingTries;     /* The tries of the pending list being sent (bugre
 #define LOST_MAX 20 /* MAX_FILES of a 3DS report is 18 */
 static unsigned char sLost[LOST_MAX]; /* send_report: the files not sent */
 
+/*
+ * DKR_NET_PENDING_QUEUE (default 1; 0 = the one list above, as builds 3-5): send_pending.txt holds one entry per send
+ * that lost files, oldest first, each with its own issue (or none yet), title, report text (up to PENDING_BODY_MAX)
+ * and files; a later send adds its entry and never removes or rewrites another's. bugreport_send_pending sends every
+ * entry, oldest first, each to its own issue (or a new one with its own title and text), each file at its size now:
+ * a results file only grows between runs, so its size when listed was only the end of that run. Old 3DS issue #700
+ * (2026-12-09): the one list still held run 101's sizes, a later run's (run 103's) title and summary came from
+ * results_unsent.txt, and the files went cut at run 101's last race; run 102's send (build 4, the report's text not
+ * made) listed nothing, and its results went nowhere. A list in the old form is read as one entry with no title.
+ */
+#define PENDING_MAX 8          /* Entries kept; the oldest is dropped (and logged) past it */
+#define PENDING_BODY_MAX 12000 /* The report text kept per entry */
+typedef struct PendingEntry {
+    char issue[32];
+    int tries;
+    char title[200];
+    char *body; /* malloc'd, or NULL */
+    int count;
+    unsigned int sizes[LOST_MAX];
+    unsigned long crcs[LOST_MAX];
+    char names[LOST_MAX][64], paths[LOST_MAX][160];
+} PendingEntry;
+static int sInQueue; /* bugreport_send_pending is sending an entry: bugreport_send_to leaves the list to it */
+static unsigned long tail_crc(const char *path, unsigned int size);
+static void pending_keep(const BugReportConfig *config, const char *title, const char *body,
+                         const BugReportFile *files, int fileCount, const unsigned char *lost);
+
 /* CRC-32 of the last 64 KB of a file's first size bytes: a file written again by a new run won't match. */
 static unsigned long tail_crc(const char *path, unsigned int size) {
     unsigned char buf[1024];
@@ -1186,7 +1213,7 @@ int bugreport_send_to(const BugReportConfig *config, const char *issue, const ch
         memset(sLost, 1, sizeof(sLost)); // Nothing attached
     }
     if (config->pendingPath != NULL) {
-        pending_write(config, files, fileCount, sLost);
+        pending_keep(config, title, body, files, fileCount, sLost);
     }
     if (status == 0 && sRetryCount > 0) {
         char line[300];
@@ -1207,11 +1234,330 @@ int bugreport_send_to(const BugReportConfig *config, const char *issue, const ch
     return status;
 }
 
-void bugreport_keep_pending(const BugReportConfig *config, const BugReportFile *files, int fileCount) {
+static int queue_on(void) {
+    return plat_switch("DKR_NET_PENDING_QUEUE", 1) != 0;
+}
+
+static void queue_free(PendingEntry *entries, int count) {
+    int i;
+    for (i = 0; i < count; i++) {
+        free(entries[i].body);
+    }
+    free(entries);
+}
+
+/* Reads the list: up to PENDING_MAX + 1 entries (one spare for an entry being added). NULL if none or no memory. */
+static PendingEntry *queue_load(const char *path, int *count) {
+    char line[400];
+    PendingEntry *entries, *e = NULL;
+    FILE *f = fopen(path, "rb");
+    *count = 0;
+    if (f == NULL) {
+        return NULL;
+    }
+    entries = calloc(PENDING_MAX + 1, sizeof(PendingEntry));
+    if (entries == NULL) {
+        fclose(f);
+        return NULL;
+    }
+    while (fgets(line, sizeof(line), f) != NULL) {
+        unsigned int size, length;
+        unsigned long crc;
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strcmp(line, "entry") == 0 || (e == NULL && line[0] != '\0')) {
+            // A new entry; a list in the old form (no "entry" line) is one entry with no title or text
+            if (*count == PENDING_MAX + 1) {
+                break;
+            }
+            e = &entries[(*count)++];
+            if (strcmp(line, "entry") == 0) {
+                continue;
+            }
+        }
+        if (e == NULL) {
+            continue;
+        }
+        if (strncmp(line, "issue=", 6) == 0) {
+            snprintf(e->issue, sizeof(e->issue), "%s", line + 6);
+        } else if (strncmp(line, "tries=", 6) == 0) {
+            e->tries = atoi(line + 6);
+        } else if (strncmp(line, "title=", 6) == 0) {
+            snprintf(e->title, sizeof(e->title), "%s", line + 6);
+        } else if (e->count < LOST_MAX &&
+                   sscanf(line, "file=%u %lx %63s %159s", &size, &crc, e->names[e->count], e->paths[e->count]) == 4) {
+            e->sizes[e->count] = size;
+            e->crcs[e->count] = crc;
+            e->count++;
+        } else if (sscanf(line, "body=%u", &length) == 1 && length <= PENDING_BODY_MAX && e->body == NULL) {
+            e->body = malloc(length + 1);
+            if (e->body != NULL) {
+                size_t n = fread(e->body, 1, length, f);
+                e->body[n] = '\0';
+            } else {
+                fseek(f, (long) length, SEEK_CUR);
+            }
+        }
+    }
+    fclose(f);
+    if (*count == 0) {
+        free(entries);
+        return NULL;
+    }
+    return entries;
+}
+
+/* Writes the list (the entries with files left), or removes it if none. */
+static void queue_save(const char *path, const PendingEntry *entries, int count) {
+    FILE *f;
+    int i, k, any = 0;
+    for (i = 0; i < count; i++) {
+        any |= entries[i].count > 0;
+    }
+    if (!any) {
+        remove(path);
+        return;
+    }
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        const PendingEntry *e = &entries[i];
+        if (e->count == 0) {
+            continue;
+        }
+        fprintf(f, "entry\nissue=%s\ntries=%d\n", e->issue, e->tries);
+        if (e->title[0] != '\0') {
+            fprintf(f, "title=%s\n", e->title);
+        }
+        for (k = 0; k < e->count; k++) {
+            fprintf(f, "file=%u %08lx %s %s\n", e->sizes[k], e->crcs[k], e->names[k], e->paths[k]);
+        }
+        if (e->body != NULL) {
+            fprintf(f, "body=%u\n", (unsigned int) strlen(e->body));
+            fputs(e->body, f);
+            fputs("\n", f);
+        }
+    }
+    fclose(f);
+}
+
+/* DKR_NET_PENDING_QUEUE: a send's lost files (on the card) become a new entry at the end of the list. */
+static void queue_add(const BugReportConfig *config, const char *title, const char *body, const BugReportFile *files,
+                      int fileCount, const unsigned char *lost) {
+    PendingEntry *entries, *e;
+    int count, i;
+#ifdef BUGREPORT_BREAK_QUEUE
+    remove(config->pendingPath); // Rule K6: one list, the newest send's only, as before
+#endif
+    entries = queue_load(config->pendingPath, &count);
+    if (entries == NULL) {
+        count = 0;
+        entries = calloc(PENDING_MAX + 1, sizeof(PendingEntry));
+        if (entries == NULL) {
+            return;
+        }
+    }
+    if (count > PENDING_MAX) {
+        count = PENDING_MAX + 1; // (queue_load stops there)
+    }
+    if (count == PENDING_MAX + 1 || count == PENDING_MAX) {
+        char note[300];
+        snprintf(note, sizeof(note), "send list full: dropped the oldest entry (issue %s, %s)",
+                 entries[0].issue[0] != '\0' ? entries[0].issue : "none", entries[0].title);
+        error_log_append(config->errorLogPath, note);
+        free(entries[0].body);
+        memmove(&entries[0], &entries[1], (size_t) (count - 1) * sizeof(PendingEntry));
+        memset(&entries[count - 1], 0, sizeof(PendingEntry));
+        count--;
+    }
+    e = &entries[count];
+    snprintf(e->issue, sizeof(e->issue), "%s", sIssueNumber);
+    snprintf(e->title, sizeof(e->title), "%s", title != NULL ? title : "");
+    for (i = 0; e->title[i] != '\0'; i++) {
+        if (e->title[i] == '\n' || e->title[i] == '\r') {
+            e->title[i] = ' ';
+        }
+    }
+    if (body != NULL && sIssueNumber[0] == '\0') {
+        // Only an entry with no issue yet needs its text (the issue's body, made at the next start)
+        size_t n = strlen(body);
+        static const char cut[] = "\n\n(cut here: the report's text was longer)\n";
+        size_t keep = n > PENDING_BODY_MAX ? PENDING_BODY_MAX - sizeof(cut) : n;
+        e->body = malloc(keep + sizeof(cut));
+        if (e->body != NULL) {
+            memcpy(e->body, body, keep);
+            strcpy(e->body + keep, n > keep ? cut : "");
+        }
+    }
+    for (i = 0; i < fileCount && i < LOST_MAX; i++) {
+        if (lost[i] && files[i].path != NULL && e->count < LOST_MAX) {
+            snprintf(e->names[e->count], sizeof(e->names[0]), "%s", files[i].name);
+            snprintf(e->paths[e->count], sizeof(e->paths[0]), "%s", files[i].path);
+            e->sizes[e->count] = files[i].size;
+            e->crcs[e->count] = tail_crc(files[i].path, files[i].size);
+            e->count++;
+        }
+    }
+    count += e->count > 0;
+    queue_save(config->pendingPath, entries, count);
+    queue_free(entries, count + (e->count == 0));
+}
+
+/* The size of the file now, or 0. */
+static unsigned int file_size_now(const char *path) {
+    long size;
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return 0;
+    }
+    size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : 0;
+    fclose(f);
+    return size > 0 ? (unsigned int) size : 0;
+}
+
+/* Where a send records the files it lost: an entry of the list (queue) or the one list (old way). */
+static void pending_keep(const BugReportConfig *config, const char *title, const char *body,
+                         const BugReportFile *files, int fileCount, const unsigned char *lost) {
+    if (config->pendingPath == NULL || sInQueue) {
+        return; // bugreport_send_pending updates its own entry
+    }
+#ifdef BUGREPORT_BREAK_PENDING
+    return; // Rule K6: the list is not kept; bugreport_longrun_test must report the files never arriving
+#endif
+    if (!queue_on()) {
+        pending_write(config, files, fileCount, lost);
+        return;
+    }
+    queue_add(config, title, body, files, fileCount, lost);
+}
+
+void bugreport_keep_pending(const BugReportConfig *config, const char *title, const char *body,
+                            const BugReportFile *files, int fileCount) {
     unsigned char lost[LOST_MAX];
     memset(lost, 1, sizeof(lost));
     sIssueNumber[0] = '\0'; // No issue was made: the next start makes one
-    pending_write(config, files, fileCount, lost);
+    pending_keep(config, title, body, files, fileCount, lost);
+}
+
+/* DKR_NET_PENDING_QUEUE: every entry, oldest first, each to its own issue, each file at its size now. */
+static int send_queue(const BugReportConfig *config, const char *title, const char *body,
+                      unsigned int maxAttachmentBytes, BugReportProgress progress, char *result, size_t resultSize) {
+    BugReportFile files[LOST_MAX];
+    char note[400];
+    PendingEntry *entries;
+    int count, i, k, worst = 2, sent = 0;
+
+    entries = queue_load(config->pendingPath, &count);
+    if (entries == NULL) {
+        FILE *f = fopen(config->pendingPath, "rb");
+        if (f != NULL) {
+            fclose(f);
+            snprintf(result, resultSize, "out of memory (the list of files to send again)");
+            return -1;
+        }
+        snprintf(result, resultSize, "nothing to send again");
+        return 2;
+    }
+    for (i = 0; i < count; i++) {
+        PendingEntry *e = &entries[i];
+        unsigned char keep[LOST_MAX];
+        int n = 0, status;
+        const char *who = e->issue[0] != '\0' ? e->issue : "(none yet)";
+        // Each file at its size now, if it still holds what was listed (a results file only grows)
+        for (k = 0; k < e->count; k++) {
+            unsigned int now = file_size_now(e->paths[k]);
+            keep[k] = 0;
+            if (e->crcs[k] == 0 || now < e->sizes[k] || tail_crc(e->paths[k], e->sizes[k]) != e->crcs[k]) {
+                snprintf(note, sizeof(note), "resend: %s written again since, not sent to issue %s", e->names[k], who);
+                error_log_append(config->errorLogPath, note);
+                continue;
+            }
+#ifdef BUGREPORT_BREAK_SIZE_NOW
+            now = e->sizes[k]; // Rule K6: the size when listed, as before
+#endif
+            files[n].name = e->names[k];
+            files[n].path = e->paths[k];
+            files[n].data = NULL;
+            files[n].size = now;
+            keep[k] = 1;
+            n++;
+        }
+        // Only the files still sendable stay listed
+        for (k = 0, n = 0; k < e->count; k++) {
+            if (keep[k]) {
+                if (n != k) {
+                    memcpy(e->names[n], e->names[k], sizeof(e->names[0]));
+                    memcpy(e->paths[n], e->paths[k], sizeof(e->paths[0]));
+                }
+                e->sizes[n] = files[n].size;
+                e->crcs[n] = tail_crc(e->paths[n], files[n].size);
+                files[n].name = e->names[n]; // (moved)
+                files[n].path = e->paths[n];
+                n++;
+            }
+        }
+        e->count = n;
+        if (n == 0) {
+            queue_save(config->pendingPath, entries, count);
+            continue;
+        }
+        if (++e->tries > PENDING_TRIES) {
+            snprintf(note, sizeof(note), "resend: gave up after %d tries (issue %s, %s)", PENDING_TRIES, who, e->title);
+            error_log_append(config->errorLogPath, note);
+            e->count = 0;
+            queue_save(config->pendingPath, entries, count);
+            if (worst == 2 || worst == 0) {
+                worst = -1;
+            }
+            continue;
+        }
+        // The try is counted before the send, so one that freezes the console still counts.
+        queue_save(config->pendingPath, entries, count);
+        sPendingTries = e->tries;
+        sInQueue = 1;
+        status = bugreport_send_to(config, e->issue[0] != '\0' ? e->issue : NULL,
+                                   e->issue[0] != '\0' ? NULL : (e->title[0] != '\0' ? e->title : title),
+                                   e->issue[0] != '\0' ? (body != NULL ? body : "Sent again.")
+                                                        : (e->body != NULL ? e->body : body),
+                                   files, n, maxAttachmentBytes, progress, result, resultSize);
+        sInQueue = 0;
+        sPendingTries = 0;
+        sent++;
+        // The entry keeps its issue (now made, if it was not) and only the files lost again
+        snprintf(e->issue, sizeof(e->issue), "%s", sIssueNumber);
+        for (k = 0, n = 0; k < e->count; k++) {
+            if (k < LOST_MAX && sLost[k]) {
+                if (n != k) {
+                    memcpy(e->names[n], e->names[k], sizeof(e->names[0]));
+                    memcpy(e->paths[n], e->paths[k], sizeof(e->paths[0]));
+                    e->sizes[n] = e->sizes[k];
+                    e->crcs[n] = e->crcs[k];
+                }
+                n++;
+            }
+        }
+        e->count = n;
+        if (e->issue[0] != '\0') {
+            free(e->body); // The issue is made: its text is no longer needed
+            e->body = NULL;
+        }
+        queue_save(config->pendingPath, entries, count);
+        if (status < 0) {
+            worst = -1;
+            break; // Nothing went: the network is gone; the later entries wait for the next try
+        }
+        if (status > 0 && worst != -1) {
+            worst = 1;
+        } else if (status == 0 && worst == 2) {
+            worst = 0;
+        }
+    }
+    queue_free(entries, count);
+    if (sent == 0 && worst == 2) {
+        snprintf(result, resultSize, "nothing to send again");
+    }
+    return worst;
 }
 
 int bugreport_send_pending(const BugReportConfig *config, const char *title, const char *body,
@@ -1226,7 +1572,13 @@ int bugreport_send_pending(const BugReportConfig *config, const char *title, con
     int tries = 0, count = 0, status, i;
     FILE *f;
 
-    if (config->pendingPath == NULL || (f = fopen(config->pendingPath, "r")) == NULL) {
+    if (config->pendingPath == NULL) {
+        return 2;
+    }
+    if (queue_on()) {
+        return send_queue(config, title, body, maxAttachmentBytes, progress, result, resultSize);
+    }
+    if ((f = fopen(config->pendingPath, "r")) == NULL) {
         return 2;
     }
     pending = calloc(1, sizeof(*pending));
