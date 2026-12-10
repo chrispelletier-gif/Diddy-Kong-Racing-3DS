@@ -619,9 +619,10 @@ jobs:
             port/tools/bugreport_longrun_test.c port/src/plat/bugreport.c -lz -Wl,--wrap=malloc,--wrap=realloc,--wrap=calloc
           cd "$RUNNER_TEMP" && ./bugreport_longrun_test
       - name: Long-run results send broken on purpose
-        # Rule K6: each part's buffers taken the old way, then the resend list not kept: each must fail
+        # Rule K6: each part's buffers taken the old way, then the resend list not kept, then the report text taken the old
+        # way (DKR_SEND_BODY_KEEP, owner OK'd 2026-12-09): each must fail
         run: |
-          for b in BUGREPORT_BREAK_FIXED BUGREPORT_BREAK_PENDING; do
+          for b in BUGREPORT_BREAK_FIXED BUGREPORT_BREAK_PENDING BUGREPORT_BREAK_BODY; do
             gcc -D$b -Iport/tools/stub_curl -Iport/src/plat -o "$RUNNER_TEMP/lr_$b" \
               port/tools/bugreport_longrun_test.c port/src/plat/bugreport.c -lz -Wl,--wrap=malloc,--wrap=realloc,--wrap=calloc
             if (cd "$RUNNER_TEMP" && "./lr_$b"); then echo "$b: the broken test passed"; exit 1; fi
