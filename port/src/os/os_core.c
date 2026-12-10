@@ -441,7 +441,9 @@ void port_describe_threads(char *buffer, s32 size) {
  * Old 3DS (never flickered there) and on PC (no gain).
  */
 static int queue_wake_default(void) {
-#ifdef __3DS__
+    // (__arm__, the compiler's own: this file is built with the game's flags, which never define __3DS__, so the
+    // old "#ifdef __3DS__" here left the switch off on both consoles. The PC build is x86.)
+#ifdef __arm__
     return !plat_old_3ds();
 #else
     return 0;
