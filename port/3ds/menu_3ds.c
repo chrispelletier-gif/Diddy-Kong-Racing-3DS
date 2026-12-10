@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "dim_3ds.h"
 #include "menu_3ds.h"
 #include "plat/bottom_screen.h"
 #include "plat/options.h"
@@ -348,18 +349,19 @@ static const MenuPage sToolsPage = { "Tools", tools_count, tools_label, tools_va
  * where widescreen puts the race HUD (plat_hud_edges), and edge trimming (the guard band clip, a test toggle for the
  * blue patches in widescreen, issue #147, which a player's build leaves out). As on the main page, the screen_row_*
  * functions number every row. */
-enum { SCREEN_STEREO_FIRST = 3, SCREEN_HUD = 8, SCREEN_GUARD_BAND = 9, SCREEN_ROWS = 10 };
+enum { SCREEN_STEREO_FIRST = 3, SCREEN_HUD = 8, SCREEN_DIM = 9, SCREEN_GUARD_BAND = 10, SCREEN_ROWS = 11 };
 #define SCREEN_STEREO_ROW(i) ((i) >= SCREEN_STEREO_FIRST && (i) < SCREEN_HUD)
 
 static int screen_hidden(int row) {
-    return !PLAT_DEBUG_TOOLS && row == SCREEN_GUARD_BAND;
+    /* DKR_DIM (default on): 0 takes the Dim screens row away (dim_3ds then never touches the backlights) */
+    return (!PLAT_DEBUG_TOOLS && row == SCREEN_GUARD_BAND) || (row == SCREEN_DIM && !plat_switch("DKR_DIM", 1));
 }
 
 static const char *screen_row_label(int i) {
     static const char *const sLabels[SCREEN_ROWS] = { "Widescreen",       "800 pixels",     "Stereo 3D",
                                                       "3D depth",         "3D convergence", "3D HUD depth",
                                                       "Auto convergence", "Comfort target", "HUD",
-                                                      "Edge trimming" };
+                                                      "Dim screens",      "Edge trimming" };
     return sLabels[i];
 }
 
@@ -379,6 +381,8 @@ static void screen_row_value(int i, char *out, int size) {
         }
     } else if (i == SCREEN_HUD) {
         snprintf(out, size, "%s", plat_hud_edges() ? "Screen edges" : "4:3");
+    } else if (i == SCREEN_DIM) {
+        snprintf(out, size, "%s", dim_3ds_value());
     } else if (i == SCREEN_GUARD_BAND) {
         snprintf(out, size, "%s", plat_3ds_guard_band_setting() ? "On" : "Off");
     } else {
@@ -401,6 +405,8 @@ static const char *screen_row_hint(int i) {
         return sStereoHints[i - SCREEN_STEREO_FIRST];
     } else if (i == SCREEN_HUD) {
         return plat_hud_edges() ? "Widescreen HUD out at the sides" : "Widescreen HUD in the 4:3 middle";
+    } else if (i == SCREEN_DIM) {
+        return dim_3ds_hint();
     } else if (i == SCREEN_GUARD_BAND) {
         return "Cuts triangles far off screen";
     }
@@ -414,6 +420,8 @@ static void screen_row_change(int i, int step) {
         plat_3ds_step_stereo_tuning(i - SCREEN_STEREO_FIRST, step);
     } else if (i == SCREEN_HUD) {
         plat_set_hud_edges(!plat_hud_edges());
+    } else if (i == SCREEN_DIM) {
+        dim_3ds_step(step);
     } else if (i == SCREEN_GUARD_BAND) {
         plat_3ds_set_guard_band_setting(!plat_3ds_guard_band_setting());
     } else {

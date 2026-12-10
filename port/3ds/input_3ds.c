@@ -10,6 +10,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "dim_3ds.h"
 #include "plat/controls.h"
 #include "plat/plat.h"
 
@@ -108,6 +109,7 @@ void port_input_poll(PortControllerState *state, s32 maxControllers) {
     if ((hidKeysDown() & KEY_TOUCH) && !(PLAT_DEBUG_TOOLS && (held & KEY_SELECT))) {
         touchPosition touch;
         hidTouchRead(&touch);
+        dim_3ds_touch(); // Dim mode's No bottom: a tap lights the screen
         update_3ds_touch(touch.px, touch.py);
     }
     hidCircleRead(&pad);

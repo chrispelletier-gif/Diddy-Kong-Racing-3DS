@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "dim_3ds.h"
 #include "menu_3ds.h"
 #include "plat/bottom_screen.h"
 #include "plat/plat.h"
@@ -928,6 +929,7 @@ static void update_thread(void *arg) {
 /* From the game thread (plat_set_race_hud) when a race with the bottom screen's HUD starts or ends. */
 void update_3ds_race_changed(int racing) {
     sRacing = racing;
+    dim_3ds_race(racing); // Dim mode's No bottom: the light off only in a race
     if (sStarted) {
         sTappedButton = TAP_REFRESH;
         LightEvent_Signal(&sTapEvent);

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 
+#include "dim_3ds.h"
 #include "menu_3ds.h"
 #include "plat/controls.h"
 #include "plat/options.h"
@@ -76,13 +77,16 @@ static void apt_hook(APT_HookType hook, void *param) {
             port_si_flush();
             plat_request_game_pause();
             plat_3ds_pause_renderer(1);
+            dim_3ds_away(1); // the player's brightness back while away
             break;
         case APTHOOK_ONRESTORE:
         case APTHOOK_ONWAKEUP:
             plat_3ds_pause_renderer(0);
+            dim_3ds_away(0);
             break;
         case APTHOOK_ONEXIT:
             port_si_flush();
+            dim_3ds_away(1);
             plat_pmu_exit(); // P56: the CPU counters unlocked even if the exit doesn't reach plat_3ds_exit
             break;
         default:
@@ -122,6 +126,7 @@ int plat_main_loop_iteration(void) {
     }
     // The game runs on its own threads; the main thread only has to keep servicing APT (home menu, sleep).
     svcSleepThread(16 * 1000 * 1000);
+    dim_3ds_tick();
     gPlatCounters[PLAT_COUNTER_MAIN]++;
     {
         // For the start-up log: shows whether the main thread still gets to run (it is the lowest priority one).
@@ -283,6 +288,7 @@ int main(int argc, char **argv) {
     memtest_boot();
 
     port_boot();
+    dim_3ds_init(); // Dim mode (Screen page): the player's brightness read before any change
     // Loaded here, before the menu's thread can read or change them.
     controls_init();
     menu_3ds_add_page("Controls", controls_option_count, controls_option_label, controls_option_value,
@@ -307,6 +313,7 @@ int main(int argc, char **argv) {
     while (plat_main_loop_iteration()) {
     }
     port_si_flush();
+    dim_3ds_away(1);
     bugreport_clean_exit();
     plat_3ds_exit();
 }

@@ -549,6 +549,24 @@ void host_bottom_preview(const char *dir) {
         controls_option_change(first, -1); /* Back to Off. */
     }
 
+    {
+        /* Dim mode: the Screen page's last page (a player's build: 10 rows, so 3/3 holds 2), Dim screens picked. */
+        memset(&menu, 0, sizeof(menu));
+        tabs(&menu, 1, 8);
+        snprintf(menu.title, sizeof(menu.title), "Screen");
+        snprintf(menu.pages, sizeof(menu.pages), "3/3");
+        row(&menu, "HUD", "Screen edges", "Widescreen HUD out at the sides");
+        row(&menu, "Dim screens", "Bottom", "Bottom screen at its lowest brightness");
+        menu.picked = 1;
+        snprintf(menu.note, sizeof(menu.note), "Tap a value's arrows to change it");
+        bs_show_menu(&menu);
+        {
+            static const char *const sMenuButtons[3] = { "Close", "Prev", "-Next" };
+            bs_set_buttons(sMenuButtons, 3);
+        }
+        save(dir, "4_screen_dim");
+    }
+
     memset(&menu, 0, sizeof(menu));
     tabs(&menu, 9, 10);
     snprintf(menu.title, sizeof(menu.title), "Tools");
