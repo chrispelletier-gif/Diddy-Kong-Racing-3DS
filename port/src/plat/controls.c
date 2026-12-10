@@ -477,7 +477,9 @@ void controls_option_value(int index, char *out, int size) {
     controls_init();
     index = option_at(index);
     if (index >= OPT_KEY_FIRST + CTRL_KEY_DUP && index < OPT_KEY_FIRST + CTRL_KEY_COUNT && sSettings.dpad != DPAD_OFF) {
-        plat_snprintf(out, size, "%s", "Steering"); // In a race the D-Pad steers; menus still use it as usual.
+        // In a race the D-Pad steers, so say what each direction does (menus still use it as usual).
+        static const char *const sSteer[4] = { "Pitch up", "Pitch down", "Steer left", "Steer right" };
+        plat_snprintf(out, size, "%s", sSteer[index - OPT_KEY_FIRST - CTRL_KEY_DUP]);
         return;
     }
     if (index >= OPT_KEY_FIRST && index < OPT_KEY_FIRST + CTRL_KEY_COUNT) {

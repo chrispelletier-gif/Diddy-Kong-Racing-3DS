@@ -109,7 +109,7 @@ int main(void) {
     CHECK(controls_map_buttons(KEY(CTRL_KEY_DLEFT) | KEY(CTRL_KEY_A), 0) == CTRL_N64_A, "on: no N64 D-Pad in a race");
     CHECK(controls_map_buttons(KEY(CTRL_KEY_DLEFT), 1) == CTRL_N64_DL, "on: menus still get the D-Pad");
     controls_option_value(CTRL_KEY_DLEFT + 1, label, sizeof(label)); /* OPT_KEY_FIRST is row 1. */
-    CHECK(strcmp(label, "Steering") == 0, "on: the D-Pad rows show Steering");
+    CHECK(strcmp(label, "Steer left") == 0, "on: the D-Pad left row says what it does");
     x = 33;
     y = 0;
     controls_apply_dpad(KEY(CTRL_KEY_DLEFT), 1, 99000, &x, &y);
