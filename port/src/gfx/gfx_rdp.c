@@ -2285,6 +2285,103 @@ static inline void kind_switch(u32 tag) {
     sDrawObj = (u8) (obj < PROF_OBJ_BUCKETS ? obj : PROF_OBJ_NONE);
 }
 
+/*
+ * P87 (proposals/3ds-wb-game-core-p87-plan.md). While the profiler or a test run is on, one frame in 8 is "audited":
+ * its triangles are classified (off the screen, back faces, tiny) for the draw mix's waste columns. The audit reads
+ * CPU-made corners, so on that frame the native track, native models, the kart kit's GPU maths, the sprite table and
+ * the wave rows all step aside and everything is drawn the old way. On an Old 3DS that frame's walk is about twice
+ * the others' (run 97-100 slow frames: 20-25 ms against ~12), and the test runs' in-race hitches fall on it. A
+ * player's build has no audit.
+ * DKR_WALK_AUDIT (default 1, the old way): 0 = no frame is audited (the draw mix's waste columns read 0).
+ * DKR_WALK_BY8 (default 0): 1 = the walk's time is summed by frame number modulo 8 (two clock reads a frame) and
+ * printed as "walk by frame of 8" in the log and autorun_cores.txt: frame 4 is the audited one, frame 0 the one timed
+ * per kind. It is also the audit switch's self-check, chk cell "walk audit": a frame audited although the switch is
+ * off is 1 wrong. 2 (rule K6): with the audit off, one frame of each race is audited all the same; it must report
+ * 1 wrong.
+ */
+static s32 sWalkAudit = 1;
+static s32 sWalkBy8;
+static unsigned long long sBy8Ticks[8], sBy8WaitNs[8], sBy8Start, sBy8Wait0;
+static u32 sBy8Frames[8], sBy8Audited[8], sBy8Bucket;
+static unsigned long long sBy8ReadTicks[2][8], sBy8ReadWait[2][8];
+static u32 sBy8ReadFrames[2][8], sBy8ReadAudited[2][8];
+static unsigned int sBy8BreakLoads = ~0u;
+static u32 sBy8BreakAt;
+
+/* The walk's ms a frame by frame number modulo 8 since this reader's last call (0: the log, 1: autorun_cores.txt).
+ * Returns the text's length, 0 with the switch off or no frames. */
+COLD int gfx_walk_by8(int reader, char *out, int size) {
+    double ms[8], others = 0.0, perTick = 1000.0 / (double) plat_ticks_per_second();
+    u32 frames[8], audited = 0, total = 0, n = 0;
+    s32 i, at;
+    if (!sWalkBy8 || reader < 0 || reader > 1) {
+        if (size > 0) {
+            out[0] = '\0';
+        }
+        return 0;
+    }
+    for (i = 0; i < 8; i++) {
+        unsigned long long ticks = sBy8Ticks[i] - sBy8ReadTicks[reader][i];
+        unsigned long long wait = sBy8WaitNs[i] - sBy8ReadWait[reader][i];
+        frames[i] = sBy8Frames[i] - sBy8ReadFrames[reader][i];
+        audited += sBy8Audited[i] - sBy8ReadAudited[reader][i];
+        ms[i] = frames[i] ? ((double) ticks * perTick - (double) wait / 1e6) / frames[i] : 0.0;
+        sBy8ReadTicks[reader][i] = sBy8Ticks[i];
+        sBy8ReadWait[reader][i] = sBy8WaitNs[i];
+        sBy8ReadFrames[reader][i] = sBy8Frames[i];
+        sBy8ReadAudited[reader][i] = sBy8Audited[i];
+        total += frames[i];
+        if (i != 0 && i != 4 && frames[i]) {
+            others += ms[i];
+            n++;
+        }
+    }
+    if (total == 0 || size <= 0) {
+        if (size > 0) {
+            out[0] = '\0';
+        }
+        return 0;
+    }
+    others = n ? others / n : 0.0;
+    at = plat_snprintf(out, size,
+                       "walk by frame of 8 (ms a frame, waits for core 1 taken out; DKR_WALK_AUDIT %d): audited frame "
+                       "(4) %.3f, timed frame (0) %.3f, the other six %.3f; each:",
+                       (int) sWalkAudit, ms[4], ms[0], others);
+    for (i = 0; i < 8 && at < size; i++) {
+        at += plat_snprintf(out + at, size - at, " %.3f", ms[i]);
+    }
+    if (at < size) {
+        at += plat_snprintf(out + at, size - at, "; %u of %u frames audited", (unsigned) audited, (unsigned) total);
+    }
+    return at < size ? at : size - 1;
+}
+
+/* A frame's start and end with DKR_WALK_BY8 on (out of line: the walk's hot code stays as it was). */
+static COLD NOINLINE void by8_start(u32 frame) {
+    if (sWalkBy8 == 2 && !sWalkAudit) {
+        // Rule K6: one frame a race is audited with the switch off
+        if (sBy8BreakLoads != gPortLevelLoads) {
+            sBy8BreakLoads = gPortLevelLoads;
+            sBy8BreakAt = frame + 240;
+        }
+        if (frame == sBy8BreakAt) {
+            sAuditFrame = TRUE;
+        }
+    }
+    plat_check_report("walk audit", sAuditFrame && !sWalkAudit);
+    sBy8Bucket = frame % 8;
+    sBy8Audited[sBy8Bucket] += (u32) (sAuditFrame != 0);
+    sBy8Wait0 = gfx_split_walk_waited_ns();
+    sBy8Start = plat_ticks();
+}
+
+static COLD NOINLINE void by8_end(void) {
+    sBy8Ticks[sBy8Bucket] += plat_ticks() - sBy8Start;
+    sBy8WaitNs[sBy8Bucket] += gfx_split_walk_waited_ns() - sBy8Wait0;
+    sBy8Frames[sBy8Bucket]++;
+    sBy8Start = 0;
+}
+
 /* At the start of a frame: whether it is timed per kind (while the profiler is on; on an Old 3DS, whose clock reads
  * are system calls, one frame in 8) and audited (one in 8 while the profiler or a test run is on). */
 static void kind_frame_start(u32 frame) {
@@ -2294,7 +2391,12 @@ static void kind_frame_start(u32 frame) {
     sMix.frames++;
     sKindTimed = profiling && (!plat_old_3ds() || frame % 8 == 0);
     sGpuKindMarks = gfxb_gpu_kinds_frame((int) frame);
-    sAuditFrame = profiling && frame % 8 == 4;
+    sAuditFrame = profiling && sWalkAudit && frame % 8 == 4;
+    if (PLAT_DEBUG_TOOLS && UNLIKELY(sWalkBy8) && profiling) {
+        by8_start(frame);
+    } else {
+        sBy8Start = 0;
+    }
     if (sKindTimed) {
         sMix.timedFrames++;
         sKindStart = plat_ticks();
@@ -2322,6 +2424,9 @@ static void kind_frame_end(void) {
         if (PLAT_DEBUG_TOOLS && UNLIKELY(sRdpSoundCheck)) {
             rdp_sound_check();
         }
+    }
+    if (UNLIKELY(sBy8Start != 0)) {
+        by8_end();
     }
 }
 
@@ -3261,6 +3366,9 @@ static COLD void read_switches_now(void) {
     // P86 (gfx_kart_kit.inc, "P86 kart page"): the textures a kit kart's batches read copied into one page, so a run
     // of batches is one draw whatever their textures (a plane: ~23 draws become ~6). Default off until an Old 3DS
     // bench.
+    // P87: the profiler's audited frame (one in 8, drawn the old way), and the walk's time by frame of 8
+    sWalkAudit = plat_switch("DKR_WALK_AUDIT", 1) != 0;
+    sWalkBy8 = PLAT_DEBUG_TOOLS ? plat_switch("DKR_WALK_BY8", 0) : 0;
     sKartPage = plat_switch("DKR_KART_PAGE", 0);
     sKartPage = sKartPage < 0 ? 0 : sKartPage > 2 ? 2 : sKartPage;
     sKartPageMips = plat_switch("DKR_KART_PAGE_MIPS", 1) != 0;

@@ -610,6 +610,14 @@ system call on an Old 3DS). Each race's results line ends with them (`,pmu,...,s
 `pmu_cells` in `port_autorun.c`), along with the pictures replaced before they reached the screen and the longest gap
 between two that did (`port/src/plat/shown.h`). The switch bench's table has the fetch stall and the replaced count.
 
+`DKR_WALK_AUDIT=0` (P87) stops the profiler's audited frame: while the profiler or a test run is on, one frame in 8
+is drawn the old way (no native track, native models or sprite table) so its triangles can be classified for the
+draw mix's waste columns, and on an Old 3DS that frame's walk is about twice the others'. A player's build never
+audits. `DKR_WALK_BY8=1` prints the walk's ms by frame number modulo 8 ("walk by frame of 8", log and
+autorun_cores.txt; frame 4 is the audited one) and is the switch's self-check (chk "walk audit"); `=2` is its K6
+break. Test run > Bench 34 races both.
+
+
 Where the game core's time goes, in more detail (roadmap P61 M, 2026-11-22; off unless set, so the usual races are
 untouched). With `DKR_PMU` on, the counters are also read at each game core section change on the timed frames (an Old
 3DS's 1 in 8): the log's and `autorun_cores.txt`'s `game core sections (PMU n, ...)` give, per section, the M cycles,

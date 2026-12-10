@@ -2851,6 +2851,9 @@ static void show_overlay(void) {
                 if (gfx_split_frame_cuts(0, mix, sizeof(mix)) > 0) {
                     port_log("%s", mix); // P57 E step 2 (DKR_FE_*): only when a cut is on
                 }
+                if (gfx_walk_by8(0, mix, sizeof(mix)) > 0) {
+                    port_log("%s", mix); // P87 (DKR_WALK_BY8)
+                }
                 if (gfx_walk_steps(0, mix, sizeof(mix)) > 0) {
                     // P61 M2 (DKR_WALK_STEPS). P65 added steps, so the line is cut after a step where it would pass the
                     // log's 512 characters; the rest follows on "walk steps (more):" lines.
@@ -3018,6 +3021,7 @@ void prof_core_window_start(void) {
     __builtin_memcpy(sCoreSecPmuStart, sSecPmuRun, sizeof(sCoreSecPmuStart));
     sCoreSecPmuFramesStart = sSecPmuRunFrames;
     gfx_walk_steps(1, NULL, 0); // P61 M2 (from here)
+    gfx_walk_by8(1, NULL, 0); // P87
     sCoreRenderedStart = sRenderedFrames;
     gfx_split_backend_mix(1, NULL, 0); // (from here)
     gfx_split_frame_parts(1, NULL, 0);
@@ -3949,6 +3953,17 @@ int prof_core_breakdown(char *out, int size) {
         if (sec_pmu_format(sum, sSecPmuRunFrames - sCoreSecPmuFramesStart, line, sizeof(line)) > 0) {
             length += plat_snprintf(out + length, size - length, "; game core sections (PMU %d, %s a frame): %s",
                                     (int) sSecPmuKind, sec_pmu_kind_name(sSecPmuKind), line);
+        }
+    }
+    if (length < size - 2) {
+        /* P87: the walk by frame of 8 (DKR_WALK_BY8) */
+        s32 at = length;
+        length += plat_snprintf(out + length, size - length, "; ");
+        if (gfx_walk_by8(1, out + length, size - length) == 0) {
+            length = at;
+            out[length] = '\0';
+        } else {
+            length += (s32) strlen(out + length);
         }
     }
     if (length < size - 2) {
