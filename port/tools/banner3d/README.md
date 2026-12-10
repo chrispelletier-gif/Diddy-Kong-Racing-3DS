@@ -22,9 +22,20 @@ pip install gltflib pillow numpy opencv-python-headless mapbox-earcut     # PC o
 git clone https://github.com/skyfloogle/pycgfx /tmp/pycgfx && git -C /tmp/pycgfx checkout 1f78850086f3a77c41e07162e842f97a5bf3c18a
 cd port/tools/banner3d
 node render.js front.svg /tmp/front_8x.png 1344 576
-python3 make_banner_gltf.py /tmp/front_8x.png /tmp/banner --tex 512x256 --width 34.5 --yc 1.0
+python3 make_banner_gltf.py /tmp/front_8x.png /tmp/banner --tex 512x256 --width 34.5 --yc 1.0 --slot 34.5,17.25,0,1.0,-2.0
 python3 convert_banner_cgfx.py /tmp/banner/banner.gltf ../../3ds/cia/banner.cgfx --pycgfx-root /tmp/pycgfx
+python3 check_exbanner_tex.py --pycgfx-root /tmp/pycgfx      # the console's extended banner texture vs pycgfx
 ```
+
+## Extended banner slot (banner B)
+
+`--slot w,h,cx,cy,z` adds a panel on its own node under `world` (it rocks with the logo) whose 256x128 RGBA4 texture
+`DKRRacers` is fully transparent, so the banner looks like the logo alone. The console writes
+`/ExBanner/COMMON.bin` in the title's extdata (`3ds/exbanner_3ds.c`, header + texture in `3ds/exbanner_tex.h`), and
+HOME swaps that texture in by name (3dbrew "Extended Banner"; Mii Maker does the same). Step 1 is a hardware probe:
+Test run > HOME banner test writes a magenta test picture (white up arrow, cyan bar on the right) or removes it.
+`check_exbanner_tex.py` builds the console's tiler with gcc and compares it with pycgfx's RGBA4 encoder
+(`--break-check`, rule K6, swaps two Z-order bits and must fail).
 
 pycgfx is MIT licensed (Floogle); it is not vendored here.
 

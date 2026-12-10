@@ -25,6 +25,8 @@ ap.add_argument("--bob", type=float, default=0.25)
 ap.add_argument("--period", type=float, default=4.0, help="seconds per loop")
 ap.add_argument("--tex", default="256x128")
 ap.add_argument("--eps", type=float, default=0.9, help="contour simplify, px of front_png")
+ap.add_argument("--slot", default="", help="w,h,cx,cy,z: a panel for the console-made extended banner texture "
+                "(DKRRacers, 256x128, transparent until the console writes /ExBanner/COMMON.bin); empty = none")
 a = ap.parse_args()
 
 im = np.array(Image.open(a.front_png).convert("RGBA")).astype(np.float32)
@@ -193,6 +195,21 @@ for name in ("front", "side", "back"):
     ai = acc(idx, "SCALAR", 5123, 34963)
     prims.append({"attributes": attrs, "indices": ai, "material": mat_ids[name]})
 
+# the extended banner panel: a textured quad on its own node, transparent until the console swaps its texture
+slot_mesh = None
+if a.slot:
+    sw, sh, scx, scy, sz = (float(v) for v in a.slot.split(","))
+    P = np.array([[scx - sw / 2, scy - sh / 2, sz], [scx + sw / 2, scy - sh / 2, sz],
+                  [scx + sw / 2, scy + sh / 2, sz], [scx - sw / 2, scy + sh / 2, sz]], np.float32)
+    N = np.array([[0, 0, 1]] * 4, np.float32)
+    C = np.ones((4, 4), np.float32)
+    UV = np.array([[0, 1], [1, 1], [1, 0], [0, 0]], np.float32)
+    idx = np.array([0, 1, 2, 0, 2, 3], np.uint16)
+    slot_mesh = {"name": "racers", "primitives": [{"attributes": {
+        "POSITION": acc(P, "VEC3", 5126, 34962, True), "NORMAL": acc(N, "VEC3", 5126, 34962),
+        "COLOR_0": acc(C, "VEC4", 5126, 34962), "TEXCOORD_0": acc(UV, "VEC2", 5126, 34962)},
+        "indices": acc(idx, "SCALAR", 5123, 34963), "material": 3}]}
+
 # animation: rock about Y and bob, sampled 30 fps
 fps = 30; nfr = int(round(a.period * fps))
 tt = np.arange(nfr + 1, dtype=np.float32) / fps
@@ -230,5 +247,15 @@ g = {
         "channels": [{"sampler": 0, "target": {"node": 0, "path": "rotation"}},
                      {"sampler": 1, "target": {"node": 0, "path": "translation"}}]}],
 }
+if slot_mesh is not None:
+    Image.new("RGBA", (256, 128), (0, 0, 0, 0)).save(os.path.join(a.out_dir, "DKRRacers.png"))
+    g["nodes"][0]["children"].append(2)
+    g["nodes"].append({"name": "racers", "mesh": 1})
+    g["meshes"].append(slot_mesh)
+    m = unlit("racers", 1)
+    m["alphaMode"] = "BLEND"
+    g["materials"].append(m)
+    g["textures"].append({"source": 1, "sampler": 0})
+    g["images"].append({"uri": "DKRRacers.png", "name": "DKRRacers"})
 json.dump(g, open(os.path.join(a.out_dir, "banner.gltf"), "w"))
 print(f"verts {nverts} tris {tri_count} rings {len(rings)} tex {TW}x{TH} logo {a.width:.1f}x{(y1-y0)*s:.1f} units")

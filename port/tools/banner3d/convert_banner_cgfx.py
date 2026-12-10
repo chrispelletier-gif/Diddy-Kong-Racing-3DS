@@ -50,7 +50,7 @@ for name in model.materials:
 
 # rigid meshes: bind each mesh to its node (pycgfx leaves this empty)
 for mesh in model.meshes.data.contents:
-    mesh.mesh_node_name = "logo"
+    mesh.mesh_node_name = "racers" if mesh.name.startswith("racers_") else "logo"
 
 if a.break_check:
     model.shapes.data.contents[0].primitive_sets.data.contents[0].skinning_mode = 2
@@ -69,6 +69,8 @@ src = Path(a.input_gltf).parent / gltf.model.images[0].uri
 def set_tex(fmt):
     for tname in cgfx.data.textures:
         t = cgfx.data.textures[tname]
+        if tname == "DKRRacers":
+            continue  # the extended banner slot: pycgfx's RGBA4 256x128, the format the console's COMMON.bin uses
         im = Image.open(src).convert("RGBA")
         if fmt == TextureFormat.RGB565:
             import numpy as np
@@ -100,6 +102,10 @@ if len(data) >= 0x80000:
     tex_fmt = "RGB565 dithered"
 if len(data) >= 0x80000:
     fail(f"CGFX is {len(data)} bytes, HOME limit is {0x80000}")
+if "DKRRacers" in cgfx.data.textures:
+    t = cgfx.data.textures["DKRRacers"]
+    if (t.width, t.height, t.hw_format) != (256, 128, TextureFormat.RGBA4):
+        fail(f"DKRRacers is {t.width}x{t.height} {t.hw_format}; exbanner_3ds.c writes 256x128 RGBA4")
 a.output_cgfx.parent.mkdir(parents=True, exist_ok=True)
 a.output_cgfx.write_bytes(data)
 print(f"wrote {a.output_cgfx} ({len(data)} bytes, limit {0x80000}); materials unlit; texture {tex_fmt}; "
