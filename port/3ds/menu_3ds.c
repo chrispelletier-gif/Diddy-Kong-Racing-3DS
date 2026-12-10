@@ -461,7 +461,7 @@ static const MenuPage sScreenPage = {
  * S8 / P39, gpu_interp.inc), a setting tried in play (left / right), never an env.txt line. The slim track shader row
  * (DKR_TRACK_SLIM with DKR_PROG_SWITCH, the race 19 freeze fix) is one too: off, with the light program switch, or
  * with the command list split before each switch (the freeze diagnosis); each way has its own hang marker. */
-#define TEST_ROWS 20
+#define TEST_ROWS 21
 #define TEST_SHELVED 7
 #define TEST_GS_LADDER 11
 #define TEST_60_MODE 12
@@ -475,6 +475,7 @@ void bugreport_send_long_test(void);
 #define TEST_MEMORY 18 // Memory saver test (P88, main_3ds.c): restarts with the smaller pool and the trimmed ROM copy
 void memtest_arm(void);
 #define TEST_BANNER 19 // HOME banner test (exbanner_3ds.c): banner B's probe, a test picture in the extended banner
+#define TEST_BLUEBOX 20 // Blue box finder (rcp_dkr.c bgdraw_render, DKR_BLUEBOX_PROBE): a setting, Off / On
 /* On an Old 3DS the bench batches come first (Bench 20, then Bench 1 to 12, 16 to 19 and 21, port_autorun.c enum
  * BenchBatch: the switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a
  * row's number among those, or -1 - the batch's index for a batch. */
@@ -549,7 +550,7 @@ static const char *test_label_row(int i) {
                                                    "60 fps mode (Old 3DS)", "60 fps: far karts simpler",
                                                    "60 Hz picture", "Slim track shader", "Send test 6x",
                                                    "Long send test", "Memory saver test",
-                                                   "HOME banner test" };
+                                                   "HOME banner test", "Blue box finder" };
     if (port_autorun_enabled()) {
         return "Stop the test run";
     }
@@ -595,6 +596,10 @@ static void test_value_row(int i, char *out, int size) {
         snprintf(out, size, "%s", port_text(sInterp[test_interp60_value()]));
         return;
     }
+    if (i == TEST_BLUEBOX && !port_autorun_enabled()) {
+        snprintf(out, size, "%s", port_text(plat_switch("DKR_BLUEBOX_PROBE", 0) ? "On" : "Off"));
+        return;
+    }
     if (!port_autorun_enabled() && (i == TEST_60_MODE || i == TEST_60_LOD)) {
         int on = i == TEST_60_MODE ? plat_o3ds_60_setting() : plat_o3ds_60_lod_setting();
         snprintf(out, size, "%s", port_text(on ? "On" : "Off"));
@@ -620,7 +625,8 @@ static const char *test_hint_row(int i) {
         "Sends the last results 6 times, ~10-20 min",
         "200-race-size results sent 3x, ~10 min",
         "Restarts with less memory held; quick test, ~20 min",
-        "Test picture in the HOME banner; again: off" };
+        "Test picture in the HOME banner; again: off",
+        "Tracks menu: box magenta or green = its source" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
         return "The results so far go out as a report";
@@ -674,6 +680,10 @@ static void test_change_row(int i, int step) {
         // A setting: writes the test picture or takes it away, then HOME shows the result. The page stays open.
         sBannerTest = sBannerTest == 1 ? !exbanner_3ds_remove() : exbanner_3ds_write_test();
         return;
+    }
+    if (i == TEST_BLUEBOX && !port_autorun_enabled()) {
+        plat_override_switch("DKR_BLUEBOX_PROBE", plat_switch("DKR_BLUEBOX_PROBE", 0) ? -1 : 1);
+        return; // A setting: the menu stays open
     }
     (void) step;
     if (!port_autorun_enabled() && (i == TEST_60_MODE || i == TEST_60_LOD)) {

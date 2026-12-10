@@ -361,6 +361,10 @@ static const BenchSwitch sSwitchesNative[] = {
       1, 1, 1 },
     { "hovercraft float check broken on purpose (K6, 1 lap, Whale Bay chk: 1 wrong)",
       { "DKR_HOVER_LIFT_CHECK", "DKR_HOVER_LIFT=0", NULL }, 0, 1, 1, 1 },
+    // Kart pop-in (0.4 TODO, 2026-12-10): the other karts now keep their best model at any distance on the New 3DS
+    // too (DKR_RACER_LOD_FAR 255, objects.c), as on the Old 3DS since #553. Raced against the old N64 swaps to see
+    // what the extra triangles cost the GPU (performance row: full laps).
+    { "LOD_FAR 0: the old model swap (pop-in)", { "DKR_RACER_LOD_FAR=0", NULL, NULL }, -1, 1, 1, 0 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 #define sSwitchesNew3ds sSwitchesNative
@@ -374,35 +378,30 @@ static const BenchSwitch sSwitchesNative[] = {
  * stereo frame mode (made for each eye, no walk culling) unless it tests it, so the player's Settings don't decide it.
  * Judge on 1% low, frames at 30 and pace changes; GPU and renderer work should not move with the third buffer alone.
  * Raw words in 3D (P62 R3D, DKR_RAW_STEREO, proposals/3ds-n3ds-raw-stereo-r3d-plan.md): the renderer core against
- * the third buffer row. The two checks' K6 rows (=2) must say wrong; their pictures may be wrong in that lap.
+ * the third buffer row. Both became New 3DS defaults after run 34 (#666); see the rows' note.
  */
 static const BenchSwitch sSwitchesNew3dsBatches[] = {
-    { "3D at 60, two buffers (old)", { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=0", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" },
-      0, 2, 1, 0, BATCH_N3DS_3D },
-    { "3D at 60, third buffer (T3D)", { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" },
-      0, 2, 1, 0, BATCH_N3DS_3D },
-    { "3D, third buffer, made once (T3D + SO)",
-      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0" }, 0, 2, 1, 0, BATCH_N3DS_3D },
-    { "3D, third buffer, made once, walk culls (+ SC)",
-      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1" }, 0, 2, 1, 0, BATCH_N3DS_3D },
-    { "3D, third buffer, queue helper (T3D + QH)",
-      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0", "DKR_FE_QUEUE_HELPER=1" }, 0,
-      2, 1, 0, BATCH_N3DS_3D },
-    { "3D, third buffer, raw words in 3D (R3D)",
-      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0", "DKR_RAW_STEREO=1" }, 0, 2, 1,
+    // Since run 34 (#666, 2026-12-10) the third buffer and raw words in 3D are the New 3DS defaults: the old way is
+    // the baseline row, the defaults row is what a player gets; the three variants and the two self-checks race on
+    // the defaults. The T3D-only row and both K6 rows were dropped (K6 caught 1,705 and 212,404 in run 34).
+    { "3D at 60, old way (two buffers, no raw words)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=0", "DKR_RAW_STEREO=0", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" }, 0, 2, 1,
       0, BATCH_N3DS_3D },
+    { "3D at 60, defaults (third buffer + raw words)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_RAW_STEREO=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" }, 0, 2, 1,
+      0, BATCH_N3DS_3D },
+    { "3D, defaults, made once (+ SO)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0" }, 0, 2, 1, 0, BATCH_N3DS_3D },
+    { "3D, defaults, made once, walk culls (+ SO + SC)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1" }, 0, 2, 1, 0, BATCH_N3DS_3D },
+    { "3D, defaults, queue helper (+ QH)",
+      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_RAW_STEREO=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0",
+        "DKR_FE_QUEUE_HELPER=1" }, 0, 2, 1, 0, BATCH_N3DS_3D },
     { "third buffer in 3D, self-check (1 lap, chk: 0 wrong)",
       { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_TRIPLE_STEREO_CHECK=1", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" },
       0, 2, 1, 1, BATCH_N3DS_3D },
-    { "third buffer check broken on purpose (1 lap, K6)",
-      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_TRIPLE_STEREO_CHECK=2", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0" },
-      0, 2, 1, 1, BATCH_N3DS_3D },
     { "raw words in 3D, self-check (1 lap, chk: 0 wrong)",
       { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_RAW_STEREO=1", "DKR_RAW_REGS_CHECK=1", "DKR_STEREO_ONCE=0",
-        "DKR_STEREO_CULL=0" },
-      0, 2, 1, 1, BATCH_N3DS_3D },
-    { "raw words check broken on purpose (1 lap, K6)",
-      { "DKR_STEREO3D", "DKR_TRIPLE_STEREO=1", "DKR_RAW_STEREO=1", "DKR_RAW_REGS_CHECK=2", "DKR_STEREO_ONCE=0",
         "DKR_STEREO_CULL=0" },
       0, 2, 1, 1, BATCH_N3DS_3D },
     // Intro line check (2026-12-01, thread "Code intro line fix for New 3DS", proposals/3ds-intro-line-fill-race-plan.md):

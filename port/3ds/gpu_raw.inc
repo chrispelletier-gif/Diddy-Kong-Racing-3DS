@@ -25,9 +25,9 @@
  * mipmaps, the camera's near plane): raw_frame_start compares them and empties the cache when one changed; a switch
  * change empties it too. The fog table is not in a block: it is
  * written by itself when a fogged draw needs another one. The colour fill's clamped scissor and the alpha diagnostic
- * stay on the citro3d path, and so do frames in 3D unless DKR_RAW_STEREO=1 (P62 R3D, default 0 until the New 3DS 3D
- * bench): then each eye's draw is raw too (draw_prims_stereo: both eyes share one draw state, so the first eye writes
- * the block and the second only the draw words, as citro3d does with its groups clean). Stereo frames made once
+ * stay on the citro3d path, and so do frames in 3D unless DKR_RAW_STEREO=1 (P62 R3D, the New 3DS default since its
+ * 3D bench #666): then each eye's draw is raw too (draw_prims_stereo: both eyes share one draw state, so the first
+ * eye writes the block and the second only the draw words, as citro3d does with its groups clean). Stereo frames made once
  * (DKR_STEREO_ONCE) stay on citro3d unless DKR_RAW_ONCE=1 (G5g, Old 3DS 3D at 30 fps, default 0 until the Old 3DS 3D
  * bench): the frame's words are then raw as in 2D and the GPU runs them for each eye. The second run starts from the
  * settings the first ended on, so the frame must write everything a draw reads before that draw: the first draw
@@ -256,13 +256,17 @@ static void PLAT_COLD raw_build_draw_words(void) {
 /* Read with the other switches (read_switches): whether raw words are wanted, and the check. */
 static void PLAT_COLD raw_read_switches(void) {
     // On by default on an Old 3DS (bench run 50 on 62ac36e: renderer core -4.3 ms on every track; with the karts'
-    // vertex maths on the GPU, DKR_NATIVE_GPU 1, game core -4.3 ms and renderer core -3.6 ms) and, since New 3DS run
-    // 33 (#607: renderer core -2.2 ms on every track, GPU unchanged; P62 R), on a New 3DS too. Off in stereo 3D.
+    // vertex maths on the GPU, DKR_NATIVE_GPU 1, game core -4.3 ms and renderer core -3.6 ms) and, since New 3DS run 33
+    // (#607: renderer core -2.2 ms on every track, GPU unchanged; P62 R), on a New 3DS too. In stereo 3D see
+    // sRawStereo.
     sRawWanted = plat_switch("DKR_RAW_REGS", 1) != 0;
 #ifndef PORT_RELEASE
     sRawCheck = plat_switch("DKR_RAW_REGS_CHECK", 0);
 #endif
-    sRawStereo = plat_switch("DKR_RAW_STEREO", 0) != 0;
+    // P62 R3D: New 3DS default since its 3D bench (run 34, #666: renderer core -0.05..-0.3 ms, GPU -0.1..-0.3 ms
+    // against the third buffer row on all four tracks; check 0 wrong of 299,612, K6 caught 212,404). Not benched on an
+    // Old 3DS.
+    sRawStereo = plat_switch("DKR_RAW_STEREO", !plat_old_3ds()) != 0;
     // G5g; DKR_STEREO_FAST is its default. 2 (rule K6, the replay's "once" check): nothing forgotten at a frame's start
     sRawOnce = plat_switch("DKR_RAW_ONCE", plat_switch("DKR_STEREO_FAST", 0) != 0);
     // P84 A: settings written group by group (default 0 until the Old 3DS bench decides)

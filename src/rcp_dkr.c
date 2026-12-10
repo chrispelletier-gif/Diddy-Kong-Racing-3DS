@@ -510,7 +510,13 @@ void bgdraw_render(Gfx **dList, Mtx **mtx, s32 drawBG) {
             } else if (gBGDrawFunc != NULL) {
                 gBGDrawFunc(dList, mtx);
             } else {
-                gDPSetFillColor((*dList)++, sBackgroundFillColour);
+#ifdef TARGET_PORT
+                // Blue box finder (Test run row, DKR_BLUEBOX_PROBE): this whole-screen fill drawn green.
+                if (plat_switch("DKR_BLUEBOX_PROBE", 0)) {
+                    gDPSetFillColor((*dList)++, GPACK_RGBA5551(0, 255, 0, 1) << 16 | GPACK_RGBA5551(0, 255, 0, 1));
+                } else
+#endif
+                    gDPSetFillColor((*dList)++, sBackgroundFillColour);
                 gDPFillRectangle((*dList)++, 0, 0, w - 1, h - 1);
             }
             // Used for secondary viewport backgrounds. This does not need to be 1 cycle, this could easily work with
@@ -533,7 +539,21 @@ void bgdraw_render(Gfx **dList, Mtx **mtx, s32 drawBG) {
                 }
 #endif
                 gDPSetCycleType((*dList)++, G_CYC_1CYCLE);
-                gDPSetPrimColor((*dList)++, 0, 0, sBGPrimColourR, sBGPrimColourG, sBGPrimColourB, 255);
+#ifdef TARGET_PORT
+                /*
+                 * Blue box finder (0.4 TODO "blue box in track select", 2026-12-10; Test run > Blue box finder, a
+                 * setting, never env.txt): the prime suspect for the box that flashes while scrolling the tracks menu
+                 * on a 3DS is this backing, which has the loaded level's sky colour (game.c, black while one is
+                 * freed) and shows wherever the track preview and its card leave a gap, e.g. while the next track
+                 * loads. With DKR_BLUEBOX_PROBE=1 it is drawn magenta and the whole-screen fill above green, so a box
+                 * seen in those colours names its source; one still blue is something else. Never in player builds'
+                 * defaults; off it changes nothing.
+                 */
+                if (plat_switch("DKR_BLUEBOX_PROBE", 0)) {
+                    gDPSetPrimColor((*dList)++, 0, 0, 255, 0, 255, 255);
+                } else
+#endif
+                    gDPSetPrimColor((*dList)++, 0, 0, sBGPrimColourR, sBGPrimColourG, sBGPrimColourB, 255);
                 gDPSetCombineMode((*dList)++, G_CC_PRIMITIVE, G_CC_PRIMITIVE);
                 gDPSetRenderMode((*dList)++, G_RM_OPA_SURF, G_RM_OPA_SURF2);
                 gDPFillRectangle((*dList)++, x1, y1, x2, y2);

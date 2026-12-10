@@ -2185,10 +2185,11 @@ static int sTripleNext, sTripleShown = -1, sTripleMaybe = -1, sTriplePresented =
 static unsigned int sTripleId;
 static int sTripleSetNow = -1; // 0: the buffers are in main memory, 1: in VRAM (triple_use_set)
 /*
- * P76 T3D (DKR_TRIPLE_STEREO, New 3DS only, default 0 until the 3D bench): the three buffers in stereo 3D too. They are
- * sized for two eyes (TRIPLE_BYTES), __wrap_gfxGetFramebuffer hands out the right eye's half and triple_present_buf
- * sets the 3D mode bit, so only triple_choose's gate changes. New 3DS run 33 (#607): in 3D the renderer core waited
- * 6.1 ms a frame for the screen (double buffered), 2% of frames fell to 30 and a race had 168 pace changes.
+ * P76 T3D (DKR_TRIPLE_STEREO, New 3DS only, default 1 since the 3D bench #666): the three buffers in stereo 3D too.
+ * They are sized for two eyes (TRIPLE_BYTES), __wrap_gfxGetFramebuffer hands out the right eye's half and
+ * triple_present_buf sets the 3D mode bit, so only triple_choose's gate changes. New 3DS run 33 (#607): in 3D the
+ * renderer core waited 6.1 ms a frame for the screen (double buffered), 2% of frames fell to 30 and a race had 168 pace
+ * changes.
  * When the frame goes into or out of 3D, one frame is handed to libctru's buffers first (sTripleWasStereo), so no
  * buffer of ours is presented in a mode it wasn't drawn for.
  * DKR_TRIPLE_STEREO_CHECK=1 (not in release builds): each buffer presented in 3D must be neither the one on screen,
@@ -5392,7 +5393,9 @@ static void read_switches(void) {
     sFastClip = plat_switch("DKR_FAST_CLIP", 1) != 0;
     interp_read_switches(); // DKR_INTERP60 (gpu_interp.inc): needs the third top screen buffer and GPU vertex maths
     sTripleWanted = plat_switch("DKR_TRIPLE_BUFFER", !plat_old_3ds()) != 0 || sInterpWanted;
-    sTripleStereo = !plat_old_3ds() && plat_switch("DKR_TRIPLE_STEREO", 0) != 0; // P76 T3D: never on an Old 3DS
+    // P76 T3D: never on an Old 3DS; New 3DS default since the 3D bench (run 34, #666: 1% low 30 -> 56-58, pace changes
+    // 118-162 -> 0-18 a race, renderer core no longer the limit; check 0 wrong of 1,710, K6 caught 1,705 of 1,706).
+    sTripleStereo = !plat_old_3ds() && plat_switch("DKR_TRIPLE_STEREO", 1) != 0;
 #ifndef PORT_RELEASE
     sTripleCheck = plat_switch("DKR_TRIPLE_STEREO_CHECK", 0);
 #endif
