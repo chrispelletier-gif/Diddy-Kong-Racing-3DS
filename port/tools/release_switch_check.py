@@ -45,6 +45,7 @@ DEBUG_ONLY = {
     "DKR_PROF_SHARED_CORE": "profiler display only",
     "DKR_PROF_CORE_PAGE": "profiler display only",
     "DKR_PROF_CORES": "profiler: per-core timing",
+    "DKR_WALK_BY8": "profiler timing (P87, the walk by frame of 8), default 0; the profiler is not in a player's build",
     "DKR_SHADOWS_FIRST": "the stub returns the switch's default (plat_old_3ds()); the game side compare covers it",
     # Renderer side
     "DKR_FLASH_WATCH": "debug diagnostic",
