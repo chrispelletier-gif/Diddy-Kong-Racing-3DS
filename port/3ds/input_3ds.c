@@ -131,6 +131,12 @@ void port_input_poll(PortControllerState *state, s32 maxControllers) {
         }
     }
     controls_map_stick(pad.dx, pad.dy, CIRCLE_PAD_RANGE, &state[0].stickX, &state[0].stickY);
+    {
+        // D-Pad steering (nothing with it off); in menus (and while paused) the D-Pad moves as usual.
+        PlatGameNote note = { 0 };
+        int menu = plat_get_game_note(&note) ? note.menu != 0 : 1;
+        controls_apply_dpad(remapped, menu, plat_time_ns() / 1000ULL, &state[0].stickX, &state[0].stickY);
+    }
     controls_apply_tilt(tilt_roll(), &state[0].stickX); // Nothing with tilt steering off.
 
     // A test script (DKR_INPUT in env.txt) replaces the real controls.

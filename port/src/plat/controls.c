@@ -34,10 +34,17 @@ enum { TILT_OFF, TILT_ON, TILT_INVERTED, TILT_COUNT };
 #define TILT_RANGE_DEFAULT 25
 #define TILT_DEADZONE 2.0f // Degrees either side of the centre that steer straight on.
 
+/* D-Pad steering (GP2): the D-Pad drives the stick; Smooth ramps to full lock, Sharp goes there at once. */
+enum { DPAD_OFF, DPAD_SMOOTH, DPAD_SHARP, DPAD_COUNT };
+#define DPAD_RAMP_US 150000.0f    // Smooth: centre to full lock in this long.
+#define DPAD_RELEASE_US 60000.0f  // Smooth: back to centre in this long.
+#define DPAD_MAX_DT_US 50000ULL   // A longer gap between polls (a pause, a menu) counts as this much.
+
 enum { CURVE_LINEAR, CURVE_SOFT, CURVE_SOFTER, CURVE_QUICK, CURVE_COUNT };
 
 static const char *const sCurveNames[CURVE_COUNT] = { "Linear", "Soft", "Softer", "Quick" };
 static const char *const sTiltNames[TILT_COUNT] = { "Off", "On", "Reversed" };
+static const char *const sDpadNames[DPAD_COUNT] = { "Off", "Smooth", "Sharp" };
 
 /* What a console button can press. */
 typedef struct Action {
@@ -92,6 +99,7 @@ static struct {
     int deadzone;    // Percent of the stick's range.
     int sensitivity; // Percent: at 150 the stick gives full lock at two thirds of its travel.
     int curve;
+    int dpad;      // DPAD_*
     int tilt;      // TILT_*
     int tiltRange; // Degrees of tilt for full lock.
 } sSettings;
@@ -100,6 +108,8 @@ static int sLoaded;
 static int sFileVersion; // Of the controls.txt loaded; 0 for one from before versions.
 static int sLastRaw[2];
 static int sLastOut[2];
+static float sDpadPos[2];             // D-Pad steering's stick value per axis (Smooth ramps it).
+static unsigned long long sDpadLast;  // Time of the last poll that used it, 0 when it is at rest.
 
 /* Option list rows. */
 enum {
@@ -108,6 +118,7 @@ enum {
     OPT_DEADZONE = OPT_KEY_FIRST + CTRL_KEY_COUNT,
     OPT_SENSITIVITY,
     OPT_CURVE,
+    OPT_DPAD,
     OPT_TILT,
     OPT_TILT_RANGE,
     OPT_RESET,
@@ -127,6 +138,7 @@ static void set_defaults(void) {
     sSettings.deadzone = DEADZONE_DEFAULT;
     sSettings.sensitivity = SENSITIVITY_MIN;
     sSettings.curve = CURVE_LINEAR;
+    sSettings.dpad = DPAD_OFF;
     sSettings.tilt = TILT_OFF;
     sSettings.tiltRange = TILT_RANGE_DEFAULT;
 }
@@ -183,6 +195,8 @@ static void parse_line(const char *line) {
         sSettings.sensitivity = clamp(atoi(value), SENSITIVITY_MIN, SENSITIVITY_MAX);
     } else if (strcmp(name, "curve") == 0) {
         sSettings.curve = clamp(atoi(value), 0, CURVE_COUNT - 1);
+    } else if (strcmp(name, "dpad") == 0) {
+        sSettings.dpad = clamp(atoi(value), 0, DPAD_COUNT - 1);
     } else if (strcmp(name, "tilt") == 0) {
         sSettings.tilt = clamp(atoi(value), 0, TILT_COUNT - 1);
     } else if (strcmp(name, "tilt_range") == 0) {
@@ -207,9 +221,9 @@ static void save(void) {
     int length, i;
 
     length =
-        plat_snprintf(text, sizeof(text), "version=%d\ndeadzone=%d\nsensitivity=%d\ncurve=%d\ntilt=%d\ntilt_range=%d\n",
-                      CONTROLS_VERSION, sSettings.deadzone, sSettings.sensitivity, sSettings.curve, sSettings.tilt,
-                      sSettings.tiltRange);
+        plat_snprintf(text, sizeof(text), "version=%d\ndeadzone=%d\nsensitivity=%d\ncurve=%d\ndpad=%d\ntilt=%d\ntilt_range=%d\n",
+                      CONTROLS_VERSION, sSettings.deadzone, sSettings.sensitivity, sSettings.curve, sSettings.dpad,
+                      sSettings.tilt, sSettings.tiltRange);
     for (i = 0; i < CTRL_KEY_COUNT && length < (int) sizeof(text); i++) {
         length += plat_snprintf(text + length, sizeof(text) - length, "map.%s=%s\n", sKeyNames[i],
                                 sActions[action_index(sSettings.map[i])].name);
@@ -263,6 +277,9 @@ unsigned short controls_map_buttons(unsigned int heldKeys, int menu) {
     controls_init();
     map = menu ? sLayouts[0].map : sSettings.map;
     for (i = 0; i < CTRL_KEY_COUNT; i++) {
+        if (!menu && sSettings.dpad != DPAD_OFF && i >= CTRL_KEY_DUP) {
+            continue; // D-Pad steering: the D-Pad steers in a race and sends no N64 D-Pad.
+        }
         if (heldKeys & (1u << i)) {
             buttons |= map[i];
         }
@@ -308,6 +325,59 @@ void controls_map_stick(int rawX, int rawY, int fullRange, signed char *outX, si
     sLastOut[1] = y;
     *outX = (signed char) x;
     *outY = (signed char) y;
+}
+
+/* Moves v towards target by up to step (never past it). */
+static float approach(float v, float target, float step) {
+    if (v < target) {
+        return v + step > target ? target : v + step;
+    }
+    return v - step < target ? target : v - step;
+}
+
+void controls_apply_dpad(unsigned int heldKeys, int menu, unsigned long long nowUs, signed char *outX,
+                         signed char *outY) {
+    float target[2];
+    float dt;
+    int axis;
+
+    controls_init();
+    if (sSettings.dpad == DPAD_OFF || menu) {
+        sDpadPos[0] = sDpadPos[1] = 0.0f;
+        sDpadLast = 0;
+        return;
+    }
+    // Left/right and up/down; both of a pair cancel out.
+    target[0] = (float) ((int) ((heldKeys >> CTRL_KEY_DRIGHT) & 1) - (int) ((heldKeys >> CTRL_KEY_DLEFT) & 1)) * STICK_MAX;
+    target[1] = (float) ((int) ((heldKeys >> CTRL_KEY_DUP) & 1) - (int) ((heldKeys >> CTRL_KEY_DDOWN) & 1)) * STICK_MAX;
+    // Real time, so it feels the same at 30 and 60 fps; a first poll or a long gap (a pause) counts as a short one.
+    if (sDpadLast == 0 || nowUs <= sDpadLast) {
+        dt = 0.0f;
+    } else {
+        dt = (float) (nowUs - sDpadLast > DPAD_MAX_DT_US ? DPAD_MAX_DT_US : nowUs - sDpadLast);
+    }
+    sDpadLast = nowUs != 0 ? nowUs : 1;
+    for (axis = 0; axis < 2; axis++) {
+        float pos = sDpadPos[axis];
+        if (sSettings.dpad == DPAD_SHARP) {
+            pos = target[axis];
+        } else {
+            // Towards the centre (a release, or a turn the other way until it crosses) is the quick ramp.
+            int towardsCentre = target[axis] == 0.0f || (pos != 0.0f && (pos < 0.0f) != (target[axis] < 0.0f));
+            pos = approach(pos, target[axis],
+                           dt * STICK_MAX / (towardsCentre ? DPAD_RELEASE_US : DPAD_RAMP_US));
+        }
+        sDpadPos[axis] = pos;
+    }
+    // Per axis the larger of the D-Pad and the circle pad wins, so the circle pad still works.
+    for (axis = 0; axis < 2; axis++) {
+        signed char *out = axis == 0 ? outX : outY;
+        int v = (int) lrintf(sDpadPos[axis]);
+        if (v < 0 ? -v > (*out < 0 ? -*out : *out) : v > (*out < 0 ? -*out : *out)) {
+            *out = (signed char) v;
+            sLastOut[axis] = v;
+        }
+    }
 }
 
 int controls_tilt_enabled(void) {
@@ -389,6 +459,8 @@ const char *controls_option_label(int index) {
             return "Stick sensitivity";
         case OPT_CURVE:
             return "Stick response";
+        case OPT_DPAD:
+            return "D-Pad steering";
         case OPT_TILT:
             return "Tilt steering";
         case OPT_TILT_RANGE:
@@ -404,6 +476,10 @@ void controls_option_value(int index, char *out, int size) {
     int layout;
     controls_init();
     index = option_at(index);
+    if (index >= OPT_KEY_FIRST + CTRL_KEY_DUP && index < OPT_KEY_FIRST + CTRL_KEY_COUNT && sSettings.dpad != DPAD_OFF) {
+        plat_snprintf(out, size, "%s", "Steering"); // In a race the D-Pad steers; menus still use it as usual.
+        return;
+    }
     if (index >= OPT_KEY_FIRST && index < OPT_KEY_FIRST + CTRL_KEY_COUNT) {
         plat_snprintf(out, size, "%s", sActions[action_index(sSettings.map[index - OPT_KEY_FIRST])].label);
         return;
@@ -421,6 +497,9 @@ void controls_option_value(int index, char *out, int size) {
             break;
         case OPT_CURVE:
             plat_snprintf(out, size, "%s", sCurveNames[sSettings.curve]);
+            break;
+        case OPT_DPAD:
+            plat_snprintf(out, size, "%s", sDpadNames[sSettings.dpad]);
             break;
         case OPT_TILT:
             plat_snprintf(out, size, "%s", sTiltNames[sSettings.tilt]);
@@ -492,6 +571,9 @@ void controls_option_change(int index, int step) {
                 break;
             case OPT_CURVE:
                 sSettings.curve = wrap_step(sSettings.curve, step, 0, CURVE_COUNT - 1, 1);
+                break;
+            case OPT_DPAD:
+                sSettings.dpad = wrap_step(sSettings.dpad, step, 0, DPAD_COUNT - 1, 1);
                 break;
             case OPT_TILT:
                 sSettings.tilt = wrap_step(sSettings.tilt, step, 0, TILT_COUNT - 1, 1);
