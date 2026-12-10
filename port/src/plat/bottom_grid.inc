@@ -2651,7 +2651,17 @@ static void gdescription(const BsMenu *m, int x0, int y0, int x1, int y1, const 
         gtext_ex(GF_BODY, x0 + padX, by, x1 - padX, by + h, a, HINT, GA_CENTRE, 0, NULL, NULL);
         gtext_ex(GF_BODY, x0 + padX, by + h + 8, x1 - padX, by + 2 * h + 8, b, HINT, GA_CENTRE, 0, NULL, NULL);
     } else {
-        gtext(GF_BODY, x0 + padX, y0, x1 - padX, y1, tip, HINT, GA_CENTRE);
+        int tx0 = x0 + padX, tx1 = x1 - padX;
+        if (m->pages[0] != '\0' && tip != NULL && y1 - y0 < 40 && plat_switch("DKR_GMENU_TIP_CLEAR", 1)) {
+            /* DKR_GMENU_TIP_CLEAR (default on): the tip keeps 8 px clear of the page count on its line. It stays
+               centred in the bar when the count's room fits on both sides, else it centres in the room left of it. */
+            int room = gtext_width(GF_BODY, m->pages, 1) + 8;
+            if (gtext_width(GF_BODY, tip, 0) <= tx1 - tx0 - 2 * room) {
+                tx0 += room;
+            }
+            tx1 -= room;
+        }
+        gtext(GF_BODY, tx0, y0, tx1, y1, tip, HINT, GA_CENTRE);
     }
     (void) lines;
     (void) pitch;
@@ -2745,6 +2755,12 @@ static void gmenu(const State *s) {
     /* the note under the rows is the tip alone: a heading repeated the picked row's label or the lit tab's name, a
        line away from them ("Tap again to restore" twice) */
     name = NULL;
+    /* DKR_GMENU_SHORT_PAGE (default on): a paged menu's short last page keeps the full pages' tip bar, in the same
+       place, so the tip and the page count keep one line; off, the tip box grew into the missing rows' slots. A
+       one-page menu (no count) keeps its taller tip box. */
+    if (m->pages[0] != '\0' && plat_switch("DKR_GMENU_SHORT_PAGE", 1)) {
+        rows = GMENU_ROWS;
+    }
     gdescription(m, GX0, gty0(2 + rows), GX1, GY1, tip, name);
 }
 
