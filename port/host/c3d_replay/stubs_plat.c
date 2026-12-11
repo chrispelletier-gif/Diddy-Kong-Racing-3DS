@@ -268,3 +268,8 @@ void plat_check_report(const char *name, int wrong) {
 void plat_vfp_frame(const char *thread) {
     (void) thread;
 }
+
+/* P53 round 3: the backend's timeline events (race-start VRAM copies) go nowhere in the replay. */
+void rec_event(const char *fmt, ...) {
+    (void) fmt;
+}

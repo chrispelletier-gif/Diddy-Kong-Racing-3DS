@@ -18,6 +18,7 @@
 #include "gfx/gfx_waves.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
+#include "plat/recorder.h"
 #include "plat/settings.h"
 #include "plat/shown.h"
 #include "shader_shbin.h"
@@ -403,6 +404,8 @@ static int in_vram(const void *data) {
 static C3DTexture *sTextures; // Every texture, those sharing another's memory included
 static int sToVram;           // How many wait to be copied to VRAM
 static u32 sVramTextureBytes;
+static unsigned int sPromotedFrame; // P53 round 3: textures promote_textures copied this frame (the hitch event)
+static unsigned int raw_stale_total(void) __attribute__((unused)); // gpu_raw.inc: raw blocks remade because their textures changed
 
 static void texture_link(C3DTexture *t) {
     t->prev = NULL;
@@ -484,6 +487,7 @@ static void promote_textures(void) {
         defer_delete(old);
         done++;
     }
+    sPromotedFrame = (unsigned int) done;
     if (done > 0) {
         forget_gpu_state(); // The bound textures' addresses changed.
     }
@@ -3444,6 +3448,7 @@ typedef struct FrameSlot {
     u32 *eyeCmd;         // EYE_CMD_WORDS: the two eyes' short command lists of a stereo frame made once
     void **meshFrees;    // Meshes freed while the frame was built (gfxb_mesh_free)
     int numMeshFrees, meshFreesCapacity;
+    u32 kitFence;        // P77: the highest walk frame whose kart kit draws went into this frame (gfxb_kit_fence_call)
     int adaptAa;         // Adaptive anti-aliasing: 0 not in use, 1 drawn anti-aliased, 2 at the low resolution
 } FrameSlot;
 static FrameSlot sSlots[2];
@@ -3983,6 +3988,39 @@ void gfxb_3ds_shutdown(void) {
 
 static void delete_mesh(void *mesh);
 
+/*
+ * P77 kart kit (gfx_backend.h gfxb_kit_fence_call / gfxb_kit_done): the walk rewrites a kart's vertex slot (a mesh in
+ * the arena) only once the GPU has drawn every frame that drew from it. Each frame slot keeps the highest walk frame
+ * number fenced while it was built; once the GPU has finished that frame (process_pending_frees, after wait_for_gpu,
+ * the same point that deletes the meshes freed in it), the number is published for the walk's core. Frames are built
+ * and drawn in order, so the published number only goes up.
+ */
+static volatile u32 sKitDone;
+
+static void kit_frame_drawn(FrameSlot *slot) {
+    if (slot->kitFence != 0) {
+        if (slot->kitFence > sKitDone) {
+            __sync_synchronize(); // (the GPU's work, waited for above, before the number the walk reads)
+            sKitDone = slot->kitFence;
+        }
+        slot->kitFence = 0;
+    }
+}
+
+void gfxb_kit_fence_call(void *payload) {
+    u32 w;
+    memcpy(&w, payload, sizeof(w));
+    if (w > sSlots[sRec].kitFence) {
+        sSlots[sRec].kitFence = w;
+    }
+}
+
+unsigned int gfxb_kit_done(void) {
+    u32 done = sKitDone;
+    __sync_synchronize(); // (the number before the walk's writes to the slots it frees)
+    return done;
+}
+
 /* Deletes the textures (and meshes) freed while the slot's frame was built, once the GPU has drawn it. */
 static void process_pending_frees(FrameSlot *slot) {
     int i;
@@ -3998,6 +4036,7 @@ static void process_pending_frees(FrameSlot *slot) {
         delete_mesh(slot->meshFrees[i]);
     }
     slot->numMeshFrees = 0;
+    kit_frame_drawn(slot);
 }
 
 static int overlap_setting(void) {
@@ -4203,6 +4242,14 @@ static int sUnifKnown; // sUnifVal holds what citro3d has
 static int sUnifModel; // The uniforms are a model draw's (else the CPU draws' identity)
 static unsigned sUnifChanged; // Uniforms set since they were last written (bit per UNIF_*)
 static int sUnifTwice;        // DKR_UNIF_TWICE: changed uniforms written twice (unif_write_twice)
+/* P84 s7 #2 (DKR_KART_CHUNK, gpu_kart_chunk.inc): while a kart's command words are being kept, the uniform words they
+ * will patch are noted where they are written (raw_emit_uniforms: KC_SRC_MTX + row, KC_SRC_CAMOFF, KC_SRC_LIGHT;
+ * mtx2_uniforms_write: KC_SRC_MTX2; raw_draw_elements: KC_SRC_IBO, the index list's address), and a kart's draws take their indices from the mesh's own list (sKcResident) instead of a copy. */
+enum { KC_SRC_MTX, KC_SRC_CAMOFF = 4, KC_SRC_LIGHT, KC_SRC_MTX2, KC_SRC_IBO };
+static int sKcCap, sKcResident;
+static u32 sKcEpoch; // Chunks hold while it stays (raw_flush, raw_groups_flush, read_switches change it)
+static void kc_note_words(int src, const u32 *p);
+static void kc_read_switches(void);
 
 static void transform_marker_path(char *out, size_t size) {
     snprintf(out, size, "%s/gpu_transform.txt", plat_data_dir());
@@ -4548,10 +4595,17 @@ static void transform_frame_drawn(int frame) {
  * Each mode has its own marker files (track_slim_m1.txt ...), so a freeze in one mode leaves the others to be tried.
  * The marker is written at the start of a frame that wants the shader (before any draw) or once a frame is done, never
  * from the middle of building a frame's command list.
+ * The default is 1 (2026-12-01): Old 3DS Bench 24 (run 87, c92e9ab) froze the console at its two-matrix row, the first
+ * two-matrix race ever run with mode 0 (Bench 13 and the Confirm bench, which it passed, both set mode 1). Mode 0 froze
+ * the slim track (race 19) and the sprite GS (run 50) before; mode 1 passed every time it ran. DKR_PROG_SWITCH=0 is the
+ * old way, to be raced only on purpose.
  */
+#define PROG_SWITCH_DEFAULT 1
 #define SLIM_TEST_VERSION 1
 #define WAVE_TEST_VERSION 1
-#define MTX2_TEST_VERSION 1
+// 2: the "hung" Bench 24 left on the Old 3DS (mode 0, run 87) goes stale, so the kart kit draws again with no file to
+// delete; a real two-matrix hang in the first 30 frames is caught again.
+#define MTX2_TEST_VERSION 2
 enum { PROG_T, PROG_K, PROG_W, PROG_2 };
 typedef struct ShaderTest {
     const char *file[3], *what; // file: the marker for each DKR_PROG_SWITCH mode (0 keeps the name it always had)
@@ -4792,9 +4846,9 @@ static void PLAT_COLD init_model_programs(void) {
     }
     plat_log("slim shaders: track %s, waves %s, two matrices %s (stab row %d)", sProgramKUsable ? "found" : "NOT usable",
              sProgramWUsable ? "found" : "NOT usable", sProgram2Usable ? "found" : "NOT usable", sMtx2Loc);
-    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", 0);
+    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", PROG_SWITCH_DEFAULT);
     if (sProgSwitchMode < 0 || sProgSwitchMode > 2) {
-        sProgSwitchMode = 0;
+        sProgSwitchMode = PROG_SWITCH_DEFAULT;
     }
     shader_test_read(&sSlimTest, sProgSwitchMode);
     shader_test_read(&sWaveTest, sProgSwitchMode);
@@ -4924,10 +4978,53 @@ int gfxb_model_mtx2_ok(void) {
 /* Before a two-matrix draw (model_draw_begin, after set_model_uniforms gave the camera offset): the second matrix's
  * four rows, mapped to the 3DS screen and moved by the same camera offset as the first (set_model_uniforms), written
  * twice as the other uniforms are. */
-static void PLAT_COLD mtx2_uniforms_write(void) {
-    C3D_FVec v[4];
+/*
+ * P84 B (DKR_MTX2_MEMO, default 1): a kart's draws share one second matrix, so it is written only when it, the camera
+ * offset or the 3D width changed since it was last written, or something else wrote over its stab rows since (the
+ * sprite table program rewrites all of stab: draw_table_gpu forgets the memo), or a new frame began (the HOME menu,
+ * a GPU reset). The waves use stab rows 0..53 only. DKR_MTX2_MEMO_CHECK=1: every memo hit works the rows out anyway
+ * and compares them with what the GPU holds in those rows (sMtx2Gpu, which the sprite table's writes update too); a
+ * difference is counted ("second matrix memo: N wrong") and the rows are written. =2 breaks the memo on purpose (rule
+ * K6): the sprite table no longer forgets it, so a frame with a sprite table draw between two kart draws must report
+ * WRONG.
+ */
+static int sMtx2MemoOn = 1, sMtx2MemoValid, sMtx2MemoCheck;
+static float sMtx2MemoIn[4][4], sMtx2MemoScale;
+static double sMtx2MemoCam[3];
+static unsigned int sMtx2MemoHits, sMtx2MemoWrites, sMtx2MemoWrong, sMtx2MemoLogFrame;
+
+/* What the GPU holds in the second matrix's rows as far as the check knows: written by mtx2_uniforms_write and by the
+ * sprite table (mtx2_rows_seen), so the check sees a sprite table's rows that the memo missed. */
+static C3D_FVec sMtx2Gpu[4];
+
+static void mtx2_rows_seen(int first, const C3D_FVec *rows, int count) {
+    int k;
+    if (sMtx2Loc < 0) {
+        return;
+    }
+    for (k = 0; k < 4; k++) {
+        int at = sMtx2Loc + k - first;
+        if (at >= 0 && at < count) {
+            sMtx2Gpu[k] = rows[at];
+        }
+    }
+}
+
+static inline void mtx2_memo_forget(int bySpriteTable) {
+#ifndef PORT_RELEASE
+    if (bySpriteTable && sMtx2MemoCheck == 2) {
+        return; // Broken on purpose (K6)
+    }
+#else
+    (void) bySpriteTable;
+#endif
+    sMtx2MemoValid = 0;
+}
+
+/* The second matrix's four uniform rows: mapped to the 3DS screen, moved by the last model draw's camera offset. */
+static void mtx2_rows(C3D_FVec v[4]) {
     double rows[4][4];
-    int r, k, t;
+    int r, k;
     for (r = 0; r < 4; r++) {
         rows[0][r] = sMtx2[r][1];
         rows[1][r] = -(double) sMtx2[r][0] * sScale3D;
@@ -4941,9 +5038,50 @@ static void PLAT_COLD mtx2_uniforms_write(void) {
         v[k].z = (float) rows[k][2];
         v[k].w = (float) tr;
     }
+}
+
+static void PLAT_COLD mtx2_uniforms_write(void) {
+    C3D_FVec v[4];
+    int t, hit;
+    hit = sMtx2MemoOn && sMtx2MemoValid && sMtx2MemoScale == sScale3D && sMtx2MemoCam[0] == sLastCam[0] &&
+          sMtx2MemoCam[1] == sLastCam[1] && sMtx2MemoCam[2] == sLastCam[2] &&
+          memcmp(sMtx2MemoIn, sMtx2, sizeof(sMtx2)) == 0;
+    if (hit && !sMtx2MemoCheck) {
+        sMtx2MemoHits++;
+        return;
+    }
+    mtx2_rows(v);
+    if (hit) {
+        // DKR_MTX2_MEMO_CHECK: the memo said skip; the GPU must already have these rows
+        if (memcmp(v, sMtx2Gpu, sizeof(v)) == 0) {
+            sMtx2MemoHits++;
+            plat_check_report("second matrix memo", 0);
+            return;
+        }
+        sMtx2MemoWrong++;
+        plat_check_report("second matrix memo", 1); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    }
     C3Di_UpdateContext(); // citro3d's waiting settings first, so the words land after them
     for (t = 0; t < 2; t++) {
+        if (__builtin_expect(sKcCap, 0)) {
+            kc_note_words(KC_SRC_MTX2, gpuCmdBuf + gpuCmdBufOffset); // P84 s7 #2: patched when the kart's words are copied
+        }
         wave_unif_words(sMtx2Loc, v, 4);
+    }
+    memcpy(sMtx2Gpu, v, sizeof(v));
+    memcpy(sMtx2MemoIn, sMtx2, sizeof(sMtx2));
+    sMtx2MemoCam[0] = sLastCam[0], sMtx2MemoCam[1] = sLastCam[1], sMtx2MemoCam[2] = sLastCam[2];
+    sMtx2MemoScale = sScale3D;
+    sMtx2MemoValid = 1;
+    sMtx2MemoWrites++;
+}
+
+/* Once a frame (gfxb_start_frame): forgets the memo, and logs its counts now and then. */
+static void mtx2_memo_frame(void) {
+    sMtx2MemoValid = 0;
+    if (++sMtx2MemoLogFrame % 900 == 0 && sMtx2MemoHits + sMtx2MemoWrites != 0) {
+        plat_log("second matrix memo: %u written, %u skipped, %u wrong%s", sMtx2MemoWrites, sMtx2MemoHits,
+                 sMtx2MemoWrong, sMtx2MemoCheck ? (sMtx2MemoCheck == 2 ? " (check, broken on purpose)" : " (check)") : "");
     }
 }
 
@@ -5125,9 +5263,12 @@ static void read_switches(void) {
     // Off on an Old 3DS: switch bench run 22 (v46) counted no Jungle Falls tunnel flashes in two races with the depth
     // clear drawn, 5-11 in every other pair (#306: walls and ceiling missing for a frame or two).
     sDepthFill = plat_switch("DKR_DEPTH_FILL", !plat_old_3ds()) != 0;
-    // On by default on an Old 3DS, where the native track is (gfx_rdp.c; run 54: with it, -0.7 ms game core and -1.0 ms
-    // renderer core against the usual races, the best of the native track rows).
-    sFillWait = plat_switch("DKR_FILL_WAIT", plat_old_3ds()) != 0;
+    // On by default on both consoles. The Old 3DS since run 54 (with the native track: -0.7 ms game core and -1.0 ms
+    // renderer core against the usual races, the best of the native track rows); the New 3DS since 2026-12-01 (thread
+    // "Code intro line fix for New 3DS": the line flashing at the left of the title intro's Banjo flyby is the fill
+    // race below fill_wait; bench #570 found the wait cheap there). DKR_FILL_WAIT=0 is the old way.
+    sFillWait = plat_switch("DKR_FILL_WAIT", 1) != 0;
+    sFillRace = plat_switch("DKR_FILL_RACE", 1) != 0; // gpu_cuts.inc: the frames that still race (fill_race_take)
     sCheckBandSafe = plat_switch("DKR_CHECK_BAND", 1) != 0;
     sBackendLoadMs = plat_switch("DKR_BACKEND_LOAD", 0);
     sFastState = plat_switch("DKR_FAST_STATE", 1) != 0;
@@ -5188,13 +5329,21 @@ static void read_switches(void) {
                        plat_switch("DKR_WAVE_SHADER", 0) != 0; // P65 rank 3: wave tiles need it too
     sUnifTwice = plat_switch("DKR_UNIF_TWICE", 1) != 0;
     sSlimWanted = plat_switch("DKR_TRACK_SLIM", 0) != 0; // P65 5b: the native track's slim shader (model_program_for)
-    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", 0); // How a program switch is written (model_program)
+    // How a program switch is written (model_program)
+    sProgSwitchMode = plat_switch("DKR_PROG_SWITCH", PROG_SWITCH_DEFAULT);
     if (sProgSwitchMode < 0 || sProgSwitchMode > 2) {
-        sProgSwitchMode = 0;
+        sProgSwitchMode = PROG_SWITCH_DEFAULT;
     }
     sWaveSwitchOn = plat_switch("DKR_WAVE_SHADER", 0) != 0;
-    sMtx2SwitchOn = plat_switch("DKR_KART_MTX2", 0) != 0 || plat_switch("DKR_KART_MTX2_CHECK", 0) != 0;
+    sMtx2SwitchOn = plat_switch("DKR_KART_MTX2", 0) != 0 || plat_switch("DKR_KART_MTX2_CHECK", 0) != 0 ||
+                    plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) != 0 || plat_switch("DKR_KART_KIT_CHECK", 0) != 0; // (P77: the kit
+                    // draws its heads with the two-matrix program, so its hang test is armed as with DKR_KART_MTX2)
     raw_read_switches(); // DKR_RAW_REGS, DKR_RAW_REGS_CHECK
+    sMtx2MemoOn = plat_switch("DKR_MTX2_MEMO", 1) != 0; // P84 B
+#ifndef PORT_RELEASE
+    sMtx2MemoCheck = plat_switch("DKR_MTX2_MEMO_CHECK", 0);
+    kc_read_switches(); // P84 s7 #2: DKR_KART_CHUNK, DKR_KART_CHUNK_CHECK
+#endif
     sStereoOnce = plat_switch("DKR_STEREO_ONCE", plat_stereo_once_setting()) != 0;
 #ifdef PICA_ALL
     // Off in the PICA_ALL build (user 2026-11-06): test run #430 (4x, 800 pixels) spent 80-100% of its frames at the
@@ -5271,6 +5420,7 @@ void gfxb_frame_parts_totals(unsigned long long ticks[GFXB_FPART_COUNT], unsigne
 
 void gfxb_start_frame(void) {
     FrameSlot *slot;
+    mtx2_memo_frame(); // P84 B
     sFpOn = gGfxbFramePartsOn && plat_switch("DKR_FRAME_PARTS", 1) != 0;
     if (sFpOn) {
         sFpLast = plat_ticks();
@@ -5462,6 +5612,13 @@ PLAT_COLD static void draw_test_pattern(void) {
  * go on the Old 3DS (bench run 22). DKR_FILL_WAIT=1 runs the queue with only the fills in it and waits for them
  * (the GPU is idle here, and a fill takes well under a millisecond), so the command list starts on a cleared buffer.
  * The citro3d frame stays open; the queue is left stopped and empty, as C3D_FrameBegin left it.
+ * The New 3DS too (2026-12-01, thread "Code intro line fix for New 3DS", proposals/3ds-intro-line-fill-race-plan.md):
+ * there the colour clear is a memory fill as well (P44, DKR_COLOUR_FILL), and as it sweeps the buffer in address order
+ * it paints over what the first draws (the sky, the first track buckets) had put where it had not reached yet: a dark
+ * strip with a sharp edge at one side of the screen for one frame, the line flashing at the left of the top screen as
+ * Banjo's plane passes the cave in the title intro (Wide, 800 pixels). It looked bigger once raw words (7ce7ebd) made
+ * the renderer reach its first draws sooner. So the wait is the default on both consoles; DKR_FILL_RACE (gpu_cuts.inc,
+ * fill_race_take) counts the frames that still race, and Test run > Intro line check races the old way (K6) and this.
  */
 static unsigned long long sFillWaitTicks;
 static u32 sFillWaits;
@@ -5473,10 +5630,14 @@ static u32 sFillWaitTimeouts;
 static void fill_wait(void) {
     gxCmdQueue_s *queue = &__C3D_Context.gxQueue;
     unsigned long long t0;
+    u32 events, jobs;
+    int i;
     if (!sFillWait) {
         return;
     }
     t0 = svcGetSystemTick();
+    events = sFillEvents;
+    jobs = queue->numEntries;
     gxCmdQueueRun(queue);
     if (!gxCmdQueueWait(queue, FILL_WAIT_TIMEOUT_NS)) {
         if (sFillWaitTimeouts++ < 8) {
@@ -5486,6 +5647,11 @@ static void fill_wait(void) {
     }
     gxCmdQueueStop(queue);
     gxCmdQueueClear(queue);
+    // DKR_FILL_RACE: libctru's queue is told a job ended before the GSP thread runs that job's event callback (see
+    // timeline_take), so wait (at most 1 ms) for the fills' own events: their end is then kept before the list starts.
+    for (i = 0; sFillRace && i < 20 && sFillEvents - events < jobs; i++) {
+        svcSleepThread(50 * 1000);
+    }
     sFillWaitTicks += svcGetSystemTick() - t0;
     if (++sFillWaits == 600) {
         plat_log("fill wait: %.3f ms a frame before the command list", sFillWaitTicks * 1000.0 / SYSCLOCK_ARM11 / 600.0);
@@ -5686,6 +5852,19 @@ void gfxb_end_frame(void) {
             sprite_gs_log();
             sprite_table_log();
         }
+#if PLAT_DEBUG_TOOLS
+        {
+            // P53 round 3 (race-start hitch proof): a frame that copied textures to VRAM, or had raw GPU blocks made
+            // again because a texture moved, says so on the timeline, so a hitch line's "during" shows it.
+            static unsigned int sRawStaleSeen;
+            unsigned int stale = raw_stale_total();
+            if (sPromotedFrame > 0 || stale != sRawStaleSeen) {
+                rec_event("VRAM copies %u, raw blocks remade %u", sPromotedFrame, stale - sRawStaleSeen);
+            }
+            sRawStaleSeen = stale;
+            sPromotedFrame = 0;
+        }
+#endif
         {
             static u32 sLoggedVramBytes;
             if (sVramTextureBytes != sLoggedVramBytes) {
@@ -5708,6 +5887,7 @@ void gfxb_end_frame(void) {
         fpart(GFXB_FPART_END_WAIT);
         if (colour_fill_queue()) {
             // The colour clear's fill, with the depth clear's if it is one too (gpu_cuts.inc).
+            fill_race_queued();
             fill_wait();
         } else if (sDepthFillPending) {
             // With the GPU idle: the fill runs before the frame's command list in the GPU queue.
@@ -5715,6 +5895,7 @@ void gfxb_end_frame(void) {
             if (sStereo) {
                 C3D_RenderTargetClear(sTargetRight, C3D_CLEAR_DEPTH, 0, 0);
             }
+            fill_race_queued();
             fill_wait();
         }
         if (!sFull && sFlushTest == 1) {
@@ -5768,6 +5949,7 @@ void gfxb_end_frame(void) {
         watch_for_line();
         sTripleGet = sTripleFrame; // citro3d's display transfer goes to our buffer (see sTripleFrame)
         timeline_arm();
+        fill_race_arm(); // DKR_FILL_RACE (gpu_cuts.inc)
         fpart(GFXB_FPART_SCREEN);
         sFeProbeSwaps = sSwapCount; // (present_probe: this frame's swap is the next)
         if (full_flush()) {
@@ -7268,6 +7450,72 @@ PLAT_HOT static void write_settings_twice(const GfxDrawState *state, float *su0,
 
 #include "gpu_raw.inc" // DKR_RAW_REGS (P55 S3): settings, uniforms and draws as raw register words
 
+static unsigned int raw_stale_total(void) {
+    return sRawStats.stale;
+}
+
+/*
+ * P53 round 3 (DKR_LOAD_VRAM, default on an Old 3DS): at a level load's end (gfx_rdp.c's load-end drain, the screen
+ * black), copies every texture waiting for VRAM now, instead of 16 a frame in the race's first frames
+ * (promote_textures). Old 3DS runs 88-90 (#678): every race start had 10-12 frames of 75-84 ms, each with a "textures
+ * in VRAM" change: a moved texture's raw GPU blocks are made again through citro3d (raw_tex_same), so most of those
+ * frames' draws took the slow path. Backend thread, between frames (no citro3d frame begun): waits for the GPU to be
+ * idle (at most 100 ms, else leaves the textures to promote_textures), copies each one with the GPU (C3D_SyncTextureCopy
+ * waits for it), frees the linear copies at once (nothing queued or on the GPU uses them), then empties the raw block
+ * cache so the first frame makes each block once, with the final addresses.
+ */
+PLAT_COLD void gfxb_textures_to_vram_now(void) {
+    unsigned long long start = plat_time_ns();
+    unsigned int copied = 0, left = 0;
+    u32 bytes = 0;
+    C3DTexture *t;
+    if (sToVram == 0) {
+        return;
+    }
+    if (sInterpChain != 0) {
+        plat_log("textures to VRAM at the load: skipped, the 60 Hz picture's second run is queued");
+        return;
+    }
+    while (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
+        if (plat_time_ns() - start > 100000000ULL) {
+            plat_log("textures to VRAM at the load: skipped, the GPU was still busy after 100 ms");
+            return;
+        }
+        plat_3ds_quit_point(PLAT_3DS_PARKED_GPU_BUSY);
+        plat_sleep_ns(250000);
+    }
+    C3D_FrameEnd(0); // Nothing in it: only used to wait for the GPU (as apply_screen_mode).
+    for (t = sTextures; t != NULL && sToVram > 0; t = t->next) {
+        u32 total;
+        void *vram, *linear;
+        if (!t->toVram) {
+            continue;
+        }
+        t->toVram = 0;
+        sToVram--;
+        total = C3D_TexCalcTotalSize(t->tex.size, t->levels);
+        if (vramSpaceFree() < total + VRAM_RESERVE || (vram = vramAlloc(total)) == NULL) {
+            left++;
+            continue;
+        }
+        linear = t->tex.data;
+        C3D_SyncTextureCopy((u32 *) linear, 0, (u32 *) vram, 0, total, GX_TRANSFER_RAW_COPY(1));
+        move_shares(linear, vram);
+        t->tex.data = vram;
+        linearFree(linear);
+        sVramTextureBytes += total;
+        bytes += total;
+        copied++;
+    }
+    forget_gpu_state();
+    if (sRawBlocks != NULL) {
+        raw_flush(); // Each block made again once, by the first frame, with the textures' VRAM addresses
+    }
+    plat_log("textures to VRAM at the load: %u copied (%lu KB) in %.1f ms, %u left (no room); %lu KB in VRAM, %lu KB "
+             "free", copied, (unsigned long) (bytes / 1024), (plat_time_ns() - start) / 1e6, left,
+             (unsigned long) (sVramTextureBytes / 1024), (unsigned long) (vramSpaceFree() / 1024));
+}
+
 /* Triangles reaching far off the screen, such as the sky dome and big stretches of ground around the camera, are cut
  * down to a guard band before they reach the GPU, as the N64 does. The 3DS's GPU can drop such triangles or draw them
  * with stray lines of pixels. Its rasterizer seems to take corners only up to about 1024 pixels from the corner of the
@@ -8517,6 +8765,10 @@ static int __attribute__((noinline)) draw_table_gpu(const GfxDrawState *state, c
     }
     sWaveTabFrame = -1; // the wave tables and tile share stab's rows (waves.v.pica): written again at the next wave draw
     sWaveTileNew = 1;
+    mtx2_memo_forget(1); // P84 B: and the second matrix's rows (54..57)
+    if (sMtx2MemoCheck) {
+        mtx2_rows_seen(sStabLoc, sRows, numGroups * GFX_TAB_ROWS);
+    }
     if (sVfmtBound != VFMT_STAB) {
         bind_vertex_format(VFMT_STAB);
     }
@@ -9369,6 +9621,8 @@ void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, co
 typedef struct C3DMesh {
     u32 base, numVerts;
     u16 *indices; // Arena indices
+    u16 *gpuIndices; // P84 s7 #2: the same in linear memory, made the first time a kart chunk draws from the mesh
+    u32 numIndices;
 } C3DMesh;
 
 static GfxModelVertex *sMeshArena;
@@ -9466,12 +9720,61 @@ void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned
         return NULL;
     }
     m->numVerts = numVerts;
+    m->gpuIndices = NULL;
+    m->numIndices = (u32) numIndices;
     memcpy(&arena[m->base], verts, numVerts * sizeof(GfxModelVertex));
     for (i = 0; i < numIndices; i++) {
         m->indices[i] = (u16) (m->base + indices[i]);
     }
     gpu_flush(&arena[m->base], numVerts * sizeof(GfxModelVertex));
     return m;
+}
+
+/* P77 kart kit: a mesh's vertices in the arena, rewritten in place by the walk (gfx_backend.h). The arena stays where
+ * it is while any mesh is in it. */
+GfxModelVertex *gfxb_mesh_vertices(void *mesh) {
+    return &sMeshArena[((const C3DMesh *) mesh)->base];
+}
+
+/* P77 kart kit: the arena ranges the walk wrote this frame, flushed together by gfxb_kit_flush (one system call a
+ * range, not a GSP IPC call a kart). Neighbouring ranges merge; with the list full the last one grows to cover. */
+#define KIT_DIRTY_MAX 16
+static u32 sKitDirty[KIT_DIRTY_MAX][2], sKitDirtyN;
+
+void gfxb_mesh_written(void *mesh, int first, int count) {
+    const C3DMesh *m = mesh;
+    u32 lo, hi, i;
+    if (count <= 0) {
+        return;
+    }
+    lo = (u32) &sMeshArena[m->base + (u32) first];
+    hi = lo + (u32) count * sizeof(GfxModelVertex);
+    for (i = 0; i < sKitDirtyN; i++) {
+        if (lo <= sKitDirty[i][1] + 32 && hi + 32 >= sKitDirty[i][0]) {
+            sKitDirty[i][0] = lo < sKitDirty[i][0] ? lo : sKitDirty[i][0];
+            sKitDirty[i][1] = hi > sKitDirty[i][1] ? hi : sKitDirty[i][1];
+            return;
+        }
+    }
+    if (sKitDirtyN < KIT_DIRTY_MAX) {
+        sKitDirty[sKitDirtyN][0] = lo;
+        sKitDirty[sKitDirtyN][1] = hi;
+        sKitDirtyN++;
+        return;
+    }
+    i = KIT_DIRTY_MAX - 1;
+    sKitDirty[i][0] = lo < sKitDirty[i][0] ? lo : sKitDirty[i][0];
+    sKitDirty[i][1] = hi > sKitDirty[i][1] ? hi : sKitDirty[i][1];
+}
+
+void gfxb_kit_flush(void) {
+    u32 i;
+    for (i = 0; i < sKitDirtyN; i++) {
+        sLastFlushData = (const void *) sKitDirty[i][0]; // (gpu_hang.txt's last range, as gpu_flush)
+        sLastFlushSize = sKitDirty[i][1] - sKitDirty[i][0];
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, sKitDirty[i][0], sKitDirty[i][1] - sKitDirty[i][0]);
+    }
+    sKitDirtyN = 0;
 }
 
 /* The GPU may still draw the mesh in the frames it was handed: deleted once it has (process_pending_frees). */
@@ -9508,6 +9811,9 @@ static void delete_mesh(void *mesh) {
         plat_log("meshes: arena freed");
     }
     LightLock_Unlock(&sArenaLock);
+    if (m->gpuIndices != NULL) {
+        linearFree(m->gpuIndices); // (every frame that drew from it is done, as frees wait for that)
+    }
     free(m->indices);
     free(m);
 }
@@ -9564,14 +9870,21 @@ void gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *params, c
     }
     ts = gGfxbModelSplitOn ? plat_ticks() : 0; // P61 M3
     sMsplitReads += ts != 0;
-    ibo_align();
-    ibo = sIbo + sIboUsed;
-    for (i = 0, count = 0; i < numParts; i++) {
-        const C3DMesh *m = parts[i].mesh;
-        memcpy(ibo + count, m->indices + parts[i].firstIndex, parts[i].numTriangles * 3 * sizeof(u16));
-        count += parts[i].numTriangles * 3;
+    if (__builtin_expect(sKcResident, 0)) {
+        // P84 s7 #2: a kart chunk's draw (one part) reads the mesh's own list, which its kept words name
+        const C3DMesh *m = parts[0].mesh;
+        ibo = m->gpuIndices + parts[0].firstIndex;
+        count = parts[0].numTriangles * 3;
+    } else {
+        ibo_align();
+        ibo = sIbo + sIboUsed;
+        for (i = 0, count = 0; i < numParts; i++) {
+            const C3DMesh *m = parts[i].mesh;
+            memcpy(ibo + count, m->indices + parts[i].firstIndex, parts[i].numTriangles * 3 * sizeof(u16));
+            count += parts[i].numTriangles * 3;
+        }
+        sIboUsed += count;
     }
-    sIboUsed += count;
     ts = msplit(ts, GFXB_MSPLIT_COPY);
     draw_prims(0, count, ibo);
     msplit(ts, GFXB_MSPLIT_DRAW);
@@ -9584,6 +9897,8 @@ void gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *params, c
         sDrawPartReads += 2;
     }
 }
+
+#include "gpu_kart_chunk.inc" // P84 s7 #2 (DKR_KART_CHUNK): a kit kart's command words kept and copied
 
 /* Draws a screen rectangle with a flat colour, optionally only writing depth. */
 static void draw_clear_rect(const short rect[4], u32 rgba, int depthOnly) {

@@ -191,7 +191,7 @@ else
   # backend: the calls it writes down are wrapped here.
   RECORD_WRAPS := init start_frame end_frame clear_color clear_depth draw_triangles draw_indexed draw_model \
                   draw_meshes mesh_create mesh_free texture_upload texture_free texture_share gpu_kind gpu_kind_call \
-                  gpu_kinds_frame gpu_transform
+                  gpu_kinds_frame gpu_transform mesh_written draw_kart_call
   LDFLAGS   += $(foreach f,$(RECORD_WRAPS),-Wl,--wrap=gfxb_$(f))
   LIBS      := -lm -lpthread
   EXE       := $(BUILD_DIR)/dkr
@@ -207,6 +207,15 @@ ifneq ($(TARGET),3ds)
   # The off-screen object count (port/src/game/obj_view_count.c, DKR_OBJ_VIEW_COUNT, P71): host only.
   GAME_DEFINES += -DPORT_OBJ_VIEW_COUNT=1
   SYS_CFLAGS += -DPORT_OBJ_VIEW_COUNT=1
+  # The track tiles count (port/host/track_tiles.c, DKR_TRACK_TILES_COUNT, Whale Bay cost finder step C): host only.
+  GAME_DEFINES += -DPORT_TRACK_TILES_COUNT=1
+  SYS_CFLAGS += -DPORT_TRACK_TILES_COUNT=1
+  # The kart kit's host count (port/src/game/kart_kit_count.c, DKR_KART_KIT_COUNT, P77 step 0): host only.
+  GAME_DEFINES += -DPORT_KART_KIT_COUNT=1
+  SYS_CFLAGS += -DPORT_KART_KIT_COUNT=1
+  # P80 X0 batch-break and sprite tile counts (port/src/gfx/gfx_break_count.inc, DKR_BREAK_COUNT): host only.
+  GAME_DEFINES += -DPORT_BREAK_COUNT=1
+  SYS_CFLAGS += -DPORT_BREAK_COUNT=1
 endif
 
 GAME_CFLAGS := $(ARCH) $(GAME_ARCH_FLAGS) $(OPT_FLAGS) $(PGO_FLAGS) $(COMMON_FLAGS) -std=gnu99 $(GAME_SYSINC) $(GAME_INCLUDES) $(GAME_DEFINES) \

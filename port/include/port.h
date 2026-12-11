@@ -220,6 +220,9 @@ s32 port_autorun_active(void);
 s32 port_autorun_title(void);
 /* The longest status a test run can show on the profiler (port_profile.c prof_term_check) */
 int port_autorun_longest_status(int which, int sample, char *text, int size);
+/* DKR_PROF_VERDICT: on a switch bench row's race, this race so far minus the usual race on the same track (game core,
+ * renderer's core, GPU: busy ms a frame); returns 0 (delta all 0) when there is no such race to compare with. */
+int port_autorun_usual_delta(double delta[3]);
 s32 port_autorun_drives(void);
 s32 port_autorun_time_trial(void);
 s32 port_autorun_quit_race(void);
@@ -371,6 +374,12 @@ void port_set_logic_rate(s32 updateRate);
 /* A kart held up by only one or two wheels levels out (src/racer.c update_racer_collision); DKR_CAR_SETTLE=0 is the
    N64's, which can leave it riding on its side for good. */
 s32 port_car_settle(void);
+/* A hovercraft's lift in water for this step (port_rate.c, DKR_HOVER_LIFT: a quarter at a 60 fps half step). */
+f32 port_hover_lift(f32 lift);
+/* DKR_HOVER_LIFT_CHECK: player 1's hovercraft's depth each frame in water; the test run starts and reports each race. */
+void port_hover_float_sample(f32 depth);
+void port_hover_float_start(void);
+void port_hover_float_report(void);
 /* At 60 fps the bosses (src/racer.c port_boss_step) run their logic in whole 30 fps steps and are drawn halfway
    between them, so they race exactly as at 30 fps; DKR_BOSS_STEP30=0 steps them every frame like everyone else.
    Taj's carpet in his challenges is not a boss here: it always steps every frame. */

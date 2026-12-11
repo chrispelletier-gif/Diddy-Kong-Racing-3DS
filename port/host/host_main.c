@@ -10,6 +10,10 @@
  *   DKR_PROF_TERM_CHECK  check that every profiler page fits the terminal font's 47 columns and 14 lines, then exit
  *   DKR_BENCH_OVERRIDE_CHECK  check that every switch bench race's switches reach the game (port_autorun.c), then exit
  *   DKR_CHECKS_CSV_TEST  check that the self-checks' totals reach the test run's results line (port_autorun.c), then exit
+ *   DKR_PROF_VERDICT_TEST  check the profiler's page 1 (DKR_PROF_VERDICT) against hand-worked answers, and that the
+ *                    check broken on purpose (rule K6) reports, then exit
+ *   DKR_PROF_CORE1_TEST  check that the PROFILER page's core 1 (DKR_PROF_CORE_PAGE) is the core window's, and that the
+ *                    check broken on purpose (rule K6) reports a mismatch, then exit
  *   DKR_TTBEST_TEST  check P58's time trial bests index against its files (port_race_hud.c; DKR_DATA_DIR an empty
  *                    folder), then exit
  */
@@ -94,17 +98,52 @@ int plat_main_loop_iteration(void) {
     return 1;
 }
 
-int prof_term_check(char *report, int size);
+int prof_term_check(char *report, int size, int term_break);
 
 int main(int argc, char **argv) {
     (void) argc;
     (void) argv;
     if (getenv("DKR_PROF_TERM_CHECK") != NULL) {
         /* CI: every profiler page in the terminal font fits the bottom screen (port_profile.c) */
-        static char report[32768];
-        int failed = prof_term_check(report, (int) sizeof(report));
+        static char report[65536];
+        int failed = prof_term_check(report, (int) sizeof(report), 0), caught;
         fputs(report, stdout);
-        return failed;
+        /* rule K6: page 1's verdict one column too long must fail (only its summary lines are printed) */
+        caught = prof_term_check(report, (int) sizeof(report), 1);
+        {
+            const char *last = strstr(report, "prof_term_check: DKR_PROF_VERDICT");
+            printf("broken on purpose: %s", last != NULL ? last : "(no summary)\n");
+        }
+        printf("prof_term_check: %s\n", !failed && caught ? "passed (the break was reported)"
+                                       : failed           ? "FAILED"
+                                                          : "FAILED (the break went unreported)");
+        return !(!failed && caught);
+    }
+    if (getenv("DKR_PROF_VERDICT_TEST") != NULL) {
+        /* CI (rule K6): page 1's rules against hand-worked answers, then broken once on purpose */
+        int prof_verdict_test(int broken, char *report, int size);
+        static char report[8192];
+        int wrong = prof_verdict_test(0, report, (int) sizeof(report)), caught;
+        fputs(report, stdout);
+        caught = prof_verdict_test(1, report, (int) sizeof(report));
+        fputs(report, stdout);
+        printf("prof_verdict_test: %s\n", wrong == 0 && caught ? "passed (the break was reported)"
+                                         : wrong              ? "FAILED (a rule gave the wrong answer)"
+                                                              : "FAILED (the break went unreported)");
+        return !(wrong == 0 && caught);
+    }
+    if (getenv("DKR_PROF_CORE1_TEST") != NULL) {
+        /* CI (rule K6): the PROFILER page's core 1 against the core window's, then broken once on purpose */
+        int prof_core1_test(int broken, char *report, int size);
+        static char report[512];
+        int same = !prof_core1_test(0, report, (int) sizeof(report)), caught;
+        fputs(report, stdout);
+        caught = prof_core1_test(1, report, (int) sizeof(report));
+        fputs(report, stdout);
+        printf("prof_core1_test: %s\n", same && caught ? "passed (the break was reported)"
+                                         : !same ? "FAILED (the page's core 1 differs from the core window's)"
+                                                 : "FAILED (the break went unreported)");
+        return !(same && caught);
     }
     if (getenv("DKR_TTBEST_TEST") != NULL) {
         /* CI (P58, rule K6): the time trial bests index and its self-check, broken once on purpose */

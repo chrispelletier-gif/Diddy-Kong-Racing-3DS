@@ -435,17 +435,34 @@ void render_scene(Gfx **dList, Mtx **mtx, Vertex **vtx, Triangle **tris, s32 upd
         // Show weather effects in single player.
         if (gCurrentLevelHeader2->weatherEnable > 0 && numViewports < 2
 #ifdef TARGET_PORT
-            && !port_portrait_active()
+            && !port_portrait_active() && !port_skip_game_kind(PORT_DRAW_EFFECTS) // (cost rows: weather is an effect)
 #endif
         ) {
             weather_update(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, &gTrackTriPtr, tempUpdateRate);
         }
         lensflare_override(cam_get_active_camera());
+#ifdef TARGET_PORT
+        if (!port_skip_game_kind(PORT_DRAW_EFFECTS))
+#endif
         lensflare_render(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, cam_get_active_camera());
         port_draw_tag(gTrackDL++, PORT_DRAW_HUD);
         port_game_section(PORT_SEC_HUD);
 #ifdef TARGET_PORT
-        if (!port_portrait_active())
+        if (port_skip_game_kind(PORT_DRAW_HUD)) {
+            // DKR_SKIP_GAME_KINDS bit 8 (switch bench cost row): the HUD's draws, not its logic. The HUD runs (it starts
+            // the race: race_starting), and what it wrote is dropped, so the renderer never sees it: the most a cached
+            // HUD command list could save on the walk and core 1 (its build time is the "hud" game core section).
+            Gfx *hudDL = gTrackDL;
+            Mtx *hudMtx = gTrackMtxPtr;
+            Vertex *hudVtx = gTrackVtxPtr;
+            if (!port_portrait_active()) {
+                hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr,
+                                  get_racer_object_by_port(gSceneCurrentPlayerID), updateRate);
+            }
+            gTrackDL = hudDL;
+            gTrackMtxPtr = hudMtx;
+            gTrackVtxPtr = hudVtx;
+        } else if (!port_portrait_active())
 #endif
         hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, get_racer_object_by_port(gSceneCurrentPlayerID),
                           updateRate);
@@ -1945,6 +1962,12 @@ void render_level_geometry_and_objects(void) {
                      objCount - sp160);
 #endif
 
+#ifdef PORT_TRACK_TILES_COUNT
+    {
+        extern volatile int gPortTtcLevel; // DKR_TRACK_TILES_COUNT (port/host/track_tiles.c): the course, for its lines
+        gPortTtcLevel = get_settings()->courseId;
+    }
+#endif
 #ifdef PORT_OCCL_COUNT
     // DKR_OCCL_COUNT (host only, port/host/occl_count.c): counts the track batches hidden behind the track.
     port_occl_frame(&gViewProjMatrixF[0][0], gSceneActiveCamera->cameraSegmentID, gCurrentLevelModel,
@@ -2089,7 +2112,11 @@ void render_level_geometry_and_objects(void) {
     }
 
     PORT_LATE_PART(portLate, PORT_LATE_WAVES);
-    if (gWaveBlockCount != 0) {
+    if (gWaveBlockCount != 0
+#ifdef TARGET_PORT
+        && !port_skip_game_kind(PORT_DRAW_SEE_THROUGH) // (cost rows: the waves are drawn as see-through)
+#endif
+    ) {
         port_draw_tag(gTrackDL++, PORT_DRAW_SEE_THROUGH);
         waves_render(&gTrackDL, &gTrackMtxPtr, get_current_viewport());
     }
@@ -2146,8 +2173,13 @@ void render_level_geometry_and_objects(void) {
                 PORT_LATE_PART(portLate, PORT_LATE_SHIELDS);
                 OVC_TAG(obj, OVC_RACER_PARTS);
                 port_draw_tag(gTrackDL++, PORT_DRAW_EFFECTS);
-                render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
-                render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+#ifdef TARGET_PORT
+                if (!port_skip_game_kind(PORT_DRAW_EFFECTS)) // (cost rows)
+#endif
+                {
+                    render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                    render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                }
                 OVC_END();
             }
             PORT_LATE_PART(portLate, PORT_LATE_LOOP); // (Back to the pass's own work)
@@ -2202,7 +2234,7 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
     s32 textureFlags;
 #ifdef TARGET_PORT
     s32 nativeTrack;
-    s32 nativeDraw, anyNative = FALSE;
+    s32 nativeDraw, anyNative = FALSE, trackNmat;
     if (port_portrait_active()) {
         return; // The portrait camera shows the model alone.
     }
@@ -2211,6 +2243,7 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
     }
     nativeTrack = port_native_track();
     nativeDraw = port_native_draw();
+    trackNmat = (nativeTrack && nativeDraw) ? port_track_nmat() : 0;
 #endif
     port_draw_tag(gTrackDL++, nonOpaque ? PORT_DRAW_SEE_THROUGH : PORT_DRAW_TRACK);
     //! @bug: batchInfo is uninitalized
@@ -2322,6 +2355,25 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
             gDPSetPrimColor(gTrackDL++, 0, 0, 255, 255, 255, 255);
         } else {
 #ifdef PICA_ALL
+            if (trackNmat) {
+                // P79 L1 (DKR_TRACK_NMAT, port_drawtag.h PORT_NTRACK_TAG): the material by id; its lists only when
+                // captured (with the self-check, every time as before, so the renderer can compare).
+                int capture;
+                s32 id = port_nmat_key(texture, batchFlags, texOffset, &capture);
+                if (capture) {
+                    gForceFlags = TRUE;
+                    gCurrentTextureHeader = NULL;
+                    material_set(&gTrackDL, texture, batchFlags, texOffset);
+                    gDPNoOpTag(gTrackDL++, PORT_NMAT_TAG | id);
+                } else if (trackNmat == 2) {
+                    material_set(&gTrackDL, texture, batchFlags, texOffset);
+                }
+                gDPNoOpTag(gTrackDL++, PORT_NTRACK_TAG | id);
+                gSPVertexDKR(gTrackDL++, OS_K0_TO_PHYSICAL(vertices), numberVertices, 0);
+                gSPPolygon(gTrackDL++, OS_K0_TO_PHYSICAL(triangles), numberTriangles, texture != NULL);
+                anyNative = TRUE;
+                continue;
+            }
             // With the native track (NR4, DKR_NATIVE_TRACK) the batch goes to gfx_rdp.c native_track instead, which
             // draws it from a GPU copy with the GPU's vertex maths (T1, 2026-11-14: the records left it unused).
             if (nativeDraw && !nativeTrack) {

@@ -1929,11 +1929,27 @@ static void draw_logo(void) {
     }
 }
 
+void bs_overlay_plain(const char *line, char *out, int size) {
+    int k = 0;
+    if (size <= 0) {
+        return;
+    }
+    if (*line == BS_LINE_ACCENT || *line == BS_LINE_BAR || *line == BS_LINE_KEY) {
+        line++;
+    }
+    for (; *line != '\0' && *line != '\t' && k < size - 1; line++) {
+        out[k++] = *line == '^' ? ' ' : *line;
+    }
+    out[k] = '\0';
+}
+
 static void draw_overlay(const State *s, int y0, int y1) {
     int i;
     box(2, y0, BS_WIDTH - 2, y1, (Colour){ 0, 0, 20, 170 }, BOX_EDGE);
     for (i = 0; i < s->overlayLines && y0 + 2 + i * 8 + 8 <= y1; i++) {
-        mono_text(4, y0 + 2 + i * 8, s->overlay[i], i == 0 ? YELLOW : WHITE);
+        char plain[64];
+        bs_overlay_plain(s->overlay[i], plain, (int) sizeof(plain));
+        mono_text(4, y0 + 2 + i * 8, plain, i == 0 || s->overlay[i][0] == BS_LINE_ACCENT ? YELLOW : WHITE);
     }
 }
 

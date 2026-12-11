@@ -210,9 +210,17 @@ void port_frames_retrace(void) {
 /* gfxtask_wait: the next finished frame's done message (the screen status is its second word). */
 OSMesg port_frames_wait_done(void) {
     OSMesg msg;
+    int waiting = 0;
     plat_klock();
+    if (sDoneCount == 0) {
+        waiting = 1;
+        plat_core0_set(PLAT_C0_GAME_WAITING, 1); // P75 U3: the frame slot wait (core 0 idle unless the walk runs)
+    }
     while (sDoneCount == 0) {
         plat_kwait();
+    }
+    if (waiting) {
+        plat_core0_set(PLAT_C0_GAME_WAITING, 0);
     }
     msg = sDone[sDoneHead];
     sDoneHead = (sDoneHead + 1) % DONE_SIZE;
@@ -237,9 +245,15 @@ void port_frames_video_wait(void) {
     const char *stage = NULL;
     int waited = 0;
     plat_klock();
+    if (sVideoTicks == 0) {
+        plat_core0_set(PLAT_C0_GAME_WAITING, 1); // P75 U3: the retrace hold (core 0 idle unless the walk runs)
+    }
     while (sVideoTicks == 0) {
         plat_kwait();
         waited = 1;
+    }
+    if (waited) {
+        plat_core0_set(PLAT_C0_GAME_WAITING, 0);
     }
     sVideoTicks--;
     if (waited) {

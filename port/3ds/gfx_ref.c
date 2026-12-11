@@ -20,6 +20,11 @@
 #define gfxb_mesh_create refb_mesh_create
 #define gfxb_mesh_free refb_mesh_free
 #define gfxb_draw_meshes refb_draw_meshes
+#define gfxb_mesh_vertices refb_mesh_vertices
+#define gfxb_mesh_written refb_mesh_written
+#define gfxb_kit_fence_call refb_kit_fence_call
+#define gfxb_kit_done refb_kit_done
+#define gfxb_kit_flush refb_kit_flush
 #define gfxb_soft_save_png refb_save_png
 #define gfxb_gpu_kinds_frame refb_gpu_kinds_frame
 #define gfxb_gpu_kind refb_gpu_kind
@@ -32,6 +37,8 @@
 #define gfxb_model_mtx2 refb_model_mtx2
 #define gfxb_model_mtx2_call refb_model_mtx2_call
 #define gfxb_model_mtx2_ok refb_model_mtx2_ok
+#define gfxb_draw_kart refb_draw_kart
+#define gfxb_draw_kart_call refb_draw_kart_call
 #define gfxb_interp_frame refb_interp_frame
 #define gfxb_interp_call refb_interp_call
 #define gfxb_interp_check_counts refb_interp_check_counts
@@ -39,6 +46,7 @@
 #define gfxb_walk_draw_indexed refb_walk_draw_indexed
 #define gfxb_walk_coverage refb_walk_coverage
 #define gfxb_model_split_totals refb_model_split_totals
+#define gfxb_textures_to_vram_now refb_textures_to_vram_now
 #define gGfxbModelSplitOn gRefbModelSplitOn
 #define gfxb_frame_parts_totals refb_frame_parts_totals
 #define gfxb_frame_cuts_line refb_frame_cuts_line
