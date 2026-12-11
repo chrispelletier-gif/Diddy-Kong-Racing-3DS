@@ -55,7 +55,14 @@ import sys
 # grows by the copy: 85,192 in the branch's CI debug build (75,056 before).
 # P55 S4 stage 2 (DKR_FLAT_RES, record handles: res_find, native_hit split out of native_find) on the mega test branch:
 # walk_set 23,884 in 131c9d4's CI debug build (hot_span 86,252, within its budget).
-BUDGETS = {"hot_span": 86920, "walk_set": 23884, "backend_set": 21136}
+# P79 (leftover records, on the next combine's stack with P77's kart kit, 2026-12-01): the stack alone 87,488 / 24,848 /
+# 21,160 (walk_set already 964 over); P79 adds hot_span +848 (native_track's material path, the track/snow/wave record
+# loops in the game set) and walk_set +24. Local devkitARM build (CI's image digest).
+# P80 H/E/S (HUD and sprite batching, 2026-12-01, all default off): the HUD batch in draw_rect, the sprite batch's
+# colour fold and check hook in draw_triangles_impl's two hot copies (draw_dkr_triangles +256, draw_record_triangles),
+# native_sprite_free's batch branch and native_sprite_run (the run's own drawing is out of the hot section): hot_span
+# 89,724, walk_set 25,404 on c213705 + P80 (local devkitARM build, CI's image).
+BUDGETS = {"hot_span": 89724, "walk_set": 25404, "backend_set": 21124}
 # Report-only totals (no budget yet: printed, never failed on).
 REPORTED = ("game_set", "game_span", "walk_span", "backend_span")
 SLACK = 1024

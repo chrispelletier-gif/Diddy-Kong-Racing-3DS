@@ -15,6 +15,7 @@
 #include "port.h"
 #include "plat/plat.h"
 #include "port_drawtag.h"
+#include "textures_sprites.h"
 #undef port_native_batch /* The walk census's wrappers (port_drawtag.h) */
 #undef port_native_batch_xlu
 #undef port_native_sprite
@@ -174,11 +175,26 @@ static NMatKey sNMatKeys[NMAT_KEYS];
 static u32 sNMatCount;
 static unsigned int sNMatLevel = 0xFFFFFFFFu;
 static int sNativeDraw, sNativeLeftovers;
+static int sNMatHashHi; // P79 DKR_NMAT_HASH: port_nmat_key takes the hash's high bits
+static int sSnowPack, sWavePack; // P79 L2 (DKR_SNOW_PACK), L3 (DKR_WAVE_PACK)
+static int sTrackNmat; // P79 L1 (DKR_TRACK_NMAT): 1 on, 2 with its self-check's lists (port_track_nmat)
 static int sKartStamp; // P72 A (DKR_KART_STAMP)
 static int sKartStampCheckGame; // DKR_KART_STAMP_CHECK's game side (port_kart_stamp_bump)
+static int sKartKit;      // P77 (DKR_KART_KIT): 1 a racer's opaque pass as one record, 3 also K5 (port_kit_shade_*)
+static int sKartKitCheck; // DKR_KART_KIT_CHECK's game side: K5's skips checked (3: one broken on purpose, rule K6)
 static int sNativeCamera; // DKR_NATIVE_CAMERA (G3)
 static int sNativeParticles; // DKR_NATIVE_PARTICLES (P54 2b-D)
+static int sSpriteRun; // P80 S (DKR_SPRITE_RUN, or its renderer check): a sprite's tiles as one PORT_SPRITE_TAG record
 volatile unsigned char gPortNMatBad[NMAT_KEYS];
+/* DKR_NMAT_DROPPED (port_drawtag.h port_nmat_frame_end): the ids captured in the list being built (a bit each) */
+static int sNMatDropped; // 1 on; 2: DKR_NMAT_DROPPED_CHECK=2, the old way (every list taken as drawn; rule K6)
+static u32 sNMatFrameCaps[NMAT_KEYS / 32];
+static u32 sNMatFrameAny, sNMatSealed, sNMatDroppedLists, sNMatDroppedIds;
+/* The renderer's count of captures it has run, per id (gfx_rdp.c nmat_capture): DKR_NMAT_DROPPED_CHECK's truth */
+volatile unsigned short gPortNMatSeen[NMAT_KEYS];
+static int sNMatCheck; // DKR_NMAT_DROPPED_CHECK (test builds): 1 checks, 2 also breaks the fix on purpose (rule K6)
+
+static void sprite_plan_clear(void);
 
 static void nmat_level_reset(void) {
     {
@@ -188,9 +204,30 @@ static void nmat_level_reset(void) {
         sNativeDraw = plat_switch("DKR_NATIVE_DRAW", 0) != 0 && !plat_switch("DKR_OLD_RENDERER", 0);
         // P72 A: racers' draw records carry their vertex buffer's stamp (the renderer's switch, gfx_rdp.c)
         sKartStampCheckGame = PLAT_DEBUG_TOOLS && plat_switch("DKR_KART_STAMP_CHECK", 0) != 0;
+        // P77: the kart kit's record (render_mesh) and K5 (port_kit_shade_*). Its check (DKR_KART_KIT_CHECK) turns the
+        // kit on; 3 also K5.
+        sKartKitCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KART_KIT_CHECK", 0) : 0;
+        // Old 3DS default 3 (kit + K5) since Bench 24 run 93 (91055e8, 3ds/3ds-switch-bench-c92e9ab-bench26-22-o3ds-results.md):
+        // game core -1.3..-1.4 ms Whale Bay, -0.6 Jungle Falls, racer rdp 5.1-5.7 -> 2.6-3.9 us a triangle; checks 0 wrong.
+        sKartKit = sNativeDraw ? plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) : 0;
+        if (sKartKitCheck != 0 && sKartKit == 0) {
+            sKartKit = sKartKitCheck == 3 ? 3 : 1;
+        }
+        sKartKit = sKartKit == 0 ? 0 : (sKartKit & 2) ? 3 : 1;
         sKartStamp = sNativeDraw && (plat_switch("DKR_KART_STAMP", 0) != 0 || sKartStampCheckGame);
         // P53: the native frame stream's game side, on by default on an Old 3DS (gfx_rdp.c read_switches).
         sNativeLeftovers = sNativeDraw && plat_switch("DKR_NATIVE_LEFTOVERS", plat_old_3ds()) != 0;
+        // P79 L1: track batches by material id (the renderer reads DKR_TRACK_NMAT_CHECK itself). Old 3DS default with L2
+        // and L3 since Bench 26 (run 89, 3ds/3ds-switch-bench-c92e9ab-bench26-22-o3ds-results.md: L1+L2+L3 game core
+        // -1.8 ms Whale Bay, -2.0 EverFrost, -0.3 Jungle Falls; check 0 wrong, K6 WRONG).
+        sTrackNmat = sNativeDraw && plat_switch("DKR_TRACK_NMAT", plat_old_3ds()) != 0 ? 1 : 0;
+        if (PLAT_DEBUG_TOOLS && sNativeDraw && plat_switch("DKR_TRACK_NMAT_CHECK", 0) != 0) {
+            sTrackNmat = 2;
+        }
+        sNMatHashHi = plat_switch("DKR_NMAT_HASH", sTrackNmat != 0) != 0;
+        // L2 and L3: 2 is the host frame test's break (rule K6: a snowflake / a wave row left out of each record)
+        sSnowPack = sNativeDraw ? plat_switch("DKR_SNOW_PACK", plat_old_3ds()) : 0;
+        sWavePack = sNativeDraw ? plat_switch("DKR_WAVE_PACK", plat_old_3ds()) : 0;
 #ifdef PORT_NATIVE_OPS
         // The game's draw-state calls write native ops with native draws (include/port_nops.h; DKR_NATIVE_OPS=0: N64
         // commands with native draws still on).
@@ -199,6 +236,15 @@ static void nmat_level_reset(void) {
         sTexHandle = sNativeDraw && plat_switch("DKR_NATIVE_TEXHANDLE", plat_old_3ds()) != 0;
         sNativeCamera = sNativeDraw && plat_switch("DKR_NATIVE_CAMERA", plat_old_3ds()) != 0;
         sNativeParticles = sNativeCamera && plat_switch("DKR_NATIVE_PARTICLES", 0) != 0;
+        sSpriteRun = sNativeDraw && (plat_switch("DKR_SPRITE_RUN", 0) != 0 ||
+                                     (PLAT_DEBUG_TOOLS && plat_switch("DKR_SPRITE_RUN_CHECK", 0) != 0));
+        sprite_plan_clear();
+        // Fix for missing pause menu letters (2026-12-01): captures in a list the renderer never runs are made again
+        sNMatDropped = sNativeDraw && plat_switch("DKR_NMAT_DROPPED", 1) != 0;
+        sNMatCheck = PLAT_DEBUG_TOOLS && sNativeDraw ? plat_switch("DKR_NMAT_DROPPED_CHECK", 0) : 0;
+        if (sNMatCheck != 0) {
+            sNMatDropped = sNMatCheck == 2 ? 2 : 1; // 2 (K6): every list taken as drawn, as before the fix
+        }
     }
 }
 
@@ -300,6 +346,199 @@ unsigned int port_kart_stamp_bits(const Object *obj) {
     return kart_stamp_bits_of(inst->portVertStamp[t]);
 }
 
+/* P77 kart kit (port_drawtag.h PORT_KART_TAG): the game's copy of the switch, read with each level. */
+int port_kart_kit(void) {
+    nmat_level_check();
+    return sKartKit;
+}
+
+unsigned int port_kart_stamp_now(const void *instance, const void *vtx) {
+    const ModelInstance *inst = (const ModelInstance *) instance;
+    if (inst == NULL || inst->modelType == MODELTYPE_BASIC) {
+        return 0;
+    }
+    if (vtx == inst->vertices[0]) {
+        return (unsigned int) inst->portVertStamp[0] + 1u;
+    }
+    if (vtx == inst->vertices[1]) {
+        return (unsigned int) inst->portVertStamp[1] + 1u;
+    }
+    return 0;
+}
+
+int port_kart_kit_describe(const void *mdl, int startIndex, int count, int override, PortKitBatch *out) {
+    const ObjectModel *model = (const ObjectModel *) mdl;
+    s32 i;
+    if (startIndex < 0 || count < 0 || startIndex + count > model->numberOfBatches) {
+        return FALSE;
+    }
+    for (i = 0; i < count; i++) {
+        const TriangleBatchInfo *b = &model->batches[startIndex + i];
+        s32 nv = b[1].verticesOffset - b->verticesOffset;
+        // render_mesh's own sums (numVertices, offsetStartVertex: the record's byte, clamped as the walk clamps it)
+        s32 start = override ? (s32) (u8) b->vertOverride : nv;
+        out[i].tris = &model->triangles[b->facesOffset];
+        out[i].vtxOffset = (u16) b->verticesOffset;
+        out[i].numVerts = (u16) nv;
+        out[i].start = (u16) (start > nv ? nv : start);
+        out[i].numTris = (u16) (b[1].facesOffset - b->facesOffset);
+        out[i].hidden = (b->flags & RENDER_HIDDEN) != 0;
+        out[i].textured = b->textureIndex != 0xFF;
+        out[i].vtxCol = b->miscData == BATCH_VTX_COL;
+        out[i].pad = 0;
+    }
+    return TRUE;
+}
+
+/*
+ * P77 K5 (DKR_KART_KIT=3, racers): a shade whose result the buffer already holds is skipped, and the buffer's stamp
+ * isn't bumped, so the kit's slot for it isn't written again. The shade's colours are a function of the model (its
+ * normals and batches), the routine and the numbers it starts from (direction, base or ambient and diffuse); a memo per
+ * (instance, buffer) keeps the last ones the buffer was shaded with. obj_animate writes positions only, into the other
+ * buffer: an animated update always shades. A routine without a memo (calc_dynamic_lighting_for_object_1, GPU vertex
+ * lighting's normals) forgets the buffer's memo. DKR_KART_KIT_CHECK: every skip is made anyway and the colours compared
+ * with what the buffer held ("kart kit shade" check); 3 is broken on purpose (rule K6): once a race, a shade whose
+ * numbers changed is taken as a skip, which the compare must report.
+ */
+#define KIT_MEMOS 48
+#define KIT_MEMO_KEY 7
+typedef struct ShadeMemo {
+    const ModelInstance *inst;
+    const Vertex *buf;
+    u32 level;
+    s32 key[KIT_MEMO_KEY];
+} ShadeMemo;
+static ShadeMemo sShadeMemo[KIT_MEMOS];
+static u32 sShadeMemoNext;
+static struct {
+    const Object *obj;
+    const ModelInstance *inst;
+    s32 on, animated, shadeRuns, hooked, skipped, verify, broken;
+} sK5;
+static u8 sK5Saved[4 * 1024];
+static u32 sK5BreakEpoch = ~0u;
+static u32 sK5Stats[5]; // Updates, skipped, verified, wrong, bumps
+static u32 sK5Shown, sK5LogFrame;
+
+void port_kit_shade_begin(const Object *obj, const ModelInstance *inst, int racer, int animated, int shadeRuns) {
+    nmat_level_check();
+    sK5.on = (sKartKit & 2) && racer && inst != NULL;
+    sK5.obj = obj;
+    sK5.inst = inst;
+    sK5.animated = animated != 0;
+    sK5.shadeRuns = shadeRuns != 0;
+    sK5.hooked = sK5.skipped = sK5.verify = sK5.broken = FALSE;
+}
+
+static ShadeMemo *shade_memo(const Object *obj, s32 make) {
+    s32 i;
+    for (i = 0; i < KIT_MEMOS; i++) {
+        ShadeMemo *m = &sShadeMemo[i];
+        if (m->inst == sK5.inst && m->buf == obj->curVertData && m->level == gPortLevelLoads) {
+            return m;
+        }
+    }
+    if (!make) {
+        return NULL;
+    }
+    for (i = 0; i < KIT_MEMOS; i++) {
+        if (sShadeMemo[i].level != gPortLevelLoads || sShadeMemo[i].inst == NULL) {
+            break;
+        }
+    }
+    if (i == KIT_MEMOS) {
+        i = (s32) (sShadeMemoNext++ % KIT_MEMOS);
+    }
+    sShadeMemo[i].inst = sK5.inst;
+    sShadeMemo[i].buf = obj->curVertData;
+    sShadeMemo[i].level = gPortLevelLoads;
+    sShadeMemo[i].key[0] = 0; // (no shade known)
+    return &sShadeMemo[i];
+}
+
+/* The shade routines' hook, once their numbers are known: TRUE to skip the shade (the buffer holds it already). kind 0
+ * is a routine without a memo (forgets the buffer's). */
+static int k5_shade_skip(const Object *obj, s32 kind, s32 a, s32 b, s32 c, s32 d, s32 e) {
+    ShadeMemo *m;
+    s32 key[KIT_MEMO_KEY], same, hit, n;
+    if (!sK5.on || obj != sK5.obj) {
+        return FALSE;
+    }
+    sK5.hooked = TRUE;
+    m = shade_memo(obj, kind != 0);
+    if (kind == 0) {
+        if (m != NULL) {
+            m->key[0] = 0;
+        }
+        return FALSE;
+    }
+    key[0] = kind;
+    key[1] = a, key[2] = b, key[3] = c, key[4] = d, key[5] = e;
+    key[6] = native_anim_on();
+    same = m->key[0] != 0 && __builtin_memcmp(m->key, key, sizeof(key)) == 0;
+    hit = same && !sK5.animated;
+    if (PLAT_DEBUG_TOOLS && sKartKitCheck == 3 && !hit && !sK5.animated && m->key[0] != 0 &&
+        sK5BreakEpoch != plat_checks_epoch()) {
+        sK5BreakEpoch = plat_checks_epoch(); // Rule K6's break: a shade with new numbers taken as a skip, once a race
+        hit = TRUE;
+        sK5.broken = TRUE;
+    }
+    __builtin_memcpy(m->key, key, sizeof(key)); // What the buffer holds after this update
+    if (!hit) {
+        return FALSE;
+    }
+    sK5.skipped = TRUE;
+    n = sK5.inst->objModel->numberOfVertices;
+    if (PLAT_DEBUG_TOOLS && sKartKitCheck != 0 && n > 0 && n * 4 <= (s32) sizeof(sK5Saved)) {
+        // The check: the shade is made anyway, and the colours it writes compared with the ones the buffer held.
+        s32 i;
+        for (i = 0; i < n; i++) {
+            __builtin_memcpy(&sK5Saved[i * 4], &obj->curVertData[i].r, 4);
+        }
+        sK5.verify = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+int port_kit_shade_end(void) {
+    if (!sK5.on) {
+        return TRUE;
+    }
+    if (sK5.shadeRuns && !sK5.hooked) {
+        k5_shade_skip(sK5.obj, 0, 0, 0, 0, 0, 0); // A routine without a memo wrote the colours
+    }
+    sK5Stats[0]++;
+    sK5Stats[1] += (u32) sK5.skipped;
+    if (PLAT_DEBUG_TOOLS && sK5.verify) {
+        const Vertex *v = sK5.obj->curVertData;
+        s32 i, n = sK5.inst->objModel->numberOfVertices, wrong = FALSE;
+        for (i = 0; i < n; i++) {
+            wrong |= __builtin_memcmp(&sK5Saved[i * 4], &v[i].r, 4) != 0;
+        }
+        sK5Stats[2]++;
+        sK5Stats[3] += (u32) wrong;
+        plat_check_report("kart kit shade", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+        if (wrong && sK5Shown < 5) {
+            sK5Shown++;
+            plat_log("kart kit shade check: a skipped shade (K5) would have changed the colours%s",
+                     sK5.broken ? " (broken on purpose, DKR_KART_KIT_CHECK=3)" : "");
+        }
+    }
+    {
+        s32 bump = sK5.animated || (sK5.shadeRuns && !sK5.skipped);
+        sK5Stats[4] += (u32) bump;
+        if (sK5Stats[0] - sK5LogFrame >= 600) {
+            sK5LogFrame = sK5Stats[0];
+            plat_log("kart kit K5 (since start-up): %u racer updates, %u shades skipped, %u stamps bumped; check %u skips compared, %u "
+                     "wrong", (unsigned) sK5Stats[0], (unsigned) sK5Stats[1], (unsigned) sK5Stats[4],
+                     (unsigned) sK5Stats[2], (unsigned) sK5Stats[3]);
+        }
+        sK5.on = FALSE; // (the routines are called elsewhere too: only this update's are hooked)
+        return bump;
+    }
+}
+
 /* G3 (DKR_NATIVE_CAMERA, default on on an Old 3DS (P53), else 0, read at each level load): billboard anchors and the weather's projection matrix
  * as records (camera.c, weather.c). */
 int port_native_camera(void) {
@@ -313,6 +552,21 @@ int port_native_camera(void) {
 int port_native_particles(void) {
     nmat_level_check();
     return sNativeParticles;
+}
+
+int port_snow_pack(void) {
+    nmat_level_check();
+    return sSnowPack;
+}
+
+int port_wave_pack(void) {
+    nmat_level_check();
+    return sWavePack;
+}
+
+int port_track_nmat(void) {
+    nmat_level_check();
+    return sTrackNmat;
 }
 
 int port_native_leftovers(void) {
@@ -336,10 +590,129 @@ void port_nmat_texture_freed(const void *start, const void *end) {
     }
 }
 
+static inline void nmat_note_capture(u32 id) {
+    if (sNMatDropped) {
+        sNMatFrameCaps[id >> 5] |= 1u << (id & 31);
+        sNMatFrameAny = 1;
+    }
+}
+
+/*
+ * DKR_NMAT_DROPPED_CHECK (test builds): each capture the game takes as drawn must be run by the renderer
+ * (gPortNMatSeen) within a few frames. Each id's count of captures sent; a send older than NMAT_CHECK_AGE frames is
+ * compared with the renderer's count: fewer seen is wrong (a material the renderer still holds from an older key).
+ * Lists are run in order and the renderer is at most a few frames behind, so the age covers the lag on a console.
+ */
+#define NMAT_CHECK_AGE 8
+static struct {
+    u16 sent[NMAT_KEYS];
+    u32 when[NMAT_KEYS]; // The frame of the newest send not yet compared; 0: none
+} *sNMatChk;
+static u32 sNMatChkFrame, sNMatChkRun, sNMatChkWrong, sNMatChkLog;
+
+static __attribute__((cold, noinline)) void nmat_check_frame(const u32 *sent) {
+    u32 i;
+    if (sNMatChk == NULL) {
+        sNMatChk = plat_malloc(sizeof(*sNMatChk));
+        if (sNMatChk == NULL) {
+            return;
+        }
+        __builtin_memset(sNMatChk, 0, sizeof(*sNMatChk));
+    }
+    sNMatChkFrame++;
+    for (i = 0; sent != NULL && i < NMAT_KEYS; i++) {
+        if (sent[i >> 5] & (1u << (i & 31))) {
+            sNMatChk->sent[i]++;
+            sNMatChk->when[i] = sNMatChkFrame;
+        }
+    }
+    for (i = 0; i < NMAT_KEYS; i++) {
+        u32 when = sNMatChk->when[i];
+        if (when != 0 && sNMatChkFrame - when >= NMAT_CHECK_AGE) {
+            s32 behind = (s16) (u16) (sNMatChk->sent[i] - gPortNMatSeen[i]);
+            s32 wrong = behind > 0;
+            sNMatChk->when[i] = 0;
+            sNMatChk->sent[i] = gPortNMatSeen[i]; // Even again (a capture the game sealed off but that ran counts no more)
+            sNMatChkRun++;
+            sNMatChkWrong += (u32) wrong;
+            plat_check_report("material sent", wrong); /* the race's checks_run / checks_wrong */
+            if (wrong && sNMatChkWrong <= 5) {
+                plat_log("material check: material %u was sent %d time(s) more than the renderer ran it%s", (unsigned) i,
+                         (int) behind, sNMatCheck == 2 ? " (fix broken on purpose, DKR_NMAT_DROPPED_CHECK=2)" : "");
+            }
+        }
+    }
+    if (sNMatChkFrame - sNMatChkLog >= 600) {
+        sNMatChkLog = sNMatChkFrame;
+        plat_log("material check%s: %u captures compared, %u never run by the renderer",
+                 sNMatCheck == 2 ? " (fix broken on purpose)" : "", (unsigned) sNMatChkRun, (unsigned) sNMatChkWrong);
+    }
+}
+
+/* The captures noted so far: marked to be made again (dropped), or forgotten. */
+static void nmat_flush_captures(s32 dropped) {
+    u32 i, ids = 0;
+    sNMatFrameAny = 0;
+    for (i = 0; i < NMAT_KEYS / 32; i++) {
+        u32 bits = sNMatFrameCaps[i];
+        if (bits == 0) {
+            continue;
+        }
+        sNMatFrameCaps[i] = 0;
+        if (!dropped) {
+            continue;
+        }
+        ids += (u32) __builtin_popcount(bits);
+        while (bits != 0) {
+            gPortNMatBad[i * 32 + (u32) __builtin_ctz(bits)] = 1;
+            bits &= bits - 1;
+        }
+    }
+    if (dropped && ids != 0) {
+        sNMatDroppedLists++;
+        sNMatDroppedIds += ids;
+        if (sNMatDroppedLists <= 4 || (sNMatDroppedLists & 63) == 0) {
+            plat_log("materials: %u captures in a list the renderer won't run, made again at their next use (%u such "
+                     "lists, %u captures so far)",
+                     (unsigned) ids, (unsigned) sNMatDroppedLists, (unsigned) sNMatDroppedIds);
+        }
+    }
+}
+
+/* The game sends its list to the renderer (sent) or drops it: thread3_main.c, where the list goes out. */
+void port_nmat_frame_end(int sent) {
+    // A list started again from the top in this frame (port_nmat_list_restart) ends at the top: whatever was written
+    // after it (through copies of the old list pointer) is never run, so its captures are dropped too.
+    s32 dropped = sNMatDropped == 1 && (!sent || sNMatSealed);
+    sNMatSealed = 0;
+    if (PLAT_DEBUG_TOOLS && sNMatCheck != 0) {
+        nmat_check_frame(dropped ? NULL : sNMatFrameCaps); // (before the flush clears them)
+    }
+    if (sNMatFrameAny) {
+        nmat_flush_captures(dropped);
+    }
+}
+
+/* The game starts its list again from the top and ends it there (a level unloads, a menu loads a level). */
+void port_nmat_list_restart(void) {
+    if (sNMatDropped == 1) {
+        sNMatSealed = 1;
+        if (sNMatFrameAny) {
+            nmat_flush_captures(TRUE);
+        }
+    }
+}
+
 int port_nmat_key(const void *texture, int flags, int texOffset, int *capture) {
     u32 h = (u32) ((((size_t) texture >> 3) ^ (u32) flags * 31u ^ (u32) texOffset * 131u ^
-                    (u32) gBlockedRenderFlags * 7u ^ (u32) gUseDirectionalLighting) * 2654435761u) % NMAT_KEYS, i;
+                    (u32) gBlockedRenderFlags * 7u ^ (u32) gUseDirectionalLighting) * 2654435761u), i;
     nmat_level_check();
+    // P79: the track's keys (animated textures: a key per frame of the texture, texOffset in bits 14 and up) all
+    // fell on a few slots with the product's low bits (texOffset * 131 has none below bit 14), so the 16 probes ran out
+    // and the table was emptied and every material captured again: on Whale Bay about every 20 frames with L1 on, and
+    // 18 times in 1100 frames even without it (host, 2026-12-01).
+    // DKR_NMAT_HASH (on with DKR_TRACK_NMAT unless set): the product's high bits (Knuth) for every key.
+    h = sNMatHashHi ? (h >> 22) % NMAT_KEYS : h % NMAT_KEYS;
     for (i = 0; i < 16; i++) {
         u32 id = (h + i) % NMAT_KEYS;
         NMatKey *k = &sNMatKeys[id];
@@ -356,12 +729,16 @@ int port_nmat_key(const void *texture, int flags, int texOffset, int *capture) {
             sNMatCount++;
             gPortNMatBad[id] = 0;
             *capture = 1;
+            nmat_note_capture(id);
             return (int) id;
         }
         if (k->tex == texture && k->flags == flags && k->texOffset == texOffset && k->blocked == gBlockedRenderFlags &&
             k->dirLight == gUseDirectionalLighting) {
             *capture = gPortNMatBad[id] != 0;
             gPortNMatBad[id] = 0;
+            if (*capture) {
+                nmat_note_capture(id);
+            }
             return (int) id;
         }
     }
@@ -480,16 +857,190 @@ int port_native_batch_xlu(Gfx **dl, int index, u32 prim, u32 env, void *texture,
 extern s32 gSpriteOpaque;
 void material_load_simple(Gfx **dList, s32 flags);
 
+/*
+ * P80 S (DKR_SPRITE_RUN, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 5): a sprite frame's parsed tile list
+ * (the frame plan), kept per frame pointer so the frame's display list is read once instead of decoded every frame
+ * (port_cmd on each command). A hit is taken only when a hash of the frame's command words still matches, so memory
+ * reused by another sprite is parsed afresh; the table is emptied when another level loads.
+ */
+#define SPRITE_PLAN_SLOTS 256
+#define SPRITE_PLAN_TILES 8
+typedef struct SpritePlanTile {
+    const Gfx *dma; // The texture's load list call (NULL: none)
+    u32 dmaCount, vtxAddr, vtxCount, triW1, triCount, flag;
+} SpritePlanTile;
+typedef struct SpritePlan {
+    const Gfx *frame;
+    u32 hash;
+    u16 commands;
+    u8 tiles, pad;
+    SpritePlanTile t[SPRITE_PLAN_TILES];
+} SpritePlan;
+static SpritePlan *sSpritePlans; // SPRITE_PLAN_SLOTS of them, allocated on first use
+static u32 sSpritePlanStats[3];  // Hits, parsed, sprites sent as one run record
+
+static void sprite_plan_clear(void) {
+    if (sSpritePlans != NULL) {
+        __builtin_memset(sSpritePlans, 0, SPRITE_PLAN_SLOTS * sizeof(SpritePlan));
+    }
+}
+
+static inline u32 sprite_plan_hash(const Gfx *frame, s32 commands) {
+    u32 h = 2166136261u;
+    s32 i;
+    for (i = 0; i < commands; i++) {
+        h = (h ^ frame[i].words.w0) * 16777619u;
+        h = (h ^ frame[i].words.w1) * 16777619u;
+    }
+    return h;
+}
+
+/* The frame's tiles, parsed (and kept) or from the table. NULL when it has more than SPRITE_PLAN_TILES tiles. */
+static const SpritePlan *sprite_plan(const Gfx *frame) {
+    u32 slot = (u32) (((size_t) frame >> 3) * 2654435761u) >> 24; // SPRITE_PLAN_SLOTS = 256
+    SpritePlan *p;
+    const Gfx *c, *dma = NULL;
+    u32 vtxAddr = 0, vtxCount = 0, dmaCount = 0;
+    s32 n;
+    if (sSpritePlans == NULL) {
+        sSpritePlans = (SpritePlan *) plat_malloc(SPRITE_PLAN_SLOTS * sizeof(SpritePlan));
+        if (sSpritePlans == NULL) {
+            return NULL;
+        }
+        sprite_plan_clear();
+    }
+    p = &sSpritePlans[slot];
+    if (p->frame == frame && p->commands != 0 && sprite_plan_hash(frame, p->commands) == p->hash) {
+        sSpritePlanStats[0]++;
+        return p->tiles != 0 ? p : NULL;
+    }
+    p->frame = frame;
+    p->tiles = 0;
+    p->commands = 0;
+    for (c = frame, n = 0; n < 256; c++, n++) {
+        PortCmd pc;
+        s32 kind = port_cmd(c->words.w0, c->words.w1, &pc);
+        if (kind == PCMD_CALL && pc.count != 0) {
+            dma = c;
+            dmaCount = pc.count;
+        } else if (kind == PCMD_VTX) {
+            vtxAddr = pc.addr;
+            vtxCount = pc.count;
+        } else if (kind == PCMD_TRI) {
+            SpritePlanTile *t;
+            if (p->tiles == SPRITE_PLAN_TILES) {
+                p->tiles = 0; // Too many: parsed every time, the old way
+                p->frame = NULL;
+                return NULL;
+            }
+            t = &p->t[p->tiles++];
+            t->dma = dma;
+            t->dmaCount = dmaCount;
+            t->vtxAddr = vtxAddr;
+            t->vtxCount = vtxCount;
+            t->triW1 = c->words.w1;
+            t->triCount = pc.count;
+            t->flag = pc.flag;
+            vtxAddr = 0;
+            vtxCount = 0;
+        } else if (kind == PCMD_END) {
+            n++;
+            break;
+        }
+    }
+    p->commands = (u16) n;
+    p->hash = sprite_plan_hash(frame, n);
+    sSpritePlanStats[1]++;
+    return p->tiles != 0 ? p : NULL;
+}
+
+/* The frame plan's counts since the last call (the renderer's "sprite run" log line). */
+void port_sprite_plan_take(unsigned long out[3]) {
+    out[0] = sSpritePlanStats[0];
+    out[1] = sSpritePlanStats[1];
+    out[2] = sSpritePlanStats[2];
+    sSpritePlanStats[0] = sSpritePlanStats[1] = sSpritePlanStats[2] = 0;
+}
+
+/* A sprite frame's tiles from its plan: each tile's material (port_nmat_key, in the tiles' order as before), then
+ * either one PORT_SPRITE_TAG record for all of them (no tile captures its material this frame), or each tile's
+ * capture and record exactly as port_native_sprite writes them without the plan. */
+static void port_native_sprite_plan(Gfx **dl, const SpritePlan *p, int flags, int whitePrim) {
+    s32 ids[SPRITE_PLAN_TILES], caps[SPRITE_PLAN_TILES], i, any = 0, n = p->tiles;
+    for (i = 0; i < n; i++) {
+        const SpritePlanTile *t = &p->t[i];
+        int capture;
+        ids[i] = port_nmat_key(t->dma != NULL ? (const void *) (uintptr_t) t->dma->words.w1 : NULL,
+                               (int) (0x10000000u | ((u32) (gSpriteOpaque != 0) << 27) | (u32) flags), 0, &capture);
+        caps[i] = capture;
+        any |= capture;
+    }
+    if (!any) {
+        Gfx *g;
+        if (whitePrim == 1) {
+            gDPSetPrimColor((*dl)++, 0, 0, 255, 255, 255, 255);
+        }
+        gDPNoOpTag((*dl)++, PORT_SPRITE_TAG | (u32) n);
+        for (i = 0; i < n; i++) {
+            const SpritePlanTile *t = &p->t[i];
+            g = (*dl)++;
+            g->words.w0 = t->vtxAddr;
+            g->words.w1 = t->triW1;
+            g = (*dl)++;
+            g->words.w0 = (u32) (ids[i] & 0xFFFF) | (t->vtxCount & 0xFF) << 16 | (t->flag & 1) << 24;
+            g->words.w1 = t->triCount;
+        }
+        sSpritePlanStats[2]++;
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        const SpritePlanTile *t = &p->t[i];
+        Gfx *g;
+        if (caps[i]) {
+            gForceFlags = TRUE;
+            material_load_simple(dl, flags);
+            if (t->dma != NULL) {
+                if (sTexHandle) {
+                    nmat_texture(dl, (const Gfx *) (uintptr_t) t->dma->words.w1, (int) t->dmaCount);
+                } else {
+                    *(*dl)++ = *t->dma;
+                }
+            }
+            gDPNoOpTag((*dl)++, PORT_NMAT_TAG | ids[i]);
+        }
+        if (whitePrim == 1 || (whitePrim == 2 && caps[i])) {
+            gDPSetPrimColor((*dl)++, 0, 0, 255, 255, 255, 255);
+            whitePrim = FALSE;
+        }
+        gDPNoOpTag((*dl)++, PORT_NDRAW_TAG | ids[i]);
+        g = (*dl)++;
+        g->words.w0 = t->vtxAddr;
+        g->words.w1 = t->triW1;
+        g = (*dl)++;
+        g->words.w0 = t->vtxCount | (t->flag & 1) << 16 | (1u << 17) | (1u << 18);
+        g->words.w1 = t->triCount;
+    }
+}
+
 /* A sprite frame (sprite_init_frame's list: per tile its texture's load commands, every fifth tile a vertex load, two
  * triangles) as one draw record per tile, each tile's settings kept as a material. The anchor, matrix and billboard
  * mode are the caller's, as for the frame's list. whitePrim: the primitive colour set to white after the settings, as
- * the game does; 2 (a particle's record has just set it white): only after a capture's settings. */
+ * the game does; 2 (a particle's record has just set it white): only after a capture's settings. With DKR_SPRITE_RUN
+ * (P80 S) the frame's tiles come from its plan and, when no tile captures, go as one record (port_native_sprite_plan). */
 int port_native_sprite(Gfx **dl, const Gfx *frame, int flags, int whitePrim) {
     const Gfx *c, *dma = NULL;
     u32 vtxAddr = 0, vtxCount = 0, dmaCount = 0;
     s32 n;
     if (!port_native_draw() || frame == NULL) {
         return 0;
+    }
+    if (sSpriteRun) {
+        const SpritePlan *p = sprite_plan(frame);
+        if (p != NULL) {
+            port_native_sprite_plan(dl, p, flags, whitePrim);
+            port_native_end();
+            return 1;
+        }
     }
     for (c = frame, n = 0; n < 256; c++, n++) {
         PortCmd pc;
@@ -902,9 +1453,13 @@ void obj_shade_fast(ObjectModel *model, Object *obj, f32 intensity) {
         GpuLight *gl = gpu_light_take(obj, model);
         if (gl != NULL) {
             // value = base + (n . dir) * base / 2^27
+            k5_shade_skip(obj, 0, 0, 0, 0, 0, 0); // (normals, not this memo's colours)
             gpu_light_set(model, obj, gl, dirX, dirY, dirZ, (float) base / 134217728.0f, (float) base);
             return;
         }
+    }
+    if (k5_shade_skip(obj, 1, base, dirX, dirY, dirZ, 0)) {
+        return; // P77 K5: the buffer holds this shade already
     }
     normals = model->normals;
     verts = obj->curVertData;
@@ -984,9 +1539,13 @@ void calc_dynamic_lighting_for_object_2(Object *obj, ObjectModel *model, s16 use
         GpuLight *gl = gpu_light_take(obj, model);
         if (gl != NULL) {
             // value = ambient + (n . dir) * diffuse / 2^28
+            k5_shade_skip(obj, 0, 0, 0, 0, 0, 0); // (normals, not this memo's colours)
             gpu_light_set(model, obj, gl, dirX, dirY, dirZ, (float) diffuse / 268435456.0f, (float) ambient);
             return;
         }
+    }
+    if (k5_shade_skip(obj, 2, ambient, diffuse, dirX, dirY, dirZ)) {
+        return; // P77 K5: the buffer holds this shade already
     }
     normals = model->normals;
     verts = obj->curVertData;

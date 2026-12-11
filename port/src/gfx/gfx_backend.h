@@ -487,6 +487,19 @@ void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned
 void gfxb_mesh_free(void *mesh);
 void gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *params, const GfxMeshPart *parts,
                       int numParts);
+/*
+ * P77 kart kit (DKR_KART_KIT, proposals/3ds-kart-kit-p77-plan.md): a mesh whose vertices are written again in place.
+ * gfxb_mesh_vertices is where they live (memory the GPU reads); after changing some, gfxb_mesh_written(mesh, first,
+ * count) makes the GPU see them (a data cache flush on the 3DS). A mesh may only be written while no frame still to be
+ * drawn uses it: the walk queues gfxb_kit_fence_call (its payload one unsigned int, the walk's frame number, never 0)
+ * after a frame's draws from such meshes, and gfxb_kit_done is the highest of those numbers whose frame the GPU has
+ * finished drawing (0 before any). Called from the walk's thread (gfxb_kit_done from any).
+ */
+GfxModelVertex *gfxb_mesh_vertices(void *mesh);
+void gfxb_mesh_written(void *mesh, int first, int count);
+void gfxb_kit_fence_call(void *payload);
+void gfxb_kit_flush(void); /* the slots written this frame out of the CPU cache, once (before the frame end) */
+unsigned int gfxb_kit_done(void);
 
 /*
  * Wave tiles drawn by waves.v.pica (P65 rank 3, DKR_WAVE_SHADER; gfx_waves.h): a draw whose GfxModelParams.pad[1] is
@@ -511,6 +524,26 @@ int gfxb_wave_shader_ok(void); // The wave program can draw (found in the blob, 
 void gfxb_model_mtx2(const float m[4][4]);
 void gfxb_model_mtx2_call(void *payload);
 int gfxb_model_mtx2_ok(void);
+
+/*
+ * P84 s7 #2 (DKR_KART_CHUNK, gfx_kart_kit.inc): a kit kart's draws in one call, in order, instead of a mesh draw each
+ * (and the second matrix's call before them). Same as gfxb_model_mtx2(mtx2) when hasMtx2, then gfxb_draw_meshes(state,
+ * params, &part, 1) for each draw; every draw's params share one matrix. The 3DS backend keeps the command words it
+ * wrote for a kart and copies them the next time the same draws come, patching the matrix rows (gpu_kart_chunk.inc).
+ * The _call form takes the head and its draws as a queued call's payload.
+ */
+#define GFX_KART_MAX_DRAWS 64
+typedef struct GfxKartDraw {
+    GfxDrawState state;
+    GfxModelParams params;
+    GfxMeshPart part;
+} GfxKartDraw;
+typedef struct GfxKartHead {
+    int numDraws, hasMtx2;
+    float mtx2[4][4];
+} GfxKartHead; // Followed by numDraws GfxKartDraw
+void gfxb_draw_kart(const GfxKartHead *head);
+void gfxb_draw_kart_call(void *payload);
 
 /* A model vertex the way the CPU path makes it, for backends without GPU vertex maths and for comparisons. */
 static inline void gfx_model_to_vertex(GfxVertex *out, const GfxModelVertex *in, const GfxModelParams *p) {
@@ -542,6 +575,27 @@ void gfxb_texture_free(GfxTexture *tex);
 /* Makes dst (a copy of src with another filter) draw from src's GPU copy instead of uploading its own. Both are freed
  * with gfxb_texture_free, together. */
 void gfxb_texture_share(GfxTexture *dst, const GfxTexture *src);
+/* P53 round 3 (DKR_LOAD_VRAM): at a level load's end, between frames on the backend's thread: every texture waiting to
+ * be copied to VRAM is copied now (gfx_c3d.c), not a few a frame in the race's first frames. Nothing to do elsewhere. */
+void gfxb_textures_to_vram_now(void);
+/* P85 (DKR_LOAD_VRAM_EARLY, with DKR_LOAD_VRAM_BATCH): at each of a level load's texture passes before its end, the
+ * backend starts GPU copies to VRAM of the textures uploaded so far, without waiting for them, so they run while the
+ * load goes on; gfxb_textures_to_vram_now waits for them once. Nothing to do elsewhere. */
+void gfxb_textures_to_vram_early(void);
+/* P85: the last level load's VRAM copies (gfx_c3d.c fills it; zero elsewhere), for the test run's "ld" cells. */
+typedef struct GfxLoadVram {
+    unsigned int us;          // The load end's copy step (gfxb_textures_to_vram_now), wall time
+    unsigned int copies;      // Textures copied to VRAM in the load (early ones included)
+    unsigned int early;       // Of them, started during the load (DKR_LOAD_VRAM_EARLY)
+    unsigned int jobs;        // GPU copy jobs (DKR_LOAD_VRAM_BATCH: textures next to each other in both go in one)
+    unsigned int kb;          // Their size
+    volatile int checkRan;    // DKR_LOAD_VRAM_CHECK: a load's copies compared, not yet reported in a race
+    int checkWrong;           // Textures whose VRAM copy differed
+} GfxLoadVram;
+extern GfxLoadVram gGfxLoadVram;
+/* The 3DS backend's totals since start-up, for the backend replay's "vram" check: textures copied, GPU jobs, started
+ * early, compared by DKR_LOAD_VRAM_CHECK, differing. Only in gfx_c3d.c. */
+void gfxb_load_vram_stats(unsigned int out[5]);
 
 /* A pixel (RGBA8888, R in the lowest byte) in a texture format's bits, and back the way the 3DS GPU widens them. */
 static inline unsigned int gfx_texel_encode(unsigned int c, int format) {

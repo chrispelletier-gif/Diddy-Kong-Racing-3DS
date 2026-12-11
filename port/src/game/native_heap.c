@@ -16,6 +16,9 @@
 #include "port.h"
 #include "plat/plat.h"
 
+u32 port_heap_lock(void);
+void port_heap_unlock(u32 flags);
+
 #define NATIVE_BLOCKS 128
 #define NATIVE_ALIGN 64
 /* Smaller allocations stay in the pool: a native block costs a registry slot and its own heap header. */
@@ -57,10 +60,25 @@ u32 port_native_heap_pool_size(void) {
     return (u32) kb * 1024;
 }
 
+/* Review F (finding 5): the registry (sBlocks, sCount, sBytes) is shared by the game thread and the background
+ * loader (thread30's menu track: waves_init -> mempool_alloc_big), so it is changed only under the heap lock
+ * (port_heap_lock, re-entrant: the pool's own sections may already hold it). The C heap call and the zeroing stay
+ * outside it. sNoLock is the host test's break (DKR_NATIVE_HEAP_TEST=2, rule K6). */
+static s32 sNoLock;
+static u32 heap_lock(void) {
+    return sNoLock ? 0 : port_heap_lock();
+}
+static void heap_unlock(u32 flags) {
+    if (!sNoLock) {
+        port_heap_unlock(flags);
+    }
+}
+
 /* A zeroed native block, or NULL (switch off, too small, no registry slot or no memory: the caller uses the pool). */
 void *port_native_heap_alloc(s32 size) {
     s32 i;
-    u8 *raw;
+    u8 *raw, *data;
+    u32 flags;
     if (!port_native_heap_on() || size < NATIVE_MIN_SIZE || sCount >= NATIVE_BLOCKS) {
         return NULL;
     }
@@ -69,12 +87,19 @@ void *port_native_heap_alloc(s32 size) {
         plat_log("native heap: no memory for %d KB, using the pool", (int) (size / 1024));
         return NULL;
     }
-    for (i = 0; sBlocks[i].raw != NULL; i++) {
+    data = (u8 *) (((uintptr_t) raw + NATIVE_ALIGN - 1) & ~(uintptr_t) (NATIVE_ALIGN - 1));
+    bzero(data, (size_t) size);
+    flags = heap_lock();
+    for (i = 0; i < NATIVE_BLOCKS && sBlocks[i].raw != NULL; i++) {
+    }
+    if (i == NATIVE_BLOCKS) { // Another thread took the last slot since the check above
+        heap_unlock(flags);
+        plat_free(raw);
+        return NULL;
     }
     sBlocks[i].raw = raw;
-    sBlocks[i].data = (u8 *) (((uintptr_t) raw + NATIVE_ALIGN - 1) & ~(uintptr_t) (NATIVE_ALIGN - 1));
+    sBlocks[i].data = data;
     sBlocks[i].size = (u32) size;
-    bzero(sBlocks[i].data, (size_t) size);
     sCount++;
     sBytes += (u32) size;
     if (sBytes > sPeakBytes) {
@@ -83,25 +108,41 @@ void *port_native_heap_alloc(s32 size) {
     if ((u32) sCount > sPeakCount) {
         sPeakCount = (u32) sCount;
     }
-    return sBlocks[i].data;
+    heap_unlock(flags);
+    return data;
 }
 
 /* Frees the native block that starts at address, if there is one. Returns whether there was. */
 s32 port_native_heap_free(const void *address) {
     s32 i;
+    u8 *raw = NULL;
+    u32 flags;
     if (sCount == 0 || address == NULL) {
         return FALSE;
     }
+    flags = heap_lock();
     for (i = 0; i < NATIVE_BLOCKS; i++) {
         if (sBlocks[i].raw != NULL && sBlocks[i].data == (const u8 *) address) {
+            raw = sBlocks[i].raw;
             sBytes -= sBlocks[i].size;
             sCount--;
-            plat_free(sBlocks[i].raw);
             bzero(&sBlocks[i], sizeof(sBlocks[i]));
-            return TRUE;
+            break;
         }
     }
-    return FALSE;
+    heap_unlock(flags);
+    if (raw == NULL) {
+        return FALSE;
+    }
+    plat_free(raw);
+    return TRUE;
+}
+
+/* Host test hook (host_main.c DKR_NATIVE_HEAP_TEST, review F): turns the switch on and, for the break (rule K6), the
+ * registry's lock off. */
+void port_native_heap_test_setup(s32 noLock) {
+    sOn = 1;
+    sNoLock = noLock;
 }
 
 /* For the load log line: native blocks live now, their size, and the most there have been at once. */

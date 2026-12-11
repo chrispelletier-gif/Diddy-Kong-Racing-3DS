@@ -320,6 +320,24 @@ controls) work there, as do these renderer switches:
   1 pixel in 2 of 112 frames differs from the CPU path (rounding). `DKR_KART_MTX2_CHECK=1` (test builds; turns it on)
   makes every corner again with its own load's matrix and compares (chk cells; log `kart two-matrix check: N draws
   compared, M wrong`); `=2` (rule K6) puts one corner on the other matrix once and must report 1 wrong
+- `DKR_KART_KIT=1` (roadmap P77, off by default; proposals/3ds-kart-kit-p77-plan.md, step 0 results in
+  3ds-kart-kit-p77-step0-results.md): the kart kit. A racer's opaque pass (render_mesh) is one record
+  (`PORT_KART_TAG`: the model, its vertex buffer, start, override, light and each batch's material id) instead of a
+  record a batch. The walk keeps, per racer model, a plan (corners and index lists laid out part by part, parts =
+  neighbouring batches of one material) and, per racer, three backend meshes as GPU-resident vertex slots
+  (`gfxb_mesh_vertices` / `gfxb_mesh_written`). A slot is rewritten only when the racer's vertices changed (live write
+  count, `port_kart_stamp_now`) and only after the GPU finished the frame that last drew it (`gfxb_kit_fence_call` /
+  `gfxb_kit_done`); unchanged karts skip the ring copy and the gathered vertex reads. Heads go by the two-matrix program
+  (it turns `DKR_KART_MTX2` on, and kart batching, kept pieces and kart stamps off). A kart past the guard band, with a
+  material not yet captured, or without a free slot is drawn the old way that frame. `=3` adds K5: a racer's shade is
+  skipped when its animation didn't move and its light inputs are the same as last time. Host: pixel-identical to
+  `DKR_KART_MTX2=1` on Whale Bay, Jungle Falls, Windmill Plains and EverFrost Peak (kit 1 and 3). Logs `kart kit
+  (DKR_KART_KIT n): ...` every 600 frames (karts drawn, slot writes, the old way and why) and `kart kit K5 ...`. Plans
+  take ~75 KB and the slots' plan pool 160 KB from the heap only with the kit on. `DKR_KART_KIT_CHECK=1` (test builds;
+  turns the kit on) compares every kit kart's slot with corners made the old way and the plan's lists with the tables
+  (chk "kart kit"); with `DKR_KART_KIT=3` it also runs each skipped shade and compares the colours (chk "kart kit
+  shade"). `=2` (rule K6) draws one changed kart a race from its old slot (must report 1 wrong); `=3` takes one shade
+  with changed inputs as a skip a race (must report "kart kit shade" wrong). Test run > Bench 24: kart kit.
 - `DKR_SPLIT_LINES=1` (roadmap P66, off by default: the two-core renderer's queue hands its head to the backend every
   `DKR_SPLIT_PUBLISH_KB` (default 2; 0 = every record, as before) instead of after every record, the walk reads the
   backend's tail only when its copy says the queue is short of room, and the backend reads the head only when it has
@@ -335,7 +353,8 @@ controls) work there, as do these renderer switches:
   `slim shaders: N program switches, N slim track draws ...` every 600 frames; `track_slim.txt` on the SD card holds
   its hang marker (`testing` until 30 frames drew, then `passed`; a start that finds `testing` leaves it off))
 - `DKR_PROG_SWITCH` (2026-11-24, Old 3DS switch bench race 19 froze with `DKR_TRACK_SLIM`;
-  proposals/3ds-race19-slim-freeze-plan.md; off by default): how a mid-frame switch between the model programs
+  proposals/3ds-race19-slim-freeze-plan.md; `1` by default since 2026-12-01, after Old 3DS Bench 24 froze at its
+  two-matrix row with `0`): how a mid-frame switch between the model programs
   (transform, slim track, waves, two-matrix; and the sprite table's) is written. `0` as before, citro3d's whole program
   set-up right after the previous draw; `1` light: only the entry point, constants and bool uniforms (the programs
   share one DVLP and their outputs, checked at start-up: log `program switch: light for track 1, ...`); `2` the command
@@ -566,6 +585,19 @@ the first line left out when a test run's status needs the room. In the draw mix
 `renderer walk on this core`, so `menus/other` is the game's own work. `DKR_PROF_CORES=0` gives the view before
 (`game CPU` / `renderer CPU`, the walk counted with the scene in the graph and with the kind in the draw mix).
 
+The PROFILER page by core (`DKR_PROF_CORE_PAGE`, 2026-12-02; on by default on an Old 3DS, off on a New 3DS). Before it,
+an uncapped run showed the game line "over 100%" with the renderer "60-80% idle": the per cents were of the cap's budget
+(16.7 ms with the cap lifted), the `render` line was the display list walk (which runs on core 0, inside the game line
+as `+ renderer on this core`), and both idle numbers were core 0's. Now the per cents are of the real frame (the
+header reads `time a frame 30.4 ms (60 fps budget 16.7):`), and with the two-core renderer the `render` line is
+`core 1 <ms> <%> backend <ms> sound <ms>` (the backend and the sound callback there, `DKR_NDSP_CORE 1`, as the core
+window and `autorun_cores.txt` count it), the walk's texture loads move to the `+ renderer on this core` line, and the
+last line reads `wait: game <ms> GPU <ms>, idle core 0/1 <%>/<%>` (core 1's idle is worked out from its busy time: it
+has no idle meter). The renderer core in the limit and in `spare ms` (`core 1` there) then includes the sound callback.
+Display only. `DKR_PROF_CORE_PAGE=0` gives the page before. CI's `DKR_PROF_CORE1_TEST=1` feeds a made-up race to the
+page and the core window and checks their core 1 is the same, then leaves the sound out on purpose (rule K6) and
+checks that the mismatch is reported.
+
 CPU counters and the timings beside them (roadmap P56, 2026-11-19). `DKR_PMU=1` in `env.txt` (debug builds, off by
 default) reads the ARM11's own performance counters once a frame on the game's core and, when it is another core, on
 the renderer's (`port/3ds/pmu_3ds.c`): cycles, the cycles the core waited for instructions (the fetch stall, which
@@ -628,6 +660,16 @@ skipped material the old way too and logs `material once check: N skipped, M wou
 the results' `checks_wrong` and is dropped as before); `=2` also frees, every 30th frame, a texture of a material
 already checked in that frame, as an eviction mid-frame would, so the check has something to catch.
 
+Materials in lists that are never run (2026-12-01, fix for pause menu letters missing on an Old 3DS): a native
+material is captured once, in the display list being built, and then taken as known to the renderer. Around a level
+load the game throws its list away or ends it at the top and writes the rest of the frame after the end, so a capture
+there never reached the renderer, which drew that material id with what it held before (another texture: "OPT ONS").
+`DKR_NMAT_DROPPED` (default 1, `0` the old way) notes each frame's captures and has those in a list the renderer won't
+run made again at their next use (log: `materials: N captures in a list the renderer won't run`).
+`DKR_NMAT_DROPPED_CHECK=1` (test builds) counts every capture the game sent against the captures the renderer ran and
+logs `material check: N captures compared, M never run by the renderer` (a wrong one counts in `checks_wrong`); `=2`
+breaks it on purpose (rule K6): the fix off, and once a race one capture left unrun, so it must report wrong ones.
+
 ### Live monitor
 
 While the readout is on, the bottom screen is a live monitor: a graph of the last 158 frames (the newest on the
@@ -652,6 +694,27 @@ line too long for the page wraps at a space onto the next row (indented by 2) ra
 status shows the bench row's whole name; when the page runs out of rows the graph's key gives way first. The host
 build checks this (`DKR_PROF_TERM_CHECK=1 port/build/host/dkr`, run by CI): every page, with the longest status of
 each kind of run, on both consoles' layouts, must fit with no line lost.
+
+The profiler's page 1 (`DKR_PROF_VERDICT`, default 1, 2026-12-02; owner's ask: say what we learn and what to work on
+next). Four pages: PROFILER, CORES (the page above, without the test run's status, so its spare, CPU and graph key lines
+always show), DRAW KINDS and OBJECTS. Page 1 answers, in this order: how fast against the target (`41.8 fps, aim 60:
+held back by core 1`, or `57.9 of 60 fps` within 10% of it), which part was the slowest how often, a bar per part
+(game core, core 1 on an Old 3DS or core 2 on a New 3DS, GPU: busy ms a frame, the bar's full width 1.5 budgets, a white
+line at the budget, the limit in gold), what to cut to reach the target (or the spare time when nothing is over), each
+part's three biggest costs (`top:`; the game core: logic, walk, build, sound; core 1: the backend by record type and the
+sound callback; core 2: the draw kinds; the GPU: fill, lists, copy), on a switch bench row the race so far against the
+usual race on the same track (`vs usual:`, negative is faster), then the checks, hitches and loads and the test run's
+status. When the status needs rows the checks row gives way first, then the other parts' top rows. A check gone wrong
+replaces the verdict (`CHECK FAILED: <check>`): numbers from a broken run mislead. `DKR_PROF_VERDICT=0` gives the three
+pages before.
+
+`DKR_PROF_SORT_LIMIT` (default 1) sorts DRAW KINDS and OBJECTS by the limit's column (game core: `bld` / `logic`; core 1
+or 2: `rdp`; GPU: `tris`), draws that column's head in gold and says so on a last row. `DKR_PROF_VERDICT_CHECK=1` (test
+builds) compares page 1's three bars once a second with the core counters of the same second (a mismatch goes to the
+self-checks; 2 leaves core 1's sound callback out on purpose, rule K6). Host checks run by CI:
+`DKR_PROF_TERM_CHECK=1` covers page 1 in every case on both consoles (and fails on purpose with the verdict one column
+too long), `DKR_PROF_VERDICT_TEST=1` checks page 1's rules against hand-worked answers (and fails on purpose with the
+limit picked by the smallest busy time and core 1's sound left out).
 
 A page flip and the once-a-second update redraw the readout from a cache of its panels (`DKR_BS_PANEL_CACHE`, default
 1): the background, the panels, the graph's dim fill and its 60/30 fps labels are drawn once per look, and each redraw

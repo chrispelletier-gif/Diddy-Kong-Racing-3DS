@@ -51,6 +51,25 @@ SCENARIOS = [
         "save": "eeprom_complete.bin",
         "env": {"DKR_INPUT": "INPUT"},
     },
+    {
+        # P75 U3 (the remote share check): the Old 3DS bench's four tracks, 300 race frames each. Only with --only.
+        "name": "bench-tracks",
+        "about": "Whale Bay, Jungle Falls, Windmill Plains and EverFrost Peak, 10 s of AI racing each",
+        "frames": 450 + (10 * 30 + 30) * 4,
+        "every": 15,
+        "optional": True,
+        "env": {"DKR_WARP": "8,29,20,13", "DKR_WARP_SECONDS": "10"},
+    },
+    {
+        # P79 (leftover records): the tracks with the most of them, 300 race frames each. Only with --only.
+        "name": "leftover-tracks",
+        "about": "Whale Bay and Pirate Lagoon (waves), Walrus Cove and Everfrost Peak (snow), Jungle Falls, "
+                 "Spaceport Alpha, 10 s of AI racing each",
+        "frames": 450 + (10 * 30 + 30) * 6,
+        "every": 15,
+        "optional": True,
+        "env": {"DKR_WARP": "8,4,6,13,29,15", "DKR_WARP_SECONDS": "10"},
+    },
 ]
 
 # Levels for the "levels" scenario (ASSET_LEVEL_* ids).
@@ -172,7 +191,7 @@ def main():
     head_env = dict(item.split("=", 1) for item in args.head_env)
 
     prepare_scenarios()
-    scenarios = SCENARIOS
+    scenarios = [s for s in SCENARIOS if not s.get("optional")]
     if args.only:
         names = args.only.split(",")
         scenarios = [s for s in SCENARIOS if s["name"] in names]
