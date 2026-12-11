@@ -63,6 +63,8 @@ typedef struct RawBlock {
     float su0, sv0, su1, sv1; // bind_texture's texture coordinate scales
     const C3D_Tex *tex[2];    // The textures bound (the white one for none)
     u32 texWords[2][6];       // Their words C3Di_SetTex reads, when the block was made
+    u16 gid[12];              // P84 A (DKR_RAW_GROUPS): each settings group's run (RAW_GROUP_NONE: none), see below
+    u8 grouped;               // The block was made group by group (its gid are valid)
 } RawBlock;
 _Static_assert(offsetof(C3D_Tex, lodParam) == 20, "C3D_Tex's first six words are what C3Di_SetTex reads");
 
@@ -118,6 +120,75 @@ static inline int raw_tex_same(const RawBlock *b, const GfxDrawState *state) {
     return 1;
 }
 
+/*
+ * P84 A (DKR_RAW_GROUPS, default 0 until the Old 3DS bench): a block is written whole whenever a draw's state differs
+ * from the last draw's, ~102 words, though most such draws (a kart's parts, sprites) differ only in a texture: ~10-20
+ * of them. The Old 3DS has no second-level cache, so each 32-byte line written to the command list (and read from the
+ * block pool) is a trip to main memory; with the uniforms and the draw words that was ~160 words a draw (backend
+ * replay, Old 3DS bench tracks: 167.7), "state" 1.2 of the 5.1 ms of model/mesh draws on a Whale Bay frame.
+ *
+ * With groups on, raw_make writes the block's settings group by group, in citro3d's own order (C3Di_UpdateContext:
+ * scissor, effect, each texture unit with the unit enables and cache clear after it, the combiner buffer and fog
+ * colour, the six combiner stages), and keeps each group's run once in a group pool (the same words get the same id,
+ * whichever blocks have them). The GPU then gets only the groups whose id differs from the one it last got, as the
+ * citro3d state cache (P4) wrote only changed groups before raw words; when a texture unit is written, the effect
+ * group is written before it too (the Crescent Island hang, 2026-10-22: texture words right after a draw). Every
+ * draw that must have all its settings (forget_gpu_state: the frame's first draw, a draw written twice, anything after
+ * citro3d wrote settings) gets the whole block as before, and raw_again repeats the whole block. Not for a New 3DS:
+ * every draw is written whole and twice there (DKR_REWRITE 2), and a block made by groups has the texture unit enables
+ * once per unit, so groups only add words (backend replay: 235.5 -> 247.5 a draw), and the switch is ignored there.
+ * Old 3DS replay (bench tracks, 590 frames): 167.7 -> 135.9 words a draw, 60% of draws by groups, the registers at
+ * every one of 83,943 draws the same as with whole blocks; the check 50,351 checked 0 wrong, broken 41 wrong.
+ *
+ * DKR_RAW_GROUPS_CHECK=1 (not in release builds): a register file of what the raw words have set (sRawGpu) is kept
+ * from each whole block and each group run written; after a draw's groups, every register the whole block sets must
+ * hold the block's value there. A difference is logged and counted ("raw settings groups" in the checks). =2 breaks
+ * it on purpose (rule K6): a change of the first combiner stage alone is not written, which the check must report.
+ */
+#define RAW_GROUP_KINDS 12
+#define RAW_GROUP_NONE 0xFFFFu
+#define RAW_GROUPS_MAX 2048
+#define RAW_GPOOL_WORDS 32768
+enum { RG_SCISSOR, RG_EFFECT, RG_TEX0, RG_TEX1, RG_TEX2, RG_TEXENVBUF, RG_TEXENV0 };
+static const u32 sRawGroupFlags[RAW_GROUP_KINDS] = {
+    1u << 7, 1u << 4, 1u << 23, 1u << 24, 1u << 25, 1u << 9, 1u << 26, 1u << 27, 1u << 28, 1u << 29, 1u << 30, 1u << 31,
+};
+typedef struct RawGroup {
+    u32 pool;  // First word in sRawGPool
+    u16 words;
+    s16 next;  // Next in its hash chain
+    u32 hash;
+} RawGroup;
+static int sRawGroups;        // DKR_RAW_GROUPS
+static int sRawGroupsCheck;   // DKR_RAW_GROUPS_CHECK
+static RawGroup *sRawGroupTab;
+static u32 *sRawGPool;
+static s16 sRawGHeads[RAW_BUCKETS];
+static int sRawGUsed;
+static u32 sRawGPoolUsed;
+static u16 sRawGLast[RAW_GROUP_KINDS]; // The group runs the GPU last got (valid while sRawLast != NULL)
+static struct {
+    unsigned int deltas, groupsWritten, groupsSkipped, words, checked, wrong;
+} sRawGStats;
+
+#ifndef PORT_RELEASE
+static void raw_gpu_whole(const u32 *w, u32 n);
+/* DKR_RAW_GROUPS_CHECK: the registers the raw words have set, as the GPU has them. */
+static u32 sRawGpu[0x400];
+static u8 sRawGpuSet[0x400];
+#endif
+static void raw_emit_groups(const RawBlock *b);
+
+static void __attribute__((noinline, cold)) raw_groups_flush(void) {
+    int i;
+    for (i = 0; i < RAW_BUCKETS; i++) {
+        sRawGHeads[i] = -1;
+    }
+    sRawGUsed = 0;
+    sRawGPoolUsed = 0;
+    sKcEpoch++; // P84 s7 #2: kept kart words name group runs
+}
+
 static void raw_flush(void) {
     int i;
     for (i = 0; i < RAW_BUCKETS; i++) {
@@ -127,6 +198,34 @@ static void raw_flush(void) {
     sRawPoolUsed = 0;
     sRawLast = NULL;
     sRawStats.flushes++;
+    raw_groups_flush(); // (blocks hold group ids)
+}
+
+/* The id of a group run (kept in the group pool if it is new); RAW_GROUP_NONE when there is no room. */
+static u16 raw_group_id(const u32 *w, u32 n) {
+    u32 h = n * 0x9E3779B1u, i;
+    int g;
+    for (i = 0; i < n; i++) {
+        h = (h ^ w[i]) * 0x9E3779B1u;
+    }
+    for (g = sRawGHeads[h & (RAW_BUCKETS - 1)]; g >= 0; g = sRawGroupTab[g].next) {
+        const RawGroup *r = &sRawGroupTab[g];
+        if (r->hash == h && r->words == n && same_words(sRawGPool + r->pool, w, n)) {
+            return (u16) g;
+        }
+    }
+    if (sRawGUsed == RAW_GROUPS_MAX || sRawGPoolUsed + n > RAW_GPOOL_WORDS) {
+        return RAW_GROUP_NONE;
+    }
+    g = sRawGUsed++;
+    sRawGroupTab[g].pool = sRawGPoolUsed;
+    sRawGroupTab[g].words = (u16) n;
+    sRawGroupTab[g].hash = h;
+    sRawGroupTab[g].next = sRawGHeads[h & (RAW_BUCKETS - 1)];
+    sRawGHeads[h & (RAW_BUCKETS - 1)] = (s16) g;
+    memcpy(sRawGPool + sRawGPoolUsed, w, n * 4);
+    sRawGPoolUsed += n;
+    return (u16) g;
 }
 
 static void PLAT_COLD raw_build_draw_words(void) {
@@ -159,6 +258,29 @@ static void PLAT_COLD raw_read_switches(void) {
     sRawCheck = plat_switch("DKR_RAW_REGS_CHECK", 0);
 #endif
     sRawStereo = plat_switch("DKR_RAW_STEREO", 0) != 0;
+    // P84 A: settings written group by group (default 0 until the Old 3DS bench decides)
+    sRawGroups = plat_switch("DKR_RAW_GROUPS", 0) != 0 && plat_old_3ds();
+#ifndef PORT_RELEASE
+    sRawGroupsCheck = plat_switch("DKR_RAW_GROUPS_CHECK", 0);
+    if (sRawGroupsCheck && plat_old_3ds()) {
+        sRawGroups = 1; // (the check turns the groups on itself)
+        memset(sRawGpuSet, 0, sizeof(sRawGpuSet));
+    }
+#endif
+    if (sRawGroups && sRawGroupTab == NULL) {
+        sRawGroupTab = malloc(sizeof(RawGroup) * RAW_GROUPS_MAX);
+        sRawGPool = malloc(sizeof(u32) * RAW_GPOOL_WORDS);
+        if (sRawGroupTab == NULL || sRawGPool == NULL) {
+            free(sRawGroupTab);
+            free(sRawGPool);
+            sRawGroupTab = NULL;
+            sRawGPool = NULL;
+            plat_log("raw settings groups: no memory for the group pool, left off");
+        }
+    }
+    if (sRawGroupTab == NULL) {
+        sRawGroups = 0;
+    }
     if (sRawWanted && sRawBlocks == NULL && !sRawNoRoom) {
         sRawBlocks = malloc(sizeof(RawBlock) * RAW_BLOCKS);
         sRawPool = malloc(sizeof(u32) * RAW_POOL_WORDS);
@@ -189,6 +311,12 @@ static void PLAT_COLD raw_log_stats(void) {
              sRawStats.draws, sRawStats.hits, sRawStats.made, sRawStats.uncached, sRawStats.declined,
              sRawStats.emitted, sRawStats.words, sRawStats.lut, sRawStats.unifs, sRawStats.flushes,
              sRawStats.stale, sRawStats.checked, sRawStats.differ);
+    if (sRawGroups) {
+        plat_log("raw settings groups: %u draws by groups, %u groups written (%u words), %u skipped, %u kept; "
+                 "checked %u, %u wrong%s",
+                 sRawGStats.deltas, sRawGStats.groupsWritten, sRawGStats.words, sRawGStats.groupsSkipped, sRawGUsed,
+                 sRawGStats.checked, sRawGStats.wrong, sRawGroupsCheck == 2 ? " (broken on purpose)" : "");
+    }
 }
 
 /* At the end of gfxb_start_frame: whether this frame's draws are raw, and whether the blocks still hold. */
@@ -229,10 +357,17 @@ static void raw_frame_start(void) {
 
 /* Writes citro3d's pending groups (and its uniform scan) when there may be any, so that they land before the raw
  * words that follow and never after them. */
+static void __attribute__((noinline, cold)) raw_sync_now(void) {
+    if (sRawGroups && (__C3D_Context.flags & C3D_SETTINGS_FLAGS)) {
+        sRawLast = NULL; // P84 A: citro3d writes settings now, so the GPU's groups are no longer known
+    }
+    C3Di_UpdateContext();
+    sRawSynced = 1;
+}
+
 static inline void raw_sync(void) {
     if (__builtin_expect(!sRawSynced || (__C3D_Context.flags & ~(u32) (C3D_FLAG_ACTIVE | C3D_FLAG_DRAW_USED)), 0)) {
-        C3Di_UpdateContext();
-        sRawSynced = 1;
+        raw_sync_now();
     }
 }
 
@@ -304,15 +439,44 @@ static RawBlock *__attribute__((noinline)) raw_make(const GfxDrawState *state, c
                                                      float *sv0, float *su1, float *sv1) {
     RawBlock *b;
     u32 from, words;
-    int i;
+    u16 gid[RAW_GROUP_KINDS];
+    int i, grouped = 0;
     raw_sync(); // Whatever citro3d has pending goes before the block, not into it
+    if (sRawGroups && (sRawGUsed > RAW_GROUPS_MAX - RAW_GROUP_KINDS ||
+                       sRawGPoolUsed > RAW_GPOOL_WORDS - RAW_MAX_WORDS)) {
+        raw_flush(); // The group pool is full: start both again
+    }
     forget_gpu_state();
     sRawCapturing = 1;
     set_all_state(state, su0, sv0, su1, sv1);
     sRawCapturing = 0;
     __C3D_Context.flags &= ~C3D_FLAG_FOG_LUT; // The fog table is written by itself (raw_fog_lut)
     from = gpuCmdBufOffset;
-    C3Di_UpdateContext();
+    if (sRawGroups) {
+        // P84 A: group by group in citro3d's order (their runs, end to end, are the block)
+        u32 all = __C3D_Context.flags, rest = all & ~(u32) C3D_SETTINGS_FLAGS;
+        int k;
+        grouped = 1;
+        for (k = 0; k < RAW_GROUP_KINDS; k++) {
+            u32 at = gpuCmdBufOffset;
+            gid[k] = RAW_GROUP_NONE;
+            if (!(all & sRawGroupFlags[k])) {
+                continue;
+            }
+            __C3D_Context.flags = rest | sRawGroupFlags[k];
+            C3Di_UpdateContext();
+            rest = __C3D_Context.flags & ~(u32) C3D_SETTINGS_FLAGS;
+            if (gpuCmdBufOffset == at) {
+                continue; // (a texture unit with nothing bound)
+            }
+            gid[k] = ((gpuCmdBufOffset - at) & 1) ? RAW_GROUP_NONE : raw_group_id(gpuCmdBuf + at, gpuCmdBufOffset - at);
+            grouped &= gid[k] != RAW_GROUP_NONE;
+        }
+        __C3D_Context.flags = rest;
+        C3Di_UpdateContext(); // Anything else marked (nothing, normally)
+    } else {
+        C3Di_UpdateContext();
+    }
     words = gpuCmdBufOffset - from;
     if (state->fogEnabled && fog_mode() == FOG_PIXEL) {
         raw_fog_lut(state);
@@ -320,12 +484,27 @@ static RawBlock *__attribute__((noinline)) raw_make(const GfxDrawState *state, c
     sGpu.known = 0; // sGpu describes citro3d's copy, which later blocks leave behind
     sRawAgain = gpuCmdBuf + from; // Still there for raw_again, whether kept or not
     sRawAgainWords = words;
+    if (sRawGroups) {
+        // The GPU has all of this state now: these are its groups (none known if a run wasn't kept)
+        for (i = 0; i < RAW_GROUP_KINDS; i++) {
+            sRawGLast[i] = grouped ? gid[i] : RAW_GROUP_NONE;
+        }
+#ifndef PORT_RELEASE
+        if (sRawGroupsCheck) {
+            raw_gpu_whole(gpuCmdBuf + from, words);
+        }
+#endif
+    }
     if (words == 0 || words > RAW_MAX_WORDS || (words & 1)) {
         sRawStats.uncached++;
         return NULL;
     }
     if (sRawUsed == RAW_BLOCKS || sRawPoolUsed + words > RAW_POOL_WORDS) {
-        raw_flush();
+        raw_flush(); // (the group pool too: this block's groups are lost, so it is kept whole only)
+        grouped = 0;
+        for (i = 0; i < RAW_GROUP_KINDS; i++) {
+            sRawGLast[i] = RAW_GROUP_NONE;
+        }
     }
     b = &sRawBlocks[sRawUsed];
     memcpy(b->key, key, sizeof(b->key));
@@ -344,6 +523,8 @@ static RawBlock *__attribute__((noinline)) raw_make(const GfxDrawState *state, c
     }
     memcpy(sRawPool + sRawPoolUsed, gpuCmdBuf + from, words * 4);
     sRawPoolUsed += words;
+    memcpy(b->gid, gid, sizeof(b->gid));
+    b->grouped = (u8) grouped;
     b->next = sRawHeads[hash];
     sRawHeads[hash] = (s16) sRawUsed;
     sRawUsed++;
@@ -424,6 +605,82 @@ static void PLAT_COLD __attribute__((noinline)) raw_check(const RawBlock *b, con
 }
 #endif
 
+#ifndef PORT_RELEASE
+
+/* A whole block was written: the GPU has its registers (and earlier ones it doesn't set). */
+static void PLAT_COLD raw_gpu_whole(const u32 *w, u32 n) {
+    u32 r;
+    raw_regs(w, n, sRawRegA, sRawSetA);
+    for (r = 0; r < 0x400; r++) {
+        if (sRawSetA[r]) {
+            sRawGpu[r] = sRawRegA[r];
+            sRawGpuSet[r] = 1;
+        }
+    }
+}
+
+/* After a draw's groups: every register the whole block sets must hold the block's value. */
+static void PLAT_COLD __attribute__((noinline)) raw_gpu_check(const RawBlock *b) {
+    u32 r;
+    int wrong = 0;
+    raw_regs(sRawPool + b->pool, b->words, sRawRegB, sRawSetB);
+    for (r = 0; r < 0x400; r++) {
+        if (!sRawSetB[r] || r == GPUREG_TEXUNIT_CONFIG) {
+            continue; // (the unit enables and cache clear: masked writes, written with every texture group)
+        }
+        if (!sRawGpuSet[r] || sRawGpu[r] != sRawRegB[r]) {
+            if (sRawGStats.wrong + wrong < 8) {
+                plat_log("raw settings groups check: frame %d draw %u: register 0x%03x is %s0x%08lx, block 0x%08lx",
+                         sFrameCount, sRawStats.draws, (unsigned) r, sRawGpuSet[r] ? "" : "(unset) ",
+                         (unsigned long) sRawGpu[r], (unsigned long) sRawRegB[r]);
+            }
+            wrong = 1;
+        }
+    }
+    sRawGStats.checked++;
+    sRawGStats.wrong += wrong;
+    plat_check_report("raw settings groups", wrong);
+}
+#endif
+
+/* P84 A: the block's groups that differ from what the GPU last got, in citro3d's order; a texture unit's run brings
+ * the effect group before it (see above). */
+static void __attribute__((noinline)) raw_emit_groups(const RawBlock *b) {
+    int k, tex = 0;
+    for (k = RG_TEX0; k <= RG_TEX2; k++) {
+        tex |= b->gid[k] != RAW_GROUP_NONE && b->gid[k] != sRawGLast[k];
+    }
+    for (k = 0; k < RAW_GROUP_KINDS; k++) {
+        u16 g = b->gid[k];
+        const RawGroup *r;
+        if (g == RAW_GROUP_NONE || (g == sRawGLast[k] && !(k == RG_EFFECT && tex))) {
+            sRawGStats.groupsSkipped += g != RAW_GROUP_NONE;
+            continue;
+        }
+#ifndef PORT_RELEASE
+        if (__builtin_expect(sRawGroupsCheck == 2, 0) && k == RG_TEXENV0 && sRawGLast[k] != RAW_GROUP_NONE && !tex) {
+            continue; // Broken on purpose (K6): a change of the first combiner stage alone is not written
+        }
+#endif
+        r = &sRawGroupTab[g];
+        memcpy(raw_words(r->words), sRawGPool + r->pool, r->words * 4);
+#ifndef PORT_RELEASE
+        if (sRawGroupsCheck) {
+            raw_gpu_whole(sRawGPool + r->pool, r->words);
+        }
+#endif
+        sRawGLast[k] = g;
+        sRawGStats.groupsWritten++;
+        sRawGStats.words += r->words;
+    }
+    sRawGStats.deltas++;
+#ifndef PORT_RELEASE
+    if (sRawGroupsCheck) {
+        raw_gpu_check(b);
+    }
+#endif
+}
+
 /*
  * set_all_state's raw way (DKR_RAW_REGS). Returns 0 to leave the draw to citro3d (inside a block being made, the
  * colour fill's clamped scissor, the alpha diagnostic). A block is written unless it is the one the GPU has from the
@@ -478,7 +735,21 @@ static int __attribute__((noinline)) raw_set_all_state(const GfxDrawState *state
     sRawAgainWords = b->words;
     if (b != sRawLast) {
         raw_sync();
-        raw_emit(b);
+        if (sRawGroups && sRawLast != NULL && b->grouped && sRawGLast[RG_EFFECT] != RAW_GROUP_NONE) {
+            raw_emit_groups(b); // P84 A: only the groups that changed
+        } else {
+            raw_emit(b);
+            if (sRawGroups) {
+                for (i = 0; i < RAW_GROUP_KINDS; i++) {
+                    sRawGLast[i] = b->grouped ? b->gid[i] : RAW_GROUP_NONE;
+                }
+#ifndef PORT_RELEASE
+                if (sRawGroupsCheck) {
+                    raw_gpu_whole(sRawPool + b->pool, b->words);
+                }
+#endif
+            }
+        }
         sRawLast = b;
         sGpu.known = 0; // citro3d's copy no longer matches the GPU (a later draw on citro3d sets everything)
     }
@@ -509,6 +780,9 @@ static void raw_emit_uniforms(unsigned changed) {
             if (changed & (1u << u)) {
                 const u32 *v = (const u32 *) C3D_FVUnif[GPU_VERTEX_SHADER][sUnifLoc[u]].c;
                 u32 *p = raw_words(8);
+                if (__builtin_expect(sKcCap, 0) && (u <= UNIF_CAMOFF || u == UNIF_LIGHT)) {
+                    kc_note_words(u <= UNIF_CAMOFF ? u : KC_SRC_LIGHT, p); // P84 s7 #2: patched when copied
+                }
                 p[0] = 0x80000000u | (u32) sUnifLoc[u];
                 p[1] = GPUCMD_HEADER(0, 0xF, GPUREG_VSH_FLOATUNIFORM_CONFIG);
                 p[2] = v[0];
@@ -531,10 +805,21 @@ static void __attribute__((noinline)) raw_draw_elements(int count, const u16 *in
     }
     raw_sync();
     p = raw_words(30);
+    if (__builtin_expect(sKcCap, 0)) {
+        kc_note_words(KC_SRC_IBO, p); // P84 s7 #2: the kart's slot meshes change from frame to frame
+    }
     memcpy(p, sRawDrawWords, sizeof(sRawDrawWords));
     p[4] = (pa - 0x18000000u) | (1u << 31); // GPUREG_INDEXBUFFER_CONFIG: offset, 16-bit indices
     p[6] = (u32) count;                     // GPUREG_NUMVERTICES
     __C3D_Context.flags |= C3D_FLAG_DRAW_USED;
+}
+
+/* For the backend replay: P84 A's counts. */
+void gfxb_raw_group_stats(unsigned int *deltas, unsigned int *words, unsigned int *checked, unsigned int *wrong) {
+    *deltas = sRawGStats.deltas;
+    *words = sRawGStats.words;
+    *checked = sRawGStats.checked;
+    *wrong = sRawGStats.wrong;
 }
 
 /* For the backend replay (port/host/c3d_replay): the raw path's counts. */

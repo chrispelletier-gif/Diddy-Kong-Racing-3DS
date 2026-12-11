@@ -25,12 +25,22 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          and uniforms must be the same at every draw, the light run must write no program set-up register (GEOSTAGE,
          VSH_COM_MODE, outmaps, ...) after the first draw of a frame, and the light switch broken on purpose
          (DKR_PROG_SWITCH_BREAK=1, rule K6: no entry point) must be reported.
+  kart   (once the backend has DKR_KART_CHUNK, P84 s7 #2) the bench tracks recorded as an Old 3DS with each kit kart
+         as one call (DKR_KART_CHUNK=1 DKR_KART_ONE_PROG=1), replayed with chunks kept and copied (=1) and drawn the
+         chunk way but never copied (=2): every draw's command words and registers must be the same and karts must
+         have been copied; the backend's own check (DKR_KART_CHUNK_CHECK=1: every hit drawn live and compared) must
+         compare karts and count 0 wrong, and broken on purpose (=2, rule K6: the camera offset unpatched) report wrong.
+  vram   (P85, once the backend has DKR_LOAD_VRAM_BATCH) an Old 3DS levels record with the loads' VRAM copy calls
+         (DKR_RECORD_TO_VRAM=1) replayed with the copies batched and started during the load: the backend's copy check
+         (DKR_LOAD_VRAM_CHECK=1: each copy read back and compared with its source) must compare textures and count 0
+         differ, and broken on purpose (=2, rule K6: the load's first copy job left out) must count some.
 
   backend_replay.py deps --dir DEPS
   backend_replay.py build --deps DEPS --port PORT_DIR --out DIR
   backend_replay.py record --exe port/build/host/dkr --rom baserom.z64 --out RECORDS
   backend_replay.py check --records RECORDS --head HEAD_REPLAY [--base BASE_REPLAY] --out DIR [--expected]
   backend_replay.py prog --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
+  backend_replay.py vram --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py ci --deps DEPS --exe dkr --rom baserom.z64 --work DIR [--base-port OLD/port]
 
 `ci` does all four (the "Backend replay" step in .github/workflows/Port.yml). Writes DIR/report.md (also appended to
@@ -603,6 +613,140 @@ def check_prog(head, rec, out_dir):
     return ok, lines
 
 
+KART_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_KART_CHUNK": "1", "DKR_KART_ONE_PROG": "1"}
+
+
+def check_kart(head, rec, out_dir):
+    """The kart check (see the top). Returns (ok, report lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = ["### Kart chunks (DKR_KART_CHUNK): copied against drawn, Old 3DS, bench tracks", ""]
+    runs = {"copied": {"DKR_KART_CHUNK": "1"}, "live": {"DKR_KART_CHUNK": "2"},
+            "check": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "1"},
+            "broken": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "2"}}
+    res = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {}
+        for name, env in runs.items():
+            e = {"REPLAY_OLD3DS": "1"}
+            e.update(env)
+            out = name in ("copied", "live")
+            jobs[name] = pool.submit(replay, head, rec, e, os.path.join(out_dir, "kart-%s.words" % name) if out else None,
+                                     os.path.join(out_dir, "kart-%s.state" % name) if out else None)
+        for name, j in jobs.items():
+            try:
+                res[name] = j.result()
+            except RuntimeError as e:
+                lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
+                return False, lines
+    with open(os.path.join(out_dir, "kart-diff.txt"), "w") as d:
+        wlines, wdiff, wshown = compare_words(os.path.join(out_dir, "kart-live.words"),
+                                              os.path.join(out_dir, "kart-copied.words"), "kart words", d)
+        draws, sdiff, sshown = compare_states(os.path.join(out_dir, "kart-live.state"),
+                                              os.path.join(out_dir, "kart-copied.state"), "kart registers", d,
+                                              ("drawn", "copied"), raw=True)
+    hits = int(res["copied"].get("kc_hits", 0))
+    checked, wrong = int(res["check"].get("kc_checked", 0)), int(res["check"].get("kc_wrong", 0))
+    bchecked, bwrong = int(res["broken"].get("kc_checked", 0)), int(res["broken"].get("kc_wrong", 0))
+    ok = wdiff == 0 and sdiff == 0 and hits > 0 and checked > 0 and wrong == 0 and bwrong > 0
+    lines.append("| run | karts copied | kept | drawn live | compared | wrong | words/draw |")
+    lines.append("|---|---|---|---|---|---|---|")
+    for name in runs:
+        r = res[name]
+        lines.append("| %s | %d | %d | %d | %d | %d | %.1f |" % (
+            name, r.get("kc_hits", 0), r.get("kc_kept", 0), r.get("kc_live", 0), r.get("kc_checked", 0),
+            r.get("kc_wrong", 0), r.get("words/draw", 0)))
+    lines.append("")
+    lines.append("Copied against drawn: %d draw lines, %d with other words; %d draws, %d with other registers."
+                 % (wlines, wdiff, draws, sdiff))
+    if hits == 0:
+        lines.append("**No kart was copied: the check saw nothing (no kit karts in the record, or chunks never kept).**")
+    if wdiff or sdiff:
+        lines.append("**Copied karts wrote other words or left other registers than drawn ones.**")
+        lines += ["```"] + (wshown + sshown)[:MAX_SHOWN] + ["```"]
+    if checked == 0 or wrong:
+        lines.append("**The backend's chunk check compared %d karts, %d wrong.**" % (checked, wrong))
+    if bwrong == 0:
+        lines.append("**The check broken on purpose (camera offset unpatched) reported nothing: the check is blind.**")
+    if ok:
+        lines.append("Copied karts write the same words and leave the same registers as drawn ones (%d copied); the "
+                     "check compared %d karts, 0 wrong, and broken on purpose reported %d of %d." % (
+                         hits, checked, bwrong, bchecked))
+    for name in runs:
+        for ext in (".words", ".state"):
+            path = os.path.join(out_dir, "kart-%s%s" % (name, ext))
+            if os.path.exists(path):
+                os.remove(path)
+    return ok, lines
+
+
+VRAM_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_RECORD_TO_VRAM": "1", "DKR_LOAD_VRAM_EARLY": "1"}
+
+
+def check_vram(head, rec, out_dir):
+    """P85 (DKR_LOAD_VRAM_BATCH / _EARLY / _CHECK): the Old 3DS levels record's loads, their VRAM copies batched and
+    started during the load; the backend's copy check (each copy read back and compared with its source) must count 0
+    differ, and broken on purpose (the load's first copy job left out, rule K6) must count some. Returns (ok, lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = ["### Load VRAM copies (DKR_LOAD_VRAM_BATCH, _EARLY, _CHECK): Old 3DS, level loads", ""]
+    base_env = {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "1", "DKR_LOAD_VRAM_EARLY": "1"}
+    runs = {"one by one": {"REPLAY_OLD3DS": "1"}, "batched at the end": {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "1"},
+            "batched": dict(base_env),
+            "check": dict(base_env, DKR_LOAD_VRAM_CHECK="1"), "broken": dict(base_env, DKR_LOAD_VRAM_CHECK="2")}
+    res = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {name: pool.submit(replay, head, rec, env) for name, env in runs.items()}
+        for name, j in jobs.items():
+            try:
+                res[name] = j.result()
+            except RuntimeError as e:
+                lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
+                return False, lines
+    copies = int(res["batched"].get("lv_copies", 0))
+    early = int(res["batched"].get("lv_early", 0))
+    checked, wrong = int(res["check"].get("lv_checked", 0)), int(res["check"].get("lv_wrong", 0))
+    bwrong = int(res["broken"].get("lv_wrong", 0))
+    ok = copies > 0 and checked > 0 and wrong == 0 and bwrong > 0 and int(res["batched at the end"].get("lv_copies", 0)) > 0
+    lines.append("| run | textures copied | GPU jobs | started early | compared | differ |")
+    lines.append("|---|---|---|---|---|---|")
+    for name in runs:
+        r = res[name]
+        lines.append("| %s | %d | %d | %d | %d | %d |" % (name, r.get("lv_copies", 0), r.get("lv_jobs", 0),
+                                                         r.get("lv_early", 0), r.get("lv_checked", 0),
+                                                         r.get("lv_wrong", 0)))
+    lines.append("")
+    if copies == 0:
+        lines.append("**No texture was copied in a batch: the check saw nothing (no loads, or no textures for VRAM).**")
+    if checked == 0 or wrong:
+        lines.append("**The copy check compared %d textures, %d differ.**" % (checked, wrong))
+    if bwrong == 0:
+        lines.append("**The check broken on purpose (first copy job left out) reported nothing: the check is blind.**")
+    if ok:
+        lines.append("Batched copies (%d textures, %d started during the load) hold their sources' bytes: the check "
+                     "compared %d, 0 differ, and broken on purpose reported %d." % (copies, early, checked, bwrong))
+    return ok, lines
+
+
+def has_load_vram_batch(port_dir):
+    with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
+        return "DKR_LOAD_VRAM_BATCH" in f.read()
+
+
+def record_vram(exe, rom, out_dir, every=RECORD_EVERY):
+    frame_regression.prepare_scenarios()
+    scenario = [s for s in frame_regression.SCENARIOS if s["name"] == "levels"][0]
+    return record_one(exe, rom, scenario, out_dir, every, VRAM_RECORD_ENV, "-vram")
+
+
+def has_kart_chunk(port_dir):
+    return os.path.exists(os.path.join(port_dir, "3ds", "gpu_kart_chunk.inc"))
+
+
+def record_kart(exe, rom, out_dir, every=RECORD_EVERY):
+    frame_regression.prepare_scenarios()
+    scenario = [s for s in frame_regression.SCENARIOS if s["name"] == "bench-tracks"][0]
+    return record_one(exe, rom, scenario, out_dir, every, KART_RECORD_ENV, "-kart")
+
+
 def has_prog_switch(port_dir):
     with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
         return "DKR_PROG_SWITCH" in f.read()
@@ -650,6 +794,20 @@ def main():
     p.add_argument("--head", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--record", help="an Old 3DS levels record made before (else one is made)")
+    p = sub.add_parser("kart")
+    p.add_argument("--exe", required=True)
+    p.add_argument("--rom", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", help="a kart record made before (else one is made)")
+    p.add_argument("--every", type=int, default=RECORD_EVERY)
+    p = sub.add_parser("vram")
+    p.add_argument("--exe", required=True)
+    p.add_argument("--rom", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", help="a vram record made before (else one is made)")
+    p.add_argument("--every", type=int, default=RECORD_EVERY)
     p = sub.add_parser("ci")
     p.add_argument("--deps", required=True)
     p.add_argument("--exe", required=True)
@@ -672,6 +830,16 @@ def main():
     elif args.cmd == "prog":
         rec = args.record or record_prog(args.exe, args.rom, os.path.join(args.out, "records"))
         ok, lines = check_prog(args.head, rec, args.out)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
+    elif args.cmd == "kart":
+        rec = args.record or record_kart(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
+        ok, lines = check_kart(args.head, rec, args.out)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
+    elif args.cmd == "vram":
+        rec = args.record or record_vram(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
+        ok, lines = check_vram(args.head, rec, args.out)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
     else:
@@ -697,6 +865,28 @@ def main():
                     f.write("\n" + text)
             print(text)
             ok = ok and prog_ok
+        if has_kart_chunk(PORT_DIR):
+            rec = record_kart(args.exe, args.rom, os.path.join(args.work, "records"), args.every)
+            kart_ok, lines = check_kart(head, rec, out)
+            text = "\n".join(lines) + "\n"
+            with open(os.path.join(out, "report.md"), "a") as f:
+                f.write("\n" + text)
+            if os.environ.get("GITHUB_STEP_SUMMARY"):
+                with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                    f.write("\n" + text)
+            print(text)
+            ok = ok and kart_ok
+        if has_load_vram_batch(PORT_DIR):
+            rec = record_vram(args.exe, args.rom, os.path.join(args.work, "records"), args.every)
+            vram_ok, lines = check_vram(head, rec, out)
+            text = "\n".join(lines) + "\n"
+            with open(os.path.join(out, "report.md"), "a") as f:
+                f.write("\n" + text)
+            if os.environ.get("GITHUB_STEP_SUMMARY"):
+                with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                    f.write("\n" + text)
+            print(text)
+            ok = ok and vram_ok
         # The replays' outputs are hundreds of MB; the report and the diffs stay.
         for name in os.listdir(out):
             if name.endswith(".words") or name.endswith(".state"):

@@ -377,6 +377,15 @@ void gfxb_texture_share(GfxTexture *dst, const GfxTexture *src) {
     build_mips(dst);
 }
 
+/* DKR_LOAD_VRAM: no VRAM here. */
+void gfxb_textures_to_vram_now(void) {
+}
+
+void gfxb_textures_to_vram_early(void) {
+}
+
+GfxLoadVram gGfxLoadVram; // P85: stays zero here (no VRAM)
+
 /******************************** Texturing ********************************/
 
 static inline int wrap_coord(int c, int size, int mode) {
@@ -1140,6 +1149,22 @@ int gfxb_model_mtx2_ok(void) {
     return 1;
 }
 
+/* P84 s7 #2: a kit kart's draws in one call (the 3DS backend keeps their command words); here, drawn one by one. */
+void gfxb_draw_kart(const GfxKartHead *head) {
+    const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+    int i;
+    if (head->hasMtx2) {
+        gfxb_model_mtx2(head->mtx2);
+    }
+    for (i = 0; i < head->numDraws; i++) {
+        gfxb_draw_meshes(&d[i].state, &d[i].params, &d[i].part, 1);
+    }
+}
+
+void gfxb_draw_kart_call(void *payload) {
+    gfxb_draw_kart((const GfxKartHead *) payload);
+}
+
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
                      const unsigned short *indices, int numTriangles) {
     static GfxVertex sConverted[GFX_MAX_BATCH_VERTICES];
@@ -1166,7 +1191,7 @@ void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, co
 typedef struct SoftMesh {
     GfxModelVertex *verts;
     unsigned short *indices;
-    int numVerts;
+    int numVerts, numIndices;
 } SoftMesh;
 
 void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices, int numIndices) {
@@ -1185,7 +1210,50 @@ void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned
     memcpy(m->verts, verts, numVerts * sizeof(GfxModelVertex));
     memcpy(m->indices, indices, numIndices * sizeof(unsigned short));
     m->numVerts = numVerts;
+    m->numIndices = numIndices;
     return m;
+}
+
+/* P77 kart kit (gfx_backend.h): the walk rewrites a mesh's vertices in place. Draws here are made when their record
+ * runs, so a frame's fence is done as soon as it is run. */
+static volatile unsigned int sKitDone;
+
+GfxModelVertex *gfxb_mesh_vertices(void *mesh) {
+    return ((SoftMesh *) mesh)->verts;
+}
+
+void gfxb_mesh_written(void *mesh, int first, int count) {
+    (void) mesh;
+    (void) first;
+    (void) count;
+}
+
+void gfxb_kit_fence_call(void *payload) {
+    unsigned int w;
+    memcpy(&w, payload, sizeof(w));
+    __sync_synchronize(); // (the draws before it, made on this thread)
+    if (w > sKitDone) {
+        sKitDone = w;
+    }
+}
+
+void gfxb_kit_flush(void) {
+}
+
+unsigned int gfxb_kit_done(void) {
+    unsigned int done = sKitDone;
+    __sync_synchronize();
+    return done;
+}
+
+/* The backend recorder's view of a mesh (backend_record.c, which re-records a mesh rewritten in place). */
+void gfx_soft_mesh_data(void *mesh, const GfxModelVertex **verts, int *numVerts, const unsigned short **indices,
+                        int *numIndices) {
+    const SoftMesh *m = mesh;
+    *verts = m->verts;
+    *numVerts = m->numVerts;
+    *indices = m->indices;
+    *numIndices = m->numIndices;
 }
 
 void gfxb_mesh_free(void *mesh) {

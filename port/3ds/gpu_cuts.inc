@@ -91,10 +91,81 @@ static unsigned long long sTlKindTicks[PROF_KINDS + 1];
 static unsigned int sTlKindFrames;
 
 /*
+ * DKR_FILL_RACE (2026-12-01, thread "Code intro line fix for New 3DS", proposals/3ds-intro-line-fill-race-plan.md):
+ * counts the frames whose command list was started before the frame's memory fills had finished (the race above
+ * gfx_c3d.c's fill_wait: the line flashing in the title intro's Banjo flyby, the Jungle Falls tunnel flashes). Default
+ * on, both consoles: a store on each fill's event and a compare a frame. The GSP thread keeps the last fill's end
+ * (sFillDoneTick, every PSC0 event, the timeline armed or not); the renderer marks a frame whose fills were queued
+ * (fill_race_queued) and arms the count just before C3D_FrameEnd (fill_race_arm), __wrap_gxCmdQueueRun keeps when that
+ * run started (fill_wait's own fills-only run comes before the arm, so it is not taken), and with the GPU idle again
+ * (timeline_take) the frame raced if its fills ended after its list's run began. With DKR_FILL_WAIT on that is only a
+ * wait that timed out (the fills then run with the list); with it off, every frame with fills (rule K6: the Test run
+ * button's "old way" row must count them). Log line every 600 such frames, and one self-check a frame
+ * (plat_check_report "fill race": the results' chk cells). The PC has no GSP: nothing is counted there.
+ */
+static volatile u64 sFillDoneTick GPU_CUTS_COLD;   // GSP thread: the last memory fill's end
+static volatile u32 sFillEvents GPU_CUTS_COLD;     // GSP thread: memory fills ended (PSC0 events), ever
+static volatile u64 sFillRaceListTick GPU_CUTS_COLD; // When the armed frame's queue run started
+static volatile int sFillRaceArm GPU_CUTS_COLD;     // 1: the next queue run is a frame's with fills; 2: it started
+static int sFillRace GPU_CUTS_COLD;                 // DKR_FILL_RACE (read_switches)
+static int sFillWait;                               // DKR_FILL_WAIT (gfx_c3d.c read_switches)
+static int sFillRaceQueued GPU_CUTS_COLD;           // This frame's fills are queued (fill_race_queued)
+static u32 sFillRaceFrames GPU_CUTS_COLD, sFillRaceRaced GPU_CUTS_COLD, sFillRaceTotal GPU_CUTS_COLD;
+static u64 sFillRaceLongest GPU_CUTS_COLD;
+
+/* Renderer, frame end: the frame's fills are in the GPU queue, ahead of its command list. */
+static inline void fill_race_queued(void) {
+    sFillRaceQueued = 1;
+}
+
+/* Renderer, just before C3D_FrameEnd starts the queue: count this frame if its fills were queued. */
+static inline void fill_race_arm(void) {
+    sFillRaceArm = sFillRace && sFillRaceQueued;
+    sFillRaceQueued = 0;
+}
+
+/* Renderer, with the GPU idle (timeline_take): the frame that just finished. */
+static void PLAT_COLD fill_race_take(void) {
+    s64 over;
+    int raced;
+    if (sFillRaceArm != 2) {
+        sFillRaceArm = 0; // Not started by C3D_FrameEnd (the 60 Hz picture's own hand-over): not counted
+        return;
+    }
+    sFillRaceArm = 0;
+    __sync_synchronize();
+    over = (s64) (sFillDoneTick - sFillRaceListTick);
+    raced = over > 0;
+    sFillRaceFrames++;
+    if (raced) {
+        sFillRaceRaced++;
+        if ((u64) over > sFillRaceLongest) {
+            sFillRaceLongest = (u64) over;
+        }
+        if (sFillRaceTotal++ == 0) {
+            plat_log("fill race: a command list started %.0f us before the frame's fills ended (DKR_FILL_WAIT %s)",
+                     over * 1e6 / SYSCLOCK_ARM11, sFillWait ? "on: it timed out" : "off");
+        }
+    }
+    plat_check_report("fill race", raced); // The race's checks_run / checks_wrong (CSV chk cells)
+    if (sFillRaceFrames == 600) {
+        plat_log("fill race: %u of 600 frames drew while a fill ran (longest %.0f us, %u since start)",
+                 (unsigned) sFillRaceRaced, sFillRaceLongest * 1e6 / SYSCLOCK_ARM11, (unsigned) sFillRaceTotal);
+        sFillRaceFrames = sFillRaceRaced = 0;
+        sFillRaceLongest = 0;
+    }
+}
+
+/*
  * GSP thread: a GPU job finished (a memory fill, a command list, or a copy). libctru's queue has already been told
  * (gspgpu.c calls its gxCmdQueueInterrupt before the event callbacks), so this is a few microseconds late at most.
  */
 static void timeline_event(void *irq) {
+    if ((u32) irq == GSPGPU_EVENT_PSC0) {
+        sFillDoneTick = svcGetSystemTick(); // DKR_FILL_RACE (fill_race_take), whether the timeline records or not
+        __sync_synchronize();
+        sFillEvents++;
+    }
     if (sTlArmed == 2) {
         u32 n = sTlCount;
         if (n < TL_EVENTS) {
@@ -115,6 +186,11 @@ static void PLAT_COLD timeline_init(void) {
 
 /* citro3d's C3D_FrameEnd starts the frame's queue here. */
 __attribute__((used)) void __wrap_gxCmdQueueRun(gxCmdQueue_s *queue) {
+    if (sFillRaceArm == 1) {
+        sFillRaceListTick = svcGetSystemTick(); // DKR_FILL_RACE: the frame's list (and fills, unless waited for) start
+        __sync_synchronize();
+        sFillRaceArm = 2;
+    }
     if (sTlArmed == 1) {
         sTlCount = 0;
         sTlStart = svcGetSystemTick();
@@ -200,6 +276,9 @@ static void timeline_take(int slot) {
     u64 prev;
     u32 n, i;
     int part = 0, kinds = slot >= 0 && sKindFrame[slot];
+    if (__builtin_expect(sFillRaceArm != 0, 0)) {
+        fill_race_take(); // DKR_FILL_RACE
+    }
     if (__builtin_expect(sCensusReq != 0, 0)) {
         census_service();
     }

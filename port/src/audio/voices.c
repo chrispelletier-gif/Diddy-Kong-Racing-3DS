@@ -1064,9 +1064,10 @@ static void fx_check(ALFx *r, int bus, int *in, int *out, int count, s32 broken)
 void pv_aux_frame(int bus, int *in, int *out, int count) {
     s32 check;
     ALFx *r;
-    // U2: the reverb arithmetic rewritten, same results (DKR_FX_FAST_CHECK proves it on the console). Off by default
-    // until its bench (Test run > Bench 21: reverb).
-    sFxFastNow = plat_switch("DKR_FX_FAST", 0) == 1;
+    // U2: the reverb arithmetic rewritten, same results (DKR_FX_FAST_CHECK proves it on the console). The Old 3DS
+    // default since Bench 21 (run 83, issue #664, 7ce7ebd): sound callback -1.9 ms a frame on core 0, -2.4 on core 1,
+    // self-check 203 compares 0 differ, its K6 break 180 WRONG.
+    sFxFastNow = plat_switch("DKR_FX_FAST", plat_old_3ds() ? 1 : 0) == 1;
     if (bus < 0 || bus > 1 || count > PV_FRAME_SAMPLES) {
         aux_run_old(bus, in, out, count);
         return;
