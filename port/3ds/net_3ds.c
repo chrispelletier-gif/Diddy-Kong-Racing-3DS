@@ -10,6 +10,8 @@
 #include "net_3ds.h"
 #include "github_ca.h"
 #include "plat/plat.h"
+#include "plat/heap_probe.h"
+#include "plat/net_arena.h"
 
 #define CA_FILE_PATH "sdmc:/3ds/dkr/cacert.pem"
 
@@ -17,6 +19,7 @@ static LightLock sLock = 1; // Unlocked (LightLock_Init) before anything runs.
 static int sUsers;
 static u32 *sSocBuffer;
 static u32 sSocSize;
+static void arena_reserve(void);
 
 // The lowest priority a game thread gets is 0x3F (plat_3ds.c, which only the idle meter uses); this is just above.
 #define BACKGROUND_PRIO 0x3E
@@ -80,6 +83,7 @@ static int soc_keep(void) {
 }
 
 void net_3ds_reserve(void) {
+    arena_reserve(); // DKR_NET_ARENA_KB, before the socket buffer
     LightLock_Lock(&sLock);
     if (sSocBuffer == NULL && plat_old_3ds() && soc_keep()) {
         sSocBuffer = memalign(0x1000, 0x80000);
@@ -111,18 +115,42 @@ static unsigned long heap_free_kb_now(void) {
 }
 
 static unsigned long largest_kb_now(void) {
-    unsigned long low = 0, high = heap_free_kb_now() + 1;
-    while (high - low > 4) {
-        unsigned long mid = (low + high) / 2;
-        void *p = malloc(mid * 1024);
-        if (p != NULL) {
-            free(p);
-            low = mid;
-        } else {
-            high = mid;
+    return heap_probe_largest_kb(heap_free_kb_now()); // heap_probe.h: really tries (the old loop was compiled away)
+}
+
+/*
+ * DKR_NET_ARENA_KB (default 320 on an Old 3DS, 0 = off, the old way; New 3DS 0): libcurl's memory comes from one
+ * block taken at start-up (net_3ds_reserve), before the game has cut the C heap into small pieces (net_arena.h).
+ * libcurl asks for 64 KB at once (its upload buffer; its request buffer grows by doubling) on every request, and after
+ * a bench the Old 3DS heap has no free piece that big however much is free in total: every failed send since
+ * 2026-12-01 failed there (send_errors.txt: "the first 65536 bytes"). What does not fit in the arena still comes from
+ * malloc, counted (net_3ds_mem_text). bugreport.c's resend list (about 44 KB) comes from it too. libcurl alone used
+ * up to 99 KB plus the 64 KB it could not get (send_errors.txt, run 101); 320 KB leaves room for both and for gaps. sArenaOff: Test run > Broken heap send test's control send, the arena unused.
+ */
+static LightLock sArenaLock = 1;
+static int sArenaOn;
+static volatile int sArenaOff;
+static unsigned long sArenaFallbacks;
+
+static void *arena_take(size_t size) {
+    void *p = NULL;
+    if (sArenaOn && !sArenaOff) {
+        LightLock_Lock(&sArenaLock);
+        p = net_arena_alloc(size);
+        LightLock_Unlock(&sArenaLock);
+        if (p == NULL) {
+            sArenaFallbacks++;
         }
     }
-    return low;
+    return p;
+}
+
+static int arena_owns(const void *p) {
+    return sArenaOn && net_arena_owns(p);
+}
+
+static size_t usable(const void *p) {
+    return arena_owns(p) ? net_arena_usable(p) : malloc_usable_size((void *) p);
 }
 
 static void curl_counted(void *p, size_t size, int add) {
@@ -138,17 +166,20 @@ static void curl_counted(void *p, size_t size, int add) {
         return;
     }
     if (add) {
-        sCurlHeld += malloc_usable_size(p);
+        sCurlHeld += usable(p);
         if (sCurlHeld > sCurlPeak) {
             sCurlPeak = sCurlHeld;
         }
     } else {
-        sCurlHeld -= malloc_usable_size(p);
+        sCurlHeld -= usable(p);
     }
 }
 
 static void *curl_mem_malloc(size_t size) {
-    void *p = malloc(size);
+    void *p = arena_take(size);
+    if (p == NULL) {
+        p = malloc(size);
+    }
     curl_counted(p, size, 1);
     return p;
 }
@@ -156,14 +187,49 @@ static void *curl_mem_malloc(size_t size) {
 static void curl_mem_free(void *p) {
     if (p != NULL) {
         curl_counted(p, 0, 0);
-        free(p);
+        if (arena_owns(p)) {
+            LightLock_Lock(&sArenaLock);
+            net_arena_free(p);
+            LightLock_Unlock(&sArenaLock);
+        } else {
+            free(p);
+        }
     }
 }
 
 static void *curl_mem_realloc(void *old, size_t size) {
-    size_t had = old != NULL ? malloc_usable_size(old) : 0;
-    void *p = realloc(old, size);
-    if (p != NULL || size == 0) {
+    size_t had;
+    void *p;
+    if (old == NULL) {
+        return curl_mem_malloc(size);
+    }
+    if (size == 0) {
+        curl_mem_free(old);
+        return NULL;
+    }
+    had = usable(old);
+    if (arena_owns(old)) {
+        LightLock_Lock(&sArenaLock);
+        p = net_arena_realloc(old, size);
+        LightLock_Unlock(&sArenaLock);
+        if (p == NULL) { // Too big for the arena now: to malloc
+            sArenaFallbacks++;
+            p = malloc(size);
+            if (p != NULL) {
+                memcpy(p, old, had < size ? had : size);
+                LightLock_Lock(&sArenaLock);
+                net_arena_free(old);
+                LightLock_Unlock(&sArenaLock);
+            }
+        }
+    } else {
+        p = realloc(old, size);
+        if (p == NULL && (p = arena_take(size)) != NULL) { // The heap has no piece that big: to the arena
+            memcpy(p, old, had < size ? had : size);
+            free(old);
+        }
+    }
+    if (p != NULL) {
         sCurlHeld -= had;
         curl_counted(p, size, 1);
     } else {
@@ -182,19 +248,79 @@ static char *curl_mem_strdup(const char *text) {
 }
 
 static void *curl_mem_calloc(size_t count, size_t size) {
-    void *p = calloc(count, size);
-    curl_counted(p, count * size, 1);
+    void *p;
+    if (size != 0 && count > (size_t) -1 / size) {
+        curl_counted(NULL, (size_t) -1, 1);
+        return NULL;
+    }
+    p = curl_mem_malloc(count * size);
+    if (p != NULL) {
+        memset(p, 0, count * size);
+    }
     return p;
 }
 
+/* bugreport.c's resend list (bugreport_set_list_memory): the arena, else malloc; the free takes either. */
+void *net_3ds_list_alloc(size_t size) {
+    return arena_take(size);
+}
+
+void net_3ds_list_free(void *p) {
+    if (p == NULL) {
+        return;
+    }
+    if (arena_owns(p)) {
+        LightLock_Lock(&sArenaLock);
+        net_arena_free(p);
+        LightLock_Unlock(&sArenaLock);
+    } else {
+        free(p);
+    }
+}
+
+void net_3ds_arena_off(int off) {
+    sArenaOff = off;
+}
+
+/* Start-up (net_3ds_reserve): the arena's block, before the game fills the heap. */
+static void arena_reserve(void) {
+    int kb = plat_switch("DKR_NET_ARENA_KB", plat_old_3ds() ? 320 : 0);
+    static void *block;
+    if (kb <= 0 || block != NULL) {
+        return;
+    }
+    block = malloc((size_t) kb * 1024);
+    plat_heap_name(block, "network arena");
+    if (block != NULL) {
+        net_arena_init(block, (size_t) kb * 1024);
+        sArenaOn = 1;
+    }
+    plat_log("network: arena %d KB for libcurl kept from start-up%s", kb, block != NULL ? "" : " (did not fit)");
+}
+
 void net_3ds_mem_text(char *out, size_t size) {
+    char arena[120] = "";
+    size_t used;
     out[0] = '\0';
+    if (sArenaOn) {
+        NetArenaStats st;
+        LightLock_Lock(&sArenaLock);
+        net_arena_stats(&st);
+        LightLock_Unlock(&sArenaLock);
+        snprintf(arena, sizeof(arena), "; arena %lu KB: most used %lu KB, largest free %lu KB, %lu to malloc%s",
+                 (unsigned long) (st.size / 1024), (unsigned long) (st.peak / 1024),
+                 (unsigned long) (st.largest / 1024), sArenaFallbacks, sArenaOff ? " (off for this send)" : "");
+    }
     if (sCurlFailCount > 0) {
         snprintf(out, size, "; libcurl holds %lu KB (most %lu KB), %lu of its allocations failed, the first %lu bytes "
                             "with heap free %lu KB, largest block %lu KB",
                  sCurlHeld / 1024, sCurlPeak / 1024, sCurlFailCount, sCurlFailed, sCurlFailFree, sCurlFailLargest);
     } else if (sCurlPeak > 0) {
         snprintf(out, size, "; libcurl holds %lu KB (most %lu KB)", sCurlHeld / 1024, sCurlPeak / 1024);
+    }
+    used = strlen(out);
+    if (used < size) {
+        snprintf(out + used, size - used, "%s", arena);
     }
 }
 
@@ -240,7 +366,7 @@ int net_3ds_begin(char *error, size_t errorSize) {
                      made ? "new" : "kept (DKR_NET_SOC_KEEP)");
             sslcInit(0); // For the TLS library's random numbers.
             if (!sCurlReady) {
-                if (plat_switch("DKR_NET_MEMLOG", 1) != 0) {
+                if (plat_switch("DKR_NET_MEMLOG", 1) != 0 || sArenaOn) { // The arena needs these hooks too
                     curl_global_init_mem(CURL_GLOBAL_DEFAULT, curl_mem_malloc, curl_mem_free, curl_mem_realloc,
                                          curl_mem_strdup, curl_mem_calloc);
                 } else {

@@ -59,6 +59,10 @@ int bugreport_send_to(const BugReportConfig *config, const char *issue, const ch
  */
 int bugreport_reserve_buffers(void);
 
+/* DKR_NET_ARENA_KB: where the resend list's one big block comes from (NULL: malloc). release must also take blocks
+ * that came from malloc (the fallback when alloc gives NULL). */
+void bugreport_set_list_memory(void *(*alloc)(size_t size), void (*release)(void *p));
+
 /*
  * DKR_SEND_BODY_KEEP: the report's text buffer. bugreport_reserve_body keeps one of 60000 bytes (Old 3DS start-up;
  * returns its KB, 0 if it did not fit). bugreport_body_take gives the kept one if free, else the largest of *capacity,

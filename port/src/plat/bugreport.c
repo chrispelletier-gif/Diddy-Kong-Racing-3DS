@@ -1241,12 +1241,44 @@ static int queue_on(void) {
     return plat_switch("DKR_NET_PENDING_QUEUE", 1) != 0;
 }
 
+/*
+ * DKR_NET_ARENA_KB: the list (about 44 KB in one piece) comes from the network arena when the platform gives one
+ * (bugreport_set_list_memory; the 3DS: net_3ds.c), as the heap after a bench may have no piece that big.
+ */
+static void *(*sListAlloc)(size_t size);
+static void (*sListFree)(void *p);
+
+void bugreport_set_list_memory(void *(*alloc)(size_t size), void (*release)(void *p)) {
+    sListAlloc = alloc;
+    sListFree = release;
+}
+
+static PendingEntry *queue_alloc(void) {
+    size_t size = (PENDING_MAX + 1) * sizeof(PendingEntry);
+    PendingEntry *entries = sListAlloc != NULL ? sListAlloc(size) : NULL;
+    if (entries == NULL) {
+        entries = malloc(size);
+    }
+    if (entries != NULL) {
+        memset(entries, 0, size);
+    }
+    return entries;
+}
+
+static void queue_release(PendingEntry *entries) {
+    if (sListFree != NULL) {
+        sListFree(entries); // Takes malloc's blocks too
+    } else {
+        free(entries);
+    }
+}
+
 static void queue_free(PendingEntry *entries, int count) {
     int i;
     for (i = 0; i < count; i++) {
         free(entries[i].body);
     }
-    free(entries);
+    queue_release(entries);
 }
 
 /* Reads the list: up to PENDING_MAX + 1 entries (one spare for an entry being added). NULL if none or no memory. */
@@ -1258,7 +1290,7 @@ static PendingEntry *queue_load(const char *path, int *count) {
     if (f == NULL) {
         return NULL;
     }
-    entries = calloc(PENDING_MAX + 1, sizeof(PendingEntry));
+    entries = queue_alloc();
     if (entries == NULL) {
         fclose(f);
         return NULL;
@@ -1303,7 +1335,7 @@ static PendingEntry *queue_load(const char *path, int *count) {
     }
     fclose(f);
     if (*count == 0) {
-        free(entries);
+        queue_release(entries);
         return NULL;
     }
     return entries;
@@ -1356,7 +1388,7 @@ static void queue_add(const BugReportConfig *config, const char *title, const ch
     entries = queue_load(config->pendingPath, &count);
     if (entries == NULL) {
         count = 0;
-        entries = calloc(PENDING_MAX + 1, sizeof(PendingEntry));
+        entries = queue_alloc();
         if (entries == NULL) {
             return;
         }

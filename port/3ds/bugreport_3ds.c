@@ -44,6 +44,7 @@
 /* DKR_NET_RESEND_BOOT: the files a results send lost, which the next start sends (bugreport.c bugreport_send_pending). */
 #define PENDING_PATH DATA_DIR "/send_pending.txt"
 
+#include "plat/heap_probe.h"
 extern u32 __ctru_heap_size;
 int port_gfx_frame_count(void);
 
@@ -509,20 +510,10 @@ static unsigned long heap_free_kb(void) {
     return (unsigned long) ((info.fordblks + (__ctru_heap_size - info.arena)) / 1024);
 }
 
-/* The largest block malloc can give now (KB), found by trying: what one request's 56 KB comment needs. */
+/* The largest block malloc can give now (KB), found by trying (heap_probe.h: the old probe here was compiled away and
+   printed the free total). */
 static unsigned long largest_block_kb(void) {
-    unsigned long low = 0, high = heap_free_kb() + 1; // low fits, high does not
-    while (high - low > 4) {
-        unsigned long mid = (low + high) / 2;
-        void *p = malloc(mid * 1024);
-        if (p != NULL) {
-            free(p);
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    return low;
+    return heap_probe_largest_kb(heap_free_kb());
 }
 
 /* P88: the heap census's short form under a send_errors.txt line (nothing when DKR_HEAP_CENSUS=0). */
@@ -531,6 +522,11 @@ static void census_line(FILE *file) {
     if (plat_heap_census_text(text, sizeof(text))) {
         fprintf(file, "  %s\n", text);
     }
+}
+
+/* The heap census into log.txt as well (nothing when DKR_HEAP_CENSUS=0). */
+static void census_line_log(void) {
+    plat_heap_census("broken heap send test");
 }
 
 /* bugreport.c's breadcrumb text (send_trace.txt, send_errors.txt). */
@@ -1397,12 +1393,56 @@ static const char *const sLongNames[LONG_TEST_FILES] = { "autorun_results.csv", 
                                                          "autorun_drawmix.csv", "autorun_cores.txt",
                                                          "autorun_hitches.txt" };
 static const unsigned int sLongSizes[LONG_TEST_FILES] = { 469272, 665852, 596990, 2424258, 382740 };
-static volatile int sLongTestCount;
+static volatile int sLongTestCount, sLongBroken;
 
 void bugreport_send_long_test(void) {
     if (!sBusy && sLongTestCount == 0 && sSendTestCount == 0) {
+        sLongBroken = 0;
         sLongTestCount = LONG_TEST_SENDS;
     }
+}
+
+/*
+ * Test run > Broken heap send test (2026-12-11): the Long send test with the C heap first cut up the way a bench
+ * leaves it: filled with 40 KB blocks, then every other one freed, so megabytes are free but no piece is bigger than
+ * 40 KB (every failed Old 3DS send since 2026-12-01 failed on a 60-64 KB request with that much free). Three sends
+ * with the network arena (DKR_NET_ARENA_KB) must all arrive whole; a fourth, the control, runs with the arena unused
+ * and is expected to fail as the bench sends did (it makes no issue; its line is in send_errors.txt). The blocks are
+ * freed at the end. The bottom screen ends with "Broken heap send test: 3 of 3 whole (ooo), control x".
+ */
+void bugreport_send_broken_heap_test(void) {
+    if (!sBusy && sLongTestCount == 0 && sSendTestCount == 0) {
+        sLongBroken = 1;
+        sLongTestCount = LONG_TEST_SENDS;
+    }
+}
+
+#define BREAK_PIECE (40 * 1024)
+#define BREAK_MAX 1024 /* 40 MB: more than an Old 3DS heap holds */
+static void *sBreakPieces[BREAK_MAX];
+static int sBreakCount;
+
+/* Returns the free KB left in pieces; the held ones stay in sBreakPieces until heap_unbreak. */
+static unsigned long heap_break(void) {
+    int i;
+    sBreakCount = 0;
+    while (sBreakCount < BREAK_MAX && (sBreakPieces[sBreakCount] = malloc(BREAK_PIECE)) != NULL) {
+        sBreakCount++;
+    }
+    for (i = 1; i < sBreakCount; i += 2) {
+        free(sBreakPieces[i]);
+        sBreakPieces[i] = NULL;
+    }
+    return heap_free_kb();
+}
+
+static void heap_unbreak(void) {
+    int i;
+    for (i = 0; i < sBreakCount; i++) {
+        free(sBreakPieces[i]);
+        sBreakPieces[i] = NULL;
+    }
+    sBreakCount = 0;
 }
 
 /* Results-like rows (a race number, words, then numbers that change a little from row to row), compressing about as
@@ -1461,34 +1501,59 @@ static void send_long_test_now(void) {
     static Report report;
     static char sSummary[600];
     ReportConfig config;
-    char result[300], line[200], outcomes[LONG_TEST_SENDS + 1];
-    int count = sLongTestCount, i, k, sent = 0, whole = 0;
+    char result[300], line[200], outcomes[LONG_TEST_SENDS + 2];
+    const char *name = sLongBroken ? "Broken heap send test" : "Long send test";
+    int count = sLongTestCount, i, k, sent = 0, whole = 0, control = 0;
+    unsigned long brokenFree = 0, brokenLargest = 0;
     unsigned long long start = plat_time_ns();
 
     if (!load_config(&config)) {
-        show_status("Long send test: no token in bugreport.txt");
+        snprintf(line, sizeof(line), port_text("%s: no token in bugreport.txt"), name);
+        show_status(line);
         sLongTestCount = 0;
         return;
     }
-    show_status("Long send test: making the files");
+    snprintf(line, sizeof(line), port_text("%s: making the files"), name);
+    show_status(line);
     if (long_test_files() != 0) {
-        show_status("Long send test: could not write sdmc:/3ds/dkr/sendtest/");
+        snprintf(line, sizeof(line), port_text("%s: could not write sdmc:/3ds/dkr/sendtest/"), name);
+        show_status(line);
         sLongTestCount = 0;
         return;
     }
     memset(outcomes, 0, sizeof(outcomes));
-    for (i = 0; i < count; i++) {
-        int status;
+    if (sLongBroken) {
+        // The game waits for the whole test (the holds nest with each send's own): nothing of it allocates while the
+        // heap is full for a moment, or cut up after.
+        plat_3ds_net_results_send(1);
+        plat_3ds_hold_game_for_net(1);
+        brokenFree = heap_break();
+        brokenLargest = largest_block_kb();
+        plat_log("broken heap send test: %d blocks of 40 KB held, heap free %lu KB, largest block %lu KB",
+                 (sBreakCount + 1) / 2, brokenFree, brokenLargest);
+        census_line_log();
+        control = plat_switch("DKR_NET_ARENA_KB", plat_old_3ds() ? 320 : 0) > 0; // A control only with an arena
+    }
+    for (i = 0; i < count + control; i++) {
+        int status, isControl = i == count;
         memset(&report, 0, sizeof(report));
         report.kind = REPORT_TEST_RUN;
-        snprintf(report.title, sizeof(report.title), "[3DS test run] long send test %d of %d (%s)", i + 1, count,
-                 PORT_BUILD_VERSION);
+        if (isControl) {
+            snprintf(report.title, sizeof(report.title), "[3DS test run] broken heap send test control (%s)",
+                     PORT_BUILD_VERSION);
+        } else {
+            snprintf(report.title, sizeof(report.title), "[3DS test run] %s %d of %d (%s)",
+                     sLongBroken ? "broken heap send test" : "long send test", i + 1, count, PORT_BUILD_VERSION);
+        }
         snprintf(sSummary, sizeof(sSummary),
-                 "Long send test (Test run > Long send test): send %d of %d of a results set the size of a 200-race "
-                 "run's (4.5 MB in five files, made up), as the end of a long run sends it. Before this one: %s "
+                 "%s (Test run > %s): send %d of %d of a results set the size of a 200-race "
+                 "run's (4.5 MB in five files, made up), as the end of a long run sends it.%s Before this one: %s "
                  "(o = all files, p = issue without all files, x = not sent). Up %llu s, heap free %lu KB, largest "
                  "block %lu KB, socket buffer %lu KB, DKR_NET_FIXED %d, DKR_NET_PART_KB %d.\n",
-                 i + 1, count, i > 0 ? outcomes : "none", plat_time_ns() / 1000000000ULL, heap_free_kb(),
+                 name, name, i + 1, count, !sLongBroken ? "" : isControl ?
+                 " Heap cut into 40 KB pieces; CONTROL: the network arena unused (expected to fail)." :
+                 " Heap cut into 40 KB pieces, as after a bench; the network arena in use.",
+                 i > 0 ? outcomes : "none", plat_time_ns() / 1000000000ULL, heap_free_kb(),
                  largest_block_kb(), net_3ds_buffer_kb(), plat_switch("DKR_NET_FIXED", 1),
                  plat_switch("DKR_NET_PART_KB", plat_old_3ds() ? 16 : 56));
         report.extra = sSummary;
@@ -1496,17 +1561,40 @@ static void send_long_test_now(void) {
             add_file_in(&report, LONG_TEST_DIR, sLongNames[k]);
         }
         build_body(&report, NULL, NULL);
-        snprintf(line, sizeof(line), port_text("Long send test: %d of %d"), i + 1, count);
+        if (isControl) {
+            snprintf(line, sizeof(line), port_text("%s: control send"), name);
+        } else {
+            snprintf(line, sizeof(line), port_text("%s: %d of %d"), name, i + 1, count);
+        }
         show_status(line);
         sShow = show_status;
+        net_3ds_arena_off(isControl);
         plat_3ds_net_results_send(1);
         status = send_and_show_to(&config, "", &report, result, sizeof(result));
         plat_3ds_net_results_send(0);
+        net_3ds_arena_off(0);
         free_report(&report);
         outcomes[i] = status == 0 ? 'o' : status > 0 ? 'p' : 'x';
-        sent += status >= 0;
-        whole += status == 0;
-        plat_log("long send test %d of %d: %s", i + 1, count, result);
+        if (!isControl) {
+            sent += status >= 0;
+            whole += status == 0;
+        }
+        plat_log("%s %d of %d%s: %s", name, i + 1, count, isControl ? " (control, arena unused)" : "", result);
+    }
+    if (sLongBroken) {
+        heap_unbreak();
+        plat_3ds_hold_game_for_net(0);
+        plat_3ds_net_results_send(0);
+        outcomes[count + control] = '\0';
+        snprintf(line, sizeof(line),
+                 port_text("Broken heap send test: %d of %d whole (%.*s), control %s; heap was %lu KB free, %lu KB "
+                           "largest"),
+                 whole, count, count, outcomes, control ? (outcomes[count] == 'o' ? "o (not expected)" : "x") : "-",
+                 brokenFree, brokenLargest);
+        show_status(line);
+        plat_log("%s", line);
+        sLongTestCount = 0;
+        return;
     }
     snprintf(line, sizeof(line), port_text("Long send test: %d of %d sent, files complete in %d (%s), %llu s"), sent,
              count, whole, outcomes, (plat_time_ns() - start) / 1000000000ULL);
@@ -1593,6 +1681,7 @@ static void button_thread(void *arg) {
 /* Before the game starts (main_3ds.c): the network's buffer, kept for every send (net_3ds.c DKR_NET_SOC_KEEP). */
 void bugreport_reserve_network(void) {
     net_3ds_reserve();
+    bugreport_set_list_memory(net_3ds_list_alloc, net_3ds_list_free); // DKR_NET_ARENA_KB (none: malloc, as before)
     if (plat_old_3ds() && plat_switch("DKR_NET_FIXED", 1) != 0) {
         // DKR_NET_FIXED: the send's buffers, kept from here, before the game fills the heap (bugreport.c).
         int kb = bugreport_reserve_buffers();
@@ -1616,6 +1705,9 @@ void bugreport_request(void) {
 }
 
 void bugreport_send_long_test(void) {
+}
+
+void bugreport_send_broken_heap_test(void) {
 }
 
 void bugreport_send_test(int count) {

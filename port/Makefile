@@ -53,7 +53,7 @@ PORT_SYS_SRC += src/plat/settings.c src/plat/controls.c src/plat/bottom_screen.c
                 src/plat/gx_settings.c
 
 ifeq ($(TARGET),3ds)
-  PORT_SYS_SRC += src/plat/plat_3ds.c src/plat/bugreport.c $(wildcard 3ds/*.c)
+  PORT_SYS_SRC += src/plat/plat_3ds.c src/plat/bugreport.c src/plat/net_arena.c $(wildcard 3ds/*.c)
 else
   PORT_SYS_SRC += src/plat/plat_posix.c $(wildcard host/*.c)
 endif
@@ -63,7 +63,7 @@ endif
 ifeq ($(RELEASE),1)
   PORT_GAME_SRC := $(filter-out src/game/port_autorun.c src/game/port_profile.c src/game/port_recorder.c,$(PORT_GAME_SRC)) \
                    src/release/debug_stubs.c
-  PORT_SYS_SRC  := $(filter-out src/plat/bugreport.c src/plat/recorder.c 3ds/net_3ds.c 3ds/gfx_ref.c,$(PORT_SYS_SRC))
+  PORT_SYS_SRC  := $(filter-out src/plat/bugreport.c src/plat/net_arena.c src/plat/recorder.c 3ds/net_3ds.c 3ds/gfx_ref.c,$(PORT_SYS_SRC))
 endif
 
 #### Flags ####
