@@ -104,6 +104,13 @@ jobs:
           python3 port/tools/hot_size.py ${{ matrix.out }}/dkr.elf --nm "$bin/arm-none-eabi-nm" \
             --objdump "$bin/arm-none-eabi-objdump" ${{ matrix.variant == 'release' && '--report-only' || '' }}
 
+      # Old 3DS send root fix: the largest-block probe in heap_probe.h must survive devkitARM GCC's malloc+free removal;
+      # rule K6: the probe written the old way must fail
+      - name: Largest-block probe really calls malloc
+        run: |
+          sh port/tools/heap_probe_codegen.sh
+          if HEAP_PROBE_BREAK=1 sh port/tools/heap_probe_codegen.sh; then echo "the broken probe passed"; exit 1; fi
+
       # makerom and bannertool are not in devkitPro; fetch pinned releases and check them before use.
       - name: Install makerom and bannertool
         run: |
@@ -671,6 +678,14 @@ jobs:
               port/tools/bugreport_longrun_test.c port/src/plat/bugreport.c -lz -Wl,--wrap=malloc,--wrap=realloc,--wrap=calloc
             if (cd "$RUNNER_TEMP" && "./lr_$b"); then echo "$b: the broken test passed"; exit 1; fi
           done
+      - name: Network arena and largest-block probe
+        # DKR_NET_ARENA_KB: curl-like sends fit the arena with no heap block of 64 KB; rule K6: neighbours not merged must fail
+        run: |
+          gcc -O2 -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/net_arena_test" port/tools/net_arena_test.c \
+            port/src/plat/net_arena.c -Wl,--wrap=malloc && "$RUNNER_TEMP/net_arena_test"
+          gcc -O2 -Wall -Werror -std=gnu99 -DNET_ARENA_BREAK_MERGE -Iport/src -o "$RUNNER_TEMP/net_arena_break" \
+            port/tools/net_arena_test.c port/src/plat/net_arena.c -Wl,--wrap=malloc
+          if "$RUNNER_TEMP/net_arena_break"; then echo "the broken test passed"; exit 1; fi
       - name: Fused VFP vertex loop matches the C
         # P60 B: gfx_vertex_asm (DKR_VERTEX_ASM) against native_record's C passes on random vertices in an ARM11, with
         # the 3DS hot files' flags; then broken on purpose (rule K6: the C leaves the fog out), which must fail. Linked at
