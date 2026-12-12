@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 
+#include "dim_3ds.h"
 #include "menu_3ds.h"
 #include "plat/controls.h"
 #include "plat/options.h"
@@ -76,13 +77,16 @@ static void apt_hook(APT_HookType hook, void *param) {
             port_si_flush();
             plat_request_game_pause();
             plat_3ds_pause_renderer(1);
+            dim_3ds_away(1); // the player's brightness back while away
             break;
         case APTHOOK_ONRESTORE:
         case APTHOOK_ONWAKEUP:
             plat_3ds_pause_renderer(0);
+            dim_3ds_away(0);
             break;
         case APTHOOK_ONEXIT:
             port_si_flush();
+            dim_3ds_away(1);
             plat_pmu_exit(); // P56: the CPU counters unlocked even if the exit doesn't reach plat_3ds_exit
             break;
         default:
@@ -122,6 +126,7 @@ int plat_main_loop_iteration(void) {
     }
     // The game runs on its own threads; the main thread only has to keep servicing APT (home menu, sleep).
     svcSleepThread(16 * 1000 * 1000);
+    dim_3ds_tick();
     gPlatCounters[PLAT_COUNTER_MAIN]++;
     {
         // For the start-up log: shows whether the main thread still gets to run (it is the lowest priority one).
@@ -153,6 +158,110 @@ static void add_game_menu_options(void) {
     options_add(OPTIONS_CONTROLS, &sControls);
 }
 
+#ifndef PORT_POOL_IN_BSS
+#include <3ds/allocator/mappable.h>
+#define P88_POOL_BYTES (8U * 1024 * 1024) /* PORT_MAIN_POOL_SIZE; port_main.c checks they match */
+/*
+ * P88: the game pool (8 MB) used to be a .bss array; it is now malloc'd from the C heap (port_main.c). libctru splits
+ * the memory left after the program in two, half C heap and half linear (GPU) memory, so without this the 8 MB the .bss
+ * no longer takes would go half to each. This is libctru's own __system_allocateHeaps with one change: the linear
+ * size is worked out as if the 8 MB were still taken, so the linear memory is exactly as before and the C heap gets
+ * the whole 8 MB back (the pool lands in it). PORT_POOL_IN_BSS=1 keeps the array and libctru's own function.
+ */
+extern char *fake_heap_start, *fake_heap_end;
+extern u32 __ctru_heap, __ctru_heap_size, __ctru_linear_heap, __ctru_linear_heap_size;
+
+static u32 libctru_auto_linear(u32 remaining) { /* libctru's split when neither size is set */
+    u32 linear = (remaining / 2) & ~0xFFFU;
+    u32 heap = remaining - linear;
+    if (heap > 24U * 1024 * 1024) {
+        linear = remaining - 24U * 1024 * 1024;
+        if (linear > 32U * 1024 * 1024) {
+            linear = 32U * 1024 * 1024;
+        }
+    }
+    return linear;
+}
+
+void __system_allocateHeaps(void) {
+    Handle reslimit = 0;
+    ResourceLimitType type = RESLIMIT_COMMIT;
+    s64 maxCommit = 0, currentCommit = 0;
+    u32 remaining;
+    if (R_FAILED(svcGetResourceLimit(&reslimit, CUR_PROCESS_HANDLE))) {
+        svcBreak(USERBREAK_PANIC);
+    }
+    svcGetResourceLimitLimitValues(&maxCommit, reslimit, &type, 1);
+    svcGetResourceLimitCurrentValues(&currentCommit, reslimit, &type, 1);
+    svcCloseHandle(reslimit);
+    remaining = (u32) (maxCommit - currentCommit) & ~0xFFFU;
+    if (__ctru_heap_size + __ctru_linear_heap_size > remaining) {
+        svcBreak(USERBREAK_PANIC);
+    }
+    if (__ctru_heap_size == 0 && __ctru_linear_heap_size == 0) {
+        u32 pool = P88_POOL_BYTES;
+        __ctru_linear_heap_size = libctru_auto_linear(remaining > pool ? remaining - pool : remaining);
+        __ctru_heap_size = remaining - __ctru_linear_heap_size;
+    } else if (__ctru_heap_size == 0) {
+        __ctru_heap_size = remaining - __ctru_linear_heap_size;
+    } else if (__ctru_linear_heap_size == 0) {
+        __ctru_linear_heap_size = remaining - __ctru_heap_size;
+    }
+    if (R_FAILED(svcControlMemory(&__ctru_heap, OS_HEAP_AREA_BEGIN, 0x0, __ctru_heap_size, MEMOP_ALLOC,
+                                  MEMPERM_READ | MEMPERM_WRITE))) {
+        svcBreak(USERBREAK_PANIC);
+    }
+    if (R_FAILED(svcControlMemory(&__ctru_linear_heap, 0x0, 0x0, __ctru_linear_heap_size, MEMOP_ALLOC_LINEAR,
+                                  MEMPERM_READ | MEMPERM_WRITE))) {
+        svcBreak(USERBREAK_PANIC);
+    }
+    mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+    fake_heap_start = (char *) __ctru_heap;
+    fake_heap_end = fake_heap_start + __ctru_heap_size;
+}
+#endif
+
+/*
+ * P88 Memory saver test (Test run page, menu_3ds.c): the next start, once, runs with the memory the game holds cut
+ * down, then the quick test, whose results report carries the log's census lines. The game pool 4 MB instead of 8
+ * (DKR_POOL_KB; a full pool overflows to the C heap) with its high-water check, the ROM copy trimmed after each load
+ * (DKR_ROM_TRIM 2: the padding and, once the DSP voices hold every sample, the sound data) with its byte check, and
+ * the heap census at each load's end. Boot-only switches, so a restart; the armed file goes before anything runs, so
+ * a crash does not repeat it.
+ */
+static void memtest_path(char *out, size_t size) {
+    snprintf(out, size, "%s/memtest_armed.txt", plat_data_dir());
+}
+
+void memtest_arm(void) {
+    char path[256];
+    memtest_path(path, sizeof(path));
+    plat_save_file(path, "1\n", 2);
+    plat_log("Memory saver test: armed by the Test run button, runs at the next start");
+}
+
+void port_autorun_request(long start);
+
+static void memtest_boot(void) {
+    char path[256];
+    FILE *file;
+    memtest_path(path, sizeof(path));
+    file = fopen(path, "r");
+    if (file == NULL) {
+        return;
+    }
+    fclose(file);
+    remove(path);
+    plat_override_switch("DKR_POOL_KB", 4096);
+    plat_override_switch("DKR_POOL_HWM_CHECK", 1);
+    plat_override_switch("DKR_ROM_TRIM", 2);
+    plat_override_switch("DKR_ROM_TRIM_CHECK", 1);
+    plat_override_switch("DKR_HEAP_CENSUS", 1);
+    plat_override_switch("DKR_HEAP_CENSUS_CHECK", 1);
+    plat_log("Memory saver test: pool 4096 KB, ROM trim 2, checks on; the quick test starts at the title");
+    port_autorun_request(3);
+}
+
 int main(int argc, char **argv) {
 
     {
@@ -176,8 +285,10 @@ int main(int argc, char **argv) {
     plat_3ds_console_line("Saves and settings: sdmc:/3ds/dkr/");
     // The network's buffer, before the game fills the heap (Old 3DS, DKR_NET_SOC_KEEP; debug builds).
     bugreport_reserve_network();
+    memtest_boot();
 
     port_boot();
+    dim_3ds_init(); // Dim mode (Screen page): the player's brightness read before any change
     // Loaded here, before the menu's thread can read or change them.
     controls_init();
     menu_3ds_add_page("Controls", controls_option_count, controls_option_label, controls_option_value,
@@ -202,6 +313,7 @@ int main(int argc, char **argv) {
     while (plat_main_loop_iteration()) {
     }
     port_si_flush();
+    dim_3ds_away(1);
     bugreport_clean_exit();
     plat_3ds_exit();
 }

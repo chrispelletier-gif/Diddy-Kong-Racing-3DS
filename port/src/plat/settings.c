@@ -7,7 +7,7 @@
 #include "recorder.h"
 #include "settings.h"
 
-#define MAX_SETTINGS 64
+#define MAX_SETTINGS 96 /* (64 until the graphics upgrades' 14 keys, plat/gx_settings.h) */
 
 typedef struct Setting {
     char key[32];

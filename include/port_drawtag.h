@@ -22,6 +22,9 @@ enum {
     PORT_DRAW_HUD,     /* The race HUD */
     PORT_DRAW_KINDS
 };
+/* Graphics upgrades (port/src/gfx/gx_fx.h): with a kind tag, the draws that follow are a water surface (the level's
+ * RENDER_WATER batches and the waves). The bit is above the object bits (4-11). */
+#define PORT_DRAW_WATER 0x1000
 #ifdef PORT_OBJ_VIEW_COUNT
 /*
  * DKR_OBJ_VIEW_COUNT=1 (host only, P71 candidate 1's first experiment, port/src/game/obj_view_count.c): a tag before
@@ -188,6 +191,24 @@ int port_native_mesh_for(int isRacer);
  */
 #define PORT_TRACK_TAG 0x50540000 /* "PT" */
 int port_native_track(void);
+/*
+ * P79 L1 (DKR_TRACK_NMAT, default 0, needs the native track and native draws): render_level_segment keys each track
+ * batch by its material (port_nmat_key) and puts PORT_NTRACK_TAG | material before the batch's vertex load and
+ * triangles instead of the material's texture and settings lists (they go in only when the material is captured:
+ * its commands in full, then PORT_NMAT_TAG | material). The renderer (gfx_rdp.c native_track) then draws the batch
+ * with the material's state instead of rebuilding it from what the lists left; a batch it can't take from its GPU copy
+ * is drawn the way a record is (native_record_slots), never by the walk with stale state.
+ * port_track_nmat: 0 off, 1 on, 2 the self-check (DKR_TRACK_NMAT_CHECK, test builds): the lists go in as well, so the
+ * renderer can compare the state they leave with the material's.
+ */
+#define PORT_NTRACK_TAG 0x50510000 /* "PQ" */
+int port_track_nmat(void);
+/* P79 L2 (DKR_SNOW_PACK, default 0, needs native draws): snow_render draws 16 snowflakes a record instead of one (the
+ * same vertices, triangles and order). */
+int port_snow_pack(void);
+/* P79 L3 (DKR_WAVE_PACK, default 0, needs native draws, not with DKR_WAVE_SHADER): waves_render draws as many rows of a
+ * wave tile's strips as fit 64 vertices as one record (each shared row of vertices made once) instead of one a row. */
+int port_wave_pack(void);
 int port_shadows_first(void); // DKR_SHADOWS_FIRST: solid objects' shadows drawn together first (tracks.c)
 /* DKR_OBJ_VIEW_CULL (P71, port/src/game/obj_view_cull.c): scenery objects wholly off the screen are not drawn. tracks.c
  * brackets its object loops with port_ovcull_scene / _scene_end; render_3d_model asks port_ovcull_skip after its state
@@ -241,6 +262,11 @@ int port_native_particles(void);
 /* A texture rectangle without its texture load (native draws): PORT_NRECT_TAG | material, then the game's
  * G_TEXRECT and its two G_RDPHALF words. */
 #define PORT_NRECT_TAG 0x50520000 /* "PR" */
+/* A sprite frame's tiles as one record (P80 S, DKR_SPRITE_RUN; obj_asm.c port_native_sprite_plan, gfx_rdp.c
+ * native_sprite_run): PORT_SPRITE_TAG | n, then two words a tile: w0 its vertex address, w1 its triangles' address;
+ * w0 its material | vertex count << 16 | textured << 24, w1 its triangle count. Written only when no tile captures
+ * its material that frame; the renderer draws the tiles as one, or one by one as their PORT_NDRAW_TAG records. */
+#define PORT_SPRITE_TAG 0x50530000 /* "PS" */
 /* A texture by handle (roadmap R3, DKR_NATIVE_TEXHANDLE): PORT_NTEX_TAG | its load list's command count,
  * then a word whose w1 is the load list (TextureHeader.cmd), in place of a list call to it. The renderer sets the
  * tiles and TMEM state the list would have left from its table of the textures decoded at load (gfx_rdp.c
@@ -271,6 +297,22 @@ int port_interp_tags(void);
  * by handle when DKR_NATIVE_TEXHANDLE is on. For game sites that capture by hand (tracks.c, objects.c). */
 void port_nmat_capture(Gfx **dl, int id, void *texture, int flags, int texOffset);
 int port_native_rect(Gfx **dl, const void *tex);
+/*
+ * DKR_NMAT_DROPPED (default 1; 0 = the old way; fix for pause menu letters missing or drawn from another texture,
+ * 2026-12-01): a material is captured once, in the list being built, and the game then takes it as known to the
+ * renderer. But not every list the game builds is run. A level load holds one back (gDrawFrameTimer: the list is thrown
+ * away), a skipped buffer swap starts one again, and unloading a level or loading one from a menu starts the list
+ * again from the top and ends it there, while the rest of that frame is still written after the end (through copies of
+ * the old list pointer) and never run. A capture in any of those never reaches the renderer, which keeps the
+ * material that id had before the keys were last emptied (a level load empties them): another texture, so the pause
+ * menu's letters went missing. The game notes each frame's captures; those in a list the renderer won't run are marked
+ * to be made again at their next use. port_nmat_frame_end: where the list is sent (1) or dropped (0);
+ * port_nmat_list_restart: where the game ends its list at the top. DKR_NMAT_DROPPED_CHECK (test builds, obj_asm.c
+ * nmat_check_frame): every capture sent must be run by the renderer; 2 also breaks the fix on purpose (rule K6).
+ */
+void port_nmat_frame_end(int sent);
+void port_nmat_list_restart(void);
+#define PORT_NMAT_LIST_RESTART() port_nmat_list_restart()
 int port_native_draw(void);
 /*
  * P72 A (DKR_KART_STAMP, default 0, needs native draws; proposals/3ds-racer-rdp-cost-p72.md): kart vertices stamped by
@@ -292,6 +334,51 @@ unsigned int port_kart_stamp_bits(const struct Object *obj);
 /* DKR_KART_STAMP_CHECK (test builds): the latest stamp (bits, unshifted) the game gave the buffer holding vtx, 0 if
  * none */
 unsigned int port_kart_stamp_latest(const void *vtx);
+/*
+ * P77 kart kit (DKR_KART_KIT, default 0, needs native draws; proposals/3ds-kart-kit-p77-plan.md). A racer's opaque pass
+ * (render_mesh, flags without RENDER_SEMI_TRANSPARENT) is one record instead of a record a batch:
+ *   PORT_KART_TAG | n, then n words (Gfx), n = 2 + (lit ? 2 : 0) + ceil(batches / 4):
+ *     w0 the model (ObjectModel *), w1 the vertices drawn (obj->curVertData)
+ *     w0 startIndex | batches << 8 | override << 16 | lit << 17 | stamp bits (PORT_KART_STAMP_SHIFT and up), w1 the
+ *        ModelInstance
+ *     when lit: the light's four floats (x and y, then z and ambient), as PORT_LIGHT_TAG would give them
+ *     the batches' material ids (port_nmat_key) from startIndex on, four to a word (w0 low, w0 high, w1 low, w1 high),
+ *        0xFFFF for a hidden batch; `batches` is how many render_mesh's loop would look at (up to the first see-through
+ *        batch, at most PORT_KART_MAX_BATCHES)
+ * Materials that still need their capture are captured just before the record, in batch order (their commands, then
+ * PORT_NMAT_TAG). The renderer (gfx_rdp.c, gfx_kart_kit.inc) reads the batches' fixed data itself through
+ * port_kart_kit_describe, and whether the buffer changed through port_kart_stamp_now (the record's stamp bits are the
+ * ones DKR_KART_STAMP gives the batch records, 0 without it).
+ * Bit 2 of the switch (DKR_KART_KIT=3, K5): a racer's shade is skipped when its buffer already holds that shade (same
+ * buffer, not animated since, same light), and then the buffer's stamp isn't bumped (port_kit_shade_*).
+ */
+#define PORT_KART_TAG 0x50590000 /* "PY" */
+#define PORT_KART_MAX_BATCHES 64
+typedef struct PortKitBatch {
+    const void *tris;  /* The batch's triangles */
+    u16 vtxOffset;     /* Its first vertex in the buffer */
+    u16 numVerts;      /* render_mesh's numVertices */
+    u16 start;         /* offsetStartVertex: numVerts with one load, else where the second (matrix 2) load starts */
+    u16 numTris;
+    u8 hidden;         /* RENDER_HIDDEN */
+    u8 textured;       /* texEnabled */
+    u8 vtxCol;         /* miscData == BATCH_VTX_COL: never lit */
+    u8 pad;
+} PortKitBatch;
+int port_kart_kit(void); /* The game's copy of DKR_KART_KIT (0 off, 1 the record, 3 also K5), read at each level */
+/* The write count (P72 stamp) the game has given the instance's buffer vtx so far, plus one; 0 when vtx is neither of
+ * its buffers (or a basic model, which draws the model's own). Read by the walk, which runs on the game's core between
+ * the game's updates: the same count means the buffer holds what it held then. */
+unsigned int port_kart_stamp_now(const void *instance, const void *vtx);
+/* The fixed data of batches startIndex .. startIndex + count - 1 of the model (out holds count). FALSE if count runs
+ * past the model's batches. */
+int port_kart_kit_describe(const void *model, int startIndex, int count, int override, PortKitBatch *out);
+/* K5 (DKR_KART_KIT bit 2), render_3d_model's animation update: _begin before the shade (animated: obj_animate wrote
+ * the buffer; shadeRuns: a shade routine is called), _end after it; _end says whether the buffer's stamp is to be
+ * bumped. */
+void port_kit_shade_begin(const struct Object *obj, const struct ModelInstance *inst, int racer, int animated,
+                          int shadeRuns);
+int port_kit_shade_end(void);
 /* DKR_NATIVE_LEFTOVERS (needs native draws): the menus' and HUD's sprite frames and the pulsing-light track batches are
  * draw records instead of display lists. */
 int port_native_leftovers(void);
@@ -392,5 +479,17 @@ void port_gpu_light_clear(const struct Vertex *verts);
 #define PORT_LATE_PART(on, part) ((void) 0)
 #define PORT_PREFETCH_OBJS(list, i, end) ((void) 0)
 #define PORT_PREFETCH_OBJS_DOWN(list, i, start) ((void) 0)
+#define PORT_NMAT_LIST_RESTART() ((void) 0)
+#endif
+
+#ifdef PORT_KART_KIT_COUNT
+/* P77 step 0 (host only, port/src/game/kart_kit_count.c, DKR_KART_KIT_COUNT): what the kart kit would do */
+int port_kkc_on(void);
+void port_kkc_update(const struct Object *obj, int racerPlayer, int animated);
+void port_kkc_mesh_begin(const struct Object *obj, s32 flags);
+void port_kkc_batch(s32 id, s32 want, s32 twoLoad, s32 capture, s32 numVerts);
+void port_kkc_mesh_end(const struct Object *obj, const struct ObjectModel *model, s32 endIndex, s32 texAnim);
+void port_kkc_walk_record(const float *mtx, int verdict, const void *mat, int groups, int tris);
+void port_kkc_log(unsigned long frames);
 #endif
 #endif

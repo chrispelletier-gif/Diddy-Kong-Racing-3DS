@@ -94,6 +94,22 @@ enum { BS_GRAPH_LOGIC, BS_GRAPH_SCENE, BS_GRAPH_RENDERER, BS_GRAPH_TEXTURES, BS_
        BS_GRAPH_KINDS };
 #define BS_GRAPH_HITCH 16
 void bs_set_frame_graph(const unsigned char *halfMs, const unsigned char *kinds, int count);
+/*
+ * The profiler's line types (DKR_PROF_VERDICT, port_profile.c verdict_text): an overlay line may start with one of these
+ * bytes, which the text never has otherwise. The grid's terminal readout (bottom_grid.inc gterm_lines) draws them; the
+ * classic readout shows their text plain (bs_overlay_plain).
+ *  BS_LINE_ACCENT  the whole line in the accent colour (page 1's verdict)
+ *  BS_LINE_BAR     a core's bar: "<label, up to 16 columns>\t<busy ms>\t<budget ms>\t<limit 0/1>"; the label in columns
+ *                  0-16, the bar from column 18 to the line's right edge, full width 1.5 budgets, a white mark at the budget
+ *  BS_LINE_KEY     the whole line in the label colour (a key line)
+ * A column head line (the line under the title) may put '^' before a word: that word in the accent colour, the '^' a
+ * space (the limit's column on DRAW KINDS and OBJECTS).
+ */
+#define BS_LINE_ACCENT '\x04'
+#define BS_LINE_BAR '\x05'
+#define BS_LINE_KEY '\x06'
+/* An overlay line as plain text (no line type byte, a bar line's label only, '^' as a space), into out. */
+void bs_overlay_plain(const char *line, char *out, int size);
 /* The graph's bottom edge: a tap above it is on the graph. */
 #define BS_GRAPH_BOTTOM 67
 /* menu NULL closes it. */

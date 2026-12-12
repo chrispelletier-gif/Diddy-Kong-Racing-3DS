@@ -2495,6 +2495,10 @@ static const char *gunit_case(const char *in, char *out, int size) {
     return out;
 }
 
+/* DKR_GMENU_CHIP_PAGE (default on): every value chip on a Settings page as wide as its widest (gmenu_rows sets it;
+   0 = each chip GVALUE_W, or wider for its own long value) */
+static int sGPageChipW;
+
 static int gvalue(const BsMenuRow *row, int x0, int y0, int x1, int y1, int lit) {
     int inset = (y1 - y0 - 16) / 2, cx1 = x1 - inset - gslant(), cx0, cy0 = y0 + inset, cy1 = y1 - inset;
     int arrowW = sArrowLeft.rgba != NULL ? sArrowLeft.width : 8;
@@ -2522,7 +2526,7 @@ static int gvalue(const BsMenuRow *row, int x0, int y0, int x1, int y1, int lit)
             gink_box(0, 0, -1, -1);
             return tx0;
         }
-        cx0 = cx1 - GVALUE_W; /* as wide as the steppers above and below, so the value column lines up */
+        cx0 = cx1 - (sGPageChipW > GVALUE_W ? sGPageChipW : GVALUE_W); /* as wide as the steppers above and below, so the value column lines up */
         if (sStyle == 2) {
             Colour f = on ? (gcarbon() ? (Colour){ 0, 112, 122, 255 } : (Colour){ 168, 98, 6, 255 }) : (Colour){ 54, 60, 92, 255 };
             int q = sQuiet;
@@ -2549,6 +2553,7 @@ static int gvalue(const BsMenuRow *row, int x0, int y0, int x1, int y1, int lit)
         char buf[64];
         const char *value = gunit_case(row->value, buf, sizeof(buf));
         int need = gtext_width(GF_BODY, value, 0) + 2 * arrowW + 2 * 4 + 2 * 8, w = need > GVALUE_W ? need : GVALUE_W;
+        w = w > sGPageChipW ? w : sGPageChipW; /* DKR_GMENU_CHIP_PAGE: the page's widest chip */
         cx0 = cx1 - w;
         gbox(cx0, cy0, cx1, cy1, SK_CHIP);
         if (sArrowLeft.rgba != NULL) {
@@ -2618,7 +2623,7 @@ static int gvalue(const BsMenuRow *row, int x0, int y0, int x1, int y1, int lit)
 
 /* The description under the rows: the picked row's name and its tip (or the page's note), filling the slots left. */
 static void gdescription(const BsMenu *m, int x0, int y0, int x1, int y1, const char *tip, const char *name) {
-    int top, h, lines = 0, pitch = 14, padX = gpad_x(SK_PANEL), by, tipW;
+    int top, h, lines = 0, pitch = 14, padX = gpad_x(SK_PANEL), by, tipW, countR = x1 - padX;
     gbox(x0, y0, x1, y1, SK_PANEL);
     gband(GF_BODY, 0, &top, &h);
     if (m->pages[0] != '\0') {
@@ -2651,7 +2656,34 @@ static void gdescription(const BsMenu *m, int x0, int y0, int x1, int y1, const 
         gtext_ex(GF_BODY, x0 + padX, by, x1 - padX, by + h, a, HINT, GA_CENTRE, 0, NULL, NULL);
         gtext_ex(GF_BODY, x0 + padX, by + h + 8, x1 - padX, by + 2 * h + 8, b, HINT, GA_CENTRE, 0, NULL, NULL);
     } else {
-        gtext(GF_BODY, x0 + padX, y0, x1 - padX, y1, tip, HINT, GA_CENTRE);
+        int tx0 = x0 + padX, tx1 = x1 - padX, align = GA_CENTRE;
+        if (m->pages[0] != '\0' && tip != NULL && y1 - y0 < 40 && plat_switch("DKR_GMENU_TIP_CLEAR", 1)) {
+            /* DKR_GMENU_TIP_CLEAR (default on): beside a page count the tip starts at the bar's left padding, the
+               count's own margin mirrored, and ends 8 px or more before the count (centred, it sat lopsided) */
+            /* ink on ink: the tip's first ink as far in from the bar's left side as the count's last is from its
+               right, whatever the look's font bearings */
+            int inkL = 0, flat = sUiFlat, adv = 0;
+            Ink k;
+            /* the count's last face pixel (its dark outline and drop shadow barely show on the dark bar), as gtext_ex
+               placed it (right on its cells) */
+            sUiFlat = 1;
+            MEASURE(adv = gdraw_tab(GF_BODY, 0, 0, m->pages, WHITE), k);
+            sUiFlat = flat;
+            if (k.x1 > k.x0) {
+                countR = x1 - padX - adv + k.x1;
+            }
+            tx0 = x0 + (x1 - countR);
+            tx1 -= gtext_width(GF_BODY, m->pages, 1) + 8;
+            /* where a dry run puts the tip's ink (a look's pen and outline rules), then moved onto tx0 */
+            MEASURE(gtext_ex(GF_BODY, tx0, y0, tx1, y1, port_text(tip), HINT, GA_LEFT, 0, &inkL, NULL), k);
+            if (gfont(GF_BODY) != NULL && gfont(GF_BODY)->outlined) {
+                inkL++; /* an outlined font's face starts a pixel inside its outline: the face goes on tx0 */
+            }
+            tx1 += tx0 - inkL;
+            tx0 += tx0 - inkL;
+            align = GA_LEFT;
+        }
+        gtext(GF_BODY, tx0, y0, tx1, y1, tip, HINT, align);
     }
     (void) lines;
     (void) pitch;
@@ -2663,6 +2695,21 @@ static void gdescription(const BsMenu *m, int x0, int y0, int x1, int y1, const 
 static volatile short sGRowChipX0[GMENU_ROWS], sGRowChipX1[GMENU_ROWS];
 static void gmenu_rows(const BsMenu *m, int x0, int x1, int firstSlot, const char **tip, const char **name) {
     int i;
+    sGPageChipW = 0;
+    if (plat_switch("DKR_GMENU_CHIP_PAGE", 1)) {
+        int arrowW = sArrowLeft.rgba != NULL ? sArrowLeft.width : 8;
+        for (i = 0; i < m->rowCount && i < GMENU_ROWS; i++) {
+            const BsMenuRow *row = &m->rows[i];
+            char buf[64];
+            int need;
+            if (row->value[0] == '\0' ||
+                ((strcmp(row->value, "On") == 0 || strcmp(row->value, "Off") == 0) && !port_text_french())) {
+                continue; /* actions (a chevron) and switches keep their own shape */
+            }
+            need = gtext_width(GF_BODY, gunit_case(row->value, buf, sizeof(buf)), 0) + 2 * arrowW + 2 * 4 + 2 * 8;
+            sGPageChipW = need > sGPageChipW ? need : sGPageChipW;
+        }
+    }
     for (i = 0; i < m->rowCount && i < GMENU_ROWS; i++) {
         const BsMenuRow *row = &m->rows[i];
         int y0 = gty0(firstSlot + i), y1 = gty1(firstSlot + i), lit = i == m->picked, valueX;
@@ -2680,6 +2727,7 @@ static void gmenu_rows(const BsMenu *m, int x0, int x1, int firstSlot, const cha
         gtitle(GF_BODY, x0 + gpad_x(SK_ROW), y0, valueX - 6, y1, row->label, lit ? gink_lit() : WHITE, GA_LEFT);
         sUiFlat = 0;
     }
+    sGPageChipW = 0;
 }
 
 static void gmenu(const State *s) {
@@ -2745,6 +2793,12 @@ static void gmenu(const State *s) {
     /* the note under the rows is the tip alone: a heading repeated the picked row's label or the lit tab's name, a
        line away from them ("Tap again to restore" twice) */
     name = NULL;
+    /* DKR_GMENU_SHORT_PAGE (default on): a paged menu's short last page keeps the full pages' tip bar, in the same
+       place, so the tip and the page count keep one line; off, the tip box grew into the missing rows' slots. A
+       one-page menu (no count) keeps its taller tip box. */
+    if (m->pages[0] != '\0' && plat_switch("DKR_GMENU_SHORT_PAGE", 1)) {
+        rows = GMENU_ROWS;
+    }
     gdescription(m, GX0, gty0(2 + rows), GX1, GY1, tip, name);
 }
 
@@ -4050,6 +4104,39 @@ static int gterm_width(const char *t) {
     return n > 0 ? n * TERM_FONT_W - 1 : 0;
 }
 
+/* A core's bar line (BS_LINE_BAR, bottom_screen.h) on the text line from y: its label in columns 0-16 (gold when it is
+   the limit), the bar on the capitals' 7 rows from column 18 to the last pixel ink may use (lx1, the right edge of
+   "tap: page"): the graph's dim fill over the whole width (the scale), busy / (1.5 budgets) of it filled (gold for the
+   limit, else the label colour), then a 1 px white mark at the budget (2/3 of the width), over and under the bar into
+   the next bar line's so stacked bars share one line, flush with the first and last bars. */
+static void gterm_bar(const State *s, int i, int n, int lx0, int lx1, int y) {
+    const char *line = s->overlay[i] + 1, *tab = strchr(line, '\t');
+    char label[24];
+    double busy = 0.0, budget = 0.0;
+    int limit = 0, bx0 = lx0 + 18 * TERM_FONT_W, w = lx1 - bx0 + 1, len, mark;
+    snprintf(label, sizeof(label), "%.*s", tab != NULL ? (int) (tab - line) : (int) strlen(line), line);
+    if (tab != NULL) {
+        char *end;
+        busy = strtod(tab + 1, &end);
+        if (*end == '\t') {
+            budget = strtod(end + 1, &end);
+            if (*end == '\t') {
+                limit = (int) strtol(end + 1, NULL, 10);
+            }
+        }
+    }
+    gterm_text(lx0, y, lx1, label, NULL, limit ? gink_accent() : WHITE);
+    if (budget <= 0.0) {
+        return;
+    }
+    len = (int) (busy / (1.5 * budget) * w + 0.5);
+    len = len > w ? w : len < 1 ? 1 : len;
+    mark = bx0 + w * 2 / 3;
+    fill(bx0, y, lx1 + 1, y + 7, (Colour){ 0, 0, 20, 160 }); /* (fill's ends are exclusive) */
+    fill(bx0, y, bx0 + len, y + 7, limit ? gink_accent() : gink_label());
+    fill(mark, y, mark + 1, y + (i + 1 < n && s->overlay[i + 1][0] == BS_LINE_BAR ? 9 : 7), WHITE);
+}
+
 /* The readout's lines in the terminal font: the title in the accent colour (its hint on the right edge), the graph's
    key in the graph's colours, a column head line (the line under the title, words alone) in the label colour, the rest
    in white. */
@@ -4088,9 +4175,30 @@ static void gterm_lines(const State *s, int x0, int y0, int x1, int y1) {
             }
             continue;
         }
+        if (line[0] == BS_LINE_ACCENT || line[0] == BS_LINE_KEY) { /* page 1's verdict, a key line */
+            gterm_text(lx0, y, lx1, line + 1, NULL, line[0] == BS_LINE_ACCENT ? gink_accent() : gink_label());
+            continue;
+        }
+        if (line[0] == BS_LINE_BAR) {
+            gterm_bar(s, i, n, lx0, lx1, y);
+            continue;
+        }
         for (k = 0; line[k] != '\0' && k < 64; k++) {
             digits |= line[k] >= '0' && line[k] <= '9';
             each[k] = WHITE;
+        }
+        if (i == 1 && !digits && strchr(line, '^') != NULL) {
+            /* a column head line with the limit's column: "^word" draws the '^' as a space and the word in the accent */
+            char plain[64];
+            int q = 0;
+            for (k = 0; line[k] != '\0' && k < 63; k++) {
+                plain[k] = line[k] == '^' ? ' ' : line[k];
+                q = line[k] == '^' ? 1 : line[k] == ' ' ? 0 : q;
+                each[k] = q ? gink_accent() : gink_label();
+            }
+            plain[k] = '\0';
+            gterm_text(lx0, y, lx1, plain, each, WHITE);
+            continue;
         }
         if (strncmp(line, "graph:", 6) == 0) {
             /* the key: each cause in its bar colour */

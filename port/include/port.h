@@ -69,6 +69,8 @@ enum {
     PORT_ROM_DAMAGED = -4
 };
 s32 port_rom_load(const char *path);
+/* P88: whether address starts a native block of the C heap (a big buffer or a pool overflow, native_heap.c). */
+s32 port_native_heap_owns(const void *address);
 /* Why port_rom_load last turned a ROM down, as a sentence naming the file. */
 const char *port_rom_problem(void);
 /* The release this build plays, such as "US 1.0". */
@@ -76,6 +78,15 @@ const char *port_rom_supported_release(void);
 const u8 *port_rom_data(void);
 u32 port_rom_size(void);
 void port_rom_read(u32 romOffset, void *dst, u32 size);
+/* P88 ROM trim (os_pi.c): a pointer into the ROM's copy when the range is in memory, else NULL; hold the lock while
+ * using it. port_rom_trim runs at load ends. */
+const u8 *port_rom_ptr(u32 romOffset, u32 size);
+void port_rom_lock(void);
+void port_rom_unlock(void);
+void port_rom_trim(void);
+s32 port_rom_trim_level(void);
+u32 port_rom_prefix(void);
+void port_rom_trim_stats(u32 *keptBytes, u32 *sdReads, u32 *sdBytes, u32 *checkWrong, u32 *checkBytes);
 u32 port_assets_lut_start(void);
 u32 port_assets_lut_end(void);
 
@@ -212,14 +223,22 @@ void port_rcp_textures_now(s32 drain);
 void port_gfx_textures_between_frames(int drain);
 /* P53: the race start's frames over the frame cap's period, and the longest (port_loadtime.c). */
 void port_race_start_stats(float *excessMs, float *worstMs);
+/* P85: the last level load's ms and its textures step's (the test run's "ld" cells). */
+void port_load_last(u32 *totalMs, u32 *texturesMs);
 s32 port_apply_test_save(void *settings);
 
 /* Unattended test run (port/src/game/port_autorun.c). */
 s32 port_autorun_enabled(void);
 s32 port_autorun_active(void);
 s32 port_autorun_title(void);
+/* P85 (DKR_LOAD_SD_OVERLAP): a level load's end, behind black: waits for the test run's SD writes the title started.
+ * Returns TRUE when it waited (the load's "bench SD" step). */
+s32 port_autorun_load_end(void);
 /* The longest status a test run can show on the profiler (port_profile.c prof_term_check) */
 int port_autorun_longest_status(int which, int sample, char *text, int size);
+/* DKR_PROF_VERDICT: on a switch bench row's race, this race so far minus the usual race on the same track (game core,
+ * renderer's core, GPU: busy ms a frame); returns 0 (delta all 0) when there is no such race to compare with. */
+int port_autorun_usual_delta(double delta[3]);
 s32 port_autorun_drives(void);
 s32 port_autorun_time_trial(void);
 s32 port_autorun_quit_race(void);
@@ -371,6 +390,12 @@ void port_set_logic_rate(s32 updateRate);
 /* A kart held up by only one or two wheels levels out (src/racer.c update_racer_collision); DKR_CAR_SETTLE=0 is the
    N64's, which can leave it riding on its side for good. */
 s32 port_car_settle(void);
+/* A hovercraft's lift in water for this step (port_rate.c, DKR_HOVER_LIFT: a quarter at a 60 fps half step). */
+f32 port_hover_lift(f32 lift);
+/* DKR_HOVER_LIFT_CHECK: player 1's hovercraft's depth each frame in water; the test run starts and reports each race. */
+void port_hover_float_sample(f32 depth);
+void port_hover_float_start(void);
+void port_hover_float_report(void);
 /* At 60 fps the bosses (src/racer.c port_boss_step) run their logic in whole 30 fps steps and are drawn halfway
    between them, so they race exactly as at 30 fps; DKR_BOSS_STEP30=0 steps them every frame like everyone else.
    Taj's carpet in his challenges is not a boss here: it always steps every frame. */

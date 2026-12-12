@@ -186,8 +186,22 @@ Result GX_ProcessCommandList(u32 *buf0a, u32 buf0s, u8 flags) {
     replay_command_list(buf0a, buf0s / 4);
     return 0;
 }
+/* The fill is made (P85's K6 break fills a texture's VRAM and the copy check must see it): 16, 24 or 32-bit values. */
+static void replay_fill(u32 *start, u32 value, u32 *end, u16 control) {
+    u8 *p = (u8 *) start;
+    int width = (control & 0x200) ? 4 : (control & 0x100) ? 3 : 2;
+    if (start == NULL || end == NULL || !(control & 1)) {
+        return;
+    }
+    while (p + width <= (u8 *) end) {
+        memcpy(p, &value, width);
+        p += width;
+    }
+}
 Result GX_MemoryFill(u32 *buf0a, u32 buf0v, u32 *buf0e, u16 control0, u32 *buf1a, u32 buf1v, u32 *buf1e,
                      u16 control1) {
+    replay_fill(buf0a, buf0v, buf0e, control0);
+    replay_fill(buf1a, buf1v, buf1e, control1);
     replay_gx_job("fill", osConvertVirtToPhys(buf0a), buf0v, osConvertVirtToPhys(buf0e), control0,
                   osConvertVirtToPhys(buf1a), buf1v, osConvertVirtToPhys(buf1e), control1);
     return 0;

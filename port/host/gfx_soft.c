@@ -147,6 +147,10 @@ void gfxb_start_frame(void) {
     ip_frame_start(); // DKR_INTERP60
 }
 
+unsigned int gfxb_texture_room_kb(void) { // Graphics upgrades: a PC has room (DKR_GX_ROOM_KB pretends otherwise)
+    return (unsigned int) plat_switch("DKR_GX_ROOM_KB", 1 << 20);
+}
+
 /* The level and the active camera, for the sweep's lines (port_autorun.c). */
 extern void port_sweep_camera(int *level, float pos[3], int *segment);
 
@@ -205,10 +209,36 @@ static void sweep_frame(void) {
     sTagMaxArea = 0.0f;
 }
 
+/* Graphics upgrades: this frame's picture, at GFX_SCREEN_W x GFX_SCREEN_H, for the next frame's effects. */
+static void screen_sample(void) {
+    unsigned int *out = gfx_screen_begin();
+    int x, y, i, j, k;
+    if (out == NULL) {
+        return;
+    }
+    for (y = 0; y < GFX_SCREEN_H; y++) {
+        for (x = 0; x < GFX_SCREEN_W; x++) {
+            int sx = x * W / GFX_SCREEN_W, sy = y * H / GFX_SCREEN_H;
+            unsigned int sum[3] = { 0, 0, 0 };
+            for (j = 0; j < 2; j++) {
+                for (i = 0; i < 2; i++) {
+                    const uint8_t *p = &sColor[((sy + j < H ? sy + j : H - 1) * W + (sx + i < W ? sx + i : W - 1)) * 4];
+                    for (k = 0; k < 3; k++) {
+                        sum[k] += p[k];
+                    }
+                }
+            }
+            out[y * GFX_SCREEN_TEX_W + x] = (sum[0] / 4) | ((sum[1] / 4) << 8) | ((sum[2] / 4) << 16) | 0xFF000000u;
+        }
+    }
+    gfx_screen_end();
+}
+
 void gfxb_end_frame(void) {
     sFramesRendered++;
     ip_frame_end(); // DKR_INTERP60: the in-between picture
     frag_frame_end();
+    screen_sample();
     if (sSweep != NULL) {
         sweep_frame();
     }
@@ -279,8 +309,9 @@ void gfxb_texture_upload(GfxTexture *tex) {
     static int count, sMismatches;
     const char *dir = getenv("DKR_DUMP_TEXTURES");
     unsigned int i, n = tex->width * tex->height;
-    // The 3DS renderer stores the texture in tex->format: check that it holds every pixel exactly.
-    for (i = 0; i < n; i++) {
+    // The 3DS renderer stores the texture in tex->format: check that it holds every pixel exactly. (Not a texture
+    // pack's picture, G8: that is stored as near as the format gets.)
+    for (i = 0; i < n && tex->hdPixels == NULL; i++) {
         unsigned int c = tex->pixels[i];
         if (gfx_texel_decode(gfx_texel_encode(c, tex->format), tex->format) != c) {
             if (sMismatches++ < 20) {
@@ -345,7 +376,8 @@ static void free_mips(GfxTexture *tex) {
 /* Like the 3DS (gfx_wants_mipmaps), halved down to 8 on the short side while the size stays even. */
 static void build_mips(GfxTexture *tex) {
     SoftMips *m;
-    unsigned int w = tex->width, h = tex->height;
+    unsigned int w, h;
+    const unsigned int *image = gfx_tex_image(tex, &w, &h); // (G8: a texture pack's picture, when it has one)
     read_upgrade_settings();
     free_mips(tex);
     if (!sMipmaps || !gfx_wants_mipmaps(tex)) {
@@ -354,7 +386,7 @@ static void build_mips(GfxTexture *tex) {
     m = calloc(1, sizeof(SoftMips));
     m->w[0] = w;
     m->h[0] = h;
-    m->pixels[0] = (unsigned int *) tex->pixels;
+    m->pixels[0] = (unsigned int *) image;
     while (m->levels < MAX_MIP_LEVELS && w % 2 == 0 && h % 2 == 0 && w >= 16 && h >= 16) {
         unsigned int *next = malloc((w / 2) * (h / 2) * sizeof(unsigned int));
         gfx_mip_downsample(m->pixels[m->levels], w, h, next);
@@ -376,6 +408,15 @@ void gfxb_texture_share(GfxTexture *dst, const GfxTexture *src) {
     (void) src;
     build_mips(dst);
 }
+
+/* DKR_LOAD_VRAM: no VRAM here. */
+void gfxb_textures_to_vram_now(void) {
+}
+
+void gfxb_textures_to_vram_early(void) {
+}
+
+GfxLoadVram gGfxLoadVram; // P85: stays zero here (no VRAM)
 
 /******************************** Texturing ********************************/
 
@@ -438,11 +479,13 @@ static void sample(const GfxTexture *tex, float u, float v, float dudx, float dv
     int level, k;
 
     if (m == NULL) {
-        sample_level(tex, tex->pixels, tex->width, tex->height, u, v, out);
+        unsigned int w, h;
+        const unsigned int *image = gfx_tex_image(tex, &w, &h); // (G8)
+        sample_level(tex, image, w, h, u, v, out);
         return;
     }
-    x = sqrtf(dudx * dudx * tex->width * tex->width + dvdx * dvdx * tex->height * tex->height);
-    y = sqrtf(dudy * dudy * tex->width * tex->width + dvdy * dvdy * tex->height * tex->height);
+    x = sqrtf(dudx * dudx * m->w[0] * m->w[0] + dvdx * dvdx * m->h[0] * m->h[0]);
+    y = sqrtf(dudy * dudy * m->w[0] * m->w[0] + dvdy * dvdy * m->h[0] * m->h[0]);
     rho = x > y ? x : y;
     lod = (rho > 0.0f ? log2f(rho) : 0.0f) + gfx_mip_lod_bias(tex, sSignBias) + sAaBias;
     if (lod < 0.0f) {
@@ -707,7 +750,7 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
                 sFragTrackMask[y * W + x] |= sFragKind == 1; // PORT_DRAW_TRACK (occl_count.c's check)
 #endif
                 sDrawRaster++;
-                sFragBlend[sFragKind] += st->blend == GFX_BLEND_ALPHA || st->blend == GFX_BLEND_ADD;
+                sFragBlend[sFragKind] += st->blend == GFX_BLEND_ALPHA || st->blend == GFX_BLEND_ADD || st->blend >= GFX_BLEND_GAIN;
                 sFragNoDepth[sFragKind] += !st->depthTest;
                 if (sFragKind == PORT_DRAW_SKY_KIND && sFragSky[y * W + x] < 255) {
                     sFragSky[y * W + x]++;
@@ -825,6 +868,18 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
                         out[k] = d > 1.0f ? 1.0f : d;
                     }
                     break;
+                case GFX_BLEND_GAIN:
+                    for (k = 0; k < 3; k++) {
+                        float d = dst[k] / 255.0f * (1.0f + out[k]);
+                        out[k] = d > 1.0f ? 1.0f : d;
+                    }
+                    break;
+                case GFX_BLEND_SUB:
+                    for (k = 0; k < 3; k++) {
+                        float d = dst[k] / 255.0f - out[k] * out[3];
+                        out[k] = d < 0.0f ? 0.0f : d;
+                    }
+                    break;
                 default:
                     break;
             }
@@ -835,7 +890,7 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
             if (sFragStats > 0) {
                 uint8_t *last = &sFragLast[y * W + x];
                 sFragPass[sFragKind]++;
-                if (st->blend != GFX_BLEND_ALPHA && st->blend != GFX_BLEND_ADD && *last != 0) {
+                if (st->blend != GFX_BLEND_ALPHA && st->blend != GFX_BLEND_ADD && st->blend < GFX_BLEND_GAIN && *last != 0) {
                     sFragHidden[*last - 1]++;
                 }
                 *last = (uint8_t) (sFragKind + 1);
@@ -1136,9 +1191,71 @@ void gfxb_model_mtx2_call(void *payload) {
     gfxb_model_mtx2((const float(*)[4]) payload);
 }
 
-int gfxb_model_mtx2_ok(void) {
-    return 1;
+/* DKR_HOST_MTX2_OFF=1 (host only): the two-matrix program as if a hang marker had left it off, so that the bench's
+ * "kit drew no karts" problem can be seen on the PC. */
+static int host_mtx2_off(void) {
+    static int off = -1;
+    if (off < 0) {
+        off = plat_switch("DKR_HOST_MTX2_OFF", 0) != 0;
+    }
+    return off;
 }
+
+int gfxb_model_mtx2_ok(void) {
+    return !host_mtx2_off();
+}
+
+const char *gfxb_mtx2_left_off(void) {
+    return host_mtx2_off() ? "kart_mtx2.txt (DKR_HOST_MTX2_OFF)" : NULL;
+}
+
+/* GPU freeze ladder 2: the shaders are the 3DS backend's; here only the two-matrix stand-in can be left off. */
+const char *gfxb_shader_left_off(int which) {
+    return which == GFX_SHADER_MTX2 ? gfxb_mtx2_left_off() : NULL;
+}
+
+/* P84 s7 #2: a kit kart's draws in one call (the 3DS backend keeps their command words); here, drawn one by one. */
+void gfxb_draw_kart(const GfxKartHead *head) {
+    const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+    int i;
+    if (head->hasMtx2) {
+        gfxb_model_mtx2(head->mtx2);
+    }
+    for (i = 0; i < head->numDraws; i++) {
+        gfxb_draw_meshes(&d[i].state, &d[i].params, &d[i].part, 1);
+    }
+}
+
+void gfxb_draw_kart_call(void *payload) {
+    gfxb_draw_kart((const GfxKartHead *) payload);
+}
+
+#ifndef GFX_SOFT_HEAP_BUFFERS
+/*
+ * GPU freeze ladder 2 on the PC (port_autorun.c ladder_race_problem): the 3DS backend counts its switches to each model
+ * program; this renderer has no programs, so it counts the draws the walk tagged for one, and a full switch with each
+ * while DKR_PROG_SWITCH is 3 or 4. That lets the ladder's proof be run on the host: the model programs' rows pass, and
+ * the rows whose shaders only the 3DS has (the sprite table's and the sprite geometry shader's) are reported as not
+ * tested.
+ * Host only: the 3DS's copy of this file (gfx_ref.c) draws the profiler's audited frames, which must not count as the
+ * shaders' own draws.
+ */
+static void host_ladder_count(int tag) {
+    static int sEpoch = -1, sSlim, sFull;
+    if (sEpoch != gPlatSwitchEpoch) {
+        sEpoch = gPlatSwitchEpoch;
+        sSlim = plat_switch("DKR_TRACK_SLIM", 0) != 0;
+        sFull = plat_switch("DKR_PROG_SWITCH", 1) >= 3;
+    }
+    if (tag == GFX_MODEL_PROG_TRACK && !sSlim) {
+        return;
+    }
+    gPlatCounters[tag == GFX_MODEL_PROG_TRACK   ? PLAT_COUNTER_PROG_SLIM
+                  : tag == GFX_MODEL_PROG_WAVES ? PLAT_COUNTER_PROG_WAVES
+                                                : PLAT_COUNTER_PROG_MTX2]++;
+    gPlatCounters[PLAT_COUNTER_PROG_FULL] += sFull;
+}
+#endif
 
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
                      const unsigned short *indices, int numTriangles) {
@@ -1148,6 +1265,11 @@ void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, co
     if (numVerts > GFX_MAX_BATCH_VERTICES) {
         numVerts = GFX_MAX_BATCH_VERTICES;
     }
+#ifndef GFX_SOFT_HEAP_BUFFERS
+    if (params->pad[1] != GFX_MODEL_PROG_ANY) {
+        host_ladder_count(params->pad[1]);
+    }
+#endif
     if (params->pad[1] == GFX_MODEL_PROG_MTX2) {
         second = *params;
         memcpy(second.mtx, sMtx2, sizeof(sMtx2));
@@ -1166,7 +1288,7 @@ void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, co
 typedef struct SoftMesh {
     GfxModelVertex *verts;
     unsigned short *indices;
-    int numVerts;
+    int numVerts, numIndices;
 } SoftMesh;
 
 void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices, int numIndices) {
@@ -1185,7 +1307,50 @@ void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned
     memcpy(m->verts, verts, numVerts * sizeof(GfxModelVertex));
     memcpy(m->indices, indices, numIndices * sizeof(unsigned short));
     m->numVerts = numVerts;
+    m->numIndices = numIndices;
     return m;
+}
+
+/* P77 kart kit (gfx_backend.h): the walk rewrites a mesh's vertices in place. Draws here are made when their record
+ * runs, so a frame's fence is done as soon as it is run. */
+static volatile unsigned int sKitDone;
+
+GfxModelVertex *gfxb_mesh_vertices(void *mesh) {
+    return ((SoftMesh *) mesh)->verts;
+}
+
+void gfxb_mesh_written(void *mesh, int first, int count) {
+    (void) mesh;
+    (void) first;
+    (void) count;
+}
+
+void gfxb_kit_fence_call(void *payload) {
+    unsigned int w;
+    memcpy(&w, payload, sizeof(w));
+    __sync_synchronize(); // (the draws before it, made on this thread)
+    if (w > sKitDone) {
+        sKitDone = w;
+    }
+}
+
+void gfxb_kit_flush(void) {
+}
+
+unsigned int gfxb_kit_done(void) {
+    unsigned int done = sKitDone;
+    __sync_synchronize();
+    return done;
+}
+
+/* The backend recorder's view of a mesh (backend_record.c, which re-records a mesh rewritten in place). */
+void gfx_soft_mesh_data(void *mesh, const GfxModelVertex **verts, int *numVerts, const unsigned short **indices,
+                        int *numIndices) {
+    const SoftMesh *m = mesh;
+    *verts = m->verts;
+    *numVerts = m->numVerts;
+    *indices = m->indices;
+    *numIndices = m->numIndices;
 }
 
 void gfxb_mesh_free(void *mesh) {

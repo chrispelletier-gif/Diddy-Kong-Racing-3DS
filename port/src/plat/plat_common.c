@@ -205,6 +205,19 @@ int plat_load_file_start(const char *path, void *data, unsigned int size) {
     return (int) got;
 }
 
+int plat_load_file_part(const char *path, unsigned long offset, void *data, unsigned int size) {
+    FILE *f = fopen(path, "rb");
+    size_t got = 0;
+    if (f == NULL) {
+        return -1;
+    }
+    if (fseek(f, (long) offset, SEEK_SET) == 0) {
+        got = fread(data, 1, size, f);
+    }
+    fclose(f);
+    return (int) got;
+}
+
 /*
  * Written to a temporary file which then replaces the old one, so that losing power or crashing part way leaves either
  * the old file or the new one, never a cut-off one. Returns 0 if anything failed: the old file is then kept, or if it
@@ -264,6 +277,10 @@ int plat_append_file(const char *path, const void *data, unsigned int size) {
 
 void *plat_malloc(size_t size) {
     return malloc(size);
+}
+
+void *plat_realloc(void *ptr, size_t size) {
+    return realloc(ptr, size);
 }
 
 void plat_free(void *ptr) {
@@ -350,6 +367,21 @@ static volatile struct {
 } sSwitchOverrides[MAX_SWITCH_OVERRIDES];
 volatile int gPlatSwitchEpoch;
 
+/* P75 U3: core 0's state and idle time (plat.h plat_core0_set). */
+volatile int gPlatCore0State;
+volatile long long gPlatCore0IdleNs;
+volatile int gPlatSoundBias8;
+
+void plat_core0_set(int bit, int on) {
+    int old = on ? __sync_fetch_and_or(&gPlatCore0State, bit) : __sync_fetch_and_and(&gPlatCore0State, ~bit);
+    int now = on ? (old | bit) : (old & ~bit);
+    int wasIdle = old == PLAT_C0_GAME_WAITING, isIdle = now == PLAT_C0_GAME_WAITING;
+    if (wasIdle != isIdle) {
+        long long t = (long long) plat_time_ns();
+        __sync_fetch_and_add(&gPlatCore0IdleNs, isIdle ? -t : t);
+    }
+}
+
 /*
  * The Old 3DS 60 fps mode's defaults (P55, proposals/3ds-old3ds-60-mode-integration.md section 1): while DKR_O3DS_60
  * is on, a switch with no bench override and no env.txt line takes its value here instead of its code's fallback, so
@@ -363,6 +395,9 @@ typedef struct {
 } SwitchDefault;
 static const SwitchDefault s60Defaults[] = {
     // (Speed pieces go here: { "DKR_...", 1 },)
+    // The sound callback stays on the game core at 60: core 1's 80% share is ~13 ms a 60 fps frame and the callback
+    // alone takes ~2 ms of it (Bench 18 run 78: DKR_NDSP_CORE 1 is the Old 3DS default for the 30 fps mode only).
+    { "DKR_NDSP_CORE", 0 },
     { NULL, 0 },
 };
 /* DKR_O3DS_60_LOD (needs the owner's OK to ship): the other karts at 4-player model distances, not "always the best
@@ -411,7 +446,46 @@ static int o3ds_60_default(const char *name, int *value) {
     return 0;
 }
 
+#ifndef __3DS__
+/*
+ * DKR_SWITCH_LIST=file (PC builds only): every switch read that misses plat_switch's cache is written there as
+ * "name fallback value". port/tools/release_switch_check.py runs a debug build and a player's build (RELEASE=1) with
+ * it and compares the two lists, so that a default can't be compiled out of the player's build unnoticed (as the
+ * Old 3DS's kart chunks were, 985af9a to b0bfa08).
+ */
+static void switch_list_note(const char *name, int fallback, int value) {
+    static FILE *volatile sFile;
+    static volatile int sState; // 0 not looked at, 1 off, 2 on
+    if (sState == 1) {
+        return;
+    }
+    if (sState == 0) {
+        const char *path = getenv("DKR_SWITCH_LIST");
+        FILE *f = path != NULL && path[0] != '\0' ? fopen(path, "a") : NULL;
+        if (f == NULL) {
+            sState = 1;
+            return;
+        }
+        if (!__sync_bool_compare_and_swap(&sFile, NULL, f)) {
+            fclose(f); // Another thread opened it first
+        }
+        sState = 2;
+    }
+    fprintf(sFile, "%s %d %d\n", name, fallback, value);
+    fflush(sFile);
+}
+#else
+#define switch_list_note(name, fallback, value) ((void) 0)
+#endif
+
+static int switch_read_now(const char *name, int fallback);
 static int switch_read(const char *name, int fallback) {
+    int value = switch_read_now(name, fallback);
+    switch_list_note(name, fallback, value);
+    return value;
+}
+
+static int switch_read_now(const char *name, int fallback) {
     const char *env;
     int i;
     for (i = 0; i < MAX_SWITCH_OVERRIDES; i++) {
@@ -518,10 +592,16 @@ void plat_override_switch(const char *name, int value) {
         }
         return;
     }
-    // The value before the name, as the renderer may be reading the table on the other core.
-    sSwitchOverrides[i].value = value;
-    __sync_synchronize();
-    sSwitchOverrides[i].name = value < 0 ? NULL : name;
+    if (value < 0) {
+        // Removing: only the name is cleared, so a reader on the other core sees the old value or no entry, never -1
+        // (which "!= 0" tests take for on) under the switch's name (review F, finding 9).
+        sSwitchOverrides[i].name = NULL;
+    } else {
+        // The value before the name, as the renderer may be reading the table on the other core.
+        sSwitchOverrides[i].value = value;
+        __sync_synchronize();
+        sSwitchOverrides[i].name = name;
+    }
     gPlatSwitchEpoch++;
 }
 
@@ -809,6 +889,19 @@ void plat_trace(const char *name, const char *fmt, ...) {
 /* P59 E: the self-checks' totals (plat.h plat_check_report) */
 static unsigned sChecksRun, sChecksWrong;
 static const char *volatile sFirstWrong;
+static volatile unsigned sChecksEpoch;
+
+/* The profiler's page 1 (DKR_PROF_VERDICT): the totals so far, read without starting them again. */
+void plat_checks_peek(unsigned *run, unsigned *wrong, const char **firstWrong) {
+    const char *first = sFirstWrong;
+    *run = __atomic_load_n(&sChecksRun, __ATOMIC_RELAXED);
+    *wrong = __atomic_load_n(&sChecksWrong, __ATOMIC_RELAXED);
+    *firstWrong = first != NULL ? first : "";
+}
+
+unsigned plat_checks_epoch(void) {
+    return sChecksEpoch;
+}
 
 void plat_check_report(const char *name, int wrong) {
     __atomic_fetch_add(&sChecksRun, 1, __ATOMIC_RELAXED);
@@ -825,4 +918,5 @@ void plat_checks_take(unsigned *run, unsigned *wrong, const char **firstWrong) {
     *wrong = __atomic_exchange_n(&sChecksWrong, 0, __ATOMIC_RELAXED);
     *firstWrong = sFirstWrong != NULL ? sFirstWrong : "";
     sFirstWrong = NULL;
+    sChecksEpoch++;
 }

@@ -45,9 +45,23 @@ const char *plat_getenv(const char *name) {
     return getenv(name);
 }
 
+/* REPLAY_SWITCH_LIST=file: every switch the backend reads, as "name fallback value" (the host build's
+ * DKR_SWITCH_LIST; port/tools/release_switch_check.py compares a debug backend's list with a player's build's). */
 int plat_switch(const char *name, int fallback) {
+    static FILE *sList;
+    static int sListState;
     const char *v = getenv(name);
-    return v != NULL && v[0] != '\0' ? atoi(v) : fallback;
+    int value = v != NULL && v[0] != '\0' ? atoi(v) : fallback;
+    if (sListState == 0) {
+        const char *path = getenv("REPLAY_SWITCH_LIST");
+        sList = path != NULL && path[0] != '\0' ? fopen(path, "a") : NULL;
+        sListState = 1;
+    }
+    if (sList != NULL) {
+        fprintf(sList, "%s %d %d\n", name, fallback, value);
+        fflush(sList);
+    }
+    return value;
 }
 
 int settings_get(const char *key, int fallback) {
@@ -267,4 +281,19 @@ void plat_check_report(const char *name, int wrong) {
 /* P60 A2: the VFP mode is the 3DS's only. */
 void plat_vfp_frame(const char *thread) {
     (void) thread;
+}
+
+/* P53 round 3: the backend's timeline events (race-start VRAM copies) go nowhere in the replay. */
+void rec_event(const char *fmt, ...) {
+    (void) fmt;
+}
+
+/* Graphics upgrades (gfx_backend.h): the walk's sharpness bias and the last finished picture (src/gfx/gx_screen.c),
+ * neither of which a replay has: no bias, and the picture never wanted. */
+float gGfxSharpBias;
+volatile int gGfxScreenWant, gGfxScreenReady;
+unsigned int *gfx_screen_begin(void) {
+    return NULL;
+}
+void gfx_screen_end(void) {
 }

@@ -35,6 +35,7 @@
 #include "port.h"
 #include "plat/plat.h"
 #include "port_track_cells.h"
+#include "plat/gx_settings.h"
 #ifdef TARGET_PORT
 static s32 sPortClipOnce; // v31 DKR_SHADOW_CLIP_ONCE (func_8002FF6C), read at each shadow_update
 static s32 sPortShc; // P74 DKR_SHADOW_COUNT (port_profile.c), read at each shadow_update
@@ -172,6 +173,9 @@ s32 gScenePlayerViewports;
 UNUSED f32 gCurrBBoxDistanceToCamera; // Used in a comparison check, but functionally unused.
 u32 gWaveBlockCount;
 FogData gFogData[4];
+#ifdef TARGET_PORT
+static u32 gPortSkyTicks; // Game ticks drawn (60 a second), for the drifting clouds (plat/gx_settings.h)
+#endif
 Vec3i gScenePerspectivePos;
 VoidMesh *gVoidMesh;     // 0x10 bytes struct?
 unk8011D478 *D_8011D478; // 0xC bytes struct?
@@ -379,6 +383,16 @@ void render_scene(Gfx **dList, Mtx **mtx, Vertex **vtx, Triangle **tris, s32 upd
     gDPSetEnvColor(gTrackDL++, 255, 255, 255, 0);
     rain_fog();
     update_fog(numViewports, tempUpdateRate);
+#ifdef TARGET_PORT
+    {
+        // Graphics upgrades (plat/gx_settings.h): the clouds drift with the game's time, and the boost blur follows
+        // player one's boost (both read where the frame is drawn; neither changes anything the game works with).
+        Object *portRacer = get_racer_object_by_port(0);
+        s32 portBoost = (portRacer != NULL && portRacer->racer != NULL) ? portRacer->racer->boostTimer : 0;
+        gPortSkyTicks += (u32) tempUpdateRate;
+        gGxBoost = portBoost > 0 ? (portBoost >= 16 ? 255 : portBoost * 16) : 0;
+    }
+#endif
     scroll_particle_textures(tempUpdateRate);
     if (gCurrentLevelModel->numberOfAnimatedTextures > 0) {
         track_tex_anim(tempUpdateRate);
@@ -435,17 +449,34 @@ void render_scene(Gfx **dList, Mtx **mtx, Vertex **vtx, Triangle **tris, s32 upd
         // Show weather effects in single player.
         if (gCurrentLevelHeader2->weatherEnable > 0 && numViewports < 2
 #ifdef TARGET_PORT
-            && !port_portrait_active()
+            && !port_portrait_active() && !port_skip_game_kind(PORT_DRAW_EFFECTS) // (cost rows: weather is an effect)
 #endif
         ) {
             weather_update(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, &gTrackTriPtr, tempUpdateRate);
         }
         lensflare_override(cam_get_active_camera());
+#ifdef TARGET_PORT
+        if (!port_skip_game_kind(PORT_DRAW_EFFECTS))
+#endif
         lensflare_render(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, cam_get_active_camera());
         port_draw_tag(gTrackDL++, PORT_DRAW_HUD);
         port_game_section(PORT_SEC_HUD);
 #ifdef TARGET_PORT
-        if (!port_portrait_active())
+        if (port_skip_game_kind(PORT_DRAW_HUD)) {
+            // DKR_SKIP_GAME_KINDS bit 8 (switch bench cost row): the HUD's draws, not its logic. The HUD runs (it starts
+            // the race: race_starting), and what it wrote is dropped, so the renderer never sees it: the most a cached
+            // HUD command list could save on the walk and core 1 (its build time is the "hud" game core section).
+            Gfx *hudDL = gTrackDL;
+            Mtx *hudMtx = gTrackMtxPtr;
+            Vertex *hudVtx = gTrackVtxPtr;
+            if (!port_portrait_active()) {
+                hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr,
+                                  get_racer_object_by_port(gSceneCurrentPlayerID), updateRate);
+            }
+            gTrackDL = hudDL;
+            gTrackMtxPtr = hudMtx;
+            gTrackVtxPtr = hudVtx;
+        } else if (!port_portrait_active())
 #endif
         hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, get_racer_object_by_port(gSceneCurrentPlayerID),
                           updateRate);
@@ -1806,7 +1837,18 @@ void skydome_render(void) {
 
     mtx_world_origin(&gTrackDL, &gTrackMtxPtr);
     if (gSceneRenderSkyDome) {
+#ifdef TARGET_PORT
+        // Graphics upgrades (G24, plat/gx_settings.h): the dome turns slowly, so its clouds drift. Only for the draw:
+        // the object's own angle is put back.
+        s16 portYaw = gSkydomeSegment->trans.rotation.y_rotation;
+        if (gx_get(GX_CLOUDS)) {
+            gSkydomeSegment->trans.rotation.y_rotation = (s16) (portYaw + gx_sky_yaw(gPortSkyTicks));
+        }
+#endif
         render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, gSkydomeSegment);
+#ifdef TARGET_PORT
+        gSkydomeSegment->trans.rotation.y_rotation = portYaw;
+#endif
     }
 }
 
@@ -1945,6 +1987,12 @@ void render_level_geometry_and_objects(void) {
                      objCount - sp160);
 #endif
 
+#ifdef PORT_TRACK_TILES_COUNT
+    {
+        extern volatile int gPortTtcLevel; // DKR_TRACK_TILES_COUNT (port/host/track_tiles.c): the course, for its lines
+        gPortTtcLevel = get_settings()->courseId;
+    }
+#endif
 #ifdef PORT_OCCL_COUNT
     // DKR_OCCL_COUNT (host only, port/host/occl_count.c): counts the track batches hidden behind the track.
     port_occl_frame(&gViewProjMatrixF[0][0], gSceneActiveCamera->cameraSegmentID, gCurrentLevelModel,
@@ -2089,9 +2137,19 @@ void render_level_geometry_and_objects(void) {
     }
 
     PORT_LATE_PART(portLate, PORT_LATE_WAVES);
-    if (gWaveBlockCount != 0) {
+    if (gWaveBlockCount != 0
+#ifdef TARGET_PORT
+        && !port_skip_game_kind(PORT_DRAW_SEE_THROUGH) // (cost rows: the waves are drawn as see-through)
+#endif
+    ) {
         port_draw_tag(gTrackDL++, PORT_DRAW_SEE_THROUGH);
+#ifdef TARGET_PORT
+        gDPNoOpTag(gTrackDL++, PORT_DRAW_TAG | PORT_DRAW_WATER | PORT_DRAW_SEE_THROUGH); // Graphics upgrades: water
+#endif
         waves_render(&gTrackDL, &gTrackMtxPtr, get_current_viewport());
+#ifdef TARGET_PORT
+        gDPNoOpTag(gTrackDL++, PORT_DRAW_TAG | PORT_DRAW_SEE_THROUGH);
+#endif
     }
 
     PORT_LATE_PART(portLate, PORT_LATE_SETUP);
@@ -2146,8 +2204,13 @@ void render_level_geometry_and_objects(void) {
                 PORT_LATE_PART(portLate, PORT_LATE_SHIELDS);
                 OVC_TAG(obj, OVC_RACER_PARTS);
                 port_draw_tag(gTrackDL++, PORT_DRAW_EFFECTS);
-                render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
-                render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+#ifdef TARGET_PORT
+                if (!port_skip_game_kind(PORT_DRAW_EFFECTS)) // (cost rows)
+#endif
+                {
+                    render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                    render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                }
                 OVC_END();
             }
             PORT_LATE_PART(portLate, PORT_LATE_LOOP); // (Back to the pass's own work)
@@ -2202,7 +2265,8 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
     s32 textureFlags;
 #ifdef TARGET_PORT
     s32 nativeTrack;
-    s32 nativeDraw, anyNative = FALSE;
+    s32 nativeDraw, anyNative = FALSE, trackNmat;
+    s32 portWater = FALSE;
     if (port_portrait_active()) {
         return; // The portrait camera shows the model alone.
     }
@@ -2211,6 +2275,7 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
     }
     nativeTrack = port_native_track();
     nativeDraw = port_native_draw();
+    trackNmat = (nativeTrack && nativeDraw) ? port_track_nmat() : 0;
 #endif
     port_draw_tag(gTrackDL++, nonOpaque ? PORT_DRAW_SEE_THROUGH : PORT_DRAW_TRACK);
     //! @bug: batchInfo is uninitalized
@@ -2255,6 +2320,13 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
         if (!renderBatch) {
             continue;
         }
+#ifdef TARGET_PORT
+        if (nonOpaque && (s32) ((batchFlags & RENDER_WATER) != 0) != portWater) {
+            // Graphics upgrades (port_drawtag.h PORT_DRAW_WATER): the water batches are marked for the renderer.
+            portWater = (batchFlags & RENDER_WATER) != 0;
+            gDPNoOpTag(gTrackDL++, PORT_DRAW_TAG | (portWater ? PORT_DRAW_WATER : 0) | PORT_DRAW_SEE_THROUGH);
+        }
+#endif
         numberTriangles = batchInfo->facesOffset;
         do { // Fakematch
             numberVertices = (batchInfo + 1)->verticesOffset - batchInfo->verticesOffset;
@@ -2322,6 +2394,25 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
             gDPSetPrimColor(gTrackDL++, 0, 0, 255, 255, 255, 255);
         } else {
 #ifdef PICA_ALL
+            if (trackNmat) {
+                // P79 L1 (DKR_TRACK_NMAT, port_drawtag.h PORT_NTRACK_TAG): the material by id; its lists only when
+                // captured (with the self-check, every time as before, so the renderer can compare).
+                int capture;
+                s32 id = port_nmat_key(texture, batchFlags, texOffset, &capture);
+                if (capture) {
+                    gForceFlags = TRUE;
+                    gCurrentTextureHeader = NULL;
+                    material_set(&gTrackDL, texture, batchFlags, texOffset);
+                    gDPNoOpTag(gTrackDL++, PORT_NMAT_TAG | id);
+                } else if (trackNmat == 2) {
+                    material_set(&gTrackDL, texture, batchFlags, texOffset);
+                }
+                gDPNoOpTag(gTrackDL++, PORT_NTRACK_TAG | id);
+                gSPVertexDKR(gTrackDL++, OS_K0_TO_PHYSICAL(vertices), numberVertices, 0);
+                gSPPolygon(gTrackDL++, OS_K0_TO_PHYSICAL(triangles), numberTriangles, texture != NULL);
+                anyNative = TRUE;
+                continue;
+            }
             // With the native track (NR4, DKR_NATIVE_TRACK) the batch goes to gfx_rdp.c native_track instead, which
             // draws it from a GPU copy with the GPU's vertex maths (T1, 2026-11-14: the records left it unused).
             if (nativeDraw && !nativeTrack) {
@@ -2359,6 +2450,11 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
             gSPPolygon(gTrackDL++, OS_K0_TO_PHYSICAL(triangles), numberTriangles, batchFlags);
         }
     }
+#ifdef TARGET_PORT
+    if (portWater) {
+        gDPNoOpTag(gTrackDL++, PORT_DRAW_TAG | PORT_DRAW_SEE_THROUGH); // The water mark ends with the segment
+    }
+#endif
     if (anyNative) {
         // The renderer's settings are the last captured material's: the next material_set sets everything again.
         gForceFlags = TRUE;
@@ -3369,10 +3465,18 @@ void generate_track(s32 modelId) {
     if (temp_s4 > LEVEL_MODEL_MAX_SIZE) {
         rmonPrintf("ERROR!! TrackMem overflow .. %d\n", temp_s4);
     }
+#ifdef TARGET_PORT
+    // P88: a track heap that overflowed a smaller pool to the C heap (DKR_POOL_KB) is kept whole: it can't be shrunk
+    // in place by freeing it and taking its start again.
+    if (!port_native_heap_owns(gTrackModelHeap)) {
+#endif
     mempool_free_timer(0);
     mempool_free(gTrackModelHeap);
     mempool_alloc_fixed(temp_s4, (u8 *) gTrackModelHeap, COLOUR_TAG_YELLOW);
     mempool_free_timer(2);
+#ifdef TARGET_PORT
+    }
+#endif
     minimap_init(gCurrentLevelModel);
 
     for (i = 0; i < gCurrentLevelModel->numberOfSegments; i++) {
@@ -4979,7 +5083,13 @@ void update_fog(s32 viewportCount, s32 updateRate) {
 void apply_fog(s32 playerID) {
     gDPSetFogColor(gTrackDL++, gFogData[playerID].fog.r >> 0x10, gFogData[playerID].fog.g >> 0x10,
                    gFogData[playerID].fog.b >> 0x10, 0xFF);
+#ifdef TARGET_PORT
+    // Graphics upgrades (G11b draw distance, plat/gx_settings.h): the fog pushed out; the same when the setting is off.
+    gSPFogPosition(gTrackDL++, gx_fog_position(gFogData[playerID].fog.near >> 0x10),
+                   gx_fog_position(gFogData[playerID].fog.far >> 0x10));
+#else
     gSPFogPosition(gTrackDL++, (gFogData[playerID].fog.near >> 0x10), (gFogData[playerID].fog.far >> 0x10));
+#endif
 }
 
 /**

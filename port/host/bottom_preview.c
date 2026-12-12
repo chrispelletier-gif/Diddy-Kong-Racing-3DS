@@ -9,6 +9,8 @@
 #include <time.h>
 
 #include "plat/bottom_screen.h"
+#include "plat/controls.h"
+#include "plat/gx_settings.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
 
@@ -163,8 +165,8 @@ static void cache_draw(int area) {
 }
 
 static int panel_cache_test(void) {
-    static char summary[2][1024];
-    const char *pages[4];
+    static char summary[2][1024], verdict[6][1536];
+    const char *pages[10];
     unsigned builds, checks, wrong, before, unused;
     int look, graph, page, missed = 0;
     prof_term_preview(0, summary[0], (int) sizeof(summary[0]));
@@ -173,6 +175,10 @@ static int panel_cache_test(void) {
     pages[1] = summary[1];
     pages[2] = sTermKinds;
     pages[3] = sTermObjects;
+    for (page = 0; page < 6; page++) { /* DKR_PROF_VERDICT's pages: page 1's bars are ink too */
+        prof_verdict_preview(page, verdict[page], (int) sizeof(verdict[page]));
+        pages[4 + page] = verdict[page];
+    }
     bs_set_grid(1);
     for (look = 0; look < 8; look++) {
         apply_look(look);
@@ -182,7 +188,7 @@ static int panel_cache_test(void) {
             } else {
                 bs_set_frame_graph(NULL, NULL, 0);
             }
-            for (page = 0; page < 4; page++) {
+            for (page = 0; page < 10; page++) {
                 bs_set_overlay(pages[page]);
                 cache_draw(BS_AREA_TOP); /* builds the cache (or not, if the key is the same) */
                 cache_draw(BS_AREA_TOP); /* from the cache */
@@ -213,6 +219,97 @@ static int panel_cache_test(void) {
     }
     printf("panel cache check: ok\n");
     return 0;
+}
+
+/*
+ * Review B host test (DKR_SETUP_TAP_CHECK=1 with DKR_BOTTOM_PREVIEW): the first-run setup's buttons answer taps
+ * wherever they are drawn. In every look, on the grid and in Classic, for the three button rows the setup shows (NEXT
+ * alone, BACK + FINISH, BACK + middle + NEXT): the bar is drawn with its labels and without, the pixels that differ
+ * are the buttons, and each must tap (bs_setup_hit) as its own button. A tap off every button (more than 2 px from
+ * one's columns) must not press one. Exits 1 on any miss. DKR_SETUP_TAP=0 (the old Classic geometry, on the grid too)
+ * is the break that must fail.
+ */
+static int setup_tap_test(void) {
+    static const char *const sRows[3][3] = { { "", "", "NEXT" }, { "BACK", "", "FINISH" }, { "BACK", "DONE", "NEXT" } };
+    static unsigned short sWith[BS_WIDTH * BS_HEIGHT], sWithout[BS_WIDTH * BS_HEIGHT];
+    static SetupScreen screen;
+    int look, grid, row, i, x, y, failures = 0, checked = 0;
+    for (grid = 1; grid >= 0; grid--) {
+        bs_set_grid(grid);
+        for (look = 0; look < 8; look++) {
+            apply_look(look);
+            for (row = 0; row < 3; row++) {
+                int dead = 0, wrong = 0, stray = 0, colOf[BS_WIDTH], order[3], n = 0;
+                memset(&screen, 0, sizeof(screen));
+                screen.page = row == 0 ? SETUP_PAGE_LANGUAGE : SETUP_PAGE_STYLE;
+                snprintf(screen.question, sizeof(screen.question), "TAP CHECK");
+                bs_set_setup(&screen);
+                bs_take_changes();
+                bs_draw(sWithout, BS_AREA_BUTTONS);
+                bs_draw(sWithout, BS_AREA_STATUS);
+                for (i = 0; i < 3; i++) {
+                    snprintf(screen.buttons[i], sizeof(screen.buttons[i]), "%s", sRows[row][i]);
+                    if (sRows[row][i][0] != '\0') {
+                        order[n++] = i;
+                    }
+                }
+                bs_set_setup(&screen);
+                bs_take_changes();
+                memcpy(sWith, sWithout, sizeof(sWith));
+                bs_draw(sWith, BS_AREA_BUTTONS);
+                bs_draw(sWith, BS_AREA_STATUS);
+                /* each column's button: the shown buttons left to right, by runs of columns with button pixels */
+                {
+                    int run = -1, inRun = 0;
+                    for (x = 0; x < BS_WIDTH; x++) {
+                        int any = 0;
+                        for (y = 180; y < BS_HEIGHT; y++) {
+                            any |= sWith[y * BS_WIDTH + x] != sWithout[y * BS_WIDTH + x];
+                        }
+                        if (any && !inRun) {
+                            run++;
+                        }
+                        inRun = any;
+                        colOf[x] = any && run < n ? order[run] : -1;
+                    }
+                    if (run + 1 != n) {
+                        printf("setup tap check: grid %d look %d row %d: %d buttons drawn, want %d\n", grid, look, row,
+                               run + 1, n);
+                        failures++;
+                        continue;
+                    }
+                }
+                for (y = 180; y < BS_HEIGHT; y++) {
+                    for (x = 0; x < BS_WIDTH; x++) {
+                        int drawn = sWith[y * BS_WIDTH + x] != sWithout[y * BS_WIDTH + x], hit = bs_setup_hit(x, y), near = 0, k;
+                        for (k = -2; k <= 2; k++) {
+                            near |= x + k >= 0 && x + k < BS_WIDTH && colOf[x + k] >= 0;
+                        }
+                        if (drawn && colOf[x] >= 0) {
+                            checked++;
+                            if (hit == SETUP_HIT_NONE) {
+                                dead++;
+                            } else if (hit != SETUP_HIT_BACK + colOf[x]) {
+                                wrong++;
+                            }
+                        } else if (!near && hit >= SETUP_HIT_BACK) {
+                            stray++;
+                        }
+                    }
+                }
+                if (dead + wrong + stray > 0) {
+                    printf("setup tap check: grid %d look %d row %s/%s/%s: %d button pixels dead, %d press the wrong "
+                           "button, %d taps off the buttons press one\n",
+                           grid, look, sRows[row][0], sRows[row][1], sRows[row][2], dead, wrong, stray);
+                    failures++;
+                }
+            }
+        }
+    }
+    bs_set_setup(NULL);
+    printf("setup tap check: %d button pixels checked, %d failures%s\n", checked, failures,
+           failures == 0 && checked > 0 ? ", ok" : ", FAILED");
+    return failures != 0 || checked == 0;
 }
 
 void host_bottom_preview(const char *dir) {
@@ -275,6 +372,9 @@ void host_bottom_preview(const char *dir) {
     if (getenv("DKR_BOTTOM_SMOOTH") != NULL) {
         bs_set_smooth_art(atoi(getenv("DKR_BOTTOM_SMOOTH")));
     }
+    if (plat_switch("DKR_SETUP_TAP_CHECK", 0)) {
+        exit(setup_tap_test());
+    }
     if (plat_switch("DKR_BS_PANEL_CACHE_CHECK", 0) && getenv("DKR_BOTTOM_TIME") == NULL) {
         exit(panel_cache_test());
     }
@@ -311,7 +411,20 @@ void host_bottom_preview(const char *dir) {
      * late (50 ms): 1 / (0.95 x 33.3 + 0.05 x 50) ms = 29.3 fps. The kinds (2b) add up to the page totals (2d) and the
      * objects (2c) to the kinds' racers and objects rows.
      */
-    if (plat_switch("DKR_PROF_TERM", 1)) {
+    if (plat_switch("DKR_PROF_TERM", 1) && plat_switch("DKR_PROF_VERDICT", 1)) {
+        /* DKR_PROF_VERDICT's four pages (port_profile.c prof_verdict_preview), from the approved mockups' second
+           (3ds/profiler-rework/): page 1 on an Old 3DS uncapped (a switch bench row), at 30 fps (spikes) and on a New
+           3DS (the GPU), then CORES, DRAW KINDS and OBJECTS sorted by core 1's column */
+        static const char *const sNames[6] = { "2a_monitor_profiler", "2a_monitor_profiler_30",
+                                               "2a_monitor_profiler_new3ds", "2d_monitor_cores_old3ds",
+                                               "2b_monitor_kinds", "2c_monitor_objects" };
+        static char page[1536];
+        int which;
+        for (which = 0; prof_verdict_preview(which, page, (int) sizeof(page)); which++) {
+            bs_set_overlay(page);
+            save(dir, sNames[which]);
+        }
+    } else if (plat_switch("DKR_PROF_TERM", 1)) {
         /* the terminal font's three pages (port_profile.c show_term_page): the same second, every kind, 12 objects */
         /* the summary as port_profile.c lays it out, during the switch bench's longest row, on both consoles */
         {
@@ -386,6 +499,78 @@ void host_bottom_preview(const char *dir) {
     }
     save(dir, "3_menu");
 
+    {
+        /* G8: the Picture page of a New 3DS player's build with a pack on the card (5 rows: the grid's second page
+         * holds the Texture pack row alone), one sheet a row picked so every tip is seen, then the row at Off. */
+        static const char *const sRows[5][3] = {
+            { "Anti-aliasing", "4x", "Smoother edges: each pixel drawn 4 times" },
+            { "Frame rate", "30 fps", "60 when a frame fits (try AA off)" },
+            { "Mipmaps", "On", "No shimmer on distant textures" },
+            { "Colour boost", "Medium", "Richer colours on the 3DS screen" },
+            { "Texture pack", "smooth4x", "HD textures, from the next load" },
+        };
+        static const char *const sPageButtons[4][3] = { { "Close", "-Prev", "Next" }, { "Close", "Prev", "Next" },
+                                                        { "Close", "Prev", "-Next" }, { "Close", "-Prev", "-Next" } };
+        int rows = bs_menu_rows(), pages = (5 + rows - 1) / rows, pick, i;
+        char name[40];
+        for (pick = 0; pick < 6; pick++) {
+            int at = pick < 5 ? pick : 4, page = at / rows;
+            memset(&menu, 0, sizeof(menu));
+            tabs(&menu, 0, 8);
+            snprintf(menu.title, sizeof(menu.title), "Picture");
+            if (pages > 1) {
+                snprintf(menu.pages, sizeof(menu.pages), "%d/%d", page + 1, pages);
+            }
+            for (i = page * rows; i < (page + 1) * rows && i < 5; i++) {
+                row(&menu, sRows[i][0], pick == 5 && i == 4 ? "Off" : sRows[i][1], sRows[i][2]);
+            }
+            menu.picked = at - page * rows;
+            snprintf(menu.note, sizeof(menu.note), "Tap a value's arrows to change it");
+            bs_show_menu(&menu);
+            bs_set_buttons(sPageButtons[pages == 1 ? 3 : page == 0 ? 0 : page == pages - 1 ? 2 : 1], pages == 1 ? 1 : 3);
+            snprintf(name, sizeof(name), pick < 5 ? "3_picture_pack_r%d" : "3_picture_pack_off", pick + 1);
+            save(dir, name);
+        }
+    }
+
+    // The Picture page on a New 3DS with a pack on the card: its own five rows, then the graphics upgrades
+    // (plat/gx_settings.h), one list as menu_3ds.c pages it.
+    {
+        static const char *const sOwn[5][3] = {
+            { "Anti-aliasing", "4x", "Smoother edges: each pixel drawn 4 times" },
+            { "Frame rate", "30 fps", "60 when a frame fits (try AA off)" },
+            { "Mipmaps", "On", "No shimmer on distant textures" },
+            { "Colour boost", "Medium", "Richer colours on the 3DS screen" },
+            { "Texture pack", "smooth4x", "HD textures, from the next load" },
+        };
+        static const char *const sFirst[3] = { "Close", "-Prev", "Next" };
+        static const char *const sLast[3] = { "Close", "Prev", "-Next" };
+        static const char *const sMiddle[3] = { "Close", "Prev", "Next" };
+        int rows = bs_menu_rows(), own = 5, first, total = own + gx_option_count(), pages = (total + rows - 1) / rows, i;
+        for (first = 0; first < total; first += rows) {
+            char value[40], name[32];
+            memset(&menu, 0, sizeof(menu));
+            tabs(&menu, 0, 8);
+            snprintf(menu.title, sizeof(menu.title), "Picture");
+            snprintf(menu.pages, sizeof(menu.pages), "%d/%d", first / rows + 1, pages);
+            for (i = first; i < first + rows && i < total; i++) {
+                const char *hint = i < own ? sOwn[i][2] : gx_option_hint(i - own);
+                if (i < own) {
+                    snprintf(value, sizeof(value), "%s", sOwn[i][1]);
+                } else {
+                    gx_option_value(i - own, value, sizeof(value));
+                }
+                row(&menu, i < own ? sOwn[i][0] : gx_option_label(i - own), value, hint != NULL ? hint : "");
+            }
+            menu.picked = 0;
+            snprintf(menu.note, sizeof(menu.note), "Tap a value's arrows to change it");
+            bs_show_menu(&menu);
+            bs_set_buttons(first == 0 ? sFirst : first + rows >= total ? sLast : sMiddle, 3);
+            snprintf(name, sizeof(name), "3_menu_upgrades_%d", first / rows + 1);
+            save(dir, name);
+        }
+    }
+
     memset(&menu, 0, sizeof(menu));
     tabs(&menu, 2, 10);
     snprintf(menu.title, sizeof(menu.title), "Controls");
@@ -403,6 +588,57 @@ void host_bottom_preview(const char *dir) {
         bs_set_buttons(sMenuButtons, 3);
     }
     save(dir, "4_controls");
+
+    {
+        /* GP2: every page of the real Controls list with D-Pad steering on (Smooth), true page counter and buttons.
+           The host list has no Tilt rows (they are 3DS only), so the console has 2 more rows at the end. */
+        int i, page, rows = bs_menu_rows(), count = controls_option_count(), pages = (count + rows - 1) / rows;
+        int first = -1;
+        char value[48], name[48];
+        for (i = 0; i < count; i++) {
+            if (strcmp(controls_option_label(i), "D-Pad steering") == 0) {
+                first = i;
+            }
+        }
+        controls_option_change(first, 1); /* Off -> Smooth */
+        for (page = 0; page < pages; page++) {
+            static const char *const sButtons[4][3] = { { "Close", "-Prev", "Next" }, { "Close", "Prev", "Next" },
+                                                        { "Close", "Prev", "-Next" }, { "Close", "-Prev", "-Next" } };
+            memset(&menu, 0, sizeof(menu));
+            tabs(&menu, 2, 10);
+            snprintf(menu.title, sizeof(menu.title), "Controls");
+            snprintf(menu.pages, sizeof(menu.pages), "%d/%d", page + 1, pages);
+            for (i = page * rows; i < (page + 1) * rows && i < count; i++) {
+                controls_option_value(i, value, sizeof(value));
+                row(&menu, controls_option_label(i), value, "");
+            }
+            menu.picked = first >= page * rows && first < (page + 1) * rows ? first - page * rows : 0;
+            snprintf(menu.note, sizeof(menu.note), "Tap a value's arrows to change it");
+            bs_show_menu(&menu);
+            bs_set_buttons(sButtons[pages == 1 ? 3 : page == 0 ? 0 : page == pages - 1 ? 2 : 1], 3);
+            snprintf(name, sizeof(name), "4_controls_pad_p%d", page + 1);
+            save(dir, name);
+        }
+        controls_option_change(first, -1); /* Back to Off. */
+    }
+
+    {
+        /* Dim mode: the Screen page's last page (a player's build: 10 rows, so 3/3 holds 2), Dim screens picked. */
+        memset(&menu, 0, sizeof(menu));
+        tabs(&menu, 1, 8);
+        snprintf(menu.title, sizeof(menu.title), "Screen");
+        snprintf(menu.pages, sizeof(menu.pages), "3/3");
+        row(&menu, "HUD", "Screen edges", "Widescreen HUD out at the sides");
+        row(&menu, "Dim screens", "Bottom", "Bottom screen at its lowest brightness");
+        menu.picked = 1;
+        snprintf(menu.note, sizeof(menu.note), "Tap a value's arrows to change it");
+        bs_show_menu(&menu);
+        {
+            static const char *const sMenuButtons[3] = { "Close", "Prev", "-Next" };
+            bs_set_buttons(sMenuButtons, 3);
+        }
+        save(dir, "4_screen_dim");
+    }
 
     memset(&menu, 0, sizeof(menu));
     tabs(&menu, 9, 10);

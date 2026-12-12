@@ -240,10 +240,11 @@ controls) work there, as do these renderer switches:
   compares it with the C). The checks count in the test run results' chk cells.
 - `DKR_RAW_REGS` is the New 3DS default too since New 3DS run 33 (#607, 2026-11-24: renderer core -2.2 ms on every
   track, GPU unchanged; roadmap P62 R). `DKR_RAW_REGS=0` for the old way.
-- 3D at 60 fps on the New 3DS (P76, 2026-11-30, default off until the New 3DS Test run > 3D bench): `DKR_TRIPLE_STEREO=1`
-  uses the third top screen buffer in 3D too (never on an Old 3DS; `DKR_TRIPLE_STEREO_CHECK=1` checks no buffer on
-  screen is drawn into, `=2` is that check broken on purpose); `DKR_RAW_STEREO=1` keeps raw register words on in 3D
-  (P62 R3D; not for stereo frames made once). `DKR_RAW_REGS_CHECK=2` is the raw check broken on purpose (rule K6).
+- 3D at 60 fps on the New 3DS (P76, 2026-11-30; New 3DS default since the 3D bench, run 34 #666, 2026-12-10):
+  `DKR_TRIPLE_STEREO` (0 for the old way) uses the third top screen buffer in 3D too (never on an Old 3DS;
+  `DKR_TRIPLE_STEREO_CHECK=1` checks no buffer on screen is drawn into, `=2` is that check broken on purpose);
+  `DKR_RAW_STEREO` (New 3DS default 1, Old 3DS 0) keeps raw register words on in 3D (P62 R3D; not for stereo frames made
+  once). `DKR_RAW_REGS_CHECK=2` is the raw check broken on purpose (rule K6).
 - `DKR_SPLIT_REF=1` (roadmap P63, off by default: the walk's opaque buckets go to the two-core renderer's backend by
   pointer instead of being copied into its queue; the bucket takes a fresh block from a pool of
   `DKR_SPLIT_REF_BLOCKS` (default 16, ~29 KB each) and gets the old one back once the backend has drawn it; with no
@@ -320,6 +321,24 @@ controls) work there, as do these renderer switches:
   1 pixel in 2 of 112 frames differs from the CPU path (rounding). `DKR_KART_MTX2_CHECK=1` (test builds; turns it on)
   makes every corner again with its own load's matrix and compares (chk cells; log `kart two-matrix check: N draws
   compared, M wrong`); `=2` (rule K6) puts one corner on the other matrix once and must report 1 wrong
+- `DKR_KART_KIT=1` (roadmap P77, off by default; proposals/3ds-kart-kit-p77-plan.md, step 0 results in
+  3ds-kart-kit-p77-step0-results.md): the kart kit. A racer's opaque pass (render_mesh) is one record
+  (`PORT_KART_TAG`: the model, its vertex buffer, start, override, light and each batch's material id) instead of a
+  record a batch. The walk keeps, per racer model, a plan (corners and index lists laid out part by part, parts =
+  neighbouring batches of one material) and, per racer, three backend meshes as GPU-resident vertex slots
+  (`gfxb_mesh_vertices` / `gfxb_mesh_written`). A slot is rewritten only when the racer's vertices changed (live write
+  count, `port_kart_stamp_now`) and only after the GPU finished the frame that last drew it (`gfxb_kit_fence_call` /
+  `gfxb_kit_done`); unchanged karts skip the ring copy and the gathered vertex reads. Heads go by the two-matrix program
+  (it turns `DKR_KART_MTX2` on, and kart batching, kept pieces and kart stamps off). A kart past the guard band, with a
+  material not yet captured, or without a free slot is drawn the old way that frame. `=3` adds K5: a racer's shade is
+  skipped when its animation didn't move and its light inputs are the same as last time. Host: pixel-identical to
+  `DKR_KART_MTX2=1` on Whale Bay, Jungle Falls, Windmill Plains and EverFrost Peak (kit 1 and 3). Logs `kart kit
+  (DKR_KART_KIT n): ...` every 600 frames (karts drawn, slot writes, the old way and why) and `kart kit K5 ...`. Plans
+  take ~75 KB and the slots' plan pool 160 KB from the heap only with the kit on. `DKR_KART_KIT_CHECK=1` (test builds;
+  turns the kit on) compares every kit kart's slot with corners made the old way and the plan's lists with the tables
+  (chk "kart kit"); with `DKR_KART_KIT=3` it also runs each skipped shade and compares the colours (chk "kart kit
+  shade"). `=2` (rule K6) draws one changed kart a race from its old slot (must report 1 wrong); `=3` takes one shade
+  with changed inputs as a skip a race (must report "kart kit shade" wrong). Test run > Bench 24: kart kit.
 - `DKR_SPLIT_LINES=1` (roadmap P66, off by default: the two-core renderer's queue hands its head to the backend every
   `DKR_SPLIT_PUBLISH_KB` (default 2; 0 = every record, as before) instead of after every record, the walk reads the
   backend's tail only when its copy says the queue is short of room, and the backend reads the head only when it has
@@ -335,15 +354,32 @@ controls) work there, as do these renderer switches:
   `slim shaders: N program switches, N slim track draws ...` every 600 frames; `track_slim.txt` on the SD card holds
   its hang marker (`testing` until 30 frames drew, then `passed`; a start that finds `testing` leaves it off))
 - `DKR_PROG_SWITCH` (2026-11-24, Old 3DS switch bench race 19 froze with `DKR_TRACK_SLIM`;
-  proposals/3ds-race19-slim-freeze-plan.md; off by default): how a mid-frame switch between the model programs
+  proposals/3ds-race19-slim-freeze-plan.md; `1` by default since 2026-12-01, after Old 3DS Bench 24 froze at its
+  two-matrix row with `0`): how a mid-frame switch between the model programs
   (transform, slim track, waves, two-matrix; and the sprite table's) is written. `0` as before, citro3d's whole program
   set-up right after the previous draw; `1` light: only the entry point, constants and bool uniforms (the programs
   share one DVLP and their outputs, checked at start-up: log `program switch: light for track 1, ...`); `2` the command
-  list split before each switch, then the old set-up (freeze diagnosis). Each mode has its own hang markers
-  (`track_slim_m1.txt`, `wave_shader_m2.txt`, ...; mode 0 keeps the old names), written at a frame start or once a
-  frame is done, never mid-list. The `slim shaders:` log line adds the most switches in a frame and the light / split
-  counts. Test run > Slim track shader (Off / Light switch / Split list) sets both switches.
+  list split before each switch, then the old set-up (freeze diagnosis); `3` (2026-12-10, the fix for `0` and `2`,
+  not raced on a console yet; proposals/3ds-o3ds-gpu-freeze-root.md) the whole set-up twice as in `0`, but each time
+  in citro3d's own order, the program set-up and then the attribute set-up. libctru's program set-up ends by telling
+  the fourth shader unit (the geometry shader's, which shades vertices beside the other three when no geometry shader
+  is in use) to expect one input attribute, and only the attribute set-up after it gives the real number; `0` and `2`
+  wrote the program set-up once more by itself, so their draws ran with that unit expecting one attribute and fed
+  four. All four races that ever wrote such a switch on a console locked it (race 19, run 57 race 54, Bench 14
+  race 4, Bench 24 race 2); `1` writes none of the program set-up. `4` is `3` written once: word for word what
+  citro3d writes for a program change before a draw, the form that has a console's pass behind it (the GS hang
+  ladder's switches), raced first by the ladder below. Each mode has its own hang markers
+  (`track_slim_m1.txt`, `wave_shader_m2.txt`, `kart_mtx2_m3.txt`, ...; mode 0 keeps the old names), written at a frame
+  start or once a frame is done, never mid-list. The `slim shaders:` log line adds the most switches in a frame and
+  the light / split counts. Test run > Slim track shader (Off / Light switch / Split list) sets both switches.
   `DKR_PROG_SWITCH_BREAK=1` (host replay check only, rule K6) leaves the light switch's entry point out.
+- `DKR_GS_GUARD=1` (2026-12-10, off by default, not raced on a console yet): with the sprite geometry shader
+  (`DKR_SPRITE_GS=2`) the GPU finishes what it is drawing before the fourth shader unit changes its job: a flush before
+  the geometry shader's program set-up when the list already has a draw, and citro3d's two dummy
+  `GPUREG_PRIMITIVE_CONFIG` writes and a flush after the geometry shader's draw, before the main program's set-up.
+  Whether that order is what locked run 50 is not known; the ladder's rows below find out. Guarded rows have hang
+  markers of their own (`sprite_gs_guard.txt`, `sprite_gs_guard_capN.txt`). The `sprite points:` log line adds the
+  guard's flushes.
 - `DKR_WAVE_SHADER=1` (custom shader plan P65 rank 3, off by default: the see-through water's high detail tiles get
   their heights and colours from `3ds/waves.v.pica` instead of the game's per-vertex loop. Each tile's mesh (grid,
   height table indices as the level started, colour bytes) is made once a level; a frame sends each tile's offset,
@@ -526,7 +562,29 @@ Step 10 is in a race: the Old 3DS switch bench's last three rows race the sprite
 for one lap with `DKR_SPRITE_GS_CAP=1` (only the first sprite batch of a frame through it), `4`, and every batch (run
 50's row). Each cap has its own marker (`sprite_gs_capN.txt`, `sprite_gs.txt` for every batch): `testing` from its
 first geometry shader draw until 600 frames, then `passed`. A start that finds `testing` logs that cap as `LEFT OFF`
-and draws its sprites the usual way.
+and draws its sprites the usual way. Those three rows never tested it: with the Old 3DS's GPU vertex maths on, every
+batch is left to the CPU (log `not GS: GPU maths/format`), so they finished with 0 geometry shader batches.
+
+Test run > **GPU freeze ladder 2** (Old 3DS, 2026-12-10; proposals/3ds-o3ds-gpu-freeze-root.md) races the fixes for
+the program switch freezes: the usual settings once, then twelve one-lap rows on Whale Bay, safest first. Rows 1 to 7
+race the full switch in citro3d's order: written once with the usual kart draws (`DKR_PROG_SWITCH=4`), then twice
+(`=3`, the form meant to stay) with the usual kart draws, with two programs a kart (Bench 24's locked row, after its
+control with the light switch), with the slim track shader (race 19's locked row), the wave shader and the sprite
+table shader. Rows 8 to 12 turn the GPU vertex maths off so that the sprite geometry shader really draws: a control
+with the points made by the CPU, the geometry shader with `DKR_GS_GUARD=1` for 1 batch a frame, 4, and every batch,
+and last the geometry shader as run 50 raced it (no guard; it may lock). A row counts only when its shader really
+drew: the race's counters (`freeze ladder: ...` in the log: full program switches, switches to each program, sprite
+table draws, geometry shader batches) must have moved and every fixed switch must read back in the race, else the
+row's result is `not tested: ...` with the reason (a marker that left the shader off, a switch that did not hold). A
+console that locks is switched off and started again: the start records `the console LOCKED or was closed in this
+ladder row: ...` for the race it was in and goes on with the next row. A lock costs a power-off, so rows that would
+lock for the same reason are not raced after one: each row has its risks (the full switch: rows 1, 2 and 4 to 7; two
+programs a kart: 3 and 4; GPU vertex maths off with sprite points: 8 to 12), and a row that shares one with a row
+that locked in this run, or that an earlier lock's hang marker left off, is recorded as `not raced: ...`. That is
+three locks at worst, none expected before row 12. The report sent at the end opens with a table of the rows (passed
+/ LOCKED / not tested / not raced). On the PC the same batch is
+`DKR_AUTORUN=1 DKR_AUTORUN_SWITCH=1 DKR_AUTORUN_SWITCH_BATCH=15 DKR_HOST_OLD3DS=1`; the host has no shader programs,
+so its rows 7 to 12 read `not tested` (the proof check's standing negative control).
 
 ## Profiler (debug build only)
 
@@ -566,6 +624,19 @@ the first line left out when a test run's status needs the room. In the draw mix
 `renderer walk on this core`, so `menus/other` is the game's own work. `DKR_PROF_CORES=0` gives the view before
 (`game CPU` / `renderer CPU`, the walk counted with the scene in the graph and with the kind in the draw mix).
 
+The PROFILER page by core (`DKR_PROF_CORE_PAGE`, 2026-12-02; on by default on an Old 3DS, off on a New 3DS). Before it,
+an uncapped run showed the game line "over 100%" with the renderer "60-80% idle": the per cents were of the cap's budget
+(16.7 ms with the cap lifted), the `render` line was the display list walk (which runs on core 0, inside the game line
+as `+ renderer on this core`), and both idle numbers were core 0's. Now the per cents are of the real frame (the
+header reads `time a frame 30.4 ms (60 fps budget 16.7):`), and with the two-core renderer the `render` line is
+`core 1 <ms> <%> backend <ms> sound <ms>` (the backend and the sound callback there, `DKR_NDSP_CORE 1`, as the core
+window and `autorun_cores.txt` count it), the walk's texture loads move to the `+ renderer on this core` line, and the
+last line reads `wait: game <ms> GPU <ms>, idle core 0/1 <%>/<%>` (core 1's idle is worked out from its busy time: it
+has no idle meter). The renderer core in the limit and in `spare ms` (`core 1` there) then includes the sound callback.
+Display only. `DKR_PROF_CORE_PAGE=0` gives the page before. CI's `DKR_PROF_CORE1_TEST=1` feeds a made-up race to the
+page and the core window and checks their core 1 is the same, then leaves the sound out on purpose (rule K6) and
+checks that the mismatch is reported.
+
 CPU counters and the timings beside them (roadmap P56, 2026-11-19). `DKR_PMU=1` in `env.txt` (debug builds, off by
 default) reads the ARM11's own performance counters once a frame on the game's core and, when it is another core, on
 the renderer's (`port/3ds/pmu_3ds.c`): cycles, the cycles the core waited for instructions (the fetch stall, which
@@ -577,6 +648,14 @@ numbers are everything that ran on that core. A CPU line after the `spare ms` li
 system call on an Old 3DS). Each race's results line ends with them (`,pmu,...,shown,...,sndcb,...,clk,...`, see
 `pmu_cells` in `port_autorun.c`), along with the pictures replaced before they reached the screen and the longest gap
 between two that did (`port/src/plat/shown.h`). The switch bench's table has the fetch stall and the replaced count.
+
+`DKR_WALK_AUDIT=0` (P87) stops the profiler's audited frame: while the profiler or a test run is on, one frame in 8
+is drawn the old way (no native track, native models or sprite table) so its triangles can be classified for the
+draw mix's waste columns, and on an Old 3DS that frame's walk is about twice the others'. A player's build never
+audits. `DKR_WALK_BY8=1` prints the walk's ms by frame number modulo 8 ("walk by frame of 8", log and
+autorun_cores.txt; frame 4 is the audited one) and is the switch's self-check (chk "walk audit"); `=2` is its K6
+break. Test run > Bench 34 races both.
+
 
 Where the game core's time goes, in more detail (roadmap P61 M, 2026-11-22; off unless set, so the usual races are
 untouched). With `DKR_PMU` on, the counters are also read at each game core section change on the timed frames (an Old
@@ -628,6 +707,16 @@ skipped material the old way too and logs `material once check: N skipped, M wou
 the results' `checks_wrong` and is dropped as before); `=2` also frees, every 30th frame, a texture of a material
 already checked in that frame, as an eviction mid-frame would, so the check has something to catch.
 
+Materials in lists that are never run (2026-12-01, fix for pause menu letters missing on an Old 3DS): a native
+material is captured once, in the display list being built, and then taken as known to the renderer. Around a level
+load the game throws its list away or ends it at the top and writes the rest of the frame after the end, so a capture
+there never reached the renderer, which drew that material id with what it held before (another texture: "OPT ONS").
+`DKR_NMAT_DROPPED` (default 1, `0` the old way) notes each frame's captures and has those in a list the renderer won't
+run made again at their next use (log: `materials: N captures in a list the renderer won't run`).
+`DKR_NMAT_DROPPED_CHECK=1` (test builds) counts every capture the game sent against the captures the renderer ran and
+logs `material check: N captures compared, M never run by the renderer` (a wrong one counts in `checks_wrong`); `=2`
+breaks it on purpose (rule K6): the fix off, and once a race one capture left unrun, so it must report wrong ones.
+
 ### Live monitor
 
 While the readout is on, the bottom screen is a live monitor: a graph of the last 158 frames (the newest on the
@@ -652,6 +741,27 @@ line too long for the page wraps at a space onto the next row (indented by 2) ra
 status shows the bench row's whole name; when the page runs out of rows the graph's key gives way first. The host
 build checks this (`DKR_PROF_TERM_CHECK=1 port/build/host/dkr`, run by CI): every page, with the longest status of
 each kind of run, on both consoles' layouts, must fit with no line lost.
+
+The profiler's page 1 (`DKR_PROF_VERDICT`, default 1, 2026-12-02; owner's ask: say what we learn and what to work on
+next). Four pages: PROFILER, CORES (the page above, without the test run's status, so its spare, CPU and graph key lines
+always show), DRAW KINDS and OBJECTS. Page 1 answers, in this order: how fast against the target (`41.8 fps, aim 60:
+held back by core 1`, or `57.9 of 60 fps` within 10% of it), which part was the slowest how often, a bar per part
+(game core, core 1 on an Old 3DS or core 2 on a New 3DS, GPU: busy ms a frame, the bar's full width 1.5 budgets, a white
+line at the budget, the limit in gold), what to cut to reach the target (or the spare time when nothing is over), each
+part's three biggest costs (`top:`; the game core: logic, walk, build, sound; core 1: the backend by record type and the
+sound callback; core 2: the draw kinds; the GPU: fill, lists, copy), on a switch bench row the race so far against the
+usual race on the same track (`vs usual:`, negative is faster), then the checks, hitches and loads and the test run's
+status. When the status needs rows the checks row gives way first, then the other parts' top rows. A check gone wrong
+replaces the verdict (`CHECK FAILED: <check>`): numbers from a broken run mislead. `DKR_PROF_VERDICT=0` gives the three
+pages before.
+
+`DKR_PROF_SORT_LIMIT` (default 1) sorts DRAW KINDS and OBJECTS by the limit's column (game core: `bld` / `logic`; core 1
+or 2: `rdp`; GPU: `tris`), draws that column's head in gold and says so on a last row. `DKR_PROF_VERDICT_CHECK=1` (test
+builds) compares page 1's three bars once a second with the core counters of the same second (a mismatch goes to the
+self-checks; 2 leaves core 1's sound callback out on purpose, rule K6). Host checks run by CI:
+`DKR_PROF_TERM_CHECK=1` covers page 1 in every case on both consoles (and fails on purpose with the verdict one column
+too long), `DKR_PROF_VERDICT_TEST=1` checks page 1's rules against hand-worked answers (and fails on purpose with the
+limit picked by the smallest busy time and core 1's sound left out).
 
 A page flip and the once-a-second update redraw the readout from a cache of its panels (`DKR_BS_PANEL_CACHE`, default
 1): the background, the panels, the graph's dim fill and its 60/30 fps labels are drawn once per look, and each redraw
@@ -821,6 +931,23 @@ python3 port/tools/backend_replay.py ci --deps /tmp/replay-deps --exe port/build
 It doesn't see timing or ordering against the GPU (a hang from texture registers written right after a draw), stereo
 3D, or the GPU vertex maths' model and mesh draws (off by default, so not in the records). CI runs it after the frame
 regression.
+
+One ordering it does see: `port/tools/pica_switch_lint.py` reads a replay's command words (`c3d_replay --words`) and
+follows the fourth shader unit through them. It reports a draw made while that unit expects another number of input
+attributes than the other three (`unit4`: the cause of the program switch freezes, see `DKR_PROG_SWITCH`), a change
+of that unit's job (geometry stage or fourth vertex unit) written right behind a draw with no flush between
+(`role`), and a vertex uniform a program reads that was last written for a geometry shader program (`stale`, with
+`--shbin`). `--show N` prints the first N reports, `--explain K` the program words of the K-th one, and
+`--no-forward` breaks the model on purpose (rule K6: every draw is then reported). That the attribute set-up reaches
+the fourth unit while no geometry shader is in use is inferred from libctru's and citro3d's order and from the four
+locked races, not measured on a console; the lint's own text says so.
+`backend_replay.py switch` (part of `ci`) runs it on the Old 3DS levels record with the slim track shader on: the
+light switch (`DKR_PROG_SWITCH=1`) and the full one in citro3d's order (`=3` twice, `=4` once) must have no unsafe
+draw, `=3` and `=4` must still write the program set-up in the middle of a frame and leave every register as `=0`
+does, and `=0` must be reported. It also replays 300 frames of the plain levels record with the sprite geometry
+shader drawing (`REPLAY_GS_PROBE=7`, harness only: four sprite points after every seventh single-texture draw, since
+no record has sprite points with the GPU vertex maths off): without `DKR_GS_GUARD` the `role` rule must report, with
+it no draw is unsafe.
 
 `port/tools/n64_compare/` checks the renderer against a real N64 instead: an accurate emulator (ares, running the
 game's own F3DDKR microcode on its emulated RSP and paraLLEl-RDP for the RDP) plays the ROM and saves chosen frames'

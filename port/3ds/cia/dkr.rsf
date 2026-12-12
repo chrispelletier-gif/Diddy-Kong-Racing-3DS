@@ -22,7 +22,9 @@ AccessControlInfo:
   DescVersion             : 2
   ReleaseKernelMajor      : "02"
   ReleaseKernelMinor      : "33"
-  UseExtSaveData          : false
+  # The title's own extdata, for the HOME menu's extended banner (banner B, 3ds/exbanner_3ds.c): its id is the unique id
+  UseExtSaveData          : true
+  ExtSaveDataId           : $(APP_UNIQUE_ID)
   FileSystemAccess:
     - DirectSdmc
     - DirectSdmcWrite

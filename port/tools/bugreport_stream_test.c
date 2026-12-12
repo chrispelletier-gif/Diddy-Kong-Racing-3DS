@@ -10,6 +10,7 @@
  */
 #include "bugreport.h"
 
+#include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,8 +35,19 @@ void plat_sleep_ns(unsigned long long ns) {
     sSleeps++; // DKR_NET_YIELD's pauses
 }
 
+/* P88 heap census (plat.h): nothing to walk here. */
+void plat_heap_census(const char *when) {
+    (void) when;
+}
+
+void plat_heap_name(const void *block, const char *name) {
+    (void) block;
+    (void) name;
+}
+
 static int sFailAt; // Breadcrumb test: the request number (from 1) that fails, 0 none
 static int sRequests;
+static int sOomFrom, sOomCount, sBadAt, sSecondParts; // Retry test (DKR_NET_RETRY, DKR_NET_KEEP_GOING)
 
 #define MAX_PARTS 64
 static char *sParts[2][MAX_PARTS]; // Each file's parts' base64, by part number
@@ -71,6 +83,17 @@ long bugreport_test_request(const char *body) {
     char *text;
     size_t n = 0;
 
+    if (sOomFrom != 0) {
+        // Retry test: requests sOomFrom.. fail in libcurl as out of memory (sOomCount of them), sBadAt as GitHub 502.
+        sRequests++;
+        if (sRequests >= sOomFrom && sRequests < sOomFrom + sOomCount) {
+            return -CURLE_OUT_OF_MEMORY;
+        }
+        if (marker != NULL && strncmp(marker + 20, "second.csv ", 11) == 0) {
+            sSecondParts++;
+        }
+        return sRequests == sBadAt ? 502 : 201;
+    }
     if (sFailAt != 0) {
         // Breadcrumb test: only count, and fail the chosen request as GitHub would.
         return ++sRequests == sFailAt ? 502 : 201;
@@ -213,6 +236,92 @@ static int breadcrumbs(const unsigned char *data, unsigned int size) {
     return failed;
 }
 
+static long text_of(const char *path, char *text, size_t size) {
+    FILE *f = fopen(path, "rb");
+    size_t n;
+    text[0] = '\0';
+    if (f == NULL) {
+        return -1;
+    }
+    n = fread(text, 1, size - 1, f);
+    text[n] = '\0';
+    fclose(f);
+    return (long) n;
+}
+
+/*
+ * DKR_NET_RETRY / DKR_NET_KEEP_GOING (Old 3DS Bench 26 and 20, c92e9ab: one "Out of memory" lost every attachment):
+ * 1) the first attachment's request fails twice in libcurl as out of memory: the send must still finish whole, with
+ * two retry lines and a "sent after 2 retries" line in the error log; 2) the first file's first part fails for good
+ * (GitHub 502): the second file must still go, the send ends partly sent and names the first file as not sent.
+ * Rule K6: built with -DBUGREPORT_BREAK_RETRY (no retry) part 1 must fail.
+ */
+static int retries(const unsigned char *data, unsigned int size) {
+    const char *errors = "bugreport_retry_errors.tmp", *path = "bugreport_retry_test.tmp";
+    BugReportConfig config = { "token", "o/r", "https://api.example", "label", NULL, NULL, "test", NULL, NULL, NULL };
+    BugReportFile files[2];
+    char result[300], text[4096];
+    int status, failed = 0;
+    FILE *f;
+
+    remove(errors);
+    f = fopen(path, "wb");
+    fwrite(data, 1, size, f);
+    fclose(f);
+    memset(files, 0, sizeof(files));
+    files[0].name = "first.csv";
+    files[0].path = path;
+    files[0].size = size;
+    files[1].name = "second.csv";
+    files[1].path = path;
+    files[1].size = size;
+    config.errorLogPath = errors;
+    sGrowPath = NULL;
+
+    // 1) request 1 the issue, 2 and 3 out of memory, the 4th (the same comment again) goes
+    sOomFrom = 2;
+    sOomCount = 2;
+    sBadAt = 0;
+    sRequests = sSecondParts = 0;
+    status = bugreport_send_to(&config, NULL, "retry", "body", files, 2, 2 << 20, NULL, result, sizeof(result));
+    text_of(errors, text, sizeof(text));
+    if (status != 0) {
+        printf("retries: two out-of-memory failures lost the send: %d %s\n", status, result);
+        failed = 1;
+    }
+    if (strstr(text, "retry 1 of 3 after: Out of memory") == NULL || strstr(text, "retry 2 of 3") == NULL ||
+        strstr(text, "sent retry after 2 retries") == NULL) {
+        printf("retries: the error log lacks the retries: %s\n", text);
+        failed = 1;
+    }
+
+    // 2) the first file's first part fails for good (502, not retried): the second file still goes
+    remove(errors);
+    sOomFrom = 1000000;
+    sOomCount = 0;
+    sBadAt = 2;
+    sRequests = sSecondParts = 0;
+    status = bugreport_send_to(&config, NULL, "keep", "body", files, 2, 2 << 20, NULL, result, sizeof(result));
+    text_of(errors, text, sizeof(text));
+    if (status != 1 || strstr(result, "not sent: first.csv") == NULL) {
+        printf("keep going: expected partly sent naming first.csv, got %d %s\n", status, result);
+        failed = 1;
+    }
+    if (sSecondParts < 2) {
+        printf("keep going: the second file sent %d parts after the first one failed\n", sSecondParts);
+        failed = 1;
+    }
+    if (strstr(text, "not sent first.csv") == NULL) {
+        printf("keep going: the error log lacks the lost file: %s\n", text);
+        failed = 1;
+    }
+    sOomFrom = sOomCount = sBadAt = 0;
+    remove(errors);
+    remove(path);
+    printf("%s\n", failed ? "bug report retries: FAILED" : "bug report retries: ok");
+    return failed;
+}
+
 int main(void) {
     const char *path = "bugreport_stream_test.tmp";
     unsigned int size = 300000, i, seed = 1;
@@ -257,5 +366,6 @@ int main(void) {
         failed = 1;
     }
     failed |= breadcrumbs(data, size);
+    failed |= retries(data, size);
     return failed;
 }

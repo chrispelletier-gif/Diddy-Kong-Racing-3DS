@@ -25,6 +25,8 @@ const unsigned char *port_rom_data(void);
 unsigned long port_rom_size(void);
 unsigned long port_assets_lut_start(void);
 unsigned long port_assets_lut_end(void);
+void port_rom_read(unsigned long romOffset, void *dst, unsigned long size); /* P88: reads that see the ROM trim */
+const unsigned char *port_rom_ptr(unsigned long romOffset, unsigned long size);
 long port_inflate(const unsigned char *in, unsigned char *out);
 
 /*
@@ -100,20 +102,42 @@ static unsigned read_be16(const unsigned char *p) {
 }
 
 /* An asset section of the ROM, or NULL. */
+/* P88: with DKR_ROM_TRIM the sections before the audio stay where they are, so the pointer stays good; a section
+ * that was copied out (the fonts) is read with section_copy instead. */
 static const unsigned char *section(int index, unsigned long *size) {
-    const unsigned char *rom = port_rom_data();
+    unsigned char words[8];
     unsigned long start, end, base;
-    if (rom == NULL) {
+    if (port_rom_data() == NULL) {
         return NULL;
     }
     base = port_assets_lut_end();
-    start = read_be32(rom + port_assets_lut_start() + 4 + index * 4);
-    end = read_be32(rom + port_assets_lut_start() + 8 + index * 4);
+    port_rom_read(port_assets_lut_start() + 4 + index * 4, words, 8);
+    start = read_be32(words);
+    end = read_be32(words + 4);
     if (end < start || base + end > port_rom_size()) {
         return NULL;
     }
     *size = end - start;
-    return rom + base + start;
+    return port_rom_ptr(base + start, end - start);
+}
+
+/* A malloc'd copy of an asset section (free it), or NULL. */
+static unsigned char *section_copy(int index, unsigned long *size) {
+    unsigned char words[8], *copy;
+    unsigned long start, end, base;
+    if (port_rom_data() == NULL) {
+        return NULL;
+    }
+    base = port_assets_lut_end();
+    port_rom_read(port_assets_lut_start() + 4 + index * 4, words, 8);
+    start = read_be32(words);
+    end = read_be32(words + 4);
+    if (end < start || base + end > port_rom_size() || (copy = malloc(end - start + 1)) == NULL) {
+        return NULL;
+    }
+    port_rom_read(base + start, copy, end - start);
+    *size = end - start;
+    return copy;
 }
 
 /* Decodes a 2D texture of the game (textures_sprites.c, load_texture) into RGBA. */
@@ -243,10 +267,12 @@ static int load_texture(int id, Picture *out) {
 /* A font of the game (font.c, load_fonts and load_font). */
 static int load_font(int index, Font *font) {
     unsigned long size;
-    const unsigned char *fonts = section(ASSET_FONTS, &size), *f;
+    unsigned char *fonts = section_copy(ASSET_FONTS, &size); // P88: the fonts are a piece that moves at the trim
+    const unsigned char *f;
     int i;
 
     if (fonts == NULL || size < 4 || index >= (int) read_be32(fonts) || 4 + (index + 1) * 0x400UL > size) {
+        free(fonts);
         return 0;
     }
     f = fonts + 4 + index * 0x400;
@@ -258,6 +284,7 @@ static int load_font(int index, Font *font) {
             break;
         }
         if (!load_texture(id, &font->textures[i])) {
+            free(fonts);
             return 0;
         }
     }
@@ -279,6 +306,7 @@ static int load_font(int index, Font *font) {
         }
     }
     font->loaded = 1;
+    free(fonts);
     return 1;
 }
 
@@ -1929,11 +1957,27 @@ static void draw_logo(void) {
     }
 }
 
+void bs_overlay_plain(const char *line, char *out, int size) {
+    int k = 0;
+    if (size <= 0) {
+        return;
+    }
+    if (*line == BS_LINE_ACCENT || *line == BS_LINE_BAR || *line == BS_LINE_KEY) {
+        line++;
+    }
+    for (; *line != '\0' && *line != '\t' && k < size - 1; line++) {
+        out[k++] = *line == '^' ? ' ' : *line;
+    }
+    out[k] = '\0';
+}
+
 static void draw_overlay(const State *s, int y0, int y1) {
     int i;
     box(2, y0, BS_WIDTH - 2, y1, (Colour){ 0, 0, 20, 170 }, BOX_EDGE);
     for (i = 0; i < s->overlayLines && y0 + 2 + i * 8 + 8 <= y1; i++) {
-        mono_text(4, y0 + 2 + i * 8, s->overlay[i], i == 0 ? YELLOW : WHITE);
+        char plain[64];
+        bs_overlay_plain(s->overlay[i], plain, (int) sizeof(plain));
+        mono_text(4, y0 + 2 + i * 8, plain, i == 0 || s->overlay[i][0] == BS_LINE_ACCENT ? YELLOW : WHITE);
     }
 }
 
@@ -7022,7 +7066,30 @@ int bs_setup_hit(int x, int y) {
     if (!sState.setupShown) {
         return SETUP_HIT_NONE;
     }
-    if (y >= BS_BUTTONS_Y && y < BS_STATUS_Y) {
+    if (plat_switch("DKR_SETUP_TAP", 1)) {
+        // Review B (finding 2): the buttons answer where they are drawn. The grid (default on 3DS): where gbuttons
+        // last drew them; it used the Classic geometry below, which left most of NEXT, BACK and FINISH dead. Classic:
+        // button_span's three, as draw_button_row lays them out (the 13-column cells missed their outer pixels).
+        // DKR_SETUP_TAP=0: the old geometry.
+        int y0 = sGrid ? GBTN_Y0 : BS_BUTTONS_Y, y1 = sGrid ? gbtn_y1() : BS_STATUS_Y;
+        if (y >= y0 && y < y1) {
+            if (sGrid) {
+                i = bs_grid_button_hit(x);
+            } else {
+                int x0, x1;
+                for (i = 0; i < 3; i++) {
+                    button_span(i, 3, &x0, &x1);
+                    if (x >= x0 && x <= x1) {
+                        break;
+                    }
+                }
+            }
+            if (i >= 0 && i < 3 && s->buttons[i][0] != '\0') {
+                return SETUP_HIT_BACK + i;
+            }
+            return SETUP_HIT_NONE;
+        }
+    } else if (y >= BS_BUTTONS_Y && y < BS_STATUS_Y) {
         // As draw_button_row lays out three: 13 columns of 8 pixels each, the first one a gap.
         int column = x / 8;
         i = column / 13;

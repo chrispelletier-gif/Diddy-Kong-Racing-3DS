@@ -18,6 +18,7 @@
 #include "port_drawtag.h"
 #include "gfx_internal.h"
 #include "gfx_waves.h"
+#include "plat/texpack.h"
 
 #define MAX_VERTICES 64
 #define MAX_BATCH_TRIANGLES GFX_MAX_BATCH_TRIANGLES
@@ -64,6 +65,7 @@ typedef struct TmemLoad {
     u32 tmemLine;   // LoadTile: bytes between rows in TMEM (the load tile's line)
     u8 lineSwapped; // LoadBlock without dxt: odd rows are stored pre-swapped
     u8 valid;
+    u16 dxt;        // LoadBlock's dxt (G8: the row stride emulators derive from it, texpack_replace)
 } TmemLoad;
 
 static struct {
@@ -421,6 +423,10 @@ static COLD void walk_steps_end(void) {
     sWalkStepFrames++;
 }
 
+unsigned int gfx_walk_kind(void) {
+    return sDrawKind;
+}
+
 COLD int gfx_walk_steps(int reader, char *out, int size) {
     unsigned long long now[WSG_COUNT][WS_COUNT];
     double perTick = 1e3 / (double) plat_ticks_per_second(), ms[WSG_COUNT][WS_COUNT], all = 0.0;
@@ -458,6 +464,7 @@ COLD int gfx_walk_steps(int reader, char *out, int size) {
         if (size > 0) {
             out[0] = '\0';
         }
+        gfx_split_wait_kinds(reader, NULL, 0); // (the waits' window starts with the steps')
         return 0;
     }
     for (k = 0; k < WS_COUNT; k++) {
@@ -475,7 +482,10 @@ COLD int gfx_walk_steps(int reader, char *out, int size) {
                             ms[WSG_EFFECTS][k], ms[WSG_ALL][k]);
     }
     if (at < size) {
-        at += plat_snprintf(out + at, size - at, " %lu frames timed", (unsigned long) frames);
+        at += plat_snprintf(out + at, size - at, " %lu frames timed;", (unsigned long) frames);
+    }
+    if (at < size - 1) {
+        at += gfx_split_wait_kinds(reader, out + at, size - at); // (Whale Bay cost finder step B)
     }
     return at < size ? at : size - 1;
 }
@@ -520,7 +530,9 @@ typedef struct TexCacheEntry {
     u8 atlasState[2];       // For each filter: ATLAS_UNKNOWN, ATLAS_NEVER, ATLAS_UNPLACED or ATLAS_PAGE0 + a page
     u8 atlasX[2], atlasY[2]; // For each filter: where the texture's first texel sits in its page
     u32 dying; // Freed through the backend's queue, kept (with its pixels) until this ticket is done; 0 = not
+    u32 hdBytes; // G8: what the texture pack charged for tex.hdPixels (texpack_release)
     u32 seq;   // R3: the texture queue's position when it was decoded or last loaded again (see sTexFreeLater)
+    u8 gxClass, gxWanted; // Graphics upgrades (gx_tex.inc): what it is drawn as, and the copy that was wanted for it
 } TexCacheEntry;
 
 static TexCacheEntry sTexCache[TEX_CACHE_SIZE];
@@ -865,11 +877,24 @@ static s32 sTexDyingCount;
  */
 static s32 sTexDyingMax = 64;
 
+/* An entry's decoded texels, and its texture pack picture (G8) with what that was charged. */
+static void gx_tex_freed(const TexCacheEntry *e);
+static void entry_pixels_free(TexCacheEntry *e) {
+    plat_free((void *) e->tex.pixels);
+    e->tex.pixels = NULL;
+    if (e->tex.hdPixels != NULL) {
+        gx_tex_freed(e);
+        plat_free((void *) e->tex.hdPixels);
+        e->tex.hdPixels = NULL;
+        texpack_release(e->hdBytes);
+        e->hdBytes = 0;
+    }
+}
+
 /* A dying entry whose free the backend has done: its pixels go and it can be used again. */
 static s32 dying_try(TexCacheEntry *e) {
     if (e->dying != 0 && gfx_split_free_done(e->dying)) {
-        plat_free((void *) e->tex.pixels);
-        e->tex.pixels = NULL;
+        entry_pixels_free(e);
         e->dying = 0;
     }
     return e->dying == 0;
@@ -902,7 +927,7 @@ static void free_entry(TexCacheEntry *e) {
     }
     OPAQUE_FLUSH();
     gfx_split_texture_free(&e->tex);
-    plat_free((void *) e->tex.pixels);
+    entry_pixels_free(e);
     e->atlasState[0] = e->atlasState[1] = 0; // Its place in a page is not given out again (see atlas_place)
     e->used = FALSE;
     e->gen++;
@@ -938,7 +963,7 @@ static void free_entry_later(TexCacheEntry *e) {
         e->dying = ticket;
         sTexDying[sTexDyingCount++] = (u16) (e - sTexCache);
     } else {
-        plat_free((void *) e->tex.pixels);
+        entry_pixels_free(e);
     }
     e->atlasState[0] = e->atlasState[1] = 0;
     e->used = FALSE;
@@ -1168,6 +1193,104 @@ static inline void tex_memo_note(TexMemoEntry *k, const TexCacheEntry *e, u32 he
     }
 }
 
+#include "gx_tex.inc" // Graphics upgrades, round two: larger, smoother copies of textures
+
+/*
+ * G8 (texture packs from the SD card, plat/texpack.h; Settings > Picture > Texture pack, DKR_TEX_PACK): a texture just
+ * decoded gets the pack's picture when the pack has a file under its Rice name, the name N64 emulators give it. The
+ * checksum is taken over the rows and row stride GLideN64 derives for a block load (the draw tile's mask and clamp
+ * sizes; the stride from the tile's line, or from dxt), so a pack made for the emulators names the same textures here.
+ * With the dumper on (DKR_TEX_DUMP, Tools > Dump textures) the decoded texels are written under that name.
+ */
+static s32 sTexPackOn; // A pack is open or the dumper is on (read at a frame's and a load pass's start)
+
+static u32 rice_reverse_dxt(u32 dxt, u32 width, u32 siz) {
+    u32 low, high, words, i;
+    if (dxt == 0x800) {
+        return 1;
+    }
+    low = 2047 / dxt;
+    if (((1u << 11) + low - 1) / (low ? low : 1) > dxt) {
+        low++;
+    }
+    high = 2047 / (dxt - 1);
+    if (low == high) {
+        return low;
+    }
+    words = siz == G_IM_SIZ_4b ? width / 16 : (width << (siz - 1)) / 8;
+    if (words == 0) {
+        words = 1;
+    }
+    for (i = low; i <= high; i++) {
+        if (words == i) {
+            return i;
+        }
+    }
+    return (low + high) / 2;
+}
+
+static NOINLINE COLD void texpack_replace(TexCacheEntry *e, const TmemLoad *load, const Tile *tile, u32 width,
+                                          u32 height, const u8 *tlut) {
+    TexPackKey key;
+    u32 rw = width, rh = height, bpl, rowBytes;
+    unsigned int *hd, hw = 0, hh = 0, bytes = 0;
+    int binary = 0;
+    if (load->rowStride != 0) {
+        bpl = load->rowStride; // A tile load: the image's own rows
+    } else {
+        u32 tw = ((tile->lrs >> 2) - (tile->uls >> 2) + 1) & 0x3FF, th = ((tile->lrt >> 2) - (tile->ult >> 2) + 1) & 0x3FF;
+        u32 mw = tile->masks ? 1u << tile->masks : tw, mh = tile->maskt ? 1u << tile->maskt : th;
+        rw = ((tile->cms & G_TX_CLAMP) && tw <= 256) ? (mw < tw ? mw : tw) : mw;
+        rh = (((tile->cmt & G_TX_CLAMP) && th <= 256) || mh > 256) ? (mh < th ? mh : th) : mh;
+        if (tile->siz == G_IM_SIZ_32b) {
+            bpl = (u32) tile->line << 4;
+        } else if (load->dxt == 0) {
+            bpl = (u32) tile->line << 3;
+        } else {
+            bpl = (load->dxt > 1 ? rice_reverse_dxt(load->dxt, rw, tile->siz) : load->dxt) << 3;
+        }
+    }
+    rowBytes = ((rw << tile->siz) + 1) >> 1;
+    if (rw == 0 || rh == 0 || bpl == 0 || (rh - 1) * bpl + rowBytes > load->size) {
+        return; // The emulators would read past what was loaded: no dependable name
+    }
+    key.crc = texpack_rice_crc(load->addr, (int) rw, (int) rh, tile->siz, (int) bpl);
+    key.fmt = tile->fmt;
+    key.siz = tile->siz;
+    key.hasPal = 0;
+    key.palCrc = 0;
+    if (tile->fmt == G_IM_FMT_CI) {
+        const u8 *palette;
+        u32 paletteBytes;
+        s32 ciMax;
+        if (tlut == NULL || tile->siz > G_IM_SIZ_8b || !tile_palette(tile, &palette, &paletteBytes)) {
+            return;
+        }
+        ciMax = texpack_ci_max(load->addr, (int) rw, (int) rh, tile->siz, (int) bpl);
+        if ((u32) (ciMax + 1) * 2 > paletteBytes) {
+            return;
+        }
+        key.palCrc = texpack_rice_crc(palette, ciMax + 1, 1, 2, tile->siz == G_IM_SIZ_4b ? 32 : 512);
+        key.hasPal = 1;
+    }
+    if (texpack_dumping() && rw == width && rh == height) {
+        texpack_dump(&key, e->tex.pixels, width, height);
+    }
+    if (!texpack_active()) {
+        return;
+    }
+    hd = texpack_load(&key, width, height, &hw, &hh, &binary, &bytes);
+    if (hd == NULL) {
+        return;
+    }
+    e->tex.hdPixels = hd;
+    e->tex.packed = 1;
+    e->tex.hdWidth = (u16) hw;
+    e->tex.hdHeight = (u16) hh;
+    e->tex.format = binary ? GFX_TEXFMT_RGBA5551 : GFX_TEXFMT_RGBA8;
+    e->hdBytes = bytes;
+}
+
 /*
  * Decodes a tile's texture into a cache entry (freeing what it held) and uploads it, or returns NULL when there is no
  * memory for it. Out of line, and with the backend's upload inlined into it rather than into find_texture: a lookup
@@ -1231,7 +1354,19 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
     e->tex.wrapT = wrapT;
     e->tex.backendData = NULL;
     e->tex.atlas = 0;
+    e->tex.hdPixels = NULL;
+    e->tex.hdFailed = 0;
+    e->tex.packed = 0;
+    e->hdBytes = 0;
     e->atlasState[0] = e->atlasState[1] = 0;
+    if (UNLIKELY(sTexPackOn)) {
+        texpack_replace(e, load, tile, width, height, tlut);
+    }
+    if (UNLIKELY(sGxTexOn)) {
+        gx_tex_make(e); // (After a texture pack's picture, which wins: tex.packed)
+    } else {
+        e->gxClass = e->gxWanted = 0;
+    }
     OPAQUE_FLUSH();
     gfx_split_texture_upload(&e->tex);
     if (!sBetweenFrames) {
@@ -1332,9 +1467,13 @@ __attribute__((noinline)) static GfxTexture *find_texture(s32 tileIndex, const G
         if (e->used && e->addr == load->addr && e->width == width && e->height == height && e->fmt == tile->fmt &&
             e->siz == tile->siz && e->tlut == tlut && e->hash == hash && e->lineSwapped == load->lineSwapped &&
             e->wrapS == wrapS && e->wrapT == wrapT && e->tlutType == tlutType) {
-            e->lastFrame = sFrameCount;
-            tex_memo_note(memo, e, height);
-            return texture_with_filter(e, filter);
+            s32 stale = UNLIKELY(sGxTexOn) ? gx_tex_stale(e, pinned) : 0;
+            if (stale != 1) {
+                e->lastFrame = sFrameCount;
+                tex_memo_note(stale == 2 ? NULL : memo, e, height);
+                return texture_with_filter(e, filter);
+            }
+            free_entry_later(e); // Graphics upgrades: decoded again below, as its class wants it now
         }
         if (!e->used) {
             if (e->dying != 0 && !dying_try(e)) {
@@ -1527,6 +1666,9 @@ static inline float tex_axis_coord(const TexAxis *a, s32 coord) {
 #define ATLAS_MAX_TEX 64
 #define ATLAS_PAGES_PER_KIND 2
 #define ATLAS_KINDS 8 // Texture format (4) x filter (2)
+// P80 H/E (DKR_HUD_BATCH, DKR_SPRITE_BATCH): a second set of pages for each kind, pinned: never reset in a race (a
+// texture that doesn't fit is drawn the old way), emptied only when another level loads (atlas_pinned_frame).
+#define ATLAS_SETS (ATLAS_KINDS * 2)
 #define ATLAS_RESET_FRAMES 120
 enum { ATLAS_UNKNOWN, ATLAS_NEVER, ATLAS_UNPLACED, ATLAS_PAGE0 };
 
@@ -1537,11 +1679,19 @@ typedef struct AtlasPage {
     u8 dirty, used;
 } AtlasPage;
 
-static AtlasPage sAtlas[ATLAS_KINDS * ATLAS_PAGES_PER_KIND];
-static s32 sAtlasLastReset[ATLAS_KINDS];
+static AtlasPage sAtlas[ATLAS_SETS * ATLAS_PAGES_PER_KIND];
+static s32 sAtlasLastReset[ATLAS_SETS];
+static u32 sAtlasPinnedLoads = ~0u; // The gPortLevelLoads the pinned pages hold textures of
 static s32 sAtlasOn;
 static u32 sAtlasKinds = 0xFFFFFFFFu; // DKR_TEX_ATLAS_KINDS (read_switches): the kinds (port_drawtag.h, a bit each) the atlas takes
 static unsigned long sAtlasStats[3]; // Commands drawn from a page, textures placed, sets reset (the profiler's log)
+static unsigned long sAtlasPinnedStats[2]; // P80: draws from a pinned page, textures that found no room there
+static s32 sHudBatch;       // P80 H: DKR_HUD_BATCH (draw_rect, hud_batch_rect)
+static s32 sHudBatchCheck;  // DKR_HUD_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sSpriteBatch;      // P80 E: DKR_SPRITE_BATCH (native_sprite_free, spr_batch_begin)
+static s32 sSpriteBatchCheck; // DKR_SPRITE_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sSpriteRunOn;       // P80 S: DKR_SPRITE_RUN (or its check): the walk draws a sprite's run as one
+static s32 sSpriteRunCheck;    // DKR_SPRITE_RUN_CHECK: 1 checks, 2 broken on purpose (rule K6)
 
 int gfx_atlas_take(unsigned long out[3]) {
     __builtin_memcpy(out, sAtlasStats, sizeof(sAtlasStats));
@@ -1559,7 +1709,8 @@ static inline TexCacheEntry *atlas_entry_of(const GfxTexture *tex) {
 
 /* Whether a texture can go in a page at all (worked out once for each texture and filter). */
 static s32 atlas_eligible(const GfxTexture *tex) {
-    return tex->width <= ATLAS_MAX_TEX && tex->height <= ATLAS_MAX_TEX && (tex->width & (tex->width - 1)) == 0 &&
+    // (G8: a texture with a pack picture keeps its own GPU texture; a page holds the game's texels.)
+    return tex->hdPixels == NULL && tex->width <= ATLAS_MAX_TEX && tex->height <= ATLAS_MAX_TEX && (tex->width & (tex->width - 1)) == 0 &&
            (tex->height & (tex->height - 1)) == 0 && (sAtlasOn >= 2 || !gfx_wants_mipmaps(tex));
 }
 
@@ -1606,7 +1757,7 @@ static void atlas_reset_kind(s32 kind) {
 /* Starts every page set again and forgets which textures may go in (after DKR_TEX_ATLAS changes). */
 static void atlas_forget_all(void) {
     s32 kind, i;
-    for (kind = 0; kind < ATLAS_KINDS; kind++) {
+    for (kind = 0; kind < ATLAS_SETS; kind++) {
         atlas_reset_kind(kind);
         sAtlasLastReset[kind] = -ATLAS_RESET_FRAMES;
     }
@@ -1615,9 +1766,21 @@ static void atlas_forget_all(void) {
     }
 }
 
-/* Copies the texture (with its border) into a page of its kind; FALSE if there's no room or memory. */
-static NOINLINE s32 atlas_place(TexCacheEntry *e, const GfxTexture *tex, s32 f) {
-    s32 kind = tex->format * 2 + tex->filter, p, attempt;
+/* Once a frame while pinned pages are in use: another level's textures start them again. */
+static void atlas_pinned_frame(void) {
+    if (sAtlasPinnedLoads != gPortLevelLoads) {
+        s32 kind;
+        sAtlasPinnedLoads = gPortLevelLoads;
+        for (kind = ATLAS_KINDS; kind < ATLAS_SETS; kind++) {
+            atlas_reset_kind(kind);
+        }
+    }
+}
+
+/* Copies the texture (with its border) into a page of its kind (pinned: of its kind's pinned set, which is never
+ * reset to make room); FALSE if there's no room or memory. */
+static NOINLINE s32 atlas_place(TexCacheEntry *e, const GfxTexture *tex, s32 f, s32 pinned) {
+    s32 kind = tex->format * 2 + tex->filter + (pinned ? ATLAS_KINDS : 0), p, attempt;
     u32 w = tex->width + 2, h = tex->height + 2, x, y;
     for (attempt = 0; attempt < 2; attempt++) {
         for (p = kind * ATLAS_PAGES_PER_KIND; p < (kind + 1) * ATLAS_PAGES_PER_KIND; p++) {
@@ -1665,7 +1828,7 @@ static NOINLINE s32 atlas_place(TexCacheEntry *e, const GfxTexture *tex, s32 f) 
             sAtlasStats[1]++;
             return TRUE;
         }
-        if (attempt > 0 || sFrameCount - sAtlasLastReset[kind] < ATLAS_RESET_FRAMES) {
+        if (attempt > 0 || pinned || sFrameCount - sAtlasLastReset[kind] < ATLAS_RESET_FRAMES) {
             return FALSE;
         }
         atlas_reset_kind(kind);
@@ -1673,10 +1836,48 @@ static NOINLINE s32 atlas_place(TexCacheEntry *e, const GfxTexture *tex, s32 f) 
     return FALSE;
 }
 
+#ifdef PORT_BREAK_COUNT
+static unsigned long sBcAtlasNever, sBcAtlasOutside, sBcAtlasNoRoom, sBcAtlasUploads, sBcAtlasDrawn; // P80 X0
+#define BC_ATLAS(x) (x)
+#else
+#define BC_ATLAS(x) ((void) 0)
+#endif
+
+/* A texture's place in a pinned page (P80 H/E), placing it there on first use: the entry and filter, or NULL. Never
+ * a texture with mipmaps, whatever DKR_TEX_ATLAS says; sizes that are not powers of two are taken. */
+static NOINLINE TexCacheEntry *atlas_pinned_place(const GfxTexture *tex, s32 *fOut) {
+    TexCacheEntry *e = atlas_entry_of(tex);
+    s32 f;
+    if (e == NULL || tex->atlas) {
+        return NULL;
+    }
+    f = tex == &e->tex ? 0 : 1;
+    *fOut = f;
+    if (e->atlasState[f] == ATLAS_UNKNOWN || e->atlasState[f] == ATLAS_NEVER) {
+        // (ATLAS_NEVER from DKR_TEX_ATLAS's own test, which may have run with another setting: asked again)
+        // Any size up to ATLAS_MAX_TEX (the sprites' textures are mostly not powers of two: 16x29, 16x30...): a page
+        // is, and the coordinates move there exactly (atlas_page_for, hud_batch_rect).
+        e->atlasState[f] = tex->width <= ATLAS_MAX_TEX && tex->height <= ATLAS_MAX_TEX && !gfx_wants_mipmaps(tex)
+                               ? ATLAS_UNPLACED
+                               : ATLAS_NEVER;
+    }
+    if (e->atlasState[f] == ATLAS_NEVER) {
+        BC_ATLAS(sBcAtlasNever++);
+        return NULL;
+    }
+    if (e->atlasState[f] == ATLAS_UNPLACED && !atlas_place(e, tex, f, TRUE)) {
+        BC_ATLAS(sBcAtlasNoRoom++);
+        sAtlasPinnedStats[1]++;
+        return NULL;
+    }
+    return e;
+}
+
 /* The page a command's texture can be drawn from, moving its coordinate axes there; NULL to draw it as it is. The
- * command's texture coordinates, minU..maxU and minV..maxV, must stay inside the texture. */
+ * command's texture coordinates, minU..maxU and minV..maxV, must stay inside the texture. pinned: in a pinned page
+ * (P80 E, the sprite kinds with DKR_SPRITE_BATCH). */
 static NOINLINE GfxTexture *atlas_page_for(const GfxTexture *tex, TexAxis *u, TexAxis *v, s32 minU, s32 maxU,
-                                          s32 minV, s32 maxV) {
+                                          s32 minV, s32 maxV, s32 pinned) {
     TexCacheEntry *e = atlas_entry_of(tex);
     s32 f;
     float k, du, dv;
@@ -1684,11 +1885,14 @@ static NOINLINE GfxTexture *atlas_page_for(const GfxTexture *tex, TexAxis *u, Te
         return NULL;
     }
     f = tex == &e->tex ? 0 : 1;
-    if (e->atlasState[f] == ATLAS_UNKNOWN) {
-        e->atlasState[f] = atlas_eligible(tex) ? ATLAS_UNPLACED : ATLAS_NEVER;
-    }
-    if (e->atlasState[f] == ATLAS_NEVER) {
-        return NULL;
+    if (!pinned) {
+        if (e->atlasState[f] == ATLAS_UNKNOWN) {
+            e->atlasState[f] = atlas_eligible(tex) ? ATLAS_UNPLACED : ATLAS_NEVER;
+        }
+        if (e->atlasState[f] == ATLAS_NEVER) {
+            BC_ATLAS(sBcAtlasNever++);
+            return NULL;
+        }
     }
     // Filtering reads at most half a texel past c * size - 1/2 (bilinear) or floor(c * size) (point), so with the
     // border coordinates up to half a texel outside the texture read only it and the border.
@@ -1696,21 +1900,31 @@ static NOINLINE GfxTexture *atlas_page_for(const GfxTexture *tex, TexAxis *u, Te
     dv = 0.5f / tex->height;
     // DKR_TEX_ATLAS=3, a measurement only: coordinates past the texture are taken too (clamped to it in the page,
     // so what they tile is drawn wrong), to learn what batching every racer piece would save on the Old 3DS.
-    if (sAtlasOn != 3 && (tex_axis_coord(u, minU) < -du || tex_axis_coord(u, maxU) > 1.0f + du ||
-                          tex_axis_coord(v, minV) < -dv || tex_axis_coord(v, maxV) > 1.0f + dv)) {
+    if ((sAtlasOn != 3 || pinned) && (tex_axis_coord(u, minU) < -du || tex_axis_coord(u, maxU) > 1.0f + du ||
+                                      tex_axis_coord(v, minV) < -dv || tex_axis_coord(v, maxV) > 1.0f + dv)) {
+        BC_ATLAS(sBcAtlasOutside++);
         return NULL;
     }
-    if (e->atlasState[f] == ATLAS_UNPLACED && !atlas_place(e, tex, f)) {
+    if (pinned) {
+        if (atlas_pinned_place(tex, &f) == NULL) {
+            return NULL;
+        }
+        sAtlasPinnedStats[0]++;
+    } else if (e->atlasState[f] == ATLAS_UNPLACED && !atlas_place(e, tex, f, FALSE)) {
+        BC_ATLAS(sBcAtlasNoRoom++);
         return NULL;
     }
-    // c' = (c * size + at) / ATLAS_SIZE, all powers of two: exact.
-    k = (float) tex->width / ATLAS_SIZE;
+    BC_ATLAS(sBcAtlasDrawn++);
+    // c' = (c * size + at) / ATLAS_SIZE, all powers of two: exact. An axis that divides by its size (a pinned page's
+    // texture that isn't a power of two) gives texels before the divide: c' = (c + at) / ATLAS_SIZE, exact too.
+    k = u->divide ? 1.0f / ATLAS_SIZE : (float) tex->width / ATLAS_SIZE;
     u->scale *= k;
     u->offset = u->offset * k - (float) e->atlasX[f] / ATLAS_SIZE;
-    k = (float) tex->height / ATLAS_SIZE;
+    k = v->divide ? 1.0f / ATLAS_SIZE : (float) tex->height / ATLAS_SIZE;
     v->scale *= k;
     v->offset = v->offset * k - (float) e->atlasY[f] / ATLAS_SIZE;
     u->size = v->size = ATLAS_SIZE;
+    u->divide = v->divide = FALSE;
     sAtlasStats[0]++;
     return &sAtlas[e->atlasState[f] - ATLAS_PAGE0].tex;
 }
@@ -1720,10 +1934,14 @@ static inline void atlas_upload(GfxTexture *tex) {
     AtlasPage *page = (AtlasPage *) tex; // tex is a page's first member
     if (page->dirty) {
         page->dirty = FALSE;
+        BC_ATLAS(sBcAtlasUploads++);
         OPAQUE_FLUSH();
         gfx_split_texture_upload(tex);
     }
 }
+
+static ProfDrawMix sMix; // (defined with the draw mix, below)
+#include "gfx_break_count.inc" // P80 X0 (DKR_BREAK_COUNT, host only)
 
 /******************************** Combiner and blender ********************************/
 
@@ -2050,7 +2268,7 @@ static s32 sKindTimed;  // This frame times each kind (kind_frame_start)
  */
 static s32 sRdpNoSound;      // DKR_RDP_NO_SOUND
 static s32 sRdpSoundCheck;   // DKR_RDP_SOUND_CHECK
-static s32 sRdpBreakArmed = TRUE;
+static u32 sRdpBreakEpoch = ~0u; // plat_checks_epoch when the K6 break last fired: once in each race
 static unsigned long long sKindSoundTicks[PROF_KINDS];
 static unsigned long long sKindSound;  // gProfSoundInWalkNs at the last tag
 static unsigned long long sKindFrameStart, sKindFrameKinds, sKindFrameSound, sKindFrameWait; // (the check's sums)
@@ -2137,13 +2355,16 @@ static COLD void kind_switch_timed(void) {
         sKindSound = sound;
     }
     taken = soundTicks < spent ? soundTicks : spent;
-    if (PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && sRdpBreakArmed && taken == 0 && spent > 0) {
+    // (Armed once per check epoch, not once from start-up: run 80's break fired in the countdown, before the race's
+    // check totals began, so the race's chk said 0 wrong.)
+    s32 breakArmed = PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && sRdpBreakEpoch != plat_checks_epoch();
+    if (breakArmed && taken == 0 && spent > 0) {
         taken = 1; // (No callback may land in a walk at all, as on a fast PC: the break must not depend on one)
     }
     sKindFrameSound += taken;
     sKindFrameWait += waitTicks;
-    if (PLAT_DEBUG_TOOLS && sRdpSoundCheck == 2 && taken > 0 && sRdpBreakArmed) {
-        sRdpBreakArmed = FALSE; // Rule K6's break: counted as taken out, but left in the kind, once
+    if (breakArmed && taken > 0) {
+        sRdpBreakEpoch = plat_checks_epoch(); // Rule K6's break: counted as taken out, but left in the kind, once
     } else {
         spent -= taken;
     }
@@ -2180,8 +2401,16 @@ static s32 sTrackPending;
 static void track_flush(void);
 static s32 sOpaqueSortSwitch; // (Defined with the opaque sort, below)
 #include "gfx_interp.inc" // DKR_INTERP60 (S8 / P39): the 60 Hz picture's deltas
+/* Graphics upgrades, round two (gx_fx.inc, included further down): an effect is on; the water tag is in force; which
+ * water effects are on (bit 0 sparkles, 1 ripples, 2 reflections). */
+static s32 sGxFxOn, sGxWater, sGxWaterFx;
+static void gx_fx_kind(u32 tag);
+static void gx_water_passes(void);
 static inline void kind_switch(u32 tag) {
     u32 obj = ((tag >> 4) & 0xFF) - 1; // No object (0) wraps round to a big number
+    if (UNLIKELY(sGxFxOn)) {
+        gx_fx_kind(tag);
+    }
     if (UNLIKELY(sTrackPending) && (tag & (PROF_KINDS - 1)) != PORT_DRAW_TRACK) {
         track_flush(); // The sorted opaque track ends with its kind
     }
@@ -2196,6 +2425,103 @@ static inline void kind_switch(u32 tag) {
     sDrawObj = (u8) (obj < PROF_OBJ_BUCKETS ? obj : PROF_OBJ_NONE);
 }
 
+/*
+ * P87 (proposals/3ds-wb-game-core-p87-plan.md). While the profiler or a test run is on, one frame in 8 is "audited":
+ * its triangles are classified (off the screen, back faces, tiny) for the draw mix's waste columns. The audit reads
+ * CPU-made corners, so on that frame the native track, native models, the kart kit's GPU maths, the sprite table and
+ * the wave rows all step aside and everything is drawn the old way. On an Old 3DS that frame's walk is about twice
+ * the others' (run 97-100 slow frames: 20-25 ms against ~12), and the test runs' in-race hitches fall on it. A
+ * player's build has no audit.
+ * DKR_WALK_AUDIT (default 1, the old way): 0 = no frame is audited (the draw mix's waste columns read 0).
+ * DKR_WALK_BY8 (default 0): 1 = the walk's time is summed by frame number modulo 8 (two clock reads a frame) and
+ * printed as "walk by frame of 8" in the log and autorun_cores.txt: frame 4 is the audited one, frame 0 the one timed
+ * per kind. It is also the audit switch's self-check, chk cell "walk audit": a frame audited although the switch is
+ * off is 1 wrong. 2 (rule K6): with the audit off, one frame of each race is audited all the same; it must report
+ * 1 wrong.
+ */
+static s32 sWalkAudit = 1;
+static s32 sWalkBy8;
+static unsigned long long sBy8Ticks[8], sBy8WaitNs[8], sBy8Start, sBy8Wait0;
+static u32 sBy8Frames[8], sBy8Audited[8], sBy8Bucket;
+static unsigned long long sBy8ReadTicks[2][8], sBy8ReadWait[2][8];
+static u32 sBy8ReadFrames[2][8], sBy8ReadAudited[2][8];
+static unsigned int sBy8BreakLoads = ~0u;
+static u32 sBy8BreakAt;
+
+/* The walk's ms a frame by frame number modulo 8 since this reader's last call (0: the log, 1: autorun_cores.txt).
+ * Returns the text's length, 0 with the switch off or no frames. */
+COLD int gfx_walk_by8(int reader, char *out, int size) {
+    double ms[8], others = 0.0, perTick = 1000.0 / (double) plat_ticks_per_second();
+    u32 frames[8], audited = 0, total = 0, n = 0;
+    s32 i, at;
+    if (!sWalkBy8 || reader < 0 || reader > 1) {
+        if (size > 0) {
+            out[0] = '\0';
+        }
+        return 0;
+    }
+    for (i = 0; i < 8; i++) {
+        unsigned long long ticks = sBy8Ticks[i] - sBy8ReadTicks[reader][i];
+        unsigned long long wait = sBy8WaitNs[i] - sBy8ReadWait[reader][i];
+        frames[i] = sBy8Frames[i] - sBy8ReadFrames[reader][i];
+        audited += sBy8Audited[i] - sBy8ReadAudited[reader][i];
+        ms[i] = frames[i] ? ((double) ticks * perTick - (double) wait / 1e6) / frames[i] : 0.0;
+        sBy8ReadTicks[reader][i] = sBy8Ticks[i];
+        sBy8ReadWait[reader][i] = sBy8WaitNs[i];
+        sBy8ReadFrames[reader][i] = sBy8Frames[i];
+        sBy8ReadAudited[reader][i] = sBy8Audited[i];
+        total += frames[i];
+        if (i != 0 && i != 4 && frames[i]) {
+            others += ms[i];
+            n++;
+        }
+    }
+    if (total == 0 || size <= 0) {
+        if (size > 0) {
+            out[0] = '\0';
+        }
+        return 0;
+    }
+    others = n ? others / n : 0.0;
+    at = plat_snprintf(out, size,
+                       "walk by frame of 8 (ms a frame, waits for core 1 taken out; DKR_WALK_AUDIT %d): audited frame "
+                       "(4) %.3f, timed frame (0) %.3f, the other six %.3f; each:",
+                       (int) sWalkAudit, ms[4], ms[0], others);
+    for (i = 0; i < 8 && at < size; i++) {
+        at += plat_snprintf(out + at, size - at, " %.3f", ms[i]);
+    }
+    if (at < size) {
+        at += plat_snprintf(out + at, size - at, "; %u of %u frames audited", (unsigned) audited, (unsigned) total);
+    }
+    return at < size ? at : size - 1;
+}
+
+/* A frame's start and end with DKR_WALK_BY8 on (out of line: the walk's hot code stays as it was). */
+static COLD NOINLINE void by8_start(u32 frame) {
+    if (sWalkBy8 == 2 && !sWalkAudit) {
+        // Rule K6: one frame a race is audited with the switch off
+        if (sBy8BreakLoads != gPortLevelLoads) {
+            sBy8BreakLoads = gPortLevelLoads;
+            sBy8BreakAt = frame + 240;
+        }
+        if (frame == sBy8BreakAt) {
+            sAuditFrame = TRUE;
+        }
+    }
+    plat_check_report("walk audit", sAuditFrame && !sWalkAudit);
+    sBy8Bucket = frame % 8;
+    sBy8Audited[sBy8Bucket] += (u32) (sAuditFrame != 0);
+    sBy8Wait0 = gfx_split_walk_waited_ns();
+    sBy8Start = plat_ticks();
+}
+
+static COLD NOINLINE void by8_end(void) {
+    sBy8Ticks[sBy8Bucket] += plat_ticks() - sBy8Start;
+    sBy8WaitNs[sBy8Bucket] += gfx_split_walk_waited_ns() - sBy8Wait0;
+    sBy8Frames[sBy8Bucket]++;
+    sBy8Start = 0;
+}
+
 /* At the start of a frame: whether it is timed per kind (while the profiler is on; on an Old 3DS, whose clock reads
  * are system calls, one frame in 8) and audited (one in 8 while the profiler or a test run is on). */
 static void kind_frame_start(u32 frame) {
@@ -2205,7 +2531,12 @@ static void kind_frame_start(u32 frame) {
     sMix.frames++;
     sKindTimed = profiling && (!plat_old_3ds() || frame % 8 == 0);
     sGpuKindMarks = gfxb_gpu_kinds_frame((int) frame);
-    sAuditFrame = profiling && frame % 8 == 4;
+    sAuditFrame = profiling && sWalkAudit && frame % 8 == 4;
+    if (PLAT_DEBUG_TOOLS && UNLIKELY(sWalkBy8) && profiling) {
+        by8_start(frame);
+    } else {
+        sBy8Start = 0;
+    }
     if (sKindTimed) {
         sMix.timedFrames++;
         sKindStart = plat_ticks();
@@ -2233,6 +2564,9 @@ static void kind_frame_end(void) {
         if (PLAT_DEBUG_TOOLS && UNLIKELY(sRdpSoundCheck)) {
             rdp_sound_check();
         }
+    }
+    if (UNLIKELY(sBy8Start != 0)) {
+        by8_end();
     }
 }
 
@@ -2285,6 +2619,8 @@ static u32 sNativeCopies; // Shared tables remade beside the old (profiler log)
 static u32 sNativeUnshares; // Drains for shared tables (profiler log)
 static u32 sTrisSkipped, sTrisMissed; // Track batches not compared, and changes found that skipping would have missed
 static s32 sWalkBackface; // P61 W1 DKR_WALK_BACKFACE (read_switches): the triangle loop reads mesh->backface
+static s32 sNMatDropCheck; // DKR_NMAT_DROPPED_CHECK (read_switches): 2 leaves a capture unrun once a race (nmat_capture)
+static u32 sNMatDropBreakEpoch = ~0u;
 static s32 sNmatOnce;     // P61 W2 DKR_NMAT_ONCE: a material's textures checked once a frame (nmat_textures_ok)
 static s32 sNmatOnceCheck; // P61 W2 DKR_NMAT_ONCE_CHECK: 1 checks each skip the old way, 2 also frees textures mid-frame
 static s32 sWalkPld;      // P61 W3 DKR_WALK_PLD: prefetches, bits: 1 vertex loop, 2 triangle loop, 4 next texture entry
@@ -2566,6 +2902,7 @@ static void opaque_append_call(void *p) {
 /* Holds the CPU batch in a bucket; FALSE if it is to be drawn now. */
 static s32 opaque_hold(void) {
     if (!sOpaqueSortSwitch || !opaque_sortable(&sBatchState) || sDrawKind == PORT_DRAW_SKY || REF_ACTIVE() || UNLIKELY(sTracing) ||
+        UNLIKELY(sGxWater & (sGxWaterFx != 0)) || // (Graphics upgrades: water's extra passes follow its own draw)
         (sBatchState.textures[0] != NULL && sBatchState.textures[0]->atlas)) {
         return FALSE;
     }
@@ -2652,9 +2989,12 @@ static NOINLINE void flush_point_batch(void) {
     sBatchGeneration++;
 }
 
+static u32 sCpuFlushes; // CPU batches drawn (or held): DKR_SPRITE_RUN_CHECK's test that none was in its compare
+
 static NOINLINE HOT void flush_cpu_batch(void) {
     if (sBatchCount > 0) {
         u32 part;
+        sCpuFlushes++;
         if (sBatchPoints) {
             flush_point_batch();
             return;
@@ -2688,6 +3028,9 @@ static NOINLINE HOT void flush_cpu_batch(void) {
         sMix.kinds[sDrawKind].draws++;
         sMix.kinds[sDrawKind].tris += sBatchCount;
         REF_CALL(refb_draw_indexed(&sBatchState, sBatchVerts, sBatchVertices, sBatchIndices, sBatchCount));
+        if (UNLIKELY(sGxWater) && sGxWaterFx) {
+            gx_water_passes(); // Graphics upgrades (gx_fx.inc): sparkles, ripples, reflections
+        }
         walk_switch(part);
         sBatchCount = 0;
         sBatchVertices = 0;
@@ -2727,6 +3070,8 @@ static HOT void batch_reserve(const GfxDrawState *state, s32 triangles, s32 vert
     }
     if (sBatchCount > 0 && (sBatchCount + triangles > MAX_BATCH_TRIANGLES ||
                             sBatchVertices + vertices > MAX_BATCH_VERTICES || !draw_states_equal(state, &sBatchState))) {
+        BC(bc_break(&sBatchState, state, sBatchCount + triangles > MAX_BATCH_TRIANGLES ||
+                                             sBatchVertices + vertices > MAX_BATCH_VERTICES));
         flush_batch();
     }
     if (sBatchCount == 0) {
@@ -2872,6 +3217,19 @@ static s32 sVertexAsmCheck; // DKR_VERTEX_ASM_CHECK: the C passes run too and ar
  * (fog_late_vertices). sFogSkipped counts the factors left out, logged every 600 frames while the switch is on.
  */
 static s32 sFogSkip;
+/* Review E (finding 4): the record replays (native_record_slots / _append and their R2 twins) draw with the material's
+ * state, not the walk's, as the material's own commands didn't run: the fog skip's test then reads the material's
+ * combiner (mat->shadeAlpha) for the time of the draw, not the last combiner the walk set. DKR_FOG_MAT=0: the old way. */
+static s32 sFogMat;
+static u32 sFogMatReplays, sFogMatDiffer, sFogMatReads; // Fogged record replays; the walk's combiner flag not the
+                                                        // material's; the material's combiner reads the shade alpha
+static inline void fog_mat_count(const u8 matShadeAlpha, s32 fog) {
+    if (fog) {
+        sFogMatReplays++;
+        sFogMatDiffer += g.combinerShadeAlpha != matShadeAlpha;
+        sFogMatReads += matShadeAlpha != 0;
+    }
+}
 static u32 sFogSkipped, sFogWorked;
 
 /* P60 C: whether fogged vertices drawn with a combiner (shadeAlpha: combiner_shade_alpha's answer) need their fog
@@ -2890,12 +3248,18 @@ static s32 sNativeRecords; // DKR_NATIVE_RECORDS (R2): sprite, billboard and fla
 static s32 sWalkReject; // DKR_WALK_REJECT: a triangle command wholly off the screen is dropped before its set-up
 static u32 sWalkRejected, sWalkRejectedTris; // Commands and triangles dropped so (profiler)
 static s32 sNativeTrackSwitch; // DKR_NATIVE_TRACK (NR4), see native_track
+static s32 sTrackNmatCheck;    // DKR_TRACK_NMAT_CHECK (P79 L1, test builds): 1 the self-check, 2 broken on purpose (K6)
+static u32 sTrackNmatStats[5]; // L1: drawn by material, drawn as records (not from the GPU copy), dropped, checked, wrong
 static s32 sWaveSwitch;        // DKR_WAVE_SHADER (P65 rank 3), see native_wave
 static s32 sWaveCheck;         // DKR_WAVE_SHADER_CHECK: 1 compares the wave meshes with the game's sums, 2 breaks it (K6)
 static s32 sTrackBakeSwitch;  // DKR_TRACK_BAKE (P55 S1), see track_bake
 static s32 sTrackBakeCheck;   // DKR_TRACK_BAKE_CHECK: 1 the self-check, 2 the check broken on purpose (rule K6)
 static s32 sNativeGpuSwitch;   // DKR_NATIVE_GPU (core balance 2b-B): native kart (1) and object (2) draws, GPU maths
 static u32 sNGpuStats[3];      // native_gpu_draw's draws by the GPU, left out, left to the CPU
+static s32 sGpuLeftovers;      // DKR_GPU_LEFTOVERS (P79 L4, bits): 1 sky, 2 dynamic see-through, 4 dynamic effects, 8 shadows
+static s32 sGpuLeftoversCheck; // DKR_GPU_LEFTOVERS_CHECK (test builds): 1 the corner check, 2 broken on purpose (K6)
+static u32 sGpuLeftStats[4][3]; // L4 by bit: drawn by the GPU, left out, left to the CPU
+static u32 sGpuLeftChecks[2];  // L4 check: draws compared, wrong
 static s32 sKartCounts;        // DKR_KART_COUNTS (P65 rank 2): the native kart batches counted (kart_count)
 static s32 sKartBatch;         // DKR_KART_BATCH (P68): 1 same-material runs as one draw, 2 slim records (native_gpu_run)
 static s32 sKartBatchCheck;    // DKR_KART_BATCH_CHECK (test builds): 1 the check, 2-4 broken on purpose (rule K6)
@@ -2911,9 +3275,21 @@ static s32 sKartStampCheck;    // DKR_KART_STAMP_CHECK (test builds): 1 the chec
 enum { KST_HIT, KST_KEEP, KST_SAME, KST_CHANGED, KST_NONE, KST_KINDS };
 static u32 sKartStampRecs[KST_KINDS], sKartStampTris[KST_KINDS], sKartStampChecks, sKartStampWrong;
 static u32 sKartStampCheckShown, sKartStampLate, sKartStampUnknown;
-static s32 sKartStampBreakArmed = TRUE; // DKR_KART_STAMP_CHECK 2 breaks once (its own: not the resident check's)
+static u32 sKartStampBreakEpoch = ~0u; // DKR_KART_STAMP_CHECK 2 breaks once a race (plat_checks_epoch; its own)
 static void kart_stamp_log(void);
 static void kart_res_drop_all(void);
+static s32 sKartKit;           // DKR_KART_KIT (P77): racers' opaque passes as one record, drawn from kept slots
+static s32 sKartKitCheck;      // DKR_KART_KIT_CHECK (test builds): 1 the check, 2 broken on purpose (K6), 3 K5's break
+static s32 sKartChunk;         // DKR_KART_CHUNK (P84 s7 #2): a kit kart's draws as one call (gfxb_draw_kart)
+static s32 sKartOneProg;       // DKR_KART_ONE_PROG (P84 s7 #2): a two-matrix kart's batches all by the two-matrix program
+static s32 sKartPage;          // DKR_KART_PAGE (P86): a kit kart's textures in one page: 1 a draw a run and cull
+                               // group, 2 a draw a run
+static s32 sKartPageCheck;     // DKR_KART_PAGE_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
+static s32 sKartPageMips = 1;  // DKR_KART_PAGE_MIPS: the page has its first smaller level
+static s32 sKartPageKeep;      // DKR_KART_PAGE_KEEP: a page's texels are kept after its upload (the PC's renderer
+                               // reads them)
+static void kit_drop_all(void);
+static void kit_log(void);
 static s32 sKartMtx2;          // DKR_KART_MTX2 (P68 step 5): two-load kart batches by the two-matrix shader
 static s32 sKartMtx2Check;     // DKR_KART_MTX2_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
 static u32 sKartMtx2Stats[6];  // Drawn, left out, left to the CPU (box past the band), declined (lit, 60 Hz), checked, wrong
@@ -2980,6 +3356,7 @@ static COLD void read_switches_now(void) {
     // P60 C: on by default on an Old 3DS (bench run 50: game core -0.7 ms). Off where the backend reads the vertex fog
     // (its DKR_VERTEX_FOG, read the same way)
     sFogSkip = plat_switch("DKR_FOG_SKIP", plat_old_3ds()) != 0 && plat_switch("DKR_VERTEX_FOG", 0) == 0;
+    sFogMat = plat_switch("DKR_FOG_MAT", 1) != 0;
     // 8 frames on an Old 3DS (the best of its switches together with the system-call flush).
     sTexRehash = plat_switch("DKR_TEX_REHASH", plat_old_3ds() ? 8 : 1);
     if (sTexRehash < 1) {
@@ -3000,6 +3377,34 @@ static COLD void read_switches_now(void) {
             sAtlasOn = atlas;
         }
     }
+    // P80 H: the HUD's rectangles batched (pinned atlas pages, colours in the corners). Off until an Old 3DS bench
+    // (Bench 27) has raced it; the picture is the same.
+    sHudBatch = plat_switch("DKR_HUD_BATCH", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sHudBatchCheck = plat_switch("DKR_HUD_BATCH_CHECK", 0); // 2: broken on purpose (hud_batch_check)
+    if (sHudBatchCheck != 0) {
+        sHudBatch = 1;
+    }
+#endif
+    // P80 E: the sprite tiles of objects and effects batched (pinned atlas pages, colours in the corners). Off until
+    // Bench 27 has raced it. The picture is the same bar a level of rounding on a few pixels: most sprite textures are
+    // not powers of two, whose old coordinates were divided by their size, the page's are exact.
+    sSpriteBatch = plat_switch("DKR_SPRITE_BATCH", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sSpriteBatchCheck = plat_switch("DKR_SPRITE_BATCH_CHECK", 0); // 2: broken on purpose (spr_batch_check_vertex)
+    if (sSpriteBatchCheck != 0) {
+        sSpriteBatch = 1;
+    }
+#endif
+    // P80 S: a sprite's tiles drawn as one (the game writes them as one record with the same switch, obj_asm.c). Off
+    // until Bench 27 has raced it.
+    sSpriteRunOn = plat_switch("DKR_SPRITE_RUN", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sSpriteRunCheck = plat_switch("DKR_SPRITE_RUN_CHECK", 0); // 2: broken on purpose (sprite_run_checked)
+    if (sSpriteRunCheck != 0) {
+        sSpriteRunOn = 1;
+    }
+#endif
     // Old 3DS work (roadmap O9): the walk skips what it can show it doesn't need (draw_dkr_triangles): the per
     // triangle flatness checks while no loaded vertex is flat, and zeroing the second texture's coordinates in draws
     // that have none. The frames are the same either way.
@@ -3063,6 +3468,15 @@ static COLD void read_switches_now(void) {
     if (!sKartResident) {
         kart_res_drop_all(); // (a bench race before had them: their arena room goes back)
     }
+    // P79 L4: the sky and the packed leftovers (waves, snow, line particles, shadows) with the GPU's vertex maths,
+    // through the karts' native_gpu_draw (transform.v.pica, no new program). Bits, default 0: the bench decides each.
+    sGpuLeftovers = plat_switch("DKR_GPU_LEFTOVERS", 0) & 15;
+#if PLAT_DEBUG_TOOLS
+    sGpuLeftoversCheck = plat_switch("DKR_GPU_LEFTOVERS_CHECK", 0); // 2: broken on purpose (gpu_leftover_check)
+    if (sGpuLeftoversCheck != 0 && sGpuLeftovers == 0) {
+        sGpuLeftovers = 15;
+    }
+#endif
     // P68 step 5: kart batches of two vertex loads (two matrices) drawn by transform2.v.pica instead of the CPU path.
     sKartMtx2 = plat_switch("DKR_KART_MTX2", 0) != 0;
 #if PLAT_DEBUG_TOOLS
@@ -3071,6 +3485,68 @@ static COLD void read_switches_now(void) {
         sKartMtx2 = 1;
     }
 #endif
+    // P77 kart kit (gfx_kart_kit.inc): a racer's opaque pass as one record, drawn from vertex slots kept in the GPU's
+    // memory and written only when the game changed them. 3: also K5 (the game's side). The picture is the
+    // same either way. Its heads go by the two-matrix program, and so do the ones it
+    // leaves to the old way (DKR_KART_MTX2 on with it); it replaces the kept pieces and their stamps (P68 step 4, P72 A).
+    // Old 3DS default since Bench 24 run 93, the same default as the game's side (PLAT_KART_KIT_DEFAULT): until
+    // 2026-12-03 this read defaulted to 0, so the game sent kit records and the renderer drew them all the old way.
+    sKartKit = plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT());
+#if PLAT_DEBUG_TOOLS
+    sKartKitCheck = plat_switch("DKR_KART_KIT_CHECK", 0); // 2: broken on purpose (kit_slot); 3: K5's (obj_asm.c)
+    if (sKartKitCheck != 0 && sKartKit == 0) {
+        sKartKit = sKartKitCheck == 3 ? 3 : 1;
+    }
+#endif
+    // P84 s7 #2: a kit kart's draws handed to the backend as one call, whose command words the 3DS backend keeps and
+    // copies the next time (gpu_kart_chunk.inc). Old 3DS default since Bench 30 run 97 (C + P, fit on racer triangles:
+    // core 1 -1.5 ms Whale Bay, -0.7 Jungle Falls; game core and GPU flat); its check (backend) turns it on.
+    sKartChunk = plat_switch("DKR_KART_CHUNK", plat_old_3ds()) != 0 ||
+                 (PLAT_DEBUG_TOOLS && plat_switch("DKR_KART_CHUNK_CHECK", 0) != 0);
+    // ... and a two-matrix kart's one-load batches by the two-matrix program too: one program switch a kart (P84 s7 #2,
+    // host replay: ~10 switches a kart, a third of its backend cost). Old 3DS default with
+    // the chunks (Bench 30 run 97).
+    sKartOneProg = plat_switch("DKR_KART_ONE_PROG", plat_old_3ds()) != 0;
+    // P86 (gfx_kart_kit.inc, "P86 kart page"): the textures a kit kart's batches read copied into one page, so a run
+    // of batches is one draw whatever their textures (a plane: ~23 draws become ~6). Default off until an Old 3DS
+    // bench.
+    // P87: the profiler's audited frame (one in 8, drawn the old way), and the walk's time by frame of 8
+    sWalkAudit = plat_switch("DKR_WALK_AUDIT", 1) != 0;
+    sWalkBy8 = PLAT_DEBUG_TOOLS ? plat_switch("DKR_WALK_BY8", 0) : 0;
+    sKartPage = plat_switch("DKR_KART_PAGE", 0);
+    sKartPage = sKartPage < 0 ? 0 : sKartPage > 2 ? 2 : sKartPage;
+    sKartPageMips = plat_switch("DKR_KART_PAGE_MIPS", 1) != 0;
+#ifdef __3DS__
+    sKartPageKeep = plat_switch("DKR_KART_PAGE_KEEP", 0) != 0;
+#else
+    sKartPageKeep = plat_switch("DKR_KART_PAGE_KEEP", 1) != 0;
+#endif
+#if PLAT_DEBUG_TOOLS
+    sKartPageCheck = plat_switch("DKR_KART_PAGE_CHECK", 0);
+    if (sKartPageCheck != 0) {
+        sKartPage = sKartPage == 0 ? 1 : sKartPage;
+        sKartPageKeep = 1; // (the check reads the page's texels)
+    }
+#endif
+    if (!sKartKit) {
+        sKartPage = 0;
+    }
+    {
+        static s32 sKartPageWas;
+        if (sKartPageWas != sKartPage + sKartPageMips * 4) {
+            sKartPageWas = sKartPage + sKartPageMips * 4;
+            kit_drop_all(); // (plans made for another setting: their lists and pages)
+        }
+    }
+    if (sKartKit) {
+        sKartMtx2 = 1;
+        sKartResident = 0;
+        sKartStamp = 0;
+        sKartBatch = 0;
+        kart_res_drop_all();
+    } else {
+        kit_drop_all(); // (a bench race before had them: their arena room goes back)
+    }
     // The GPU vertex maths' meshes (P31 track, P34 models): Settings > Picture > GPU vertex maths (off by default).
     sTrackMeshSwitch = plat_switch("DKR_TRACK_MESH", plat_gpu_maths_setting() >= 2) != 0;
     sGpuKinds = (u32) plat_switch("DKR_GPU_TRANSFORM_KINDS", 0xFFFF);
@@ -3082,6 +3558,9 @@ static COLD void read_switches_now(void) {
     // proposals/3ds-switch-bench-b2096b8-o3ds-results.md). The frame's fills are waited for with it (DKR_FILL_WAIT,
     // gfx_c3d.c), the Jungle Falls tunnel fix (T1). Off on a New 3DS, which is GPU-bound.
     sNativeTrackSwitch = plat_switch("DKR_NATIVE_TRACK", plat_old_3ds()) != 0;
+#if PLAT_DEBUG_TOOLS
+    sTrackNmatCheck = plat_switch("DKR_TRACK_NMAT_CHECK", 0); // P79 L1 (native_track_check); 2: broken on purpose
+#endif
     // P55 S1 (track_bake): the native track's meshes made during the level load, not the first time each is seen.
     sTrackBakeSwitch = plat_switch("DKR_TRACK_BAKE", 0) != 0;
     sTrackBakeCheck = plat_switch("DKR_TRACK_BAKE_CHECK", 0);
@@ -3108,7 +3587,11 @@ static COLD void read_switches_now(void) {
     // 2026-11-30 (Confirm bench run 77 on 5972fdd): with the queue helper taking ~3 ms off the renderer's core, 3 is
     // the Old 3DS default again (Whale Bay game core -2.8 ms, Jungle Falls tie, renderer +0.7). Its Confirm bench row
     // with the queue helper confirms the pair; DKR_NATIVE_REMOTE=0 rolls it back. The New 3DS keeps 0.
-    sNativeRemote = plat_switch("DKR_NATIVE_REMOTE", plat_old_3ds() ? 3 : 0);
+    // 2026-12-01 (Bench 20, run 84 on 7ce7ebd, 3ds/3ds-switch-bench-7ce7ebd-bench20-21-o3ds-results.md): with the sound
+    // callback on core 1 (DKR_NDSP_CORE 1, now the Old 3DS default) core 1 is the busier core, and NR 3 adds 1.2-4.5 ms
+    // there for -0.1..-0.8 ms of game core; NR 0 gives the shorter longest core on all four tracks, so 0 is the Old 3DS
+    // default again. The core balancer (U3) picks NR 3 per frame where it pays; DKR_NATIVE_REMOTE=3 forces it.
+    sNativeRemote = plat_switch("DKR_NATIVE_REMOTE", 0);
     // P63: opaque buckets handed to the backend by pointer (see split_ref_handoff). Off until the Old 3DS bench.
 #if PLAT_DEBUG_TOOLS
     sSplitRefCheck = plat_switch("DKR_SPLIT_REF_CHECK", 0);
@@ -3122,6 +3605,7 @@ static COLD void read_switches_now(void) {
     sWalkBackface = plat_switch("DKR_WALK_BACKFACE", 1) != 0;
     sNmatOnce = plat_switch("DKR_NMAT_ONCE", 1) != 0;
     sNmatOnceCheck = plat_switch("DKR_NMAT_ONCE_CHECK", 0);
+    sNMatDropCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_NMAT_DROPPED_CHECK", 0) : 0;
     sWalkPld = plat_switch("DKR_WALK_PLD", plat_old_3ds() ? 3 : 0);
     // R3: texture loads by handle (see TexHandle). Its game side (obj_asm.c) reads the same switch at level load.
     sTexHandleOn = plat_switch("DKR_NATIVE_TEXHANDLE", plat_old_3ds()); // P53: on by default on an Old 3DS
@@ -3139,7 +3623,6 @@ static COLD void read_switches_now(void) {
     // P60 D: sprite tiles as points, the GPU's geometry shader making their corners (1: the backend's CPU makes them,
     // 2: the geometry shader where it can). Off by default until an Old 3DS bench has raced it.
     sSpriteGs = plat_switch("DKR_SPRITE_GS", 0);
-    ikey_switches(); // DKR_INTERP60 (gfx_interp.inc): no opaque sort or sprite geometry shader while it is set
 #if PLAT_DEBUG_TOOLS
     sSpriteGsCheck = plat_switch("DKR_SPRITE_GS_CHECK", 0) != 0;
 #endif
@@ -3151,6 +3634,9 @@ static COLD void read_switches_now(void) {
 #if PLAT_DEBUG_TOOLS
     sSpriteTableCheck = plat_switch("DKR_SPRITE_TABLE_CHECK", 0); // 2: broken on purpose (rule K6)
 #endif
+    // DKR_INTERP60 (gfx_interp.inc): no opaque sort, sprite geometry shader or sprite table while it is set; after
+    // the sprite table's switch, which it turns off (review D).
+    ikey_switches();
 }
 
 static inline void read_switches(void) {
@@ -4706,7 +5192,23 @@ static inline void res_params_matrix(float (*m)[4], GfxModelParams *params) {
  * The PORT_TRACK_TAG at dl[-1]: draws the track batch whose vertex load and triangles follow and returns how many
  * commands it used, or 0 to leave them to the walk.
  */
-static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
+#ifdef PORT_TRACK_TILES_COUNT
+/* DKR_TRACK_TILES_COUNT (host only, port/host/track_tiles.c): the native track's batches cut into tiles, counted. */
+void port_ttc_frame(unsigned int levelLoads);
+void port_ttc_batch(int seeThrough, const void *tris, int numTris, const void *verts, int numVerts, const float m[4][4],
+                    const short boxMin[3], const short boxMax[3]);
+void port_ttc_walk_kept(int seeThrough, int numTris);
+#define TTC_BATCH(...) port_ttc_batch(__VA_ARGS__)
+#define TTC_WALK_KEPT(...) port_ttc_walk_kept(__VA_ARGS__)
+#else
+#define TTC_BATCH(...) ((void) 0)
+#define TTC_WALK_KEPT(...) ((void) 0)
+#endif
+struct NMat;
+static s32 native_track_mat_ok(struct NMat *mat, u32 id);
+static s32 native_track_records(const Gfx *dl, s32 remaining, struct NMat *mat);
+static void native_track_state(struct NMat *mat, s32 textured, GfxDrawState *state, GfxModelParams *params);
+static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat) {
     u32 w0, w1;
     s32 numVerts, count, textured, verdict, i;
     const Vertex *src;
@@ -4719,17 +5221,17 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
 
     if (!sNativeTrack || remaining < 2 || g.billboard || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame) ||
         UNLIKELY(gGfxSweep) || REF_ACTIVE()) {
-        return 0;
+        return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
     }
     {
         PortCmd c;
         if (port_cmd(dl[0].words.w0, dl[0].words.w1, &c) != PCMD_VTX || c.flag) {
-            return 0;
+            return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
         }
         numVerts = c.count;
         src = (const Vertex *) seg_addr(c.addr);
         if (port_cmd(dl[1].words.w0, dl[1].words.w1, &c) != PCMD_TRI) {
-            return 0;
+            return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
         }
         tris = (const Triangle *) seg_addr(c.addr);
         count = c.count;
@@ -4743,12 +5245,15 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
         e = track_find(tris, count, src, numVerts);
     }
     if (e == NULL) {
+        if (sDrawKind == PORT_DRAW_TRACK || sDrawKind == PORT_DRAW_SEE_THROUGH) {
+            TTC_WALK_KEPT(sDrawKind == PORT_DRAW_SEE_THROUGH, count);
+        }
         // A track batch the walk draws itself (scrolled in place, too big, a flat matrix...): like the CPU verdict
         // below, it must not come before the sorted triangles it may lie on.
         if (sTrackPending) {
             track_flush();
         }
-        return 0;
+        return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
     }
     if (sFlatNow && sFlatRes) {
         res_params_matrix(m, &params); // P55 S4 stage 2
@@ -4756,13 +5261,16 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
         model_params_matrix(m, &params);
     }
     verdict = gfxb_model_check(params.mtx, e->boxMin, e->boxMax);
+    if (sDrawKind == PORT_DRAW_TRACK || sDrawKind == PORT_DRAW_SEE_THROUGH) {
+        TTC_BATCH(sDrawKind == PORT_DRAW_SEE_THROUGH, tris, count, src, numVerts, params.mtx, e->boxMin, e->boxMax);
+    }
     if (verdict == GFX_MODEL_CPU) {
         sTrackStats[2]++;
         if (sTrackPending) {
             // Whatever the walk draws next for the track must not come before what sorted triangles it may lie on.
             track_flush();
         }
-        return 0;
+        return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
     }
     // The vertex slots this load would have filled: no longer what they held.
     if (sAnyPending) {
@@ -4776,17 +5284,23 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining) {
         sTrackStats[1]++;
         return 2;
     }
-    if (!sTriStateValid) {
-        build_draw_state(&sTriState, FALSE);
-        sTriStateValid = TRUE;
+    if (mat != NULL) {
+        // P79 L1: the material's state, tiles and fog bit (the lists that would have set them didn't run)
+        native_track_state(mat, textured, &state, &params);
+        sTrackNmatStats[0]++;
+    } else {
+        if (!sTriStateValid) {
+            build_draw_state(&sTriState, FALSE);
+            sTriStateValid = TRUE;
+        }
+        state = sTriState;
+        if (!textured) {
+            state.textures[0] = NULL;
+            state.textures[1] = NULL;
+        }
+        state.flat = 0;
+        model_params_rest(&state, g.fogMul, g.fogOffset, &params);
     }
-    state = sTriState;
-    if (!textured) {
-        state.textures[0] = NULL;
-        state.textures[1] = NULL;
-    }
-    state.flat = 0;
-    model_params_rest(&state, g.fogMul, g.fogOffset, &params);
     params.pad[1] = GFX_MODEL_PROG_TRACK; // P65 5b: the backend may draw it with the slim track shader (DKR_TRACK_SLIM)
     for (i = 0; i < e->numRuns; i++) {
         state.cullMode = e->runs[i].doubleSided ? 0 : frontCull;
@@ -4903,6 +5417,16 @@ static COLD void frame_logs_600(void) {
                  (unsigned) sTrackStats[4]);
         __builtin_memset(sTrackStats, 0, sizeof(sTrackStats));
     }
+    if ((sTrackNmatStats[0] | sTrackNmatStats[1] | sTrackNmatStats[2] | sTrackNmatStats[3]) != 0) {
+        // P79 L1 (DKR_TRACK_NMAT): CI and the bench read this line
+        plat_log("track nmat: %u drawn by material, %u as records, %u dropped (material gone)",
+                 (unsigned) sTrackNmatStats[0], (unsigned) sTrackNmatStats[1], (unsigned) sTrackNmatStats[2]);
+        if (sTrackNmatCheck) {
+            plat_log("track nmat check: %u checked, %u wrong%s", (unsigned) sTrackNmatStats[3],
+                     (unsigned) sTrackNmatStats[4], sTrackNmatStats[4] ? " (WRONG)" : "");
+        }
+        __builtin_memset(sTrackNmatStats, 0, sizeof(sTrackNmatStats));
+    }
     if (sSpriteGs) {
         plat_log("sprite points (DKR_SPRITE_GS %d): %lu points in %lu draws, %lu sprite tiles left as triangles (%lu "
                  "opaque, %lu flat, %lu other)", (int) sSpriteGs, sSprStats[0], sSprStats[2], sSprStats[1],
@@ -4926,6 +5450,21 @@ static COLD void frame_logs_600(void) {
         }
 #endif
         __builtin_memset(sTabStats, 0, sizeof(sTabStats));
+    }
+    if (sGpuLeftovers) {
+        // P79 L4: per bit, draws by the GPU / left out / left to the CPU
+        plat_log("gpu leftovers (DKR_GPU_LEFTOVERS %d): sky %u/%u/%u, see-through %u/%u/%u, effects %u/%u/%u, shadows "
+                 "%u/%u/%u (GPU / left out / CPU)", (int) sGpuLeftovers,
+                 (unsigned) sGpuLeftStats[0][0], (unsigned) sGpuLeftStats[0][1], (unsigned) sGpuLeftStats[0][2],
+                 (unsigned) sGpuLeftStats[1][0], (unsigned) sGpuLeftStats[1][1], (unsigned) sGpuLeftStats[1][2],
+                 (unsigned) sGpuLeftStats[2][0], (unsigned) sGpuLeftStats[2][1], (unsigned) sGpuLeftStats[2][2],
+                 (unsigned) sGpuLeftStats[3][0], (unsigned) sGpuLeftStats[3][1], (unsigned) sGpuLeftStats[3][2]);
+        if (sGpuLeftoversCheck) {
+            plat_log("gpu leftovers check: %u draws compared, %u wrong%s", (unsigned) sGpuLeftChecks[0],
+                     (unsigned) sGpuLeftChecks[1], sGpuLeftChecks[1] ? " (WRONG)" : "");
+        }
+        __builtin_memset(sGpuLeftStats, 0, sizeof(sGpuLeftStats));
+        __builtin_memset(sGpuLeftChecks, 0, sizeof(sGpuLeftChecks));
     }
     if (sNativeGpuSwitch) {
         plat_log("native GPU maths: %u draws by the GPU, %u left out, %u left to the CPU (GPU maths %s)",
@@ -4970,6 +5509,10 @@ static COLD void frame_logs_600(void) {
     if (UNLIKELY(sKartCounts)) {
         kart_counts_log();
     }
+    kit_log();
+#ifdef PORT_KART_KIT_COUNT
+    port_kkc_log(600);
+#endif
 }
 
 /* The debug switches read from the environment, once (DKR_OPCOUNT, DKR_WALK_CENSUS). */
@@ -4986,6 +5529,9 @@ static COLD void frame_env_switches(void) {
 
 static void track_frame_start(void) {
     u32 baked = sTrackBakedLoads == gPortLevelLoads; // track_bake made this level's table during its load
+#ifdef PORT_TRACK_TILES_COUNT
+    port_ttc_frame(gPortLevelLoads);
+#endif
     sNativeTrack = sNativeTrackSwitch && sGpuTransform;
     if (sTrackMeshCount > 0 && (!sNativeTrack || (sTrackLoads != gPortLevelLoads && !baked))) {
         gfx_split_drain(); // Frees go through the backend's frame slot, which the second renderer thread may be using
@@ -5070,15 +5616,202 @@ void gfx_walk_reject_take(unsigned long *commands, unsigned long *tris) {
     sWalkRejectedTris = 0;
 }
 
+/*
+ * P80 H and E: a draw whose combiner reads no shade (no SHADE or SHADE_ALPHA in either cycle) leaves its corners'
+ * colours unread, so the primitive colour (or, when it reads no primitive colour, the environment colour) can be put
+ * in them instead: every PRIM input becomes SHADE and PRIM_ALPHA becomes SHADE_ALPHA, and the state's colour is
+ * zeroed, so draws that differ only in that colour batch together. With fog on the corners' alpha holds the fog
+ * factor, so then only the colour's RGB goes in them (PRIM in the colour equations), its alpha staying in the state
+ * when something reads it. Never both colours. Returns FALSE (nothing folded), or TRUE with the colour as the corners'
+ * RGBA (in memory order) in *rgbaOut and *keepAlpha set when only its RGB is to be written.
+ */
+static s32 cc_reads(const GfxCombiner *cc, u32 inputs) {
+    const u8 *in = (const u8 *) cc; // rgb[2] then alpha[2], each a, b, c, d
+    s32 i;
+    for (i = 0; i < 16; i++) {
+        if ((inputs >> in[i]) & 1) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static NOINLINE s32 fold_colour(GfxDrawState *st, s32 fog, u32 *rgbaOut, s32 *keepAlpha) {
+    GfxCombiner *cc = &st->combiner;
+    u8 *in = (u8 *) cc, *colour;
+    u32 col, from, fromAlpha;
+    s32 i, alphaRead, rgbRead;
+    _Static_assert(offsetof(GfxCombiner, alpha) == 8 && sizeof(GfxCCEquation) == 4, "combiner layout");
+    if (cc_reads(cc, 1u << GFX_CC_SHADE | 1u << GFX_CC_SHADE_ALPHA)) {
+        return FALSE;
+    }
+    if (cc_reads(cc, 1u << GFX_CC_PRIM | 1u << GFX_CC_PRIM_ALPHA)) {
+        from = GFX_CC_PRIM, fromAlpha = GFX_CC_PRIM_ALPHA, colour = st->prim;
+    } else if (cc_reads(cc, 1u << GFX_CC_ENV | 1u << GFX_CC_ENV_ALPHA)) {
+        from = GFX_CC_ENV, fromAlpha = GFX_CC_ENV_ALPHA, colour = st->env;
+    } else {
+        return FALSE;
+    }
+    // In the colour equations (bytes 0-7) PRIM is its RGB and PRIM_ALPHA its alpha; in the alpha ones PRIM its alpha
+    alphaRead = FALSE;
+    rgbRead = FALSE;
+    for (i = 0; i < 16; i++) {
+        alphaRead |= in[i] == fromAlpha || (i >= 8 && in[i] == from);
+        rgbRead |= i < 8 && in[i] == from;
+    }
+    __builtin_memcpy(&col, colour, 4);
+    if (fog && alphaRead) {
+        // The corners' alpha holds the fog factor: only the RGB goes in them, the alpha stays in the state (sprites:
+        // their combiner multiplies the texel's alpha by the primitive colour's, which varies far less than its RGB).
+        if (!rgbRead) {
+            return FALSE;
+        }
+        for (i = 0; i < 8; i++) {
+            if (in[i] == from) {
+                in[i] = GFX_CC_SHADE;
+            }
+        }
+        __builtin_memset(colour, 0, 3);
+        *keepAlpha = TRUE;
+        *rgbaOut = col & 0x00FFFFFFu;
+        return TRUE;
+    }
+    for (i = 0; i < 16; i++) {
+        if (in[i] == from) {
+            in[i] = GFX_CC_SHADE;
+        } else if (in[i] == fromAlpha) {
+            in[i] = GFX_CC_SHADE_ALPHA;
+        }
+    }
+    __builtin_memset(colour, 0, 4);
+    *keepAlpha = fog; // With fog on nothing reads the colour's alpha here: the corners keep the fog factor
+    *rgbaOut = fog ? col & 0x00FFFFFFu : col;
+    return TRUE;
+}
+
+/* A texel of the texture at normalised coordinates (read as the wrap reads past its edge). */
+static unsigned int tex_texel_at(const GfxTexture *tex, float u, float v) {
+    s32 x = (s32) __builtin_floorf(u * tex->width), y = (s32) __builtin_floorf(v * tex->height);
+    return tex->pixels[atlas_wrap(y, tex->height, tex->wrapT) * tex->width + atlas_wrap(x, tex->width, tex->wrapS)];
+}
+
+/*
+ * P80 E (DKR_SPRITE_BATCH, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 4): the sprite tiles of objects and
+ * effects batched. Every tile has its own texture, and particles their own primitive colour, so each tile was its own
+ * draw. native_sprite_free sets sSprPinned around a tile's draw: draw_triangles_impl takes its texture from a pinned
+ * atlas page (atlas_page_for, never reset in a race), and its colour goes in the corners (fold_colour, sFoldAnd/sFoldOr
+ * applied to every corner the draw writes). Opaque sprites (opaque_sortable: the opaque sorter's buckets) and the sprite
+ * table and geometry shader paths are left as they are.
+ * DKR_SPRITE_BATCH_CHECK=1 (test builds): every corner drawn from a page has its texture coordinates checked against
+ * the old way's mapped into the page (within a thousandth of a texel) and the texel there against the texture's own at
+ * the old coordinates; a folded corner's colour against the colour it replaced. "sprite batch" chk cell, a log line
+ * every 600 frames. =2 (rule K6): one folded corner's red is read one off, once in each race.
+ */
+static s32 sSprPinned;        // This draw is a sprite tile that takes a pinned page (native_sprite_free)
+static u32 sFoldAnd = ~0u, sFoldOr; // The corners' colour: (rgba & sFoldAnd) | sFoldOr
+static s32 sSprCheckOn;       // Checking this tile's corners (sSpriteBatchCheck)
+static TexAxis sSprChkAxes[2];
+static const GfxTexture *sSprChkTex, *sSprChkPage;
+static s32 sSprChkFolded, sSprChkWrong;
+static u32 sSprBreakEpoch = ~0u;
+static unsigned long sSprBatchStats[5]; // Tiles from a pinned page, declined, colours folded, checks, wrong
+static u32 sSprBatchShown;
+
+/* A corner the sprite batch moved (draw_triangles_impl, check on): its coordinates and texel, and its colour. */
+static NOINLINE COLD void spr_batch_check_vertex(const GfxVertex *v, const TexCoords *uv) {
+    if (sSprChkPage != NULL) {
+        const GfxTexture *tex = sSprChkTex;
+        float ou = tex_axis_coord(&sSprChkAxes[0], uv->u), ov = tex_axis_coord(&sSprChkAxes[1], uv->v);
+        TexCacheEntry *e = atlas_entry_of(tex);
+        s32 f = tex == &e->tex ? 0 : 1;
+        double pu = (double) ou * tex->width + e->atlasX[f], pv = (double) ov * tex->height + e->atlasY[f];
+        double du = (double) v->u0 * ATLAS_SIZE - pu, dv = (double) v->v0 * ATLAS_SIZE - pv;
+        if (du > 1e-3 || du < -1e-3 || dv > 1e-3 || dv < -1e-3 ||
+            tex_texel_at(tex, ou, ov) != tex_texel_at(sSprChkPage, (float) (pu / ATLAS_SIZE),
+                                                      (float) (pv / ATLAS_SIZE))) {
+            sSprChkWrong |= 1;
+        }
+    }
+    if (sSprChkFolded) {
+        u32 c, want = sFoldOr;
+        __builtin_memcpy(&c, &v->r, 4);
+        if (sSpriteBatchCheck == 2 && sSprBreakEpoch != plat_checks_epoch()) {
+            sSprBreakEpoch = plat_checks_epoch();
+            c ^= 1; // Rule K6: the red read one off
+        }
+        if ((c & ~sFoldAnd) != want) {
+            sSprChkWrong |= 2;
+        }
+    }
+}
+
+/* Around a sprite tile's draw (native_sprite_free), DKR_SPRITE_BATCH on: its texture from a pinned page, its colour
+ * folded into its corners. */
+static NOINLINE void spr_batch_begin(s32 textured) {
+    u32 rgba = 0;
+    s32 keepAlpha = FALSE, folded;
+    sSprPinned = textured;
+    folded = fold_colour(&sTriState, (g.geometryMode & G_FOG) != 0 || sTriState.fogEnabled, &rgba, &keepAlpha);
+    if (folded) {
+        sFoldAnd = keepAlpha ? 0xFF000000u : 0;
+        sFoldOr = rgba;
+        sSprBatchStats[2]++;
+    }
+    if (UNLIKELY(sSpriteBatchCheck)) {
+        sSprCheckOn = TRUE;
+        sSprChkPage = NULL;
+        sSprChkFolded = folded;
+        sSprChkWrong = 0;
+    }
+}
+
+static NOINLINE void spr_batch_end(void) {
+    sSprPinned = FALSE;
+    sFoldAnd = ~0u;
+    sFoldOr = 0;
+    if (sSprCheckOn) {
+        sSprCheckOn = FALSE;
+        if (sSprChkPage != NULL || sSprChkFolded) {
+            s32 wrong = sSprChkWrong != 0;
+            sSprBatchStats[3]++;
+            sSprBatchStats[4] += (unsigned long) wrong;
+            plat_check_report("sprite batch", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+            if (wrong && sSprBatchShown < 5 && !(sSpriteBatchCheck == 2 && sSprChkWrong == 2)) {
+                sSprBatchShown++;
+                plat_log("sprite batch check: a %s tile's %s differs from the old way's, frame %d",
+                         sDrawKind == PORT_DRAW_EFFECTS ? "effects" : "objects",
+                         (sSprChkWrong & 1) ? "texture coordinates or texel" : "colour", (int) sFrameCount);
+            }
+        }
+    }
+}
+
+/* The sprite batch's log line, every 600 frames while it is on. */
+static COLD void spr_batch_log(void) {
+    plat_log("sprite batch: %lu tiles, %lu colours folded; pinned pages: %lu draws from them, %lu textures found no "
+             "room; checks %lu, wrong %lu",
+             sSprBatchStats[0], sSprBatchStats[2], sAtlasPinnedStats[0], sAtlasPinnedStats[1], sSprBatchStats[3],
+             sSprBatchStats[4]);
+    __builtin_memset(sSprBatchStats, 0, sizeof(sSprBatchStats));
+}
+
 /* Set by native_record_append around its draw_dkr_triangles call (the material's axes ready). */
 static const TexAxis *sPresetAxes;
+
+/* P80 S (DKR_SPRITE_RUN, native_sprite_run): a sprite's tiles drawn as one run. Each tile's texture axes moved into
+ * the pinned page they share (u, v a tile), and each of the run's triangles' tile. */
+#define RUN_TILES 8   // A run's tiles at most (obj_asm.c SPRITE_PLAN_TILES)
+#define RUN_TRIS 32   // Its triangles at most
+static TexAxis sRunAxes[RUN_TILES * 2];
+static u8 sRunTriTile[RUN_TRIS];
 
 /* The triangles of one command (draw_dkr_triangles), from the RSP's vertex slots (V is g.verts: pending loads
  * resolved first, late fog) or, with slots false, from an array of the caller's own (V, record_vertices: the draws of
  * native records, which make their vertices themselves and leave the slots as the game's commands left them).
  * flatBits: for the caller's own, whether any of V may be flat. */
 static inline __attribute__((always_inline)) void draw_triangles_impl(const RspVertex *V, s32 slots, s32 flatBits,
-                                                                      const Triangle *tris, s32 count, s32 textured) {
+                                                                      const Triangle *tris, s32 count, s32 textured,
+                                                                      const s32 run) {
     GfxDrawState state;
     s32 i, k, fog = (g.geometryMode & G_FOG) != 0;
     Tile *tile0 = &g.tiles[0], *tile1 = &g.tiles[1];
@@ -5087,8 +5820,9 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
     u8 batchedKey = 0xFF; // The batch's culling and flatness
     u8 frontCull = g.vpScale[0] < 0.0f ? 2 : 1;
     s32 tex0, tex1, anyFlat, zeroTex1;
-    u32 generation;
+    u32 generation, foldAnd = sFoldAnd, foldOr = sFoldOr;
     float keepSign; // The sign of a kept triangle's determinant, for the culling below
+    s32 runTile = -1; // P80 S (run): the tile whose axes the triangle uses (sRunAxes, sRunTriTile)
 
     sObjTris[sDrawObj] += count;
     if (slots && sAnyPending) {
@@ -5154,10 +5888,16 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
             tex_axis_init(&v1, tile1->shiftt, tile1->ult, tex->height, shift);
         }
     }
-    if (tex1) {
-    } else if (tex0 && sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1) && !u0.divide && !v0.divide) {
+    if (tex1 || run) {
+        // (A sprite run (P80 S) has its page in the state already, and each tile's axes moved into it: sRunAxes.)
+    } else if (tex0 && ((sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1) && !u0.divide && !v0.divide) || sSprPinned)) {
         s32 minU = 0x7FFF, maxU = -0x8000, minV = 0x7FFF, maxV = -0x8000;
         GfxTexture *page;
+        if (UNLIKELY(sSprCheckOn)) {
+            sSprChkAxes[0] = u0;
+            sSprChkAxes[1] = v0;
+            sSprChkTex = state.textures[0];
+        }
         for (i = 0; i < count; i++) {
             const TexCoords *c = &tris[i].uv0;
             for (k = 0; k < 3; k++) {
@@ -5167,9 +5907,12 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
                 maxV = c[k].v > maxV ? c[k].v : maxV;
             }
         }
-        page = atlas_page_for(state.textures[0], &u0, &v0, minU, maxU, minV, maxV);
+        page = atlas_page_for(state.textures[0], &u0, &v0, minU, maxU, minV, maxV, sSprPinned);
         if (page != NULL) {
             state.textures[0] = page;
+        }
+        if (UNLIKELY(sSprCheckOn)) {
+            sSprChkPage = page;
         }
     }
     // While no loaded vertex is flat (the 3D world) no triangle is, so DKR_WALK_LEAN skips the checks per triangle.
@@ -5193,6 +5936,14 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
 
         if (idx[0] >= MAX_VERTICES || idx[1] >= MAX_VERTICES || idx[2] >= MAX_VERTICES) {
             continue;
+        }
+        if (run && sRunTriTile[i] != runTile) {
+            // P80 S: the next tile of the run. Its axes; and corners already written for the slots it uses were
+            // another tile's texture, so they aren't shared (each tile's own draw started a new table too).
+            runTile = sRunTriTile[i];
+            u0 = sRunAxes[runTile * 2];
+            v0 = sRunAxes[runTile * 2 + 1];
+            shared_vertices_clear();
         }
         // Backface culling: flag 0x40 means double sided. The game mirrors the viewport for mirror mode.
         state.cullMode = (t->flags & BACKFACE_DRAW) ? 0 : frontCull;
@@ -5273,7 +6024,7 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
             v->y = in->y * vp.scaleY + in->w * vp.transY;
             v->z = in->z;
             v->w = in->w;
-            rgba = in->rgba;
+            rgba = (in->rgba & foldAnd) | foldOr; // P80 E: a folded colour (fold_colour), else as it is
             if (fog) {
                 rgba = (rgba & 0x00FFFFFFu) | (in->fogFlat << 24);
             }
@@ -5290,18 +6041,21 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
             } else if (zeroTex1) {
                 v->u1 = v->v1 = 0.0f;
             }
+            if (!run && UNLIKELY(sSprCheckOn)) {
+                spr_batch_check_vertex(v, &uv[k]);
+            }
         }
     }
 }
 
 static NOINLINE HOT_WALK void draw_dkr_triangles(const Triangle *tris, s32 count, s32 textured) {
-    draw_triangles_impl(g.verts, TRUE, 0, tris, count, textured);
+    draw_triangles_impl(g.verts, TRUE, 0, tris, count, textured, 0);
 }
 
 /* The same from vertices the caller made (record_vertices), not the RSP's slots. */
 static NOINLINE HOT void draw_record_triangles(const RspVertex *verts, s32 flatBits, const Triangle *tris, s32 count,
                                            s32 textured) {
-    draw_triangles_impl(verts, FALSE, flatBits, tris, count, textured);
+    draw_triangles_impl(verts, FALSE, flatBits, tris, count, textured, 0);
 }
 
 #define OP(x) ((u8) (x))
@@ -5898,7 +6652,8 @@ static NOINLINE HOT_WALK s32 native_mesh(const Gfx *dl, s32 remaining) {
         tex_axis_init(&u1, tile1->shifts, tile1->uls, tex->width, shift);
         tex_axis_init(&v1, tile1->shiftt, tile1->ult, tex->height, shift);
     } else if (tex0 && sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1) && !u0.divide && !v0.divide) {
-        GfxTexture *page = atlas_page_for(state.textures[0], &u0, &v0, mesh->minU, mesh->maxU, mesh->minV, mesh->maxV);
+        GfxTexture *page = atlas_page_for(state.textures[0], &u0, &v0, mesh->minU, mesh->maxU, mesh->minV, mesh->maxV,
+                                          FALSE);
         if (page != NULL) {
             state.textures[0] = page;
         }
@@ -5996,7 +6751,19 @@ typedef struct NMat {
     u32 texOkFrame, texOkEpoch; // P61 W2: the frame and sTexFreeEpoch its textures were last found usable at
 } NMat;
 static NMat sNMats[NMAT_MAX];
+static u32 sNMatEpoch; // P86: moves when a material a paged kart draws with is captured or dropped (kit_page_pass)
+static u8 sNMatKart[NMAT_MAX];  // ... those materials (set by the kart page's looks)
+static u16 sNMatGen[NMAT_MAX];  // ... and how often each was (a kart whose own didn't move keeps its look:
+                                // kit_page_mats)
+#define NMAT_KART_MOVED(id)                                                                                            \
+    do {                                                                                                               \
+        if (sNMatKart[(id) & (NMAT_MAX - 1)]) {                                                                        \
+            sNMatGen[(id) & (NMAT_MAX - 1)]++;                                                                         \
+            sNMatEpoch++;                                                                                              \
+        }                                                                                                              \
+    } while (0)
 extern volatile unsigned char gPortNMatBad[];
+extern volatile unsigned short gPortNMatSeen[]; // Captures run, per material (obj_asm.c)
 
 static s32 tex_entry_of(const GfxTexture *t) {
     const u8 *base = (const u8 *) sTexCache, *p = (const u8 *) t;
@@ -6027,6 +6794,17 @@ static s32 same_cache_texture(const GfxTexture *a, const GfxTexture *b) {
 static COLD void nmat_capture(u32 id) {
     NMat *m = &sNMats[id & (NMAT_MAX - 1)];
     s32 k;
+    NMAT_KART_MOVED(id);
+    if (PLAT_DEBUG_TOOLS && UNLIKELY(sNMatDropCheck == 2) && sNMatDropBreakEpoch != plat_checks_epoch()) {
+        // DKR_NMAT_DROPPED_CHECK=2 (rule K6), once a race: this capture is left unrun, as one in a list the renderer
+        // never got; the check must count it (the game sent it). Dropped as a gone material is, so it's made again.
+        sNMatDropBreakEpoch = plat_checks_epoch();
+        m->valid = FALSE;
+        gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
+        plat_log("material check: a capture left unrun on purpose (DKR_NMAT_DROPPED_CHECK=2), frame %d", (int) sFrameCount);
+        return;
+    }
+    gPortNMatSeen[id & (NMAT_MAX - 1)]++; // DKR_NMAT_DROPPED_CHECK's truth (obj_asm.c nmat_check_frame)
     // R3: the texture just set by handle, if it is still what TMEM holds, instead of a lookup.
     sCapTex = sTexHandleOn ? handle_texture() : NULL;
     build_draw_state(&m->state, FALSE);
@@ -6189,14 +6967,29 @@ static void native_record_free(NMat *mat, const Vertex *vtx, s32 numVerts, s32 s
 static s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 numVerts, const Triangle *tris, s32 count,
                               s32 textured);
 
+static NOINLINE void native_record_slots_now(NMat *mat, const Vertex *vtx, s32 numVerts, s32 start,
+                                             const Triangle *tris, s32 count, s32 textured);
 static NOINLINE void native_record_slots(NMat *mat, const Vertex *vtx, s32 numVerts, s32 start,
                                          const Triangle *tris, s32 count, s32 textured) {
-    Tile t0 = g.tiles[0], t1 = g.tiles[1];
-    u32 geometry = g.geometryMode, bb;
+    u8 shadeAlpha = g.combinerShadeAlpha;
+    if (UNLIKELY(sFogSkip)) {
+        fog_mat_count(mat->shadeAlpha, mat->fog);
+    }
+    if (sFogMat) {
+        g.combinerShadeAlpha = mat->shadeAlpha; // Review E: the material's combiner, for the draw's fog skip tests
+    }
     if (sNativeRecords) {
         native_record_free(mat, vtx, numVerts, start, tris, count, textured);
-        return;
+    } else {
+        native_record_slots_now(mat, vtx, numVerts, start, tris, count, textured);
     }
+    g.combinerShadeAlpha = shadeAlpha;
+}
+
+static NOINLINE void native_record_slots_now(NMat *mat, const Vertex *vtx, s32 numVerts, s32 start,
+                                             const Triangle *tris, s32 count, s32 textured) {
+    Tile t0 = g.tiles[0], t1 = g.tiles[1];
+    u32 geometry = g.geometryMode, bb;
     g.tiles[0] = mat->tiles[0];
     g.tiles[1] = mat->tiles[1];
     g.geometryMode = mat->fog ? (geometry | G_FOG) : (geometry & ~G_FOG);
@@ -6225,10 +7018,152 @@ static NOINLINE void native_record_slots(NMat *mat, const Vertex *vtx, s32 numVe
     sTriStateValid = FALSE;
 }
 
+/*
+ * P79 L1 (DKR_TRACK_NMAT, port_drawtag.h PORT_NTRACK_TAG): a track batch whose material is named by id. The material
+ * must still be good (the same rule as every record: else it is dropped this frame and captured again next frame);
+ * the batch is then drawn by native_track from its GPU copy with the material's state, or, where native_track would
+ * have left it to the walk, as a record (native_track_records): the walk's state is not the material's, as its lists
+ * didn't run.
+ */
+static NOINLINE s32 native_track_mat_ok(NMat *mat, u32 id) {
+    if (mat->valid && nmat_textures_ok(mat)) {
+        return TRUE;
+    }
+    mat->valid = FALSE;
+    NMAT_KART_MOVED(id);
+    gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
+    sNDrawStats[2]++;
+    sTrackNmatStats[2]++;
+    return FALSE;
+}
+
+static void native_track_state(NMat *mat, s32 textured, GfxDrawState *state, GfxModelParams *params) {
+    nmat_state(mat, state, textured);
+    state->flat = 0;
+    model_params_tiles(state, mat->tiles, mat->fog, g.fogMul, g.fogOffset, params);
+}
+
+static NOINLINE s32 native_track_records(const Gfx *dl, s32 remaining, NMat *mat) {
+    PortCmd c;
+    const Vertex *src;
+    s32 numVerts;
+    if (remaining < 2 || port_cmd(dl[0].words.w0, dl[0].words.w1, &c) != PCMD_VTX || c.flag) {
+        return 0; // (Not what render_level_segment writes)
+    }
+    numVerts = c.count;
+    src = (const Vertex *) seg_addr(c.addr);
+    if (port_cmd(dl[1].words.w0, dl[1].words.w1, &c) != PCMD_TRI || numVerts <= 0 || numVerts > MAX_VERTICES) {
+        return 0;
+    }
+    if (sAnyPending) {
+        forget_slots(0, numVerts);
+    }
+    native_record_slots(mat, src, numVerts, numVerts, (const Triangle *) seg_addr(c.addr), c.count, c.flag);
+    sTrackNmatStats[1]++;
+    sNDrawStats[0]++;
+    return 2;
+}
+
+/* Two tiles the same in what a draw reads from them */
+static s32 track_tile_same(const Tile *a, const Tile *b) {
+    return a->fmt == b->fmt && a->siz == b->siz && a->line == b->line && a->tmem == b->tmem &&
+           a->palette == b->palette && a->cms == b->cms && a->cmt == b->cmt && a->masks == b->masks &&
+           a->maskt == b->maskt && a->shifts == b->shifts && a->shiftt == b->shiftt && a->uls == b->uls &&
+           a->ult == b->ult && a->lrs == b->lrs && a->lrt == b->lrt;
+}
+
+/*
+ * DKR_TRACK_NMAT_CHECK (test builds): the game put the material's lists in as well, so g holds what they set. The
+ * state they leave (build_draw_state, the tiles, the fog bit) is compared with the material's. Rule K6: =2 drops the
+ * first texture of the first compared textured batch in each race (plat_checks_epoch), which must be reported.
+ */
+static u32 sTrackNmatBreakEpoch = ~0u;
+static u32 sTrackNmatShown;
+
+static NOINLINE COLD void native_track_check(NMat *mat, s32 textured) {
+    GfxDrawState ref, got;
+    s32 k, wrong = 0;
+    const char *what = NULL;
+    build_draw_state(&ref, FALSE);
+    if (!textured) {
+        ref.textures[0] = NULL;
+        ref.textures[1] = NULL;
+    }
+    nmat_state(mat, &got, textured);
+    if (sTrackNmatCheck == 2 && got.textures[0] != NULL && sTrackNmatBreakEpoch != plat_checks_epoch()) {
+        sTrackNmatBreakEpoch = plat_checks_epoch();
+        got.textures[0] = NULL; // Rule K6: broken on purpose
+    }
+    for (k = 0; k < 2; k++) {
+        if (ref.textures[k] != got.textures[k] &&
+            (ref.textures[k] == NULL || got.textures[k] == NULL || !same_cache_texture(ref.textures[k], got.textures[k]))) {
+            wrong = 1, what = k == 0 ? "texture 0" : "texture 1";
+        }
+        if ((ref.textures[k] != NULL || got.textures[k] != NULL) && !track_tile_same(&g.tiles[k], &mat->tiles[k])) {
+            wrong = 1, what = k == 0 ? "tile 0" : "tile 1";
+        }
+    }
+    if (__builtin_memcmp(&ref.combiner, &got.combiner, sizeof(ref.combiner)) != 0) {
+        wrong = 1, what = "combiner";
+    }
+    if (ref.blend != got.blend || ref.alphaTest != got.alphaTest || ref.alphaRef != got.alphaRef) {
+        wrong = 1, what = "blend or alpha test";
+    }
+    if (ref.depthTest != got.depthTest || ref.depthWrite != got.depthWrite || ref.decal != got.decal) {
+        wrong = 1, what = "depth";
+    }
+    if (ref.cullMode != got.cullMode) {
+        wrong = 1, what = "cull";
+    }
+    if (ref.fogEnabled != got.fogEnabled || ((g.geometryMode & G_FOG) != 0) != (mat->fog != 0)) {
+        wrong = 1, what = "fog";
+    }
+    sTrackNmatStats[3]++;
+    sTrackNmatStats[4] += (u32) wrong;
+    plat_check_report("track material", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sTrackNmatShown < 5) {
+        sTrackNmatShown++;
+        plat_log("track nmat check: a batch's material differs from what its lists set (%s), frame %d", what,
+                 (int) sFrameCount);
+    }
+}
+
+/* The PORT_NTRACK_TAG | id at dl[-1] */
+static NOINLINE s32 native_track_tag(const Gfx *dl, s32 remaining, u32 id) {
+    NMat *mat = &sNMats[id & (NMAT_MAX - 1)];
+    s32 used;
+    if (!native_track_mat_ok(mat, id)) {
+        return remaining >= 2 ? 2 : 0; // Dropped this frame (its vertex load and triangles with it)
+    }
+    if (UNLIKELY(sTrackNmatCheck) && remaining >= 2) {
+        PortCmd c;
+        if (port_cmd(dl[1].words.w0, dl[1].words.w1, &c) == PCMD_TRI) {
+            native_track_check(mat, c.flag);
+        }
+    }
+    used = native_track(dl, remaining, mat);
+    return used;
+}
+
 /* A sprite tile (port_native_sprite): its vertices, if any, go where the frame's appending load would have put them
  * (after a billboard's anchor, or after the slots loaded so far), and its two triangles use them. */
+static NOINLINE HOT void native_record_append_now(NMat *mat, const Vertex *vtx, s32 numVerts, const Triangle *tris,
+                                              s32 count, s32 textured);
 static NOINLINE HOT void native_record_append(NMat *mat, const Vertex *vtx, s32 numVerts, const Triangle *tris,
                                           s32 count, s32 textured) {
+    u8 shadeAlpha = g.combinerShadeAlpha;
+    if (UNLIKELY(sFogSkip)) {
+        fog_mat_count(mat->shadeAlpha, mat->fog);
+    }
+    if (sFogMat) {
+        g.combinerShadeAlpha = mat->shadeAlpha; // Review E: as native_record_slots
+    }
+    native_record_append_now(mat, vtx, numVerts, tris, count, textured);
+    g.combinerShadeAlpha = shadeAlpha;
+}
+
+static NOINLINE HOT void native_record_append_now(NMat *mat, const Vertex *vtx, s32 numVerts, const Triangle *tris,
+                                              s32 count, s32 textured) {
     Tile t0 = g.tiles[0], t1 = g.tiles[1];
     u32 geometry = g.geometryMode, ws;
     if (sNativeRecords && native_sprite_free(mat, vtx, numVerts, tris, count, textured)) {
@@ -6866,9 +7801,18 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
     }
     nmat_state(mat, &sTriState, textured);
     sTriStateValid = TRUE;
+    BC(bc_sprite_tile(&sTriState, tris, count, textured));
     native_preset_axes(mat, textured);
     ws = walk_step(WS_SPR_TRIS);
-    if (sTabLoadNoted && sprite_table_try(tris, count, textured)) {
+    if (UNLIKELY(sSpriteBatch) && !sSpriteTable && !sSpriteGs &&
+        (sDrawKind == PORT_DRAW_OBJECTS || sDrawKind == PORT_DRAW_EFFECTS) && !opaque_sortable(&sTriState) &&
+        !UNLIKELY(sTracing)) {
+        // P80 E: pinned page and colour in the corners (the sprite table and geometry shader paths are off)
+        sSprBatchStats[0]++;
+        spr_batch_begin(textured);
+        draw_record_triangles(sSprVerts, (s32) sSprFlat, tris, count, textured);
+        spr_batch_end();
+    } else if (sTabLoadNoted && sprite_table_try(tris, count, textured)) {
         // P65 rank 1: drawn from the table
     } else {
         if (sTabLoadNoted && sTabLoad.pending) {
@@ -6890,6 +7834,298 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
     g.geometryMode = geometry;
     sTriStateValid = FALSE;
     return TRUE;
+}
+
+/*
+ * P80 S (DKR_SPRITE_RUN, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 5): a sprite frame's tiles as one
+ * record (port_drawtag.h PORT_SPRITE_TAG | n, written by obj_asm.c port_native_sprite_plan when no tile captures its
+ * material). With the sprite batch on (E), all tiles' materials good, textured, with the same settings bar the texture,
+ * and every texture in the same pinned page, the run is drawn as one: the tiles' corners made in one array (one load
+ * after another, as the slots would have held them), the state and colour fold set once, and one triangle call with
+ * each tile's coordinates moved into the page (sRunAxes). Anything else draws the tiles one by one exactly as their
+ * own records would have (sprite_run_tiles).
+ * DKR_SPRITE_RUN_CHECK=1 (test builds): each run is also drawn tile by tile first, its corners kept and taken back out
+ * of the batch, and compared with the run's (position, colour, texture coordinates); "sprite run" chk cell. =2 (rule
+ * K6): one run's second tile has its v moved a texel, once in each race.
+ */
+static RspVertex sRunVerts[MAX_VERTICES];
+static Triangle sRunTris[RUN_TRIS];
+static u32 sRunBreakEpoch = ~0u;
+static u32 sRunShown;
+static unsigned long sRunStats[6]; // Runs drawn as one, their tiles, runs drawn tile by tile, checked, wrong, skipped
+
+static NOINLINE HOT s32 native_record(const Gfx *dl, s32 remaining, u32 id);
+void port_sprite_plan_take(unsigned long out[3]); // (obj_asm.c: the frame plans' counts)
+
+/* A run's tiles one by one, each as the PORT_NDRAW_TAG record port_native_sprite would have written for it. */
+static NOINLINE void sprite_run_tiles(const Gfx *dl, u32 n) {
+    u32 i;
+    for (i = 0; i < n; i++) {
+        Gfx rec[3];
+        u32 w0 = dl[i * 2 + 1].words.w0;
+        rec[0].words.w0 = (u32) (u8) G_NOOP << 24;
+        rec[0].words.w1 = PORT_NDRAW_TAG | (w0 & 0xFFFF);
+        rec[1] = dl[i * 2];
+        rec[2].words.w0 = ((w0 >> 16) & 0xFF) | ((w0 >> 24) & 1) << 16 | (1u << 17) | (1u << 18);
+        rec[2].words.w1 = dl[i * 2 + 1].words.w1;
+        native_record(&rec[1], 2, w0 & 0xFFFF);
+    }
+}
+
+static NOINLINE void draw_run_triangles(const RspVertex *verts, s32 flatBits, const Triangle *tris, s32 count) {
+    draw_triangles_impl(verts, FALSE, flatBits, tris, count, TRUE, 1);
+}
+
+/* The run drawn as one, if it can be (see above). FALSE: nothing was drawn or changed but pinned page places. */
+static NOINLINE s32 sprite_run_draw_now(const Gfx *dl, u32 n, s32 breakIt);
+/* Review E: a run is a row of sprite records, so its fog skip tests read its materials' combiner flag (all the same,
+ * see the run's checks), as each tile's own draw does (native_record_append), not the walk's. */
+static NOINLINE s32 sprite_run_draw(const Gfx *dl, u32 n, s32 breakIt) {
+    u8 shadeAlpha = g.combinerShadeAlpha;
+    s32 drawn;
+    if (sFogMat && n >= 1) {
+        g.combinerShadeAlpha = sNMats[dl[1].words.w0 & (NMAT_MAX - 1)].shadeAlpha;
+    }
+    drawn = sprite_run_draw_now(dl, n, breakIt);
+    g.combinerShadeAlpha = shadeAlpha;
+    return drawn;
+}
+
+static NOINLINE s32 sprite_run_draw_now(const Gfx *dl, u32 n, s32 breakIt) {
+    NMat *mats[RUN_TILES], *mat0;
+    GfxDrawState st0, st;
+    GfxTexture *page = NULL;
+    u8 slotOf[MAX_VERTICES];
+    s32 i, k, tris = 0, next = 1, fog, slotsEnd = 1;
+    u32 geometry = g.geometryMode, flatBits, f, ws;
+    Tile t0 = g.tiles[0], t1 = g.tiles[1];
+
+    if (n < 2 || n > RUN_TILES || !g.billboard || (sDrawKind != PORT_DRAW_OBJECTS && sDrawKind != PORT_DRAW_EFFECTS) ||
+        !sSpriteBatch || !sNativeRecords || sSpriteTable || sSpriteGs || UNLIKELY(sTracing) || REF_ACTIVE() ||
+        ((dl[1].words.w0 >> 16) & 0xFF) == 0) {
+        return FALSE;
+    }
+    flatBits = g.verts[0].flat;
+    for (i = 0; i < (s32) n; i++) {
+        u32 w0 = dl[i * 2 + 1].words.w0, count = dl[i * 2 + 1].words.w1;
+        NMat *mat = &sNMats[w0 & (NMAT_MAX - 1)];
+        if (!((w0 >> 24) & 1) || count == 0 || tris + (s32) count > RUN_TRIS || !mat->valid ||
+            mat->state.textures[1] != NULL || mat->fog != sNMats[dl[1].words.w0 & (NMAT_MAX - 1)].fog ||
+            (sFogMat && mat->shadeAlpha != sNMats[dl[1].words.w0 & (NMAT_MAX - 1)].shadeAlpha) ||
+            !nmat_textures_ok(mat)) {
+            return FALSE;
+        }
+        mats[i] = mat;
+        tris += (s32) count;
+    }
+    mat0 = mats[0];
+    nmat_state(mat0, &st0, TRUE);
+    if (st0.textures[0] == NULL || opaque_sortable(&st0)) {
+        return FALSE;
+    }
+    // Every tile's settings the first's but for the texture; each tile's axes moved into one shared pinned page
+    for (i = 0; i < (s32) n; i++) {
+        const Triangle *tt = (const Triangle *) seg_addr(dl[i * 2].words.w1);
+        s32 count = (s32) dl[i * 2 + 1].words.w1;
+        s32 minU = 0x7FFF, maxU = -0x8000, minV = 0x7FFF, maxV = -0x8000, q;
+        TexAxis ax[4];
+        GfxTexture *p;
+        const GfxTexture *tex;
+        nmat_state(mats[i], &st, TRUE);
+        tex = st.textures[0];
+        // The tile's axes from its own texture, before the state takes the first tile's for the compare: a material
+        // whose axes aren't kept yet (axReady) works them out from st's texture, and keeps them for later draws.
+        nmat_axes(mats[i], &st, TRUE, ax);
+        if (i > 0) {
+            st.textures[0] = st0.textures[0];
+            if (!draw_states_equal(&st, &st0)) {
+                return FALSE;
+            }
+        }
+        for (q = 0; q < count; q++) {
+            const TexCoords *c = &tt[q].uv0;
+            for (k = 0; k < 3; k++) {
+                minU = c[k].u < minU ? c[k].u : minU;
+                maxU = c[k].u > maxU ? c[k].u : maxU;
+                minV = c[k].v < minV ? c[k].v : minV;
+                maxV = c[k].v > maxV ? c[k].v : maxV;
+            }
+        }
+        p = atlas_page_for(tex, &ax[0], &ax[1], minU, maxU, minV, maxV, TRUE);
+        if (p == NULL || (page != NULL && p != page)) {
+            return FALSE;
+        }
+        page = p;
+        sRunAxes[i * 2] = ax[0];
+        sRunAxes[i * 2 + 1] = ax[1];
+    }
+    // The corners: each load after the last in sRunVerts, the slots it filled pointed at its corners (slot 0 the
+    // anchor); each tile's triangles numbered into them.
+    __builtin_memset(slotOf, 0xFF, sizeof(slotOf));
+    slotOf[0] = 0;
+    if (sAnyPending) {
+        resolve_slots(0, 1); // The billboard's anchor
+    }
+    sRunVerts[0] = g.verts[0];
+    fog = mat0->fog;
+    g.geometryMode = fog ? (geometry | G_FOG) : (geometry & ~G_FOG);
+    ws = walk_step(WS_SPR_CORNERS);
+    tris = 0;
+    for (i = 0; i < (s32) n; i++) {
+        u32 w0 = dl[i * 2 + 1].words.w0;
+        s32 numVerts = (s32) ((w0 >> 16) & 0xFF), count = (s32) dl[i * 2 + 1].words.w1, q;
+        const Triangle *tt = (const Triangle *) seg_addr(dl[i * 2].words.w1);
+        if (numVerts > 0) {
+            s32 made;
+            if (numVerts > MAX_VERTICES - 1 || next + numVerts > MAX_VERTICES) {
+                walk_step(ws);
+                g.geometryMode = geometry;
+                return FALSE; // (Nothing drawn yet: the slots' anchor resolved and corners made only)
+            }
+            made = load_vertices_core(sRunVerts, &g.verts[0], (const Vertex *) seg_addr(dl[i * 2].words.w0),
+                                      numVerts, next, g.matrices[g.curMatrix], fog, TRUE, &f);
+            flatBits |= f;
+            for (k = 0; k < made; k++) {
+                slotOf[1 + k] = (u8) (next + k);
+            }
+            next += made;
+            slotsEnd = 1 + numVerts > slotsEnd ? 1 + numVerts : slotsEnd;
+        }
+        for (q = 0; q < count; q++) {
+            Triangle *r = &sRunTris[tris];
+            *r = tt[q];
+            for (k = 1; k <= 3; k++) {
+                u8 vi = r->verticesArray[k];
+                if (vi < MAX_VERTICES) {
+                    if (slotOf[vi] == 0xFF) {
+                        walk_step(ws);
+                        g.geometryMode = geometry;
+                        return FALSE; // A slot no load of this run filled: the tile by tile draw reads the old one
+                    }
+                    r->verticesArray[k] = slotOf[vi];
+                }
+            }
+            sRunTriTile[tris++] = (u8) i;
+        }
+    }
+    walk_step(ws);
+    if (sAnyPending) {
+        forget_slots(1, slotsEnd); // As each tile's own draw does (native_sprite_free): its loads replace the slots'
+    }
+    if (breakIt) {
+        sRunAxes[3].offset -= 1.0f / ATLAS_SIZE; // Rule K6: the second tile's v a texel off
+    }
+    // One draw: the first tile's state with the page, the colour folded once (spr_batch_begin)
+    ws = walk_step(WS_SPR_TRIS);
+    g.tiles[0] = mat0->tiles[0];
+    g.tiles[1] = mat0->tiles[1];
+    st0.textures[0] = page;
+    sTriState = st0;
+    sTriStateValid = TRUE;
+    sPresetAxes = sRunAxes; // (Read as four axes, the first two tiles'; draw_triangles_impl takes each tile's own)
+    spr_batch_begin(TRUE);
+    sSprPinned = FALSE; // (The page is in the state already)
+    sSprCheckOn = FALSE; // (DKR_SPRITE_BATCH_CHECK checks tile by tile draws; the run has its own check)
+    draw_run_triangles(sRunVerts, (s32) flatBits, sRunTris, tris);
+    spr_batch_end();
+    walk_step(ws);
+    sPresetAxes = NULL;
+    sTabLoadNoted = FALSE;
+    sSprValid = FALSE; // (sSprVerts doesn't hold the run's corners)
+    g.vertexIndex = 0;
+    g.tiles[0] = t0;
+    g.tiles[1] = t1;
+    g.geometryMode = geometry;
+    sTriStateValid = FALSE;
+    sRunStats[0]++;
+    sRunStats[1] += n;
+    sNDrawStats[0] += n;
+    return TRUE;
+}
+
+/* DKR_SPRITE_RUN_CHECK: the run drawn tile by tile, its corners kept and taken back out of the batch, then as one;
+ * the two compared triangle by triangle. Returns whether the run was drawn as one (else it was drawn tile by tile). */
+static NOINLINE COLD s32 sprite_run_checked(const Gfx *dl, u32 n) {
+    static GfxVertex oldV[RUN_TRIS * 3];
+    s32 oldCount, i, k, wrong = 0, breakIt = FALSE;
+    u32 flushes;
+    flush_batch();
+    flushes = sCpuFlushes;
+    sprite_run_tiles(dl, n);
+    oldCount = sBatchCount;
+    if (sCpuFlushes != flushes || oldCount > RUN_TRIS) {
+        sRunStats[5]++; // (A tile flushed the batch: nothing to compare; the tiles are drawn)
+        return FALSE;
+    }
+    for (i = 0; i < oldCount * 3; i++) {
+        oldV[i] = sBatchVerts[sBatchIndices[i]];
+    }
+    sBatchCount = 0; // The tile by tile corners taken back out
+    sBatchVertices = 0;
+    if (sSpriteRunCheck == 2 && n >= 2 && sRunBreakEpoch != plat_checks_epoch()) {
+        breakIt = TRUE;
+    }
+    if (!sprite_run_draw(dl, n, breakIt)) {
+        sprite_run_tiles(dl, n); // (Not a run: drawn tile by tile again, as without the check)
+        return FALSE;
+    }
+    if (breakIt) {
+        sRunBreakEpoch = plat_checks_epoch();
+    }
+    if (sCpuFlushes != flushes || sBatchCount != oldCount) {
+        wrong = sCpuFlushes == flushes;
+    } else {
+        for (i = 0; i < oldCount * 3 && !wrong; i++) {
+            const GfxVertex *a = &oldV[i], *b = &sBatchVerts[sBatchIndices[i]];
+            float du = a->u0 - b->u0, dv = a->v0 - b->v0;
+            u32 ca, cb;
+            __builtin_memcpy(&ca, &a->r, 4);
+            __builtin_memcpy(&cb, &b->r, 4);
+            k = a->x != b->x || a->y != b->y || a->z != b->z || a->w != b->w || ca != cb || du > 1e-6f ||
+                du < -1e-6f || dv > 1e-6f || dv < -1e-6f;
+            wrong |= k;
+        }
+    }
+    sRunStats[3]++;
+    sRunStats[4] += (unsigned long) wrong;
+    plat_check_report("sprite run", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sRunShown < 5 && !breakIt) {
+        sRunShown++;
+        plat_log("sprite run check: a %s run of %u tiles differs from its tiles drawn one by one, frame %d",
+                 sDrawKind == PORT_DRAW_EFFECTS ? "effects" : "objects", (unsigned) n, (int) sFrameCount);
+    }
+    return TRUE;
+}
+
+/* PORT_SPRITE_TAG | n and its 2n words. Returns the words used. */
+static NOINLINE HOT s32 native_sprite_run(const Gfx *dl, s32 remaining, u32 n) {
+    s32 words = (s32) n * 2;
+    if (words > remaining) {
+        return remaining; // (Bad data)
+    }
+    if (n == 0) {
+        return 0;
+    }
+    if (UNLIKELY(sSpriteRunCheck) && sSpriteRunOn && n >= 2) { // (One tile is never a run: nothing to check)
+        if (!sprite_run_checked(dl, n)) {
+            sRunStats[2]++;
+        }
+    } else if (!sSpriteRunOn || !sprite_run_draw(dl, n, FALSE)) {
+        sprite_run_tiles(dl, n);
+        sRunStats[2]++;
+    }
+    return words;
+}
+
+/* The sprite run's log line, every 600 frames while it is on. */
+static COLD void sprite_run_log(void) {
+    unsigned long plan[3];
+    port_sprite_plan_take(plan);
+    plat_log("sprite run: %lu runs as one (%lu tiles), %lu tile by tile; frame plans: %lu hits, %lu parsed, %lu sent "
+             "as runs; checks %lu, wrong %lu, skipped %lu",
+             sRunStats[0], sRunStats[1], sRunStats[2], plan[0], plan[1], plan[2], sRunStats[3], sRunStats[4],
+             sRunStats[5]);
+    __builtin_memset(sRunStats, 0, sizeof(sRunStats));
 }
 
 static NOINLINE void texture_rectangle(u32 w0, u32 w1, s32 flip);
@@ -6939,6 +8175,7 @@ static NOINLINE HOT s32 native_rect(const Gfx *dl, u32 id) {
     }
     if (!nmat_textures_ok(mat)) { // P61 W2
         mat->valid = FALSE;
+        NMAT_KART_MOVED(id);
         gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
         sNDrawStats[2]++;
         return 3;
@@ -7297,6 +8534,10 @@ static inline s32 ordered_remote_ok(const GfxDrawState *st) {
            (st->textures[0] == NULL || !st->textures[0]->atlas);
 }
 
+#include "gx_fx.inc" // Graphics upgrades, round two: water and screen effects
+#include "gfx_governor_rule.h"
+#include "gfx_governor.inc" // P75 U3: the remote share and the frame governor (DKR_REMOTE_AUTO, DKR_NDSP_CORE 2)
+
 /* Counts the backend's native draws' triangles and rejects with the walk's (the profiler's), a frame late. */
 static void native_remote_take(void) {
     s32 k;
@@ -7472,6 +8713,72 @@ static inline __attribute__((always_inline)) void native_gpu_corner(GfxModelVert
     v->a = src->a;
 }
 
+/*
+ * DKR_GPU_LEFTOVERS_CHECK (P79 L4, test builds): each leftover drawn by the GPU has its corners made the CPU path's
+ * way too (transform_vertices with the walk's matrix, then the screen mapping and fog_factor the record path uses) and
+ * compared with what the GPU's maths give for them (gfx_model_to_vertex, what the backend's shader works out): the
+ * position within a part in a thousand of w (the two round differently), the colour exactly and the fog factor within
+ * 1. Rule K6: =2 puts one corner's red one off once in each race (plat_checks_epoch), which must be reported.
+ */
+static u32 sGpuLeftBreakEpoch = ~0u;
+static u32 sGpuLeftShown;
+
+static NOINLINE COLD void gpu_leftover_check(const GfxModelParams *params, const Vertex *vtx, const NativeMesh *mesh,
+                                              s32 matrix) {
+    Viewport vp;
+    s32 i, wrong = 0;
+    const char *what = NULL;
+    viewport_init(&vp);
+    for (i = 0; i < (s32) mesh->numCorners; i++) {
+        const Vertex *src = &vtx[mesh->cornerVertex[i]];
+        RspVertex cpu;
+        GfxVertex gpu;
+        float sx, sy, tol;
+        GfxModelVertex mv = sNGpuVerts[i];
+        if (sGpuLeftoversCheck == 2 && sGpuLeftBreakEpoch != plat_checks_epoch()) {
+            sGpuLeftBreakEpoch = plat_checks_epoch();
+            mv.r ^= 1; // Rule K6: broken on purpose
+        }
+        transform_vertices(src, 1, &cpu, g.matrices[matrix]);
+        sx = cpu.x * vp.scaleX + cpu.w * vp.transX;
+        sy = cpu.y * vp.scaleY + cpu.w * vp.transY;
+        gfx_model_to_vertex(&gpu, &mv, params);
+        tol = 1e-3f * (cpu.w < 0.0f ? -cpu.w : cpu.w) + 1e-3f;
+        if (__builtin_fabsf(gpu.x - sx) > tol || __builtin_fabsf(gpu.y - sy) > tol ||
+            __builtin_fabsf(gpu.z - cpu.z) > tol || __builtin_fabsf(gpu.w - cpu.w) > tol) {
+            wrong = 1, what = "position";
+        }
+        if (!params->pad[0] && (gpu.r != src->r || gpu.g != src->g || gpu.b != src->b)) {
+            wrong = 1, what = "colour";
+        }
+        if (params->fog) {
+            s32 f = fog_factor(&cpu, params->fogMul, params->fogOffset);
+            if (f - (s32) gpu.a > 1 || (s32) gpu.a - f > 1) {
+                wrong = 1, what = "fog";
+            }
+        } else if (gpu.a != src->a) {
+            wrong = 1, what = "alpha";
+        }
+    }
+    sGpuLeftChecks[0]++;
+    sGpuLeftChecks[1] += (u32) wrong;
+    plat_check_report("gpu leftovers", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sGpuLeftShown < 5) {
+        sGpuLeftShown++;
+        plat_log("gpu leftovers check: a %s draw's corners differ from the CPU path's (%s), frame %d",
+                 sDrawKind == PORT_DRAW_SKY ? "sky" : sDrawKind == PORT_DRAW_SEE_THROUGH ? "see-through"
+                 : sDrawKind == PORT_DRAW_EFFECTS ? "effects" : "shadow", what, (int) sFrameCount);
+    }
+}
+
+/* P79 L4: the DKR_GPU_LEFTOVERS bit (0-3) a record of this kind falls under, or -1 */
+static inline s32 gpu_leftover_bit(s32 dynamic) {
+    s32 b = sDrawKind == PORT_DRAW_SKY && !dynamic ? 0
+          : !dynamic ? -1
+          : sDrawKind == PORT_DRAW_SEE_THROUGH ? 1 : sDrawKind == PORT_DRAW_EFFECTS ? 2 : sDrawKind == PORT_DRAW_SHADOWS ? 3 : -1;
+    return (b >= 0 && ((sGpuLeftovers >> b) & 1)) ? b : -1;
+}
+
 static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, s32 total, s32 count,
                                     const NativeMesh *mesh, s32 matrix, u8 frontCull) {
     GfxDrawState state;
@@ -7496,6 +8803,11 @@ static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, 
     }
     model_params_matrix(g.matrices[matrix], &params);
     verdict = gfxb_model_check(params.mtx, boxMin, boxMax);
+#ifdef PORT_KART_KIT_COUNT
+    if (sDrawKind == PORT_DRAW_RACERS && verdict != GFX_MODEL_GPU) {
+        port_kkc_walk_record(&g.matrices[matrix][0][0], verdict == GFX_MODEL_HIDDEN ? 1 : 2, NULL, 0, 0);
+    }
+#endif
     if (verdict == GFX_MODEL_HIDDEN) {
         sNGpuStats[1]++;
         walk_step(ws);
@@ -7520,11 +8832,20 @@ static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, 
         n[group]++;
     }
     walk_step(WS_KART_QUEUE);
+#ifdef PORT_KART_KIT_COUNT
+    if (sDrawKind == PORT_DRAW_RACERS) {
+        port_kkc_walk_record(&g.matrices[matrix][0][0], 0, mat, (n[0] > 0) | ((n[1] > 0) << 1), count);
+    }
+#endif
     if (sBatchCount > 0 || sModelCount > 0 || sMeshPartCount > 0) {
         flush_batch(); // What the CPU path left waiting came first
     }
-    if (!opaque_sortable(&state)) {
-        OPAQUE_FLUSH(); // Its order matters: after the held opaque draws, as the CPU path would be
+    if (!opaque_sortable(&state) || sDrawKind == PORT_DRAW_SKY) {
+        // Its order matters: after the held opaque draws, as the CPU path would be (the sky never joins them, P79 L4)
+        OPAQUE_FLUSH();
+    }
+    if (UNLIKELY(sGpuLeftoversCheck) && sDrawKind != PORT_DRAW_RACERS && sDrawKind != PORT_DRAW_OBJECTS) {
+        gpu_leftover_check(&params, vtx, mesh, matrix);
     }
     for (k = 0; k < 2; k++) {
         if (n[k] > 0) {
@@ -7615,6 +8936,13 @@ static NOINLINE s32 native_gpu_draw2(NMat *mat, s32 textured, const Vertex *vtx,
     model_params_matrix(g.matrices[matrix1], &second);
     verdict[0] = gfxb_model_check(params.mtx, boxMin[0], boxMax[0]);
     verdict[1] = gfxb_model_check(second.mtx, boxMin[1], boxMax[1]);
+#ifdef PORT_KART_KIT_COUNT
+    if ((verdict[0] == GFX_MODEL_HIDDEN && verdict[1] == GFX_MODEL_HIDDEN) || verdict[0] == GFX_MODEL_CPU ||
+        verdict[1] == GFX_MODEL_CPU) {
+        port_kkc_walk_record(&g.matrices[matrix0][0][0], verdict[0] == GFX_MODEL_HIDDEN && verdict[1] == GFX_MODEL_HIDDEN ? 1 : 2,
+                             NULL, 0, 0);
+    }
+#endif
     if (verdict[0] == GFX_MODEL_CPU || verdict[1] == GFX_MODEL_CPU) {
         sKartMtx2Stats[2]++;
         return FALSE;
@@ -7645,6 +8973,9 @@ static NOINLINE s32 native_gpu_draw2(NMat *mat, s32 textured, const Vertex *vtx,
         out[2] = mesh->triCorners[i * 3 + 2];
         n[group]++;
     }
+#ifdef PORT_KART_KIT_COUNT
+    port_kkc_walk_record(&g.matrices[matrix0][0][0], 0, mat, (n[0] > 0) | ((n[1] > 0) << 1), count);
+#endif
     if (sBatchCount > 0 || sModelCount > 0 || sMeshPartCount > 0) {
         flush_batch(); // What the CPU path left waiting came first
     }
@@ -7999,9 +9330,11 @@ static NOINLINE KartRes *kart_res_look_body(NativeMesh *m, const Vertex *vtx, s3
         // construction, so its vertices aren't read. Anything else goes to the compare below, as before.
         same = stamp != 0 && stamp == s->stamp && vtx == s->stampVtx && (u32) sFrameCount - s->seen <= 2;
         s32 planted = FALSE;
-        if (PLAT_DEBUG_TOOLS && sKartStampCheck == 2 && !same && sKartStampBreakArmed && s->gpu != NULL &&
+        if (PLAT_DEBUG_TOOLS && sKartStampCheck == 2 && !same && sKartStampBreakEpoch != plat_checks_epoch() &&
+            s->gpu != NULL &&
             stamp != 0 && __builtin_memcmp(s->shadow, vtx, (u32) total * sizeof(Vertex)) != 0) {
-            sKartStampBreakArmed = FALSE; // Rule K6's break: a changed record taken as stamped unchanged, once
+            sKartStampBreakEpoch = plat_checks_epoch(); // Rule K6's break: a changed record taken as stamped unchanged,
+                                                         // once a race (run 80's fired in the countdown, uncounted)
             same = planted = TRUE;
         }
         if (!same) {
@@ -8911,6 +10244,7 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
     }
     if (!nmat_textures_ok(mat)) { // P61 W2
         mat->valid = FALSE;
+        NMAT_KART_MOVED(id);
         gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
         sNDrawStats[2]++;
         NR_CENSUS(dl - 1, CENSUS_RECORD_DROP, CENSUS_OP_DROP_TEXTURE);
@@ -9038,6 +10372,26 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
         sNDrawStats[0]++;
         return 2;
     }
+    if (UNLIKELY(sGpuLeftovers) && sGpuTransform && numLoads == 1 && !g.billboard && !REF_ACTIVE() &&
+        !UNLIKELY(sTracing)) {
+        // P79 L4 (DKR_GPU_LEFTOVERS): the sky and the dynamic see-through, effects and shadow records (a perspective
+        // matrix: native_dynamic_ok above) with the GPU's vertex maths, the karts' way.
+        s32 bit = gpu_leftover_bit(dynamic);
+        if (bit >= 0) {
+            u32 hidden = sNGpuStats[1];
+            if (native_gpu_draw(mat, textured, vtx, total, count, mesh, loads[0].matrix, frontCull)) {
+                sGpuLeftStats[bit][sNGpuStats[1] != hidden ? 1 : 0]++;
+                g.curMatrix = cur;
+                g.vertexIndex = 0;
+                g.flatVerts &= ~(((total >= 64) ? ~0ULL : ((1ULL << total) - 1)));
+                sMix.kinds[sDrawKind].verts += (unsigned long) total;
+                sObjTris[sDrawObj] += count;
+                sNDrawStats[0]++;
+                return 2;
+            }
+            sGpuLeftStats[bit][2]++;
+        }
+    }
     if (UNLIKELY(sKartMtx2) && sNativeGpuSwitch && sGpuTransform && numLoads == 2 && !dynamic && !g.billboard &&
         sDrawKind == PORT_DRAW_RACERS && !REF_ACTIVE() && !UNLIKELY(sTracing) &&
         native_gpu_draw2(mat, textured, vtx, total, start, count, mesh, loads[0].matrix, loads[1].matrix, frontCull)) {
@@ -9057,15 +10411,19 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
         state.flat = 0;
         direct = opaque_direct_ok(&state); // Always the backend's with its buckets
         ordered = !direct && (sNativeRemote & 2) && ordered_remote_ok(&state);
-        if (direct || ordered) {
+        // P75 U3: only the remote share's part of these (remote_share_take; NR 3 as before at share 256). The rest
+        // are made by the walk below, whose finished vertices still go to the backend's buckets (direct) or, for a
+        // draw whose order matters, into the walk's batch.
+        if ((direct || ordered) && remote_share_take(total, ordered)) {
             TexAxis ax[4];
             s32 matrices[2] = {loads[0].matrix, numLoads > 1 ? loads[1].matrix : 0};
             if (sBatchCount > 0) {
                 // The walk's waiting batch is drawn first, in order, rather than the walk
                 // making this draw's vertices itself to learn whether it is off the screen (it then splits a batch
                 // that would have gone on: the same picture).
-                flush_cpu_batch();
+                remote_share_flush(); // (flush_cpu_batch; DKR_REMOTE_AUTO_CHECK 2 skips one, rule K6)
             }
+            remote_share_sent();
             nmat_axes(mat, &state, textured, ax);
             if (direct && sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1) && state.textures[0] != NULL &&
                 state.textures[1] == NULL && !ax[0].divide && !ax[1].divide) {
@@ -9073,7 +10431,7 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
                 // racers: their 23-35 pieces each, one per small texture, then share a page's buckets). The page
                 // is uploaded (after the buckets holding draws from it) before a draw that needs what was added.
                 GfxTexture *page = atlas_page_for(state.textures[0], &ax[0], &ax[1], mesh->minU, mesh->maxU,
-                                                  mesh->minV, mesh->maxV);
+                                                  mesh->minV, mesh->maxV, FALSE);
                 if (page != NULL) {
                     atlas_upload(page);
                     state.textures[0] = page;
@@ -9654,6 +11012,8 @@ static NOINLINE HOT s32 native_record_flat(const Gfx *dl, s32 remaining, u32 id)
     return native_record_body(dl, remaining, id, 1);
 }
 
+#include "gfx_kart_kit.inc" // P77 kart kit (DKR_KART_KIT): a racer's opaque pass as one record (PORT_KART_TAG)
+
 /******************************** RDP rectangles ********************************/
 
 static void screen_to_clip(GfxVertex *v, float sx, float sy) {
@@ -9661,6 +11021,120 @@ static void screen_to_clip(GfxVertex *v, float sx, float sy) {
     v->y = 1.0f - sy / (GFX_SCREEN_HEIGHT / 2.0f);
     v->z = -1.0f;
     v->w = 1.0f;
+}
+
+/*
+ * P80 H (DKR_HUD_BATCH, proposals/3ds-sprite-hud-waves-cuts-p80-plan.md section 3): the HUD's texture rectangles
+ * batched. Each rectangle has its own small texture (a digit, an icon) and coloured text its own primitive colour, so
+ * each was a draw of two triangles. A HUD rectangle's texture goes in a pinned atlas page (never reset in a race; one
+ * that doesn't fit is drawn the old way) and its corners' coordinates are moved there, and its colour goes in its
+ * corners (fold_colour): the HUD's rectangles then share one state. The rectangles keep their order in the batch.
+ * DKR_HUD_BATCH_CHECK=1 (test builds): each atlas rectangle's four corner texels and centre texel are read from the
+ * page at the new coordinates and from the texture at the old ones and compared, and a folded rectangle's corners
+ * against the colour they replaced; "hud batch" chk cell, a log line every 600 frames. =2 (rule K6): one placement is
+ * read a texel to the right in the compare, once in each race (kept armed until a compare differs).
+ */
+static unsigned long sHudStats[5]; // Rectangles drawn from a page, declined, colours folded, checks, wrong
+static u32 sHudBreakEpoch = ~0u;
+static u32 sHudShown;
+
+static NOINLINE COLD void hud_batch_check(const GfxTexture *tex, const GfxTexture *page, const GfxVertex *before,
+                                          const GfxVertex *after, s32 folded, u32 rgba, s32 keepAlpha) {
+    static const float kAt[5][2] = { { 0.02f, 0.02f }, { 0.98f, 0.02f }, { 0.02f, 0.98f }, { 0.98f, 0.98f },
+                                     { 0.5f, 0.5f } };
+    s32 i, wrong = 0, breakIt = sHudBatchCheck == 2 && sHudBreakEpoch != plat_checks_epoch();
+    const char *what = NULL;
+    if (page != NULL) {
+        // Points just inside the rectangle (its corners and centre), as bilinear weights of the four corners
+        for (i = 0; i < 5; i++) {
+            float a = kAt[i][0], b = kAt[i][1];
+            float ou = (1 - a) * (1 - b) * before[0].u0 + a * (1 - b) * before[1].u0 + (1 - a) * b * before[2].u0 +
+                       a * b * before[3].u0;
+            float ov = (1 - a) * (1 - b) * before[0].v0 + a * (1 - b) * before[1].v0 + (1 - a) * b * before[2].v0 +
+                       a * b * before[3].v0;
+            float nu = (1 - a) * (1 - b) * after[0].u0 + a * (1 - b) * after[1].u0 + (1 - a) * b * after[2].u0 +
+                       a * b * after[3].u0;
+            float nv = (1 - a) * (1 - b) * after[0].v0 + a * (1 - b) * after[1].v0 + (1 - a) * b * after[2].v0 +
+                       a * b * after[3].v0;
+            if (breakIt) {
+                nu += 1.0f / ATLAS_SIZE; // Rule K6: one texel to the right
+            }
+            if (tex_texel_at(tex, ou, ov) != tex_texel_at(page, nu, nv)) {
+                wrong = 1, what = "texel";
+            }
+        }
+        if (breakIt && wrong) {
+            sHudBreakEpoch = plat_checks_epoch();
+        }
+    }
+    if (folded) {
+        for (i = 0; i < 4; i++) {
+            u32 c;
+            __builtin_memcpy(&c, &after[i].r, 4);
+            if ((keepAlpha ? (c & 0x00FFFFFFu) : c) != rgba) {
+                wrong = 1, what = "colour";
+            }
+        }
+    }
+    sHudStats[3]++;
+    sHudStats[4] += (unsigned long) wrong;
+    plat_check_report("hud batch", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sHudShown < 5 && !breakIt) {
+        sHudShown++;
+        plat_log("hud batch check: a rectangle's %s differs from the old way's, frame %d", what, (int) sFrameCount);
+    }
+}
+
+/* draw_rect's HUD rectangle (its state and corners made the old way) moved to a pinned page and its colour folded. */
+static NOINLINE void hud_batch_rect(GfxDrawState *state, GfxVertex corners[4]) {
+    GfxTexture *tex = state->textures[0], *page = NULL;
+    GfxVertex before[4];
+    u32 rgba = 0;
+    s32 i, f, folded = FALSE, keepAlpha = FALSE;
+    if (UNLIKELY(sHudBatchCheck)) {
+        __builtin_memcpy(before, corners, sizeof(before));
+    }
+    if (tex != NULL && state->textures[1] == NULL) {
+        float du = 0.5f / tex->width, dv = 0.5f / tex->height;
+        TexCacheEntry *e;
+        s32 inside = TRUE;
+        for (i = 0; i < 4; i++) {
+            inside &= corners[i].u0 >= -du && corners[i].u0 <= 1.0f + du && corners[i].v0 >= -dv &&
+                      corners[i].v0 <= 1.0f + dv;
+        }
+        if (inside && (e = atlas_pinned_place(tex, &f)) != NULL) {
+            float kx = (float) tex->width / ATLAS_SIZE, ky = (float) tex->height / ATLAS_SIZE;
+            float ox = (float) e->atlasX[f] / ATLAS_SIZE, oy = (float) e->atlasY[f] / ATLAS_SIZE;
+            page = &sAtlas[e->atlasState[f] - ATLAS_PAGE0].tex;
+            for (i = 0; i < 4; i++) {
+                corners[i].u0 = corners[i].u0 * kx + ox;
+                corners[i].v0 = corners[i].v0 * ky + oy;
+            }
+            state->textures[0] = page;
+            sHudStats[0]++;
+            sAtlasPinnedStats[0]++;
+        } else {
+            sHudStats[1]++;
+        }
+    }
+    if (!state->fogEnabled && fold_colour(state, FALSE, &rgba, &keepAlpha)) {
+        for (i = 0; i < 4; i++) {
+            __builtin_memcpy(&corners[i].r, &rgba, 4);
+        }
+        folded = TRUE;
+        sHudStats[2]++;
+    }
+    if (UNLIKELY(sHudBatchCheck) && (page != NULL || folded)) {
+        hud_batch_check(tex, page, before, corners, folded, rgba, keepAlpha);
+    }
+}
+
+/* The HUD batch's log line, every 600 frames while it is on. */
+static COLD void hud_batch_log(void) {
+    plat_log("hud batch: %lu rectangles from a pinned page, %lu declined, %lu colours folded; %lu textures found no "
+             "room in a pinned page; checks %lu, wrong %lu",
+             sHudStats[0], sHudStats[1], sHudStats[2], sAtlasPinnedStats[1], sHudStats[3], sHudStats[4]);
+    __builtin_memset(sHudStats, 0, sizeof(sHudStats));
 }
 
 static HOT void draw_rect(float x0, float y0, float x1, float y1, float s0, float t0, float s1, float t1, s32 flip,
@@ -9713,6 +11187,9 @@ static HOT void draw_rect(float x0, float y0, float x1, float y1, float s0, floa
         corners[i].r = corners[i].g = corners[i].b = corners[i].a = 255;
     }
     state.cullMode = 0;
+    if (UNLIKELY(sHudBatch) && sDrawKind == PORT_DRAW_HUD && !UNLIKELY(sTracing)) {
+        hud_batch_rect(&state, corners);
+    }
     batch_reserve(&state, 2, 4);
     for (i = 0; i < 4; i++) {
         GfxVertex *v;
@@ -10512,6 +11989,7 @@ static void load_block(u32 tile, u32 uls, u32 lastTexel, u32 dxt) {
     load->size = bytes;
     load->rowStride = 0;
     load->lineSwapped = (dxt == 0);
+    load->dxt = (u16) dxt;
     load->valid = TRUE;
     forget_covered_loads(t->tmem, bytes);
 }
@@ -10843,7 +12321,7 @@ static NOINLINE COLD void census_command(const Gfx *at, u32 w0, u32 w1, s32 dept
             census_add(at, depth, CENSUS_STATE, CENSUS_OP_KIND_TAG, NULL);
         } else if (w1 == PORT_NATIVE_TAG) {
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_MESH, NULL);
-        } else if (w1 == PORT_TRACK_TAG) {
+        } else if (w1 == PORT_TRACK_TAG || (w1 & 0xFFFF0000) == PORT_NTRACK_TAG) {
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL);
         } else if (w1 == PORT_WAVE_TAG) {
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL); // P65 rank 3: a wave tile
@@ -11020,6 +12498,7 @@ static COLD void setup_end(void) {
  * billboard mode on. The end: the matrix index, billboard mode off and the colours set back where the game did.
  */
 static NOINLINE void native_particle_begin(const Gfx *dl) {
+    BC(bc_sprite_start());
     sTriStateValid = FALSE;
     unpack_rgba(dl[1].words.w0, g.env);
     unpack_rgba(dl[1].words.w1, g.prim);
@@ -11160,7 +12639,10 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         s32 used = native_mesh(dl, remaining);
         dl += used;
     } else if (w1 == PORT_TRACK_TAG) {
-        s32 used = native_track(dl, remaining);
+        s32 used = native_track(dl, remaining, NULL);
+        dl += used;
+    } else if ((w1 & 0xFFFF0000) == PORT_NTRACK_TAG) {
+        s32 used = native_track_tag(dl, remaining, w1 & 0xFFFF); // P79 L1 (DKR_TRACK_NMAT)
         dl += used;
     } else if (w1 == PORT_WAVE_TAG) {
         s32 used = native_wave(dl, remaining);
@@ -11170,6 +12652,12 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         dl += used;
     } else if ((w1 & 0xFFFF0000) == PORT_NMAT_TAG) {
         nmat_capture(w1 & 0xFFFF);
+    } else if ((w1 & 0xFFFF0000) == PORT_SPRITE_TAG) {
+        s32 used = native_sprite_run(dl, remaining, w1 & 0xFFFF); // P80 S (DKR_SPRITE_RUN)
+        dl += used;
+    } else if (UNLIKELY((w1 & 0xFFFF0000) == PORT_KART_TAG)) { // (a few a frame: kept out of the walk's hot code)
+        s32 used = kart_kit_record(dl, remaining, w1 & 0xFFFF, flat);
+        dl += used;
     } else if ((w1 & 0xFFFF0000) == PORT_NTEX_TAG && remaining >= 1) {
         native_texture(dl->words.w1, (s32) (w1 & 0xFF), dl - 1, depth);
         dl++;
@@ -11186,6 +12674,7 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         load_vertices_now((const Vertex *) seg_addr(dl->words.w0), 1, 0, g.matrices[g.curMatrix],
                           (g.geometryMode & G_FOG) != 0, g.billboard);
         g.vertexIndex = 1;
+        BC(bc_sprite_start());
         dl++;
     } else if ((w1 & 0xFFFF0000) == PORT_PART_TAG) {
         // P54 2b-D (DKR_NATIVE_PARTICLES): a sprite particle's commands as two records (port_drawtag.h).
@@ -11978,6 +13467,68 @@ static void prewarm_textures(void) {
 }
 
 /*
+ * P53 round 3 (DKR_LOAD_VRAM, default on an Old 3DS; proposals/3ds-race-start-hub-hitch-plan.md): at the load's end,
+ * after the uploads are drained, the backend copies every texture waiting for VRAM at once, behind the black screen
+ * (gfxb_textures_to_vram_now), instead of 16 a frame in the first ~12 racing frames, each of which took 75-84 ms on an
+ * Old 3DS (runs 88-90, #678). Through the split queue so it runs on the backend's thread in order with the uploads,
+ * then drained so the frees and the track bake below see the final addresses. 0 = the old way (bench row "old way").
+ */
+static void load_vram_call(void *payload) {
+    (void) payload;
+    gfxb_textures_to_vram_now();
+}
+
+/* P85 (DKR_LOAD_VRAM_EARLY): a load's texture pass before its end starts the VRAM copies of what is uploaded so far,
+ * on the backend's thread after those uploads (the split queue keeps the order), and nobody waits for them here. */
+static void load_vram_early_call(void *payload) {
+    (void) payload;
+    gfxb_textures_to_vram_early();
+}
+
+static void load_vram_early(void) {
+    void *rec;
+    if (plat_switch("DKR_LOAD_VRAM", plat_old_3ds()) == 0 || plat_switch("DKR_LOAD_VRAM_EARLY", plat_old_3ds()) == 0) {
+        return;
+    }
+    rec = gfx_split_call_reserve(load_vram_early_call, 8);
+    if (rec == NULL) {
+        gfxb_textures_to_vram_early(); // The calls aren't queued: this thread is the backend's
+        return;
+    }
+    gfx_split_call_commit(rec);
+    gfx_split_kick();
+}
+
+static void load_vram(void) {
+    void *rec;
+    if (plat_switch("DKR_LOAD_VRAM", plat_old_3ds()) == 0) {
+        return;
+    }
+    rec = gfx_split_call_reserve(load_vram_call, 8);
+    if (rec == NULL) {
+        gfxb_textures_to_vram_now(); // The calls aren't queued: this thread is the backend's
+        return;
+    }
+    gfx_split_call_commit(rec);
+    gfx_split_kick();
+    gfx_split_drain();
+}
+
+int gfx_load_vram_cells(char *out, int size) {
+    return plat_snprintf(out, size, ",%.1f,%u,%u,%u", gGfxLoadVram.us / 1e3, gGfxLoadVram.copies, gGfxLoadVram.early,
+                         gGfxLoadVram.jobs);
+}
+
+int gfx_load_vram_check_take(int *wrong) {
+    if (!gGfxLoadVram.checkRan) {
+        return FALSE;
+    }
+    gGfxLoadVram.checkRan = 0;
+    *wrong = gGfxLoadVram.checkWrong;
+    return TRUE;
+}
+
+/*
  * P53 (DKR_LOAD_PREWARM): the renderer thread, between frames, during a level load (os_sp.c's textures-only item):
  * decodes the textures queued so far now, instead of at the next frame's set-up, and wakes the backend to upload them.
  * With drain set (the load's end) it also waits for the backend to finish the uploads, runs the load's one sweep of
@@ -11992,11 +13543,23 @@ void port_gfx_textures_between_frames(int drain) {
         plat_log("textures between frames: a batch was still open"); // The frame's end flushes it; never expected
         OPAQUE_FLUSH();
     }
+    if (sLoadPasses == 0) {
+        // P85: a new load's VRAM copy figures (the old way, LOAD_VRAM 0, leaves them 0)
+        gGfxLoadVram.us = gGfxLoadVram.copies = gGfxLoadVram.early = gGfxLoadVram.jobs = gGfxLoadVram.kb = 0;
+    }
+    texpack_frame(); // G8: the pack the setting names, opened before the load's textures are decoded
+    if (sLoadPasses == 0) {
+        texpack_load_begin();
+    }
+    sTexPackOn = texpack_active() || texpack_dumping();
     sBetweenFrames = TRUE;
     prewarm_textures();
     sBetweenFrames = FALSE;
     sLoadPasses++;
     gfx_split_kick(); // Uploads queued: the backend starts on them now, not once 16 KB or a frame's end are queued
+    if (!drain) {
+        load_vram_early(); // P85 (DKR_LOAD_VRAM_EARLY): their VRAM copies start now, while the load goes on
+    }
     sLoadPrewarmNs += plat_time_ns() - start;
     if (drain) {
         s32 swept = 0;
@@ -12004,6 +13567,7 @@ void port_gfx_textures_between_frames(int drain) {
         gfx_split_drain();
         waitNs = plat_time_ns() - mark;
         sLoadUploadWaitNs += waitNs;
+        load_vram(); // P53 round 3 (DKR_LOAD_VRAM): logs its own line with its time
         mark = plat_time_ns();
         if (loadFrees && sTexFreeLaterCount > 0) {
             // P57 A3 (DKR_LOAD_FREES, default 1): the frees the load noted (the old level's textures, kept until a
@@ -12028,6 +13592,7 @@ void port_gfx_textures_between_frames(int drain) {
                      (int) sLoadPasses, sLoadDecodeNs / 1e6, sLoadFreeNs / 1e6, sweepNs / 1e6,
                      sLoadUploadWaitNs / 1e6, (int) sFrameCount, (unsigned) sTexQueueDropped, (int) laterFrees);
         }
+        texpack_load_end(); // G8: the pack's cache file reaches the card; its line in the log
         sLoadDecoded = sLoadFreed = sLoadPasses = 0;
         sLoadDecodeNs = sLoadFreeNs = sLoadPrewarmNs = sLoadUploadWaitNs = 0;
     }
@@ -12101,7 +13666,13 @@ static COLD void end_reference_frame(void) {
 static COLD void fog_skip_log_600(void) {
     plat_log("fog skip: %u fog factors left out, %u worked out in 600 frames", (unsigned) sFogSkipped,
              (unsigned) sFogWorked);
+    // Review E: fogged record replays, how many found the walk's combiner flag not their material's (what DKR_FOG_MAT
+    // corrects), and how many materials' combiners read the shade alpha (only those can draw differently).
+    plat_log("fog skip records: %u fogged replays, %u with the walk's combiner not the material's, %u read the shade "
+             "alpha (DKR_FOG_MAT %d)",
+             (unsigned) sFogMatReplays, (unsigned) sFogMatDiffer, (unsigned) sFogMatReads, (int) sFogMat);
     sFogSkipped = sFogWorked = 0;
+    sFogMatReplays = sFogMatDiffer = sFogMatReads = 0;
 }
 
 /* The GPU vertex maths' meshes, every 600 frames (port_gfx_run_frame). */
@@ -12122,13 +13693,35 @@ void port_gfx_run_task(void *taskPtr) {
 /* NOINLINE (P57 D): kept out of frame_thread, which LTO otherwise grows by this whole function. */
 NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     int snapshot;
+    plat_core0_set(PLAT_C0_WALK_WORKING, 1); // P75 U3: core 0 busy with the walk (until the frame is handed over)
     port_gfx_init();
     plat_vfp_frame("walk"); // P60 A2: logs the VFP mode once; DKR_VFP_RUNFAST
     sFrameCount++;
+    texpack_frame(); // G8: follows the Texture pack setting (a compare when nothing changed)
+    sTexPackOn = texpack_active() || texpack_dumping();
     if (UNLIKELY(sFogSkip) && sFrameCount % 600 == 0) {
         fog_skip_log_600();
     }
     kind_frame_start(sFrameCount);
+#ifdef PORT_BREAK_COUNT
+    if (bc_on()) {
+        bc_frame();
+    }
+#endif
+    if (UNLIKELY(sHudBatch | sSpriteBatch)) {
+        atlas_pinned_frame();
+        if (sFrameCount % 600 == 0) {
+            if (sHudBatch) {
+                hud_batch_log();
+            }
+            if (sSpriteBatch) {
+                spr_batch_log();
+            }
+            if (sSpriteRunOn) {
+                sprite_run_log();
+            }
+        }
+    }
 #ifdef PORT_GFX_REFERENCE
     sRefActive = (sDiffEvery > 0 && sFrameCount % sDiffEvery == 0);
 #endif
@@ -12153,6 +13746,11 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     REF_CALL(refb_start_frame());
     sTracing = sFrameCount == sTraceFrame;
     read_switches();
+    gx_tex_frame();
+    gx_fx_frame();
+    if (UNLIKELY(sGxTexCheck)) {
+        gx_tex_check(sFrameCount);
+    }
     STALL_MARK("frame set-up: native maths hand-over", 0, 0);
     {
         // The buckets change threads only with the queue empty (see sRemote).
@@ -12167,6 +13765,7 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
             sRemote = remote;
         }
         native_remote_take();
+        gfx_governor_frame(); // P75 U3 (gfx_governor.inc)
     }
     if (UNLIKELY(sSplitRef)) {
         split_ref_frame(sFrameCount);
@@ -12240,6 +13839,9 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     track_flush();
     STALL_MARK("batch flush", 0, 0);
     flush_batch();
+    if (UNLIKELY(sGxFxOn)) {
+        gx_fx_frame_end(); // Graphics upgrades: the screen effects, when no HUD followed the scene
+    }
     if (UNLIKELY(sCensusOn > 0) && !sCensusSkip) {
         CENSUS_FRAME_END();
     }
@@ -12251,10 +13853,14 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     if (UNLIKELY(sIkeyOn)) {
         ikey_frame_end(); // DKR_INTERP60: the frame's verdict (gfx_interp.inc)
     }
+    if (sKartKit) {
+        gfxb_kit_flush(); // P77: the kit's slots written this frame, one cache flush (before the backend can submit)
+    }
     STALL_MARK("backend frame end", 0, 0);
     gfx_split_frame_end();
     walk_steps_end();
     walk_end();
+    plat_core0_set(PLAT_C0_WALK_WORKING, 0);
     STALL_MARK(NULL, 0, 0); // Not timed until the next frame starts
 #ifdef PORT_GFX_REFERENCE
     if (UNLIKELY(sRefActive)) {
