@@ -383,16 +383,25 @@ static char *base64(const unsigned char *data, unsigned int size, size_t *outLen
 }
 
 static void out_of_memory(char *result, size_t resultSize, const char *what, size_t bytes);
+static int json_fixed(StrBuf *sb, const char *text);
 
 static long post_comment(const BugReportConfig *config, const char *commentsPath, const char *text, char *result,
                          size_t resultSize) {
     StrBuf json = { 0 }, response = { 0 };
     char curlError[CURL_ERROR_SIZE];
     long status;
+    int fixed = json_fixed(&json, text);
 
-    sb_add(&json, "{\"body\":\"");
-    sb_add_json(&json, text);
-    sb_add(&json, "\"}");
+    for (;;) {
+        sb_add(&json, "{\"body\":\"");
+        sb_add_json(&json, text);
+        sb_add(&json, "\"}");
+        if (!json.failed || !fixed) {
+            break;
+        }
+        memset(&json, 0, sizeof(json)); // Too big for the kept buffers: the old way
+        fixed = 0;
+    }
     if (json.failed) {
         out_of_memory(result, resultSize, "comment JSON", json.capacity * 2);
         sb_free(&json);
@@ -460,6 +469,32 @@ typedef struct SendBuffers {
 
 static SendBuffers *sFixed; /* Kept once made */
 static int sUseFixed;
+
+/*
+ * DKR_SEND_JSON_FIXED (default 1, 0 = the old way; 2026-12-11): the JSON of the issue (its title and the whole report
+ * text) and of the comments that are not attachment parts is written in the kept send buffers (DKR_NET_FIXED; about
+ * 194 KB, idle until the attachments start), not in a string grown by doubling in the heap. With a full report text
+ * (up to 60000 bytes, more once escaped) that string needed one block of 64-128 KB, which the Old 3DS heap no longer
+ * has after a run: every end-of-run results send since run 100 (2026-12-07) stopped at "creating the issue" with
+ * "out of memory (issue JSON ...)" before any network request, while the start-up and button sends (short texts,
+ * or a fresh heap) went. A JSON too big for the buffers falls back to the old way.
+ */
+static int json_fixed(StrBuf *sb, const char *text) {
+#ifdef BUGREPORT_BREAK_ISSUE_JSON
+    (void) sb;
+    (void) text;
+    return 0; // Rule K6: grown in the heap, as before; bugreport_longrun_test part 5 must fail
+#else
+    if (sFixed == NULL || plat_switch("DKR_SEND_JSON_FIXED", 1) == 0) {
+        return 0;
+    }
+    if (text >= (const char *) sFixed && text < (const char *) sFixed + sizeof(SendBuffers)) {
+        return 0; // The text itself is in the buffers (never today): it would be written over
+    }
+    sb_fixed(sb, (char *) sFixed, sizeof(SendBuffers));
+    return 1;
+#endif
+}
 
 int bugreport_reserve_buffers(void) {
     if (sFixed == NULL) {
@@ -1057,13 +1092,23 @@ static int send_report(const BugReportConfig *config, const char *issue, const c
         progress("Creating the issue");
     }
     trace_step("creating the issue", NULL, 0, 0);
-    sb_add(&json, "{\"title\":\"");
-    sb_add_json(&json, title);
-    sb_add(&json, "\",\"body\":\"");
-    sb_add_json(&json, body);
-    sb_add(&json, "\",\"labels\":[\"");
-    sb_add_json(&json, config->label);
-    sb_add(&json, "\"]}");
+    {
+        int fixed = json_fixed(&json, body);
+        for (;;) {
+            sb_add(&json, "{\"title\":\"");
+            sb_add_json(&json, title);
+            sb_add(&json, "\",\"body\":\"");
+            sb_add_json(&json, body);
+            sb_add(&json, "\",\"labels\":[\"");
+            sb_add_json(&json, config->label);
+            sb_add(&json, "\"]}");
+            if (!json.failed || !fixed) {
+                break;
+            }
+            memset(&json, 0, sizeof(json)); // Too big for the kept buffers: the old way
+            fixed = 0;
+        }
+    }
     if (json.failed) {
         out_of_memory(result, resultSize, "issue JSON", json.capacity * 2);
         sb_free(&json);

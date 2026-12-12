@@ -40,7 +40,7 @@
 #define REPORT_LABEL "3ds-bug-report"
 /* Compressed size of all the files of one report; each 45 KB is one comment on the issue. */
 #define MAX_ATTACHMENT_BYTES (900 * 1024)
-#define MAX_FILES 18
+#define MAX_FILES 19 /* 18, plus last_send_error.txt (DKR_SEND_REASON) */
 /* DKR_NET_RESEND_BOOT: the files a results send lost, which the next start sends (bugreport.c bugreport_send_pending). */
 #define PENDING_PATH DATA_DIR "/send_pending.txt"
 
@@ -577,6 +577,59 @@ static void keep_pending(const ReportConfig *config, const Report *report) {
                            report->fileCount);
 }
 
+/*
+ * DKR_SEND_REASON (default 1, 2026-12-11): a failed send's one-line reason stays on the bottom screen (it was
+ * followed at once by "Saved as ...", so the reason was never seen) and is kept in last_send_error.txt, which the
+ * next send attaches and a whole send removes. No SD card pull is needed to learn why a send failed. A 401 or 403
+ * names the token in bugreport.txt (fine-grained tokens expire).
+ */
+#define LAST_ERROR_NAME "last_send_error.txt"
+#define LAST_ERROR_MAX (8 * 1024)
+
+static int send_reason_on(void) {
+    return plat_switch("DKR_SEND_REASON", 1) != 0;
+}
+
+/* A short hint for the reason, or "". */
+static const char *send_reason_hint(const char *reason) {
+    if (strstr(reason, "GitHub said 401") != NULL) {
+        return " (the token in bugreport.txt is wrong or expired)";
+    }
+    if (strstr(reason, "GitHub said 403") != NULL || strstr(reason, "GitHub said 404") != NULL) {
+        return " (the token in bugreport.txt can't write issues)";
+    }
+    return "";
+}
+
+/* Adds one line to last_send_error.txt (started again once it passes LAST_ERROR_MAX). */
+static void keep_last_error(const char *title, const char *reason, int status) {
+    struct stat st;
+    char when[32];
+    time_t now = time(NULL);
+    FILE *file;
+    const char *mode = stat(DATA_DIR "/" LAST_ERROR_NAME, &st) == 0 && st.st_size > LAST_ERROR_MAX ? "w" : "a";
+
+    strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", localtime(&now));
+    file = fopen(DATA_DIR "/" LAST_ERROR_NAME, mode);
+    if (file != NULL) {
+        fprintf(file, "%s %s %s: %s%s (heap free %lu KB, largest block %lu KB)\n", when,
+                status > 0 ? "partly sent" : "not sent", title, reason[0] != '\0' ? reason : "no reason given",
+                send_reason_hint(reason), heap_free_kb(), largest_block_kb());
+        fclose(file);
+    }
+}
+
+/* The earlier failures go with this send, once (the results report may already list the file). */
+static void attach_last_error(Report *report) {
+    int i;
+    for (i = 0; i < report->fileCount; i++) {
+        if (strcmp(report->files[i].name, LAST_ERROR_NAME) == 0) {
+            return;
+        }
+    }
+    add_file(report, LAST_ERROR_NAME);
+}
+
 /* Sets up the network, sends, and takes it down again. Returns 0 on success; result has the issue or the error. */
 static int send_report_to(const ReportConfig *config, const char *issue, Report *report, char *result,
                           size_t resultSize) {
@@ -596,9 +649,15 @@ static int send_report_to(const ReportConfig *config, const char *issue, Report 
         return -1;
     }
     send_setup(&send, config, report->keepPending);
+    if (send_reason_on()) {
+        attach_last_error(report);
+    }
     status = bugreport_send_to(&send, issue, report->title, report->body, report->files, report->fileCount,
                                MAX_ATTACHMENT_BYTES, show_progress, result, resultSize);
     net_3ds_end();
+    if (status == 0 && send_reason_on()) {
+        remove(DATA_DIR "/" LAST_ERROR_NAME); // It went with this whole send
+    }
     return status;
 }
 
@@ -634,7 +693,12 @@ static int send_and_show_to(const ReportConfig *config, const char *issue, Repor
             }
         }
         keep_pending(config, report);
-        sShow("Bug report: out of memory");
+        if (send_reason_on()) {
+            keep_last_error(report->title, result, -1);
+            sShow("Bug report not sent: out of memory for the report's text. Kept on SD for the next send.");
+        } else {
+            sShow("Bug report: out of memory");
+        }
         return -1;
     }
     status = send_report_to(config, issue, report, result, resultSize);
@@ -644,6 +708,19 @@ static int send_and_show_to(const ReportConfig *config, const char *issue, Repor
         snprintf(line, sizeof(line), port_text("Bug report sent: issue #%s"), number != NULL ? number + 1 : result);
         sShow(line);
         plat_log("bug report sent: %s", result);
+    } else if (send_reason_on()) {
+        // One line, shown last: the reason (and where the report is kept), never pushed off by a second line
+        char line[360];
+        if (status < 0) {
+            save_unsent(report, result);
+        }
+        keep_last_error(report->title, result, status);
+        snprintf(line, sizeof(line), "%s: %s%s. %s",
+                 port_text(status > 0 ? "Bug report partly sent" : "Bug report not sent"),
+                 result[0] != '\0' ? result : "no reason given", send_reason_hint(result),
+                 status < 0 ? "Kept on SD for the next send." : "The rest goes with the next send.");
+        sShow(line);
+        plat_log("%s", line);
     } else {
         char line[360];
         snprintf(line, sizeof(line), port_text("Bug report %s: %s"), port_text(status > 0 ? "partly sent" : "not sent"),

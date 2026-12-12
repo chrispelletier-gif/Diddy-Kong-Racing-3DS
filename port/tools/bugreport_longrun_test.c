@@ -20,6 +20,12 @@
  *      at the issue's request, 102 with no report text); the files grow by each run's rows in between. The "next start"
  *      makes three issues, oldest first, each with its own run's title and text, and sends every file whole at its
  *      size now to each; nothing is left listed (DKR_NET_PENDING_QUEUE).
+ *   5) Builds 4-9 (2026-12-05 on): no end-of-run results issue at all. A full report text (59000 bytes, quotes and
+ *      line breaks escaped) with no block of 32 KB or more from the first request: the issue's JSON (about 64 KB,
+ *      grown by doubling) was the one buffer no kept memory covered, so the send stopped with "out of memory (issue
+ *      JSON, 45056 bytes)" before any request. Now it is made in the kept send buffers (DKR_SEND_JSON_FIXED): the
+ *      issue is made and every file arrives whole.
+ * Rule K6: built with -DBUGREPORT_BREAK_ISSUE_JSON (the JSON grown in the heap, as before) part 5 must fail.
  * Rule K6: built with -DBUGREPORT_BREAK_QUEUE (one list, the newest send's) or -DBUGREPORT_BREAK_SIZE_NOW (the files
  * at their listed size) part 4 must fail.
  * Rule K6: built with -DBUGREPORT_BREAK_FIXED (each part's buffers taken the old way) part 1 must fail; with
@@ -345,7 +351,7 @@ int main(void) {
                                NULL, 32000 };
     BugReportFile files[FILES];
     char result[400], text[2048];
-    int i, status, failed = 0, part2 = 0, part3 = 0, part4 = 0;
+    int i, status, failed = 0, part2 = 0, part3 = 0, part4 = 0, part5 = 0;
     FILE *f;
 
     make_files();
@@ -564,11 +570,57 @@ int main(void) {
     }
     printf("%s\n", part4 ? "runs 101-103 sent at the next start: FAILED" : "runs 101-103 sent at the next start: ok");
 
+    // 5) A run's own send in the post-run heap from its first request (builds 4-9: no end-of-run results issue since
+    //    run 100; the boot and button sends, with small texts, went). The issue's text is a full one (the summary and
+    //    the log's end: 59000 bytes in lines), and no block of 32 KB or more is free while the issue is made.
+    printf("5) the issue made with a full report text, no block of 32 KB or more from the start:\n");
+    forget_arrivals();
+    memset(sArrivedBy, 0, sizeof(sArrivedBy)); // (part 4 freed their parts)
+    remove(pending);
+    make_files();
+    for (i = 0; i < FILES; i++) {
+        files[i].size = sSizes[i];
+    }
+    {
+        size_t length = 59000, k;
+        char *body = bugreport_body_take(&length);
+        if (body == NULL) {
+            printf("  no kept text buffer\n");
+            part5 = 1;
+        } else {
+            for (k = 0; k + 1 < length; k++) {
+                body[k] = k % 80 == 79 ? '\n' : (k % 80 == 3 ? '"' : (char) ('a' + k % 26)); // Lines, quotes
+            }
+            body[length - 1] = '\0';
+            sRefused = 0;
+            sLimit = 32 * 1024;
+            sArmed = 1;
+            sMade = 0;
+            sNextIssue = 301;
+            status = bugreport_send_to(&config, NULL, "run 104", body, files, FILES, 8u << 20, NULL, result,
+                                       sizeof(result));
+            sArmed = 0;
+            sLimit = LIMIT;
+            if (status != 0 || sMade != 1) {
+                printf("  the send returned %d (%d issues made): %s\n", status, sMade, result);
+                part5 = 1;
+            }
+            for (i = 0; i < FILES && sMade == 1; i++) {
+                part5 |= check_arrived(&sArrivedBy[0][i], i, "301");
+            }
+            printf("  (%lu allocations of 32 KB or more refused)\n", sRefused);
+            bugreport_body_give(body);
+        }
+        sNextIssue = 0;
+        sMade = 0;
+    }
+    printf("full report text in the post-run heap: %s\n", part5 ? "FAILED" : "ok");
+
     forget_arrivals();
     for (i = 0; i < FILES; i++) {
         remove(sPaths[i]);
     }
     remove(pending);
     remove(errors);
-    return failed | part2 | part3 | part4;
+    return failed | part2 | part3 | part4 | part5;
 }
