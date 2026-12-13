@@ -48,8 +48,9 @@
  *                                     8 Bench 31 (load time, race start and hub entry; was Bench 28), 9 Bench 29
  *                                     (draw cost), 10 Bench 32 (kart detail, lean), 11 the Confirm bench, 12 Bench
  *                                     33 (kart page, lean), 13 Bench 34 (audit frame, lean), 14 Bench 35 (Old
- *                                     3DS 3D, lean), 15 GPU freeze ladder 2); New 3DS: 16 the 3D bench, 17 the
- *                                     Intro line check, 18 the Texture pack test, 19 the Graphics upgrades; the
+ *                                     3DS 3D, lean), 15 Bench 36 (shaders, lean), 16 GPU freeze ladder 2); New
+ *                                     3DS: 17 the 3D bench, 18 the Intro line check, 19 the Texture pack test, 20
+ *                                     the Graphics upgrades; the
  *                                     Test run menu's buttons start them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
  * GPU benchmark's).
@@ -199,7 +200,7 @@ static const BenchConfig sBenchConfigs[] = {
  * is raced at its usual setting and, by itself, at its test setting; a switch can set up to five variables together,
  * and several switches can share a variable (one that the others need).
  */
-#define BENCH_SWITCH_VARS 6
+#define BENCH_SWITCH_VARS 8 // (6 until Bench 36's 3D shader row)
 typedef struct BenchSwitch {
     const char *name; // For the results: what the test setting does.
     const char *env[BENCH_SWITCH_VARS];
@@ -248,6 +249,9 @@ enum BenchBatch {
                        // Windmill Plains, lean; its own row list (sSwitchesAudit)
     BATCH_STEREO3D,    // 2026-12-10, Bench 35 (G5g; 34 is P87's): the Old 3DS in 3D, lean; since build 11 2D against
                        // the fast frame + walk culls, four lists and one (DKR_ONCE_JOIN); own rows (sSwitchesStereo3d)
+    BATCH_SHADERS,     // 2026-12-13, Bench 36 (P90): the sprite kit (DKR_SPRITE_KIT) and the shelved shaders with the
+                       // full program switch that passed the freeze ladder, 2D and 3D, lean; its own row list
+                       // (sSwitchesShaders)
     BATCH_FREEZE_LADDER, // 2026-12-10, GPU freeze ladder 2: the fixed full program switch (DKR_PROG_SWITCH 4 and 3),
                          // then each shelved shader on top of it, one lap each, safest first; its own row list
                          // (sSwitchesFreezeLadder). The last batch: its last row may lock the console
@@ -279,6 +283,7 @@ static const struct {
     { "Bench 33: kart page", 1 }, // (karts are drawn with the two-matrix shader, as the usual races)
     { "Bench 34: audit frame", 1 }, // (the same)
     { "Bench 35: Old 3DS 3D", 1 }, // (the same)
+    { "Bench 36: shaders", 1 }, // (the wave, slim track and sprite table shaders, each with the full switch)
     { "GPU freeze ladder 2", 1 }, // (every row is a shader that locked the console before, or its fix)
     { "3D bench", 0 }, // New 3DS
     { "Intro line check", 0 }, // New 3DS
@@ -878,6 +883,57 @@ static const BenchSwitch sSwitchesStereo3d[] = {
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
 /*
+ * Bench 36 (P90, 2026-12-13, proposals/3ds-o3ds-shaders-p90-plan.md): what the Old 3DS game core still gains from
+ * work moved off it, on Whale Bay, Jungle Falls and Windmill Plains, one full race a row and track, profiler lean.
+ * The PC count behind it: no vertex maths worth a shader is left on the game core (the walk's transform is 3% of it);
+ * what is left is a cost a record. So the rows are:
+ * (in the list's order, the check pair between 4 and 5)
+ *   1     the line to compare with: no audited frame (Bench 34: the profiler's audited frame is the Windmill Plains
+ *         hitch, and it costs the game core 1.3-1.6 ms there). Every row below turns it off too;
+ *   2     the sprite kit (DKR_SPRITE_KIT, gfx_rdp.c sprite_kit_tile): a sprite tile's two triangles written straight
+ *         into the batch. PC: the walk 2% shorter on Whale Bay, so about 0.15 ms: read its "sprite kit" log line and
+ *         the game core ms, and expect it inside a race's noise;
+ *   3, 4  the Old 3DS in 3D (Bench 35's best: the fast frame with walk culls), and the sprite kit in it;
+ *   5-7   the shelved shaders, raced for speed for the first time with the full program switch that passed the freeze
+ *         ladder (DKR_PROG_SWITCH=3; run 107 rows 5-7, one lap of Whale Bay each): the wave shader (the game no longer
+ *         works out wave heights: Whale Bay's game core is the row to read), the slim track shader (26 instructions
+ *         a vertex for 39: the GPU ms is the row to read) and the sprite table shader;
+ *   8     the wave shader in 3D. Last: no shader but the two-matrix one has drawn a 3D frame on the console.
+ * A shader row counts only when its shader drew and full switches were written (shaders_race_problem; the wave rows on
+ * Whale Bay only, the other tracks have no waves): "not tested: ..." otherwise.
+ * The check pair races Whale Bay once, one lap: chk "sprite kit" 0 wrong (every tile's corners, indices and state
+ * against the usual way's); its K6 break (one corner's u a 32nd off, once a race) 1 wrong or more.
+ * Its own list, as Bench 32's. No row changes a default.
+ */
+static const BenchSwitch sSwitchesShaders[] = {
+    { "no audited frame (the line to compare with)", { "DKR_WALK_AUDIT=0", NULL }, -1, 1, 1, 0, BATCH_SHADERS },
+    { "sprite kit: tiles written straight into the batch", { "DKR_SPRITE_KIT=1", "DKR_WALK_AUDIT=0", NULL }, -1, 1, 1,
+      0, BATCH_SHADERS },
+    { "3D: fast frame, walk culls (Bench 35's best)",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1", "DKR_WALK_AUDIT=0", NULL }, 0,
+      2, 1, 0, BATCH_SHADERS },
+    { "3D + sprite kit",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1", "DKR_WALK_AUDIT=0",
+        "DKR_SPRITE_KIT=1", NULL },
+      0, 2, 1, 0, BATCH_SHADERS },
+    { "sprite kit self-check (1 lap, chk: 0 wrong)", { "DKR_SPRITE_KIT_CHECK", "DKR_WALK_AUDIT=0", NULL }, 0, 1, 1, 1,
+      BATCH_SHADERS },
+    { "kit check broken on purpose (1 lap, K6)", { "DKR_SPRITE_KIT_CHECK", "DKR_WALK_AUDIT=0", NULL }, 0, 2, 1, 1,
+      BATCH_SHADERS },
+    { "wave shader, full switch", { "DKR_WAVE_SHADER=1", "DKR_PROG_SWITCH=3", "DKR_WALK_AUDIT=0", NULL }, -1, 1, 1, 0,
+      BATCH_SHADERS },
+    { "slim track shader, full switch",
+      { "DKR_TRACK_SLIM=1", "DKR_NATIVE_TRACK=1", "DKR_PROG_SWITCH=3", "DKR_WALK_AUDIT=0", NULL }, -1, 1, 1, 0,
+      BATCH_SHADERS },
+    { "sprite table shader, full switch", { "DKR_SPRITE_TABLE=2", "DKR_PROG_SWITCH=3", "DKR_WALK_AUDIT=0", NULL }, -1,
+      1, 1, 0, BATCH_SHADERS },
+    { "3D + wave shader, full switch",
+      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1", "DKR_WALK_AUDIT=0",
+        "DKR_WAVE_SHADER=1", "DKR_PROG_SWITCH=3", NULL },
+      0, 2, 1, 0, BATCH_SHADERS },
+    { NULL, { NULL }, 0, 0, 0, 0, 0 },
+};
+/*
  * GPU freeze ladder 2 (2026-12-10, proposals/3ds-o3ds-gpu-freeze-root.md; Test run > GPU freeze ladder 2, Old 3DS):
  * does the Old 3DS still lock when shader programs change in the middle of a frame, now that the cause of the slim
  * track's and the two-matrix shader's locks is known? Every lock of a full program switch (race 19 on 2faee86, run 57
@@ -947,10 +1003,11 @@ static const BenchSwitch sSwitchesFreezeLadder[] = {
  * program switches must have been written too (the DKR_PROG_SWITCH 3 and 4 rows), and the risks the row takes
  * (LADDER_RISK_*: a later row that shares one with a locked row is not raced, ladder_skip_locked). In the rows'
  * order. */
-enum { LADDER_FULL, LADDER_SLIM, LADDER_WAVES, LADDER_MTX2, LADDER_TABLE, LADDER_GS, LADDER_POINTS, LADDER_COUNTS };
+enum { LADDER_FULL, LADDER_SLIM, LADDER_WAVES, LADDER_MTX2, LADDER_TABLE, LADDER_GS, LADDER_POINTS, LADDER_KIT,
+       LADDER_COUNTS }; // (LADDER_KIT: Bench 36's sprite kit tiles)
 static const u8 sLadderCounters[LADDER_COUNTS] = {
     PLAT_COUNTER_PROG_FULL,   PLAT_COUNTER_PROG_SLIM,  PLAT_COUNTER_PROG_WAVES,       PLAT_COUNTER_PROG_MTX2,
-    PLAT_COUNTER_TABLE_DRAWS, PLAT_COUNTER_GS_BATCHES, PLAT_COUNTER_POINT_BATCHES_CPU,
+    PLAT_COUNTER_TABLE_DRAWS, PLAT_COUNTER_GS_BATCHES, PLAT_COUNTER_POINT_BATCHES_CPU, PLAT_COUNTER_SPRITE_KIT,
 };
 enum { LADDER_RISK_FULL = 1, LADDER_RISK_TWO_PROGS = 2, LADDER_RISK_POINTS = 4 };
 static const struct {
@@ -972,6 +1029,25 @@ static const struct {
     { LADDER_GS, GFX_SHADER_GS, 0, LADDER_RISK_POINTS, "sprite geometry shader" },                      // 12
 };
 _Static_assert(ARRAY_COUNT(sLadderProof) + 1 == ARRAY_COUNT(sSwitchesFreezeLadder), "a proof for each ladder row");
+/* What each Bench 36 row must have drawn for its race to count (shaders_race_problem), in the rows' order: the proof
+ * counter (-1 none), the shader whose hang marker is named, whether full program switches must have been written, and
+ * the only track the proof is asked on (0 any: the wave rows on Whale Bay). */
+static const struct {
+    s8 count, shader, full, track;
+    const char *what;
+} sShadersProof[] = {
+    { -1, -1, 0, 0, "" },                                        // 1 no audited frame
+    { LADDER_KIT, -1, 0, 0, "sprite kit" },                      // 2
+    { -1, -1, 0, 0, "" },                                        // 3 3D
+    { LADDER_KIT, -1, 0, 0, "sprite kit" },                      // 4
+    { LADDER_KIT, -1, 0, 0, "sprite kit" },                      // its check
+    { LADDER_KIT, -1, 0, 0, "sprite kit" },                      // its K6 break
+    { LADDER_WAVES, GFX_SHADER_WAVES, 1, 8, "wave shader" },     // 5
+    { LADDER_SLIM, GFX_SHADER_SLIM, 1, 0, "slim track shader" }, // 6
+    { LADDER_TABLE, GFX_SHADER_TABLE, 1, 0, "sprite table shader" }, // 7
+    { LADDER_WAVES, GFX_SHADER_WAVES, 1, 8, "wave shader" },     // 8
+};
+_Static_assert(ARRAY_COUNT(sShadersProof) + 1 == ARRAY_COUNT(sSwitchesShaders), "a proof for each Bench 36 row");
 /* A batch's row list: Bench 32's, Bench 33's, Bench 34's, Bench 35's, the Confirm bench's and the freeze ladder's
  * own, else the console's batch list. */
 static const BenchSwitch *batch_source(s32 batch) {
@@ -980,13 +1056,14 @@ static const BenchSwitch *batch_source(s32 batch) {
            : batch == BATCH_KART_PAGE && plat_old_3ds() ? sSwitchesKartPage
            : batch == BATCH_AUDIT && plat_old_3ds()     ? sSwitchesAudit
            : batch == BATCH_STEREO3D && plat_old_3ds()  ? sSwitchesStereo3d
+           : batch == BATCH_SHADERS && plat_old_3ds()   ? sSwitchesShaders
            : batch == BATCH_FREEZE_LADDER && plat_old_3ds() ? sSwitchesFreezeLadder
                                                         : BATCH_SOURCE;
 }
 /* Whether a batch's races are lean (the profiler's timing parts off): Bench 32 and the Confirm bench. */
 #define BATCH_LEAN(batch)                                                                                              \
     ((batch) == BATCH_KART_DETAIL || (batch) == BATCH_CONFIRM || (batch) == BATCH_KART_PAGE ||                         \
-     (batch) == BATCH_STEREO3D || (batch) == BATCH_AUDIT)
+     (batch) == BATCH_STEREO3D || (batch) == BATCH_AUDIT || (batch) == BATCH_SHADERS)
 #define BATCH_FIRST (plat_old_3ds() ? 1 : BATCH_O3DS_END)
 #define BATCH_END (plat_old_3ds() ? BATCH_O3DS_END : BATCH_COUNT)
 /* The switch bench's list, and its races a track: the usual settings, then each switch flipped. */
@@ -1076,7 +1153,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_RACE_START                       ? sRaceStartTracks
            : batch == BATCH_KART_DETAIL || batch == BATCH_KART_PAGE ? sKartDetailTracks
            : batch == BATCH_CONFIRM                          ? sConfirmTracks
-           : batch == BATCH_STEREO3D                         ? sStereo3dTracks
+           : batch == BATCH_STEREO3D || batch == BATCH_SHADERS ? sStereo3dTracks
            : batch == BATCH_DRAW_COST                        ? sDrawCostTracks
                                                              : sBatchTracks;
 }
@@ -1094,7 +1171,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_KART_DETAIL || batch == BATCH_KART_PAGE
                                 ? (s32) ARRAY_COUNT(sKartDetailTracks)
                             : batch == BATCH_CONFIRM                          ? (s32) ARRAY_COUNT(sConfirmTracks)
-                            : batch == BATCH_STEREO3D                         ? (s32) ARRAY_COUNT(sStereo3dTracks)
+                            : batch == BATCH_STEREO3D || batch == BATCH_SHADERS ? (s32) ARRAY_COUNT(sStereo3dTracks)
                             : batch == BATCH_DRAW_COST                        ? (s32) ARRAY_COUNT(sDrawCostTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
@@ -4884,7 +4961,7 @@ static const char *kit_race_problem(const char *outcome) {
     const char *file;
     if (!str_equal(outcome, "finished") || sMode != MODE_SWITCH ||
         (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM &&
-         sBatch != BATCH_KART_PAGE && sBatch != BATCH_STEREO3D && sBatch != BATCH_AUDIT) ||
+         sBatch != BATCH_KART_PAGE && sBatch != BATCH_STEREO3D && sBatch != BATCH_AUDIT && sBatch != BATCH_SHADERS) ||
         plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
         gPlatCounters[PLAT_COUNTER_KIT_KARTS] != sKitKartsStart) {
         return outcome;
@@ -4959,11 +5036,56 @@ static const char *ladder_race_problem(const char *outcome) {
     return outcome;
 }
 
+/*
+ * Bench 36 (P90): a row's race counts only when what it tests drew (as the freeze ladder's rows): a finished race whose
+ * proof counter (sShadersProof) did not move, or with no full program switch written where the row asks for them, is
+ * "not tested: ...", a problem, with the hang marker that left the shader off when there is one. The counts go to the
+ * log. No commas in the text: it is a cell of the results file.
+ */
+static const char *shaders_race_problem(const char *outcome) {
+    static char text[160];
+    u32 d[LADDER_COUNTS];
+    s32 c, config = sRaces[sNext].config;
+    if (sMode != MODE_SWITCH || !BENCH_BATCH || sBatch != BATCH_SHADERS) {
+        return outcome;
+    }
+    for (c = 0; c < LADDER_COUNTS; c++) {
+        d[c] = gPlatCounters[sLadderCounters[c]] - sLadderStart[c];
+    }
+    port_log("Bench 36: %s (%s): %u sprite kit tiles; %u full program switches; switches to the wave program %u, slim "
+             "track %u, two-matrix %u; %u sprite table draws",
+             config_name(config), outcome, (unsigned) d[LADDER_KIT], (unsigned) d[LADDER_FULL],
+             (unsigned) d[LADDER_WAVES], (unsigned) d[LADDER_SLIM], (unsigned) d[LADDER_MTX2],
+             (unsigned) d[LADDER_TABLE]);
+    if (!str_equal(outcome, "finished") || config < 1 || config > (s32) ARRAY_COUNT(sShadersProof) ||
+        sShadersProof[config - 1].count < 0 ||
+        (sShadersProof[config - 1].track != 0 && sShadersProof[config - 1].track != sRaces[sNext].track)) {
+        return outcome;
+    }
+    if (d[sShadersProof[config - 1].count] == 0) {
+        const char *file =
+            sShadersProof[config - 1].shader >= 0 ? gfxb_shader_left_off(sShadersProof[config - 1].shader) : NULL;
+        if (file != NULL) {
+            plat_snprintf(text, sizeof(text), "not tested: %s left off by %s (the console locked with it before)",
+                          sShadersProof[config - 1].what, file);
+        } else {
+            plat_snprintf(text, sizeof(text), "not tested: the %s drew nothing", sShadersProof[config - 1].what);
+        }
+        return text;
+    }
+    if (sShadersProof[config - 1].full && d[LADDER_FULL] == 0) {
+        plat_snprintf(text, sizeof(text), "not tested: no full program switch was written");
+        return text;
+    }
+    return outcome;
+}
+
 static void end_race(const char *outcome, s32 position) {
     prof_window_read(PROF_WINDOW_SESSION, &sRaceStats);
     outcome = kit_race_problem(outcome);
     outcome = page_race_problem(outcome);
     outcome = ladder_race_problem(outcome);
+    outcome = shaders_race_problem(outcome);
     port_hover_float_report(); /* (its check goes in this race's chk cells) */
     sOutcome = outcome;
     record_result(outcome, position, sPhase == PHASE_RACING ? &sRaceStats : NULL);

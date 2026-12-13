@@ -1690,6 +1690,8 @@ static s32 sHudBatch;       // P80 H: DKR_HUD_BATCH (draw_rect, hud_batch_rect)
 static s32 sHudBatchCheck;  // DKR_HUD_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteBatch;      // P80 E: DKR_SPRITE_BATCH (native_sprite_free, spr_batch_begin)
 static s32 sSpriteBatchCheck; // DKR_SPRITE_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sSpriteKit;         // P90: DKR_SPRITE_KIT (sprite_kit_tile)
+static s32 sSpriteKitCheck;    // DKR_SPRITE_KIT_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteRunOn;       // P80 S: DKR_SPRITE_RUN (or its check): the walk draws a sprite's run as one
 static s32 sSpriteRunCheck;    // DKR_SPRITE_RUN_CHECK: 1 checks, 2 broken on purpose (rule K6)
 
@@ -3413,6 +3415,15 @@ static COLD void read_switches_now(void) {
 #endif
     // P80 S: a sprite's tiles drawn as one (the game writes them as one record with the same switch, obj_asm.c). Off
     // until Bench 27 has raced it.
+    // P90: a sprite tile's corners written straight into the batch (sprite_kit_tile). Off until Bench 36 has raced
+    // it.
+    sSpriteKit = plat_switch("DKR_SPRITE_KIT", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sSpriteKitCheck = plat_switch("DKR_SPRITE_KIT_CHECK", 0); // 2: broken on purpose (sprite_kit_checked)
+    if (sSpriteKitCheck != 0) {
+        sSpriteKit = 1;
+    }
+#endif
     sSpriteRunOn = plat_switch("DKR_SPRITE_RUN", 0) != 0;
 #if PLAT_DEBUG_TOOLS
     sSpriteRunCheck = plat_switch("DKR_SPRITE_RUN_CHECK", 0); // 2: broken on purpose (sprite_run_checked)
@@ -7776,6 +7787,229 @@ static NOINLINE s32 sprite_table_try(const Triangle *tris, s32 count, s32 textur
     return TRUE;
 }
 
+/*
+ * P90 (DKR_SPRITE_KIT, proposals/3ds-o3ds-shaders-p90-plan.md): a sprite tile's two triangles written straight into
+ * the batch. On an Old 3DS every triangle the walk still works out itself is a sprite tile (bananas, balloons, trees,
+ * particles, wheels: about 50 a frame), and each went through draw_triangles_impl, the routine for any triangle list:
+ * a second copy of the state, the texture and atlas choices, the shared corner table cleared and searched, the off
+ * screen test and then the same test again per triangle. This is that routine for the one case a tile is (textured
+ * by one texture, the material's axes ready, none of the tracing, audit, atlas or reference paths):
+ * the same tests in the same order and the same sums for every corner, so the batch gets the same corners, indices
+ * and state. Anything else returns FALSE with nothing done and the tile goes the usual way.
+ * Kept out of the hot stretch (no HOT): the hot span has no room (hot_size.py), and what matters here is that the
+ * tile's whole path is these few lines.
+ * DKR_SPRITE_KIT_CHECK=1 (test builds): each tile is drawn the usual way first, its corners and state kept and taken
+ * back out of the batch, then this way, and the two compared ("sprite kit" chk cell). =2 (rule K6): one tile's
+ * second corner gets its texture coordinate moved a texel, once in each race.
+ */
+#define SKIT_TRIS 4
+static unsigned long sSkitStats[6]; // Tiles drawn by the kit, left to the usual way, checked, wrong, not comparable
+static u32 sSkitBreakEpoch = ~0u;
+static u32 sSkitShown;
+
+static NOINLINE s32 sprite_kit_tile(const NMat *mat, const RspVertex *V, const Triangle *tris, s32 count, s32 breakIt) {
+    GfxDrawState state;
+    Viewport vp;
+    const TexAxis *au = &mat->axes[0], *av = &mat->axes[1];
+    u32 keys[SKIT_TRIS * 3], foldAnd = sFoldAnd, foldOr = sFoldOr, all = 0x1F;
+    u16 made[SKIT_TRIS * 3];
+    u8 slot[SKIT_TRIS * 3];
+    s32 i, k, n = 0, fog = mat->fog, drawn = 0;
+    u8 batchedKey = 0xFF, frontCull = g.vpScale[0] < 0.0f ? 2 : 1;
+    float keepSign;
+
+    if (count > SKIT_TRIS || !mat->axReady || sTriState.textures[0] == NULL || sTriState.textures[1] != NULL ||
+        !sWalkLean || sSprPinned || (sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1)) ||
+        UNLIKELY(sAuditFrame) || UNLIKELY(sTracing) || UNLIKELY(sSprCheckOn) || REF_ACTIVE()) {
+        return FALSE;
+    }
+    for (i = 0; i < count; i++) {
+        const u8 *idx = &tris[i].verticesArray[1];
+        if (idx[0] >= MAX_VERTICES || idx[1] >= MAX_VERTICES || idx[2] >= MAX_VERTICES) {
+            return FALSE;
+        }
+    }
+    sObjTris[sDrawObj] += count;
+    if (fog && UNLIKELY(sFogSkip) && !g.combinerShadeAlpha) {
+        fog = FALSE; // P60 C, as draw_triangles_impl
+    }
+    viewport_init(&vp);
+    keepSign = (vp.scaleX * vp.scaleY < 0.0f) != (frontCull == 2) ? -1.0f : 1.0f;
+    state = sTriState;
+    state.flat = 0;
+    sBatchGeneration++;
+    for (i = 0; i < count; i++) {
+        const Triangle *t = &tris[i];
+        const u8 *idx = &t->verticesArray[1];
+        TexCoords uv[3];
+        u32 c0 = vertex_outcode(&V[idx[0]], &vp), c1 = vertex_outcode(&V[idx[1]], &vp),
+            c2 = vertex_outcode(&V[idx[2]], &vp);
+        u8 batchKey, flat = 0;
+        u16 *out;
+        if (sSprFlat) {
+            // Drawn flat on the screen (a menu's or the HUD's sprite), as draw_triangles_impl decides it
+            u8 flat0 = V[idx[0]].flat, flat1 = V[idx[1]].flat, flat2 = V[idx[2]].flat;
+            flat = (flat0 && flat1 && flat2) ? (flat0 | flat1 | flat2) : 0;
+            if (flat == 1 && !flat_triangle_spans_screen(V, idx, &vp)) {
+                flat = GFX_FLAT_PLACED;
+            }
+        }
+        all &= c0 & c1 & c2;
+        if (!flat && (c0 & c1 & c2) != 0) {
+            sWalkRejectedTris++;
+            continue;
+        }
+        state.flat = flat;
+        state.cullMode = (t->flags & BACKFACE_DRAW) ? 0 : frontCull;
+        if (sCpuCull && state.cullMode != 0 && !flat) {
+            s32 face = face_test(&V[idx[0]], &V[idx[1]], &V[idx[2]], keepSign);
+            if (face == FACE_AWAY) {
+                continue;
+            }
+            if (face == FACE_FRONT) {
+                state.cullMode = 0;
+            }
+        }
+        batchKey = state.cullMode | (flat << 2);
+        if (batchKey == batchedKey && sBatchCount > 0 && batch_has_room()) {
+            out = &sBatchIndices[sBatchCount++ * 3];
+        } else {
+            u32 generation = sBatchGeneration;
+            out = batch_triangle(&state);
+            batchedKey = batchKey;
+            if (sBatchGeneration != generation) {
+                n = 0; // The batch was flushed: its corners are gone
+            }
+        }
+        drawn++;
+        uv[0] = t->uv0;
+        uv[1] = t->uv1;
+        uv[2] = t->uv2;
+        for (k = 0; k < 3; k++) {
+            u32 key = uv[k].texCoords;
+            const RspVertex *in = &V[idx[k]];
+            GfxVertex *v;
+            u32 rgba;
+            s32 q;
+            for (q = 0; q < n; q++) {
+                if (slot[q] == idx[k] && keys[q] == key) {
+                    break;
+                }
+            }
+            if (q < n) {
+                out[k] = made[q];
+                continue;
+            }
+            slot[n] = idx[k];
+            keys[n] = key;
+            made[n] = out[k] = (u16) sBatchVertices++;
+            v = &sBatchVerts[made[n]];
+            n++;
+            v->x = in->x * vp.scaleX + in->w * vp.transX;
+            v->y = in->y * vp.scaleY + in->w * vp.transY;
+            v->z = in->z;
+            v->w = in->w;
+            rgba = (in->rgba & foldAnd) | foldOr;
+            if (fog) {
+                rgba = (rgba & 0x00FFFFFFu) | (in->fogFlat << 24);
+            }
+            __builtin_memcpy(&v->r, &rgba, 4);
+            v->u0 = tex_axis_coord(au, uv[k].u);
+            v->v0 = tex_axis_coord(av, uv[k].v);
+#if PLAT_DEBUG_TOOLS
+            if (UNLIKELY(breakIt) && n == 2) { // (The second corner made)
+                v->u0 += 1.0f / 32.0f; // Rule K6: the check broken on purpose
+            }
+#endif
+        }
+    }
+    (void) breakIt;
+    if (drawn == 0 && all != 0 && sWalkReject && !sSprFlat) {
+        sWalkRejected++; // As command_off_screen counts a tile wholly past one edge
+    }
+    gPlatCounters[PLAT_COUNTER_SPRITE_KIT]++; // (Never cleared: port_autorun.c takes a race's difference)
+    return TRUE;
+}
+
+#if PLAT_DEBUG_TOOLS
+static NOINLINE HOT void draw_record_triangles(const RspVertex *verts, s32 flatBits, const Triangle *tris, s32 count,
+                                           s32 textured);
+/* DKR_SPRITE_KIT_CHECK: the tile the usual way, taken back out of the batch, then by the kit; corners, indices and
+ * state compared. Returns whether the kit drew it (else the usual way has, as without the check). */
+static NOINLINE COLD s32 sprite_kit_checked(NMat *mat, const Triangle *tris, s32 count, s32 textured) {
+    static GfxVertex oldV[SKIT_TRIS * 3];
+    GfxDrawState oldState;
+    s32 oldCount, i, wrong = 0, breakIt = FALSE;
+    u32 flushes, rejTris = sWalkRejectedTris, rej = sWalkRejected, rejTrisOld, rejOld;
+    unsigned long objTris = sObjTris[sDrawObj];
+    flush_batch();
+    flushes = sCpuFlushes;
+    sPresetAxes = mat->axReady ? mat->axes : NULL;
+    draw_record_triangles(sSprVerts, (s32) sSprFlat, tris, count, textured);
+    sPresetAxes = NULL;
+    oldCount = sBatchCount;
+    if (sCpuFlushes != flushes || oldCount > SKIT_TRIS) {
+        sSkitStats[4]++; // (Flushed or held meanwhile: nothing to compare; the tile is drawn)
+        return TRUE;
+    }
+    for (i = 0; i < oldCount * 3; i++) {
+        oldV[i] = sBatchVerts[sBatchIndices[i]];
+    }
+    oldState = sBatchState;
+    rejTrisOld = sWalkRejectedTris - rejTris;
+    rejOld = sWalkRejected - rej;
+    sBatchCount = 0; // The usual way's corners taken back out, and its counts
+    sBatchVertices = 0;
+    sWalkRejectedTris = rejTris;
+    sWalkRejected = rej;
+    sObjTris[sDrawObj] = objTris;
+    if (sSpriteKitCheck == 2 && sSkitBreakEpoch != plat_checks_epoch() && oldCount > 0) {
+        breakIt = TRUE;
+    }
+    if (!sprite_kit_tile(mat, sSprVerts, tris, count, breakIt)) {
+        sSkitStats[1]++;
+        draw_record_triangles(sSprVerts, (s32) sSprFlat, tris, count, textured); // (Not the kit's: as without it)
+        return TRUE;
+    }
+    sSkitStats[0]++;
+    if (breakIt) {
+        sSkitBreakEpoch = plat_checks_epoch();
+    }
+    if (sCpuFlushes != flushes || sBatchCount != oldCount || sWalkRejectedTris - rejTris != rejTrisOld ||
+        sWalkRejected - rej != rejOld || (oldCount > 0 && !draw_states_equal(&oldState, &sBatchState))) {
+        wrong = TRUE;
+    } else {
+        for (i = 0; i < oldCount * 3 && !wrong; i++) {
+            const GfxVertex *a = &oldV[i], *b = &sBatchVerts[sBatchIndices[i]];
+            u32 ca, cb;
+            __builtin_memcpy(&ca, &a->r, 4);
+            __builtin_memcpy(&cb, &b->r, 4);
+            wrong = a->x != b->x || a->y != b->y || a->z != b->z || a->w != b->w || ca != cb || a->u0 != b->u0 ||
+                    a->v0 != b->v0;
+        }
+    }
+    sSkitStats[2]++;
+    sSkitStats[3] += (unsigned long) wrong;
+    plat_check_report("sprite kit", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sSkitShown < 5 && !breakIt) {
+        sSkitShown++;
+        plat_log("sprite kit check: a tile of %d triangles differs from the usual way's, frame %d, kind %d",
+                 (int) count, (int) sFrameCount, (int) sDrawKind);
+    }
+    return TRUE;
+}
+#endif
+
+static COLD void sprite_kit_log(void) {
+    if ((sSkitStats[0] | sSkitStats[1]) != 0) {
+        plat_log("sprite kit (DKR_SPRITE_KIT): %lu tiles written by the kit, %lu the usual way; check%s %lu compared, "
+                 "%lu wrong, %lu not comparable (600 frames)",
+                 sSkitStats[0], sSkitStats[1], sSpriteKitCheck == 2 ? " (broken on purpose, K6)" : "", sSkitStats[2],
+                 sSkitStats[3], sSkitStats[4]);
+        __builtin_memset(sSkitStats, 0, sizeof(sSkitStats));
+    }
+}
+
 /* A sprite tile: the vertices it loads go where the frame's appending load would have put them, and the tiles after
  * it that load none (four of five) use them again. Returns FALSE (nothing done) for a tile that loads none with no
  * load of this frame's kept. */
@@ -7822,6 +8056,23 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
     nmat_state(mat, &sTriState, textured);
     sTriStateValid = TRUE;
     BC(bc_sprite_tile(&sTriState, tris, count, textured));
+    if (sSpriteKit && textured && !sSpriteBatch && !sSpriteTable && !sSpriteGs) {
+        // P90: the tile's corners straight into the batch
+#if PLAT_DEBUG_TOOLS
+        if (UNLIKELY(sSpriteKitCheck)) {
+            if (!mat->axReady) {
+                native_preset_axes(mat, textured);
+            }
+            (void) sprite_kit_checked(mat, tris, count, textured);
+            goto kit_done;
+        }
+#endif
+        if (sprite_kit_tile(mat, sSprVerts, tris, count, FALSE)) {
+            sSkitStats[0]++;
+            goto kit_done;
+        }
+        sSkitStats[1]++;
+    }
     native_preset_axes(mat, textured);
     ws = walk_step(WS_SPR_TRIS);
     if (UNLIKELY(sSpriteBatch) && !sSpriteTable && !sSpriteGs &&
@@ -7847,6 +8098,7 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
         }
     }
     walk_step(ws);
+kit_done:
     sPresetAxes = NULL;
     g.vertexIndex = 0;
     g.tiles[0] = t0;
@@ -13728,6 +13980,9 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
         bc_frame();
     }
 #endif
+    if (UNLIKELY(sSpriteKit) && sFrameCount % 600 == 0) {
+        sprite_kit_log();
+    }
     if (UNLIKELY(sHudBatch | sSpriteBatch)) {
         atlas_pinned_frame();
         if (sFrameCount % 600 == 0) {

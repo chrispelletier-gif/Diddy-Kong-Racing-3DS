@@ -502,6 +502,7 @@ enum PlatCounter {
     PLAT_COUNTER_KIT_PAGED,      /* Karts drawn with their texture page (DKR_KART_PAGE), */
     PLAT_COUNTER_KIT_PAGE_NOMEM, /* pages not made for want of memory, */
     PLAT_COUNTER_KIT_PAGE_EMPTY, /* and karts with no batch a page can hold. */
+    PLAT_COUNTER_SPRITE_KIT,     /* P90: sprite tiles the sprite kit wrote (DKR_SPRITE_KIT); Bench 36's proof. */
     PLAT_COUNTER_COUNT
 };
 extern volatile unsigned int gPlatCounters[PLAT_COUNTER_COUNT];
