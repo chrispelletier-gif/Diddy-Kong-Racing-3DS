@@ -828,8 +828,9 @@ def check_kart(head, rec, out_dir, page=False):
     return ok, lines
 
 
-# (DKR_STEREO_FAST 0 said: build 11 makes the fast frame the Old 3DS default)
-ONCE_3D = {"REPLAY_OLD3DS": "1", "DKR_STEREO3D": "2", "DKR_STEREO_ONCE": "1", "DKR_STEREO_FAST": "0"}
+# (DKR_STEREO_FAST 0 and DKR_ONCE_JOIN 0 said: builds 11 and 12 make the fast frame and one list the Old 3DS defaults)
+ONCE_3D = {"REPLAY_OLD3DS": "1", "DKR_STEREO3D": "2", "DKR_STEREO_ONCE": "1", "DKR_STEREO_FAST": "0",
+           "DKR_ONCE_JOIN": "0"}
 ONCE_FAST = {"DKR_STEREO_FAST": "1"}  # DKR_RAW_ONCE, DKR_KC_ONCE, DKR_STEREO_LEAN and DKR_STEREO_NEAR together
 EYE_UNIFORM = 0  # shader.v.pica / transform*.v.pica: "eye" is c0 in every program a 3D frame draws with
 MTX2_UNIFORMS = range(65, 69)  # transform2.v.pica's second matrix

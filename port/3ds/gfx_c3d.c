@@ -5647,7 +5647,7 @@ static void read_switches(void) {
     // Old 3DS default since build 11 (owner's OK 2026-12-13), with frames made once (the "stereoonce" setting's Old
     // 3DS default, plat_stereo_once_setting) and the walk's culls in 3D (DKR_STEREO_CULL): Bench 35 run 110 (#715)
     // held a 1% low of 29.6 fps on Whale Bay and Jungle Falls (each eye drawn: 19.3 on Whale Bay); Windmill Plains
-    // 20.7, for which DKR_ONCE_JOIN waits on its bench. DKR_STEREO_FAST=0 with DKR_STEREO_ONCE=0 and DKR_STEREO_CULL=0
+    // 20.7 (run 112: still short at high racer triangle counts, with DKR_ONCE_JOIN too). DKR_STEREO_FAST=0 with DKR_STEREO_ONCE=0 and DKR_STEREO_CULL=0
     // is the 3D of 0.3. The New 3DS's 3D is as it was.
     {
         const int fast = plat_switch("DKR_STEREO_FAST", plat_old_3ds()) != 0;
@@ -5655,7 +5655,10 @@ static void read_switches(void) {
         sStereoLean = plat_switch("DKR_STEREO_LEAN", fast) != 0;
         sNearFast = plat_switch("DKR_STEREO_NEAR", fast) != 0;
     }
-    sOnceJoin = plat_switch("DKR_ONCE_JOIN", 0); // (build 11; default 0 until the Old 3DS 3D bench has raced it)
+    // Old 3DS default since build 12 (owner's OK 2026-12-13): Bench 35 run 112 (#723), Whale Bay GPU 6-8 ms less and
+    // core 1 1-4 ms more, 1% low 29.6 either way, hitches 1 and 4 against 3 and 4; Jungle Falls hitches 2 and 1
+    // against 4 and 5. 0 is the four lists. It only acts on 3D frames made once, so the New 3DS's default stays 0.
+    sOnceJoin = plat_switch("DKR_ONCE_JOIN", plat_old_3ds());
 #ifdef PICA_ALL
     // Off in the PICA_ALL build (user 2026-11-06): test run #430 (4x, 800 pixels) spent 80-100% of its frames at the
     // low resolution after only 0-6 slow anti-aliased frames in 600, the doubled holds keeping it there.

@@ -250,8 +250,9 @@ controls) work there, as do these renderer switches:
   (`DKR_STEREO_FAST`: `DKR_RAW_ONCE` raw words, `DKR_KC_ONCE` kart chunks, `DKR_STEREO_LEAN` the lean draw,
   `DKR_STEREO_NEAR` auto convergence noting only vertices that can change it), and the walk culls back faces with a
   both-eyes test (`DKR_STEREO_CULL`). All three at 0 is the 3D of 0.3 (every draw sent for each eye). The New 3DS's 3D
-  is as it was. `DKR_ONCE_JOIN=1` (default 0, awaiting its bench) hands the frame to the GPU as one command list
-  instead of four; `=2` is its check broken on purpose (the right eye's target and offset left out, rule K6).
+  is as it was. `DKR_ONCE_JOIN` (Old 3DS default 1 since build 12, Bench 35 run 112 #723; 0 for four lists) hands
+  the frame to the GPU as one command list instead of four; `=2` is its check broken on purpose (the right eye's
+  target and offset left out, rule K6).
 - `DKR_SPLIT_REF=1` (roadmap P63, off by default: the walk's opaque buckets go to the two-core renderer's backend by
   pointer instead of being copied into its queue; the bucket takes a fresh block from a pool of
   `DKR_SPLIT_REF_BLOCKS` (default 16, ~29 KB each) and gets the old one back once the backend has drawn it; with no
