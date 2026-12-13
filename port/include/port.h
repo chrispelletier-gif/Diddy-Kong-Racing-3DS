@@ -86,7 +86,8 @@ void port_rom_unlock(void);
 void port_rom_trim(void);
 s32 port_rom_trim_level(void);
 u32 port_rom_prefix(void);
-void port_rom_trim_stats(u32 *keptBytes, u32 *sdReads, u32 *sdBytes, u32 *checkWrong, u32 *checkBytes);
+void port_rom_trim_stats(u32 *keptBytes, u32 *sdReads, u32 *sdBytes, u32 *checkWrong, u32 *checkBytes,
+                         u32 *fileReads);
 u32 port_assets_lut_start(void);
 u32 port_assets_lut_end(void);
 

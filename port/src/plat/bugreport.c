@@ -963,7 +963,7 @@ static int post_file(const BugReportConfig *config, const char *commentsPath, co
 #define PENDING_TRIES 3
 static char sIssueNumber[32]; /* The issue this send made or added to ("" if none yet) */
 static int sPendingTries;     /* The tries of the pending list being sent (bugreport_send_pending) */
-#define LOST_MAX 20 /* MAX_FILES of a 3DS report is 18 */
+#define LOST_MAX 20 /* MAX_FILES of a 3DS report is 20 */
 static unsigned char sLost[LOST_MAX]; /* send_report: the files not sent */
 
 /*

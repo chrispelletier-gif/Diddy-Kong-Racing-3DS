@@ -268,14 +268,18 @@ void port_load_frame_done(void) {
         port_rom_trim(); // P88 DKR_ROM_TRIM: once the DSP voices hold every sample (os_pi.c)
         plat_log_memory("after the load");
         if (port_rom_trim_level() != 0) {
-            u32 kept, sdReads, sdBytes, wrong, checked;
-            port_rom_trim_stats(&kept, &sdReads, &sdBytes, &wrong, &checked);
-            char check[64];
+            static u32 sFileReadsBefore;
+            u32 kept, sdReads, sdBytes, wrong, checked, fileReads;
+            port_rom_trim_stats(&kept, &sdReads, &sdBytes, &wrong, &checked, &fileReads);
+            char check[112];
             check[0] = '\0';
             if (checked != 0) {
-                plat_snprintf(check, sizeof(check), "; check: %lu %s, %lu KB checked", (unsigned long) wrong,
-                              wrong ? "WRONG" : "wrong", (unsigned long) (checked / 1024));
+                // The card reads this load made for the check and dropped bytes (DKR_ROM_FILE_WINDOW, #720)
+                plat_snprintf(check, sizeof(check), "; check: %lu %s, %lu KB checked; %lu card reads this load",
+                              (unsigned long) wrong, wrong ? "WRONG" : "wrong", (unsigned long) (checked / 1024),
+                              (unsigned long) (fileReads - sFileReadsBefore));
             }
+            sFileReadsBefore = fileReads;
             plat_log(
                 "ROM after the load: %lu KB kept (trim %d), %lu reads of dropped bytes from the SD card (%lu KB)%s",
                 (unsigned long) (kept / 1024), (int) port_rom_trim_level(), (unsigned long) sdReads,

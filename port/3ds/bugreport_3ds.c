@@ -40,7 +40,7 @@
 #define REPORT_LABEL "3ds-bug-report"
 /* Compressed size of all the files of one report; each 45 KB is one comment on the issue. */
 #define MAX_ATTACHMENT_BYTES (900 * 1024)
-#define MAX_FILES 19 /* 18, plus last_send_error.txt (DKR_SEND_REASON) */
+#define MAX_FILES 20 /* 18, plus last_send_error.txt (DKR_SEND_REASON) and memtest_log.txt */
 /* DKR_NET_RESEND_BOOT: the files a results send lost, which the next start sends (bugreport.c bugreport_send_pending). */
 #define PENDING_PATH DATA_DIR "/send_pending.txt"
 
@@ -1289,6 +1289,7 @@ static int send_results_report(const ReportConfig *config, const char *issue, co
     add_file(&report, "send_errors.txt"); // Every failed send so far, with where it stopped (bugreport.c)
     add_file(&report, "env.txt");
     add_file(&report, "settings.txt");
+    add_file(&report, "memtest_log.txt"); // The Memory saver test's settings at each start (main_3ds.c memtest_note)
     {
         // The flight recorder's last half minute (the end of the last race), and its hitch counts since start-up.
         static RecState sRecording;

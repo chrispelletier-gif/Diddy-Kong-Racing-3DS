@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "dim_3ds.h"
 #include "menu_3ds.h"
@@ -233,11 +234,29 @@ static void memtest_path(char *out, size_t size) {
     snprintf(out, size, "%s/memtest_armed.txt", plat_data_dir());
 }
 
+/* Build 11 #720: the test's lines (its settings at each start) also go in memtest_log.txt, which the results report
+ * attaches: the log's tail sent with a long quick test no longer reaches back to the start-up line. Started again
+ * when the test is armed. */
+static void memtest_note(int fresh, const char *line) {
+    char path[256];
+    FILE *file;
+    plat_log("%s", line);
+    snprintf(path, sizeof(path), "%s/memtest_log.txt", plat_data_dir());
+    file = fopen(path, fresh ? "w" : "a");
+    if (file != NULL) {
+        time_t now = time(NULL);
+        char when[32];
+        strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", localtime(&now));
+        fprintf(file, "%s %s\n", when, line);
+        fclose(file);
+    }
+}
+
 void memtest_arm(void) {
     char path[256];
     memtest_path(path, sizeof(path));
     plat_save_file(path, "1\n", 2);
-    plat_log("Memory saver test: armed by the Test run button, runs at the next start");
+    memtest_note(1, "Memory saver test: armed by the Test run button, runs at the next start");
 }
 
 void port_autorun_request(long start);
@@ -264,7 +283,8 @@ static void memtest_boot(void) {
         resumes = atoi(text + 7) + 1;
         if (!resume || resumes > 3 || !port_autorun_enabled()) {
             remove(path);
-            plat_log("Memory saver test: %s", resumes > 3 ? "settings dropped after 3 resumed starts" : "over");
+            memtest_note(0, resumes > 3 ? "Memory saver test: settings dropped after 3 resumed starts"
+                                        : "Memory saver test: over");
             return;
         }
     }
@@ -282,11 +302,24 @@ static void memtest_boot(void) {
     plat_override_switch("DKR_HEAP_CENSUS", 1);
     plat_override_switch("DKR_HEAP_CENSUS_CHECK", 1);
     if (resumes > 0) {
-        plat_log("Memory saver test: pool 4096 KB, ROM trim 2, checks on; the quick test carries on (start %d)",
-                 resumes + 1);
+        char line[160];
+        snprintf(line, sizeof(line),
+                 "Memory saver test: pool 4096 KB, ROM trim 2, checks on (ROM check %s, file windows %d); the quick "
+                 "test carries on (start %d)",
+                 plat_switch("DKR_ROM_CHECK_MEM", 1) ? "in memory" : "against the SD card",
+                 plat_switch("DKR_ROM_FILE_WINDOW", 4), resumes + 1);
+        memtest_note(0, line);
         return;
     }
-    plat_log("Memory saver test: pool 4096 KB, ROM trim 2, checks on; the quick test starts at the title");
+    {
+        char line[160];
+        snprintf(line, sizeof(line),
+                 "Memory saver test: pool 4096 KB, ROM trim 2, checks on (ROM check %s, file windows %d); the quick "
+                 "test starts at the title",
+                 plat_switch("DKR_ROM_CHECK_MEM", 1) ? "in memory" : "against the SD card",
+                 plat_switch("DKR_ROM_FILE_WINDOW", 4));
+        memtest_note(0, line);
+    }
     port_autorun_request(3);
 }
 

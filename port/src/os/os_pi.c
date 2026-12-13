@@ -39,6 +39,40 @@ static s32 sFileKeep;
 #define ROM_FILE_CHUNK 16384
 static u8 *sFileBuffer; // Taken with the lock (only with DKR_ROM_TRIM on), not in .bss
 static u32 sSdReads, sSdBytes, sCheckWrong, sCheckBytes;
+/* Build 11 #720 (DKR_ROM_FILE_WINDOW, default 4; 0 = one file read per ROM read, as build 11): with the check on,
+ * every ROM read the game makes was read again from the SD card, one seek and read each however small. A load makes
+ * thousands of small reads (tables, headers, a few bytes each), so EverFrost Peak's load took 13.7 s instead of 0.6 s
+ * and the menu loads stalled 5-12 s. 16 KB-aligned windows of the file are now kept, and a read inside one
+ * is copied from there: the next small read of the same area costs no card access. DKR_ROM_FILE_WINDOW is how many
+ * windows are kept (default 4, 64 KB; the least recently used one is read over), as a load reads from a few areas in
+ * turn (a host quick test: 1,111 card reads a load the old way, 337 with one window). The file never changes while
+ * the game runs, so a window can't go stale; its start and length are what make it right. sFileReads counts the
+ * card reads (the load line), so the next report shows how many a load made. */
+/* DKR_ROM_CHECK_MEM (default 1; 0 = against the file, through the windows): the check needs no card reads at all.
+ * At the trim, while the whole ROM is still in memory, each 4 KB block's hash is kept (12 KB for the 12 MB ROM). A
+ * read is then compared with its blocks made again from the pieces (rom_copy, as the read was), and each block so
+ * made is compared with its hash the first time it is used: what the game was served is checked against the ROM as
+ * it was before the trim, byte for byte, with no SD card access. DKR_ROM_TRIM_CHECK=2 (one piece 16 bytes off)
+ * still must report WRONG. */
+#define ROM_BLOCK 4096
+static u32 *sBlockHash;    // One per ROM_BLOCK of the untrimmed ROM, or NULL
+static u8 *sBlockSeen;     // A bit per block: its copy matched its hash once
+static u8 *sBlockBuffer;   // One block made from the pieces
+static u32 sBlockCount, sBlocksHashed;
+
+static u32 block_hash(const u8 *data, u32 size) {
+    u32 hash = 2166136261u, i;
+    for (i = 0; i < size; i++) {
+        hash = (hash ^ data[i]) * 16777619u;
+    }
+    return hash;
+}
+
+#define ROM_WINDOWS_MAX 8
+static s32 sFileWindow; // How many windows (DKR_ROM_FILE_WINDOW, 0 = none)
+static u8 *sWinData;    // sFileWindow windows of ROM_FILE_CHUNK bytes, taken with the lock
+static u32 sWinStart[ROM_WINDOWS_MAX], sWinLength[ROM_WINDOWS_MAX], sWinUsed[ROM_WINDOWS_MAX]; // Length 0: empty
+static u32 sWinClock, sFileReads;
 
 
 /* ROM offset of the asset lookup table for each version (see tools/dkr_assets_tool_extract.json). */
@@ -237,9 +271,12 @@ s32 port_rom_load(const char *path) {
         sTrimCheck = plat_switch("DKR_ROM_TRIM_CHECK", 0);
         sRomLock = plat_sem_create(1);
         sFileKeep = plat_switch("DKR_ROM_FILE_KEEP", 1) != 0;
+        sFileWindow = sFileKeep ? plat_switch("DKR_ROM_FILE_WINDOW", 4) : 0;
+        sFileWindow = sFileWindow < 0 ? 0 : sFileWindow > ROM_WINDOWS_MAX ? ROM_WINDOWS_MAX : sFileWindow;
         if (sFileKeep) {
             sFileBuffer = (u8 *) plat_malloc(ROM_FILE_CHUNK + 8);
             sFileKeep = sFileBuffer != NULL;
+            sFileWindow = sFileKeep ? sFileWindow : 0; // (The windows are taken at their first use)
             sFileLock = sFileKeep ? plat_sem_create(1) : NULL;
         }
     }
@@ -299,19 +336,89 @@ static void rom_order(u8 *buffer, u32 span) {
     }
 }
 
+/* DKR_ROM_FILE_WINDOW: n bytes of the file at romOffset (in the .z64 order) from the window, which is moved to the
+   16 KB-aligned span holding romOffset first if needed; n stops at the window's end. Hold sFileLock. Returns n, or 0
+   if the file couldn't be read there. */
+/* The windows, at their first use (none taken when nothing is read from the file). Hold sFileLock. */
+static void window_alloc(void) {
+    if (sFileWindow > 0 && sWinData == NULL) {
+        sWinData = (u8 *) plat_malloc((u32) sFileWindow * ROM_FILE_CHUNK);
+        if (sWinData == NULL) {
+            sFileWindow = 0; // No room: one read per ROM read, as build 11
+        }
+    }
+}
+
+static u32 window_take(u32 romOffset, const u8 **bytes, u32 size) {
+    u32 start = romOffset & ~(u32) (ROM_FILE_CHUNK - 1), n;
+    s32 i, w = -1;
+    u8 *data;
+
+    for (i = 0; i < sFileWindow; i++) {
+#ifdef ROM_WINDOW_BREAK
+        if (sWinLength[i] != 0) // Rule K6: any full window taken, wherever it is (reads from the wrong place)
+#else
+        if (sWinLength[i] != 0 && sWinStart[i] == start)
+#endif
+        {
+            w = i;
+            break;
+        }
+    }
+    if (w < 0) {
+        int got;
+        for (w = 0, i = 1; i < sFileWindow; i++) { // The least recently used one (an empty one was never used: 0)
+            if (sWinUsed[i] < sWinUsed[w]) {
+                w = i;
+            }
+        }
+        sWinLength[w] = 0;
+        data = sWinData + (u32) w * ROM_FILE_CHUNK;
+        got = plat_file_read_at(sRomFile, start, data, ROM_FILE_CHUNK);
+        sFileReads++;
+        if (got <= 0) {
+            return 0;
+        }
+        sWinStart[w] = start;
+        sWinLength[w] = (u32) got & ~3U;
+        rom_order(data, sWinLength[w]);
+    }
+    sWinUsed[w] = ++sWinClock;
+    if (romOffset - sWinStart[w] >= sWinLength[w]) {
+        return 0;
+    }
+    n = sWinLength[w] - (romOffset - sWinStart[w]);
+    *bytes = sWinData + (u32) w * ROM_FILE_CHUNK + (romOffset - sWinStart[w]);
+    return n < size ? n : size;
+}
+
 /* DKR_ROM_FILE_KEEP: the same, through the kept file and 16 KB pieces. */
 static void rom_read_kept(u32 romOffset, u8 *dst, u32 size) {
     plat_sem_wait(sFileLock);
     if (sRomFile == NULL) {
         sRomFile = plat_file_open_read(sRomPath);
     }
-    while (size > 0) {
+    window_alloc();
+    while (sFileWindow && size > 0) {
+        const u8 *bytes;
+        u32 n = window_take(romOffset, &bytes, size);
+        if (n == 0) {
+            bzero(dst, size); // Past the file's end, as the old way's failed read
+            break;
+        }
+        bcopy(bytes, dst, n);
+        romOffset += n;
+        dst += n;
+        size -= n;
+    }
+    while (!sFileWindow && size > 0) {
         u32 from = romOffset & ~3U, skip = romOffset - from;
         u32 n = size < ROM_FILE_CHUNK - skip ? size : ROM_FILE_CHUNK - skip;
         u32 span = (skip + n + 3) & ~3U;
         if (plat_file_read_at(sRomFile, from, sFileBuffer, span) != (int) span) {
             bzero(sFileBuffer, span);
         }
+        sFileReads++;
         rom_order(sFileBuffer, span);
         bcopy(sFileBuffer + skip, dst, n);
         romOffset += n;
@@ -389,18 +496,84 @@ static void rom_copy(u32 romOffset, u8 *dst, u32 size) {
 /* DKR_ROM_TRIM_CHECK: the same bytes from the file, the slow way. */
 static void rom_check(u32 romOffset, const u8 *got, u32 size) {
     u8 buffer[512];
+    while (sBlockHash != NULL && size > 0) { // DKR_ROM_CHECK_MEM
+        u32 block = romOffset / ROM_BLOCK, start = block * ROM_BLOCK, span, skip = romOffset - start, n, i;
+        if (block >= sBlockCount) {
+            break; // (Past the ROM: served as zeroes, nothing to check)
+        }
+        span = sRomSize - start < ROM_BLOCK ? sRomSize - start : ROM_BLOCK;
+        n = span - skip < size ? span - skip : size;
+        port_rom_lock();
+        rom_copy(start, sBlockBuffer, span);
+        port_rom_unlock();
+#ifndef ROM_CHECK_MEM_BREAK
+        if (!(sBlockSeen[block >> 3] & (1 << (block & 7)))) {
+            if (block_hash(sBlockBuffer, span) != sBlockHash[block]) {
+                if (sCheckWrong++ == 0) {
+                    plat_log("ROM trim check: WRONG block at ROM offset %lu (it doesn't match the ROM before the trim)",
+                             (unsigned long) start);
+                }
+            } else {
+                sBlockSeen[block >> 3] |= 1 << (block & 7);
+                sBlocksHashed++;
+            }
+        }
+#endif // (Rule K6: ROM_CHECK_MEM_BREAK skips the hash, so a piece mapped 16 bytes off goes unseen)
+        for (i = 0; i < n; i++) {
+            if (sBlockBuffer[skip + i] != got[i]) {
+                if (sCheckWrong++ == 0) {
+                    plat_log("ROM trim check: WRONG byte at ROM offset %lu (%02X, the block has %02X)",
+                             (unsigned long) (romOffset + i), got[i], sBlockBuffer[skip + i]);
+                }
+                break;
+            }
+        }
+        sCheckBytes += n;
+        romOffset += n;
+        got += n;
+        size -= n;
+    }
+    if (sBlockHash != NULL) {
+        return;
+    }
     if (sFileKeep) { // 16 KB pieces of the kept file, compared where they land
         plat_sem_wait(sFileLock);
         if (sRomFile == NULL) {
             sRomFile = plat_file_open_read(sRomPath);
         }
-        while (size > 0) {
+        window_alloc();
+        while (sFileWindow && size > 0) {
+            const u8 *bytes;
+            u32 n = window_take(romOffset, &bytes, size), i;
+            if (n == 0) {
+                if (sCheckWrong++ == 0) {
+                    plat_log("ROM trim check: WRONG, the file can't be read at ROM offset %lu",
+                             (unsigned long) romOffset);
+                }
+                break;
+            }
+            for (i = 0; i < n; i++) {
+                if (bytes[i] != got[i]) {
+                    if (sCheckWrong++ == 0) {
+                        plat_log("ROM trim check: WRONG byte at ROM offset %lu (%02X, the file has %02X)",
+                                 (unsigned long) (romOffset + i), got[i], bytes[i]);
+                    }
+                    break;
+                }
+            }
+            sCheckBytes += n;
+            romOffset += n;
+            got += n;
+            size -= n;
+        }
+        while (!sFileWindow && size > 0) {
             u32 from = romOffset & ~3U, skip = romOffset - from, i;
             u32 n = size < ROM_FILE_CHUNK - skip ? size : ROM_FILE_CHUNK - skip;
             u32 span = (skip + n + 3) & ~3U;
             if (plat_file_read_at(sRomFile, from, sFileBuffer, span) != (int) span) {
                 bzero(sFileBuffer, span);
             }
+            sFileReads++;
             rom_order(sFileBuffer, span);
             for (i = 0; i < n; i++) {
                 if (sFileBuffer[skip + i] != got[i]) {
@@ -545,6 +718,27 @@ void port_rom_trim(void) {
     }
     sDone = TRUE;
     port_rom_lock();
+    if (sTrimCheck && plat_switch("DKR_ROM_CHECK_MEM", 1) != 0) {
+        // DKR_ROM_CHECK_MEM: each block's hash while the whole ROM is still here (freed only if the check is off)
+        u32 b;
+        sBlockCount = (sRomSize + ROM_BLOCK - 1) / ROM_BLOCK;
+        sBlockHash = (u32 *) plat_malloc(sBlockCount * sizeof(u32));
+        sBlockSeen = (u8 *) plat_malloc((sBlockCount + 7) / 8);
+        sBlockBuffer = (u8 *) plat_malloc(ROM_BLOCK);
+        if (sBlockHash != NULL && sBlockSeen != NULL && sBlockBuffer != NULL) {
+            bzero(sBlockSeen, (sBlockCount + 7) / 8);
+            for (b = 0; b < sBlockCount; b++) {
+                u32 start = b * ROM_BLOCK;
+                u32 span = sRomSize - start < ROM_BLOCK ? sRomSize - start : ROM_BLOCK;
+                sBlockHash[b] = block_hash(sRomData + start, span);
+            }
+        } else {
+            plat_free(sBlockHash);
+            plat_free(sBlockSeen);
+            plat_free(sBlockBuffer);
+            sBlockHash = NULL; // No room: checked against the file
+        }
+    }
     sPieceCount = 0;
     keep = (sDataEnd + 15) & ~15U;
     if (level >= 2 && wave_spans(&ms, &me, &ss, &se)) {
@@ -591,7 +785,8 @@ void port_rom_trim(void) {
 }
 
 /* For the load line and the heap census. */
-void port_rom_trim_stats(u32 *keptBytes, u32 *sdReads, u32 *sdBytes, u32 *checkWrong, u32 *checkBytes) {
+void port_rom_trim_stats(u32 *keptBytes, u32 *sdReads, u32 *sdBytes, u32 *checkWrong, u32 *checkBytes,
+                         u32 *fileReads) {
     s32 i;
     u32 kept = 0;
     for (i = 0; i < sPieceCount; i++) {
@@ -602,6 +797,7 @@ void port_rom_trim_stats(u32 *keptBytes, u32 *sdReads, u32 *sdBytes, u32 *checkW
     *sdBytes = sSdBytes;
     *checkWrong = sCheckWrong;
     *checkBytes = sCheckBytes;
+    *fileReads = sFileReads;
 }
 
 /* How much of the ROM's start is in memory in one piece. */
