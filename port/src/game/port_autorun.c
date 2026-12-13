@@ -792,24 +792,20 @@ static const BenchSwitch sSwitchesConfirm[] = {
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
 /*
- * Bench 33 (P86, 2026-12-10, proposals/3ds-full-detail-karts-p86-plan.md): the kart page on the two plane tracks, one
- * full race each, profiler lean (as Bench 32, whose usual race is this one's too: full-detail karts, kit, C + P). A
- * kit kart's textured batches of the usual material are drawn from one texture page made at its first draw: a kart
- * is ~6 draws, not ~23 (host count, both tracks). Page 1 keeps the two cull groups as two draws (~15 a kart); page 2
- * draws a run as one. The old model swap races once a track as the line to reach (Bench 32 run 100: Windmill Plains
- * game core -4.0 ms, core 1 -6.2 ms, hitches 55 -> 9), not as a setting. Read per row: game core and core 1 ms,
- * hitches a race, 1% low, and in log.txt the "kart page" line (karts drawn with a page, draws, KB of page texels).
- * The check pair races the first track once, one lap: chk 0 wrong; its K6 break (a paged batch's coordinates one texel
- * off, once a race) 1 wrong or more. Its own list, as Bench 32's.
- * Run 108 (build 10, #713) is VOID: no page could be made on the console (its texels came from the game's heap, which
- * has no block that size in a race), so every row raced the usual draws and the check compared nothing. Build 11
- * takes them from linear memory, and a page race with no paged kart is now a problem (page_race_problem).
+ * Bench 33 (P86, proposals/3ds-full-detail-karts-p86-plan.md): the kart page on the two plane tracks, one full race
+ * each, profiler lean. A kit kart's textured batches of the usual material are drawn from one texture page made at
+ * its first draw: a kart is ~6 draws, not ~23.
+ * Run 108 (build 10, #713) was void (no page could be made from the game's heap). Run 113 (build 11, #724) decided it:
+ * page 2 against the kit's own draws, Spaceport Alpha core 1 -4.6 ms, game core -1.5 ms, hitches 22 -> 0; Windmill
+ * Plains core 1 -1.4 ms, hitches 7 -> 5; check 3,724 karts, 0 wrong, K6 reported. DKR_KART_PAGE 2 is the Old 3DS
+ * default since (owner OK 2026-12-13), and the page 1 and old model swap rows went (port/docs/bench-history.md).
+ * Left: the page off once a track (the usual races now have it: read core 1 ms, game core ms and hitches a race
+ * against them, as a confirmation), and the check pair on the first track, one lap: chk 0 wrong; its K6 break (a paged
+ * batch's coordinates one texel off, once a race) 1 wrong or more. A page race that draws no paged kart is a problem
+ * (page_race_problem). Its own list, as Bench 32's.
  */
 static const BenchSwitch sSwitchesKartPage[] = {
-    { "kart page 2: a run of batches is one draw", { "DKR_KART_PAGE=2", NULL }, -1, 1, 1, 0, BATCH_KART_PAGE },
-    { "kart page 1: a draw a cull group", { "DKR_KART_PAGE=1", NULL }, -1, 1, 1, 0, BATCH_KART_PAGE },
-    { "LOD_FAR 0: the old model swap (the line to reach)", { "DKR_RACER_LOD_FAR=0", NULL }, -1, 1, 1, 0,
-      BATCH_KART_PAGE },
+    { "kart page off: the kit's own draws", { "DKR_KART_PAGE=0", NULL }, -1, 1, 1, 0, BATCH_KART_PAGE },
     { "kart page self-check (1 lap, chk: 0 wrong)", { "DKR_KART_PAGE_CHECK", "DKR_KART_PAGE=2", NULL }, 0, 1, 1, 1,
       BATCH_KART_PAGE },
     { "page check broken on purpose (1 lap, K6)", { "DKR_KART_PAGE_CHECK", "DKR_KART_PAGE=2", NULL }, 0, 2, 1, 1,
@@ -4944,8 +4940,14 @@ static const char *kit_race_problem(const char *outcome);
 static const char *page_race_problem(const char *outcome) {
     static char text[160];
     if (!str_equal(outcome, "finished") || sMode != MODE_SWITCH ||
-        (plat_switch("DKR_KART_PAGE", 0) == 0 && (!PLAT_DEBUG_TOOLS || plat_switch("DKR_KART_PAGE_CHECK", 0) == 0)) ||
+        // (the batches whose races draw kit karts with the usual settings, as kit_race_problem's: the page is the Old
+        // 3DS's usual since Bench 33 run 113)
+        (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM &&
+         sBatch != BATCH_KART_PAGE && sBatch != BATCH_STEREO3D && sBatch != BATCH_AUDIT && sBatch != BATCH_SHADERS) ||
+        (plat_switch("DKR_KART_PAGE", PLAT_KART_PAGE_DEFAULT()) == 0 &&
+         (!PLAT_DEBUG_TOOLS || plat_switch("DKR_KART_PAGE_CHECK", 0) == 0)) ||
         plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
+        gPlatCounters[PLAT_COUNTER_KIT_KARTS] == sKitKartsStart ||
         gPlatCounters[PLAT_COUNTER_KIT_PAGED] != sKitPageStart[0]) {
         return outcome;
     }

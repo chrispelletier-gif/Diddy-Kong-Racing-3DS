@@ -756,7 +756,8 @@ def has_switch_lint(port_dir):
         return "DKR_GS_GUARD" in f.read()
 
 
-KART_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_KART_CHUNK": "1", "DKR_KART_ONE_PROG": "1"}
+# (DKR_KART_PAGE=0: the page is the Old 3DS default since Bench 33 run 113; this record is the kit's own draws)
+KART_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_KART_CHUNK": "1", "DKR_KART_ONE_PROG": "1", "DKR_KART_PAGE": "0"}
 
 
 KART_PAGE_RECORD_ENV = dict(KART_RECORD_ENV, DKR_KART_PAGE="2")

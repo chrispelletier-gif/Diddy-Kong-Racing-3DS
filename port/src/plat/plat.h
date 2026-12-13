@@ -105,6 +105,9 @@ int plat_old_3ds(void);
  * (gfx_rdp.c) and the backend's two-matrix hang test (gfx_c3d.c) all read the switch: one default for all of them, so
  * the game's side can't be on while the renderer's is off (c34973f: kit records all drawn the old way). */
 #define PLAT_KART_KIT_DEFAULT() (plat_old_3ds() ? 3 : 0)
+/* DKR_KART_PAGE's default (P86 kart page: 2 on an Old 3DS since Bench 33 run 113, owner OK 2026-12-13). Read by the
+ * renderer (gfx_rdp.c) and by the bench's "kart page drew no karts" problem (port_autorun.c). */
+#define PLAT_KART_PAGE_DEFAULT() (plat_old_3ds() ? 2 : 0)
 /* fn run on the system core as N64 thread osThread, the caller waiting; 0 if it can't be (Old 3DS only). */
 int plat_syscore_call(void (*fn)(void), void *osThread);
 int plat_core_id(void); /* The core the calling thread runs on (-1 if unknown) */

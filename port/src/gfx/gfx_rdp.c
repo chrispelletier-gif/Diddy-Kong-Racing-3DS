@@ -3534,12 +3534,13 @@ static COLD void read_switches_now(void) {
     // the chunks (Bench 30 run 97).
     sKartOneProg = plat_switch("DKR_KART_ONE_PROG", plat_old_3ds()) != 0;
     // P86 (gfx_kart_kit.inc, "P86 kart page"): the textures a kit kart's batches read copied into one page, so a run
-    // of batches is one draw whatever their textures (a plane: ~23 draws become ~6). Default off until an Old 3DS
-    // bench.
+    // of batches is one draw whatever their textures (a plane: ~23 draws become ~6). Old 3DS default 2 since Bench
+    // 33 run 113 (build 11, #724; owner OK 2026-12-13): Spaceport Alpha core 1 -4.6 ms, game core -1.5 ms, hitches
+    // 22 -> 0; Windmill Plains core 1 -1.4 ms, hitches 7 -> 5; check 3,724 karts, 0 wrong. Never raced on a New 3DS.
     // P87: the profiler's audited frame (one in 8, drawn the old way), and the walk's time by frame of 8
     sWalkAudit = plat_switch("DKR_WALK_AUDIT", walk_audit_default()) != 0;
     sWalkBy8 = PLAT_DEBUG_TOOLS ? plat_switch("DKR_WALK_BY8", 0) : 0;
-    sKartPage = plat_switch("DKR_KART_PAGE", 0);
+    sKartPage = plat_switch("DKR_KART_PAGE", PLAT_KART_PAGE_DEFAULT());
     sKartPage = sKartPage < 0 ? 0 : sKartPage > 2 ? 2 : sKartPage;
     sKartPageMips = plat_switch("DKR_KART_PAGE_MIPS", 1) != 0;
     // (__arm__, the compiler's own: this file is built with the game's flags, which never define __3DS__, so build
