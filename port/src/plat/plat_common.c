@@ -205,6 +205,23 @@ int plat_load_file_start(const char *path, void *data, unsigned int size) {
     return (int) got;
 }
 
+void *plat_file_open_read(const char *path) {
+    return fopen(path, "rb");
+}
+
+int plat_file_read_at(void *file, unsigned long offset, void *data, unsigned int size) {
+    if (file == NULL || fseek((FILE *) file, (long) offset, SEEK_SET) != 0) {
+        return -1;
+    }
+    return (int) fread(data, 1, size, (FILE *) file);
+}
+
+void plat_file_close(void *file) {
+    if (file != NULL) {
+        fclose((FILE *) file);
+    }
+}
+
 int plat_load_file_part(const char *path, unsigned long offset, void *data, unsigned int size) {
     FILE *f = fopen(path, "rb");
     size_t got = 0;

@@ -2,6 +2,7 @@
 #include <3ds.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 
 #include "dim_3ds.h"
@@ -226,8 +227,7 @@ void __system_allocateHeaps(void) {
  * down, then the quick test, whose results report carries the log's census lines. The game pool 4 MB instead of 8
  * (DKR_POOL_KB; a full pool overflows to the C heap) with its high-water check, the ROM copy trimmed after each load
  * (DKR_ROM_TRIM 2: the padding and, once the DSP voices hold every sample, the sound data) with its byte check, and
- * the heap census at each load's end. Boot-only switches, so a restart; the armed file goes before anything runs, so
- * a crash does not repeat it.
+ * the heap census at each load's end. Boot-only switches, so a restart.
  */
 static void memtest_path(char *out, size_t size) {
     snprintf(out, size, "%s/memtest_armed.txt", plat_data_dir());
@@ -242,22 +242,50 @@ void memtest_arm(void) {
 
 void port_autorun_request(long start);
 
+/*
+ * Build 11: the file now stays while the quick test runs ("running n"), so a start that resumes the quick test after a
+ * freeze or power-off runs with the same settings (build 10 resumed it with the usual ones). Up to 3 such starts,
+ * then the settings are dropped (a crash at start-up does not repeat for ever); a start with no test run going
+ * removes the file. DKR_MEMTEST_RESUME=0 is the old way (removed at the first start).
+ */
 static void memtest_boot(void) {
-    char path[256];
+    char path[256], text[32];
+    int length, resumes = 0, resume = plat_switch("DKR_MEMTEST_RESUME", 1) != 0;
     FILE *file;
     memtest_path(path, sizeof(path));
     file = fopen(path, "r");
     if (file == NULL) {
         return;
     }
+    length = (int) fread(text, 1, sizeof(text) - 1, file);
     fclose(file);
-    remove(path);
+    text[length > 0 ? length : 0] = '\0';
+    if (strncmp(text, "running", 7) == 0) {
+        resumes = atoi(text + 7) + 1;
+        if (!resume || resumes > 3 || !port_autorun_enabled()) {
+            remove(path);
+            plat_log("Memory saver test: %s", resumes > 3 ? "settings dropped after 3 resumed starts" : "over");
+            return;
+        }
+    }
+    if (resume) {
+        char state[32];
+        int n = snprintf(state, sizeof(state), "running %d\n", resumes);
+        plat_save_file(path, state, (unsigned int) n);
+    } else {
+        remove(path);
+    }
     plat_override_switch("DKR_POOL_KB", 4096);
     plat_override_switch("DKR_POOL_HWM_CHECK", 1);
     plat_override_switch("DKR_ROM_TRIM", 2);
     plat_override_switch("DKR_ROM_TRIM_CHECK", 1);
     plat_override_switch("DKR_HEAP_CENSUS", 1);
     plat_override_switch("DKR_HEAP_CENSUS_CHECK", 1);
+    if (resumes > 0) {
+        plat_log("Memory saver test: pool 4096 KB, ROM trim 2, checks on; the quick test carries on (start %d)",
+                 resumes + 1);
+        return;
+    }
     plat_log("Memory saver test: pool 4096 KB, ROM trim 2, checks on; the quick test starts at the title");
     port_autorun_request(3);
 }

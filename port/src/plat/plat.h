@@ -202,6 +202,12 @@ int plat_append_file(const char *path, const void *data, unsigned int size);
 int plat_load_file_start(const char *path, void *data, unsigned int size);
 /* P88: size bytes from offset on (the ROM trim's dropped bytes); returns the bytes read or -1. */
 int plat_load_file_part(const char *path, unsigned long offset, void *data, unsigned int size);
+/* A file kept open for reads at any offset (the ROM trim's check and dropped bytes): one open, not one per read, which
+ * on a 3DS SD card made each 512-byte read cost an open (the Memory saver test's freeze, build 10). Not thread-safe:
+ * the caller serialises. NULL when it cannot be opened; plat_file_read_at returns the bytes read or -1. */
+void *plat_file_open_read(const char *path);
+int plat_file_read_at(void *file, unsigned long offset, void *data, unsigned int size);
+void plat_file_close(void *file);
 void *plat_malloc(size_t size);
 void *plat_realloc(void *ptr, size_t size);
 void plat_free(void *ptr);

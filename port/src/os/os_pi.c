@@ -30,6 +30,14 @@ static s32 sTrimCheck;
 static PlatSem *sRomLock;
 static __thread s32 sRomHeld;
 static char sRomPath[256];
+/* Build 11: the ROM file kept open for the check and the dropped bytes, read in 16 KB pieces under its own lock
+ * (DKR_ROM_FILE_KEEP, default 1; 0 = the old way, a file open per 512 bytes, which froze the Memory saver test on an
+ * Old 3DS: after the trim each load's ~1 MB of ROM reads became ~2,000 SD card opens behind the test run's writes). */
+static PlatSem *sFileLock;
+static void *sRomFile;
+static s32 sFileKeep;
+#define ROM_FILE_CHUNK 16384
+static u8 *sFileBuffer; // Taken with the lock (only with DKR_ROM_TRIM on), not in .bss
 static u32 sSdReads, sSdBytes, sCheckWrong, sCheckBytes;
 
 
@@ -228,6 +236,12 @@ s32 port_rom_load(const char *path) {
         sTrimLocking = TRUE;
         sTrimCheck = plat_switch("DKR_ROM_TRIM_CHECK", 0);
         sRomLock = plat_sem_create(1);
+        sFileKeep = plat_switch("DKR_ROM_FILE_KEEP", 1) != 0;
+        if (sFileKeep) {
+            sFileBuffer = (u8 *) plat_malloc(ROM_FILE_CHUNK + 8);
+            sFileKeep = sFileBuffer != NULL;
+            sFileLock = sFileKeep ? plat_sem_create(1) : NULL;
+        }
     }
     return PORT_ROM_OK;
 }
@@ -270,9 +284,50 @@ void port_rom_unlock(void) {
     }
 }
 
+/* Swaps one aligned span of file bytes into the .z64 order the copy has. */
+static void rom_order(u8 *buffer, u32 span) {
+    u32 i;
+    u8 t;
+    for (i = 0; sRomOrder != 0 && i < span; i += 4) {
+        if (sRomOrder == 1) {
+            t = buffer[i], buffer[i] = buffer[i + 1], buffer[i + 1] = t;
+            t = buffer[i + 2], buffer[i + 2] = buffer[i + 3], buffer[i + 3] = t;
+        } else {
+            t = buffer[i], buffer[i] = buffer[i + 3], buffer[i + 3] = t;
+            t = buffer[i + 1], buffer[i + 1] = buffer[i + 2], buffer[i + 2] = t;
+        }
+    }
+}
+
+/* DKR_ROM_FILE_KEEP: the same, through the kept file and 16 KB pieces. */
+static void rom_read_kept(u32 romOffset, u8 *dst, u32 size) {
+    plat_sem_wait(sFileLock);
+    if (sRomFile == NULL) {
+        sRomFile = plat_file_open_read(sRomPath);
+    }
+    while (size > 0) {
+        u32 from = romOffset & ~3U, skip = romOffset - from;
+        u32 n = size < ROM_FILE_CHUNK - skip ? size : ROM_FILE_CHUNK - skip;
+        u32 span = (skip + n + 3) & ~3U;
+        if (plat_file_read_at(sRomFile, from, sFileBuffer, span) != (int) span) {
+            bzero(sFileBuffer, span);
+        }
+        rom_order(sFileBuffer, span);
+        bcopy(sFileBuffer + skip, dst, n);
+        romOffset += n;
+        dst += n;
+        size -= n;
+    }
+    plat_sem_post(sFileLock);
+}
+
 /* Reads bytes of the ROM from its file, in the .z64 order the copy has. */
 static void rom_read_file(u32 romOffset, u8 *dst, u32 size) {
     u8 buffer[520];
+    if (sFileKeep) {
+        rom_read_kept(romOffset, dst, size);
+        return;
+    }
     while (size > 0) {
         u32 from = romOffset & ~3U, skip = romOffset - from, n = size < 512 - skip ? size : 512 - skip;
         u32 span = (skip + n + 3) & ~3U, i;
@@ -334,6 +389,36 @@ static void rom_copy(u32 romOffset, u8 *dst, u32 size) {
 /* DKR_ROM_TRIM_CHECK: the same bytes from the file, the slow way. */
 static void rom_check(u32 romOffset, const u8 *got, u32 size) {
     u8 buffer[512];
+    if (sFileKeep) { // 16 KB pieces of the kept file, compared where they land
+        plat_sem_wait(sFileLock);
+        if (sRomFile == NULL) {
+            sRomFile = plat_file_open_read(sRomPath);
+        }
+        while (size > 0) {
+            u32 from = romOffset & ~3U, skip = romOffset - from, i;
+            u32 n = size < ROM_FILE_CHUNK - skip ? size : ROM_FILE_CHUNK - skip;
+            u32 span = (skip + n + 3) & ~3U;
+            if (plat_file_read_at(sRomFile, from, sFileBuffer, span) != (int) span) {
+                bzero(sFileBuffer, span);
+            }
+            rom_order(sFileBuffer, span);
+            for (i = 0; i < n; i++) {
+                if (sFileBuffer[skip + i] != got[i]) {
+                    if (sCheckWrong++ == 0) {
+                        plat_log("ROM trim check: WRONG byte at ROM offset %lu (%02X, the file has %02X)",
+                                 (unsigned long) (romOffset + i), got[i], sFileBuffer[skip + i]);
+                    }
+                    break;
+                }
+            }
+            sCheckBytes += n;
+            romOffset += n;
+            got += n;
+            size -= n;
+        }
+        plat_sem_post(sFileLock);
+        return;
+    }
     while (size > 0) {
         u32 n = size < sizeof(buffer) ? size : sizeof(buffer), i;
         rom_read_file(romOffset, buffer, n);
