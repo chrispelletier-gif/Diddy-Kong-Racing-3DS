@@ -11279,8 +11279,9 @@ static NOINLINE s32 native_wave(const Gfx *dl, s32 remaining) {
 }
 
 /* P55 S4 (DKR_FLAT_FRAME): the flat dispatcher's record, with no step marks, census notes, kart counts or remote
- * vertex maths (native_record_body with flat = 1). */
-static NOINLINE HOT s32 native_record_flat(const Gfx *dl, s32 remaining, u32 id) {
+ * vertex maths (native_record_body with flat = 1). Not in .text.hot.game since build 12: DKR_FLAT_FRAME is off on both
+ * consoles (Bench 5 run 62 inconclusive), so default frames never run it, and its 7.5 KB stretched hot_span's tripwire. */
+static NOINLINE s32 native_record_flat(const Gfx *dl, s32 remaining, u32 id) {
     return native_record_body(dl, remaining, id, 1);
 }
 
