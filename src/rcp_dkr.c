@@ -517,7 +517,19 @@ void bgdraw_render(Gfx **dList, Mtx **mtx, s32 drawBG) {
 
     gDPPipeSync((*dList)++);
     //!@bug: the scissor does not need the off by one here, despite being intended for fill mode.
+#ifdef TARGET_PORT
+    /*
+     * The bottom row (DKR_CLEAR_LAST_ROW, default 1; found with Test run > Blue box finder, 2026-12-13): a fill
+     * includes the scissor's right column but not its bottom row, so with the scissor at h - 1 neither the depth
+     * clear nor the screen fill below reaches row 239. On an N64 TV the overscan hides that row; on the 3DS it is a
+     * line along the bottom of the top screen, of whatever the row held before (the 3D fails the depth test there
+     * against an old depth), seen as a thin line of the test colour under the title screen. Clear it like the
+     * other rows. DKR_CLEAR_LAST_ROW=0 leaves it out as before.
+     */
+    gDPSetScissor((*dList)++, 0, 0, 0, w - 1, plat_switch("DKR_CLEAR_LAST_ROW", 1) ? h : h - 1);
+#else
     gDPSetScissor((*dList)++, 0, 0, 0, w - 1, h - 1);
+#endif
     gDPSetCycleType((*dList)++, G_CYC_FILL);
     gDPSetColorImage((*dList)++, G_IM_FMT_RGBA, G_IM_SIZ_16b, w, SEGMENT_ZBUFFER << 24);
     gDPSetFillColor((*dList)++, GPACK_RGBA5551(255, 255, 240, 0) << 16 | GPACK_RGBA5551(255, 255, 240, 0));
