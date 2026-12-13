@@ -28,8 +28,8 @@
  * stay on the citro3d path, and so do frames in 3D unless DKR_RAW_STEREO=1 (P62 R3D, the New 3DS default since its
  * 3D bench #666): then each eye's draw is raw too (draw_prims_stereo: both eyes share one draw state, so the first
  * eye writes the block and the second only the draw words, as citro3d does with its groups clean). Stereo frames made once
- * (DKR_STEREO_ONCE) stay on citro3d unless DKR_RAW_ONCE=1 (G5g, Old 3DS 3D at 30 fps, default 0 until the Old 3DS 3D
- * bench): the frame's words are then raw as in 2D and the GPU runs them for each eye. The second run starts from the
+ * (DKR_STEREO_ONCE) stay on citro3d unless DKR_RAW_ONCE=1 (G5g, Old 3DS 3D at 30 fps; the Old 3DS default since build
+ * 11, Bench 35 run 110): the frame's words are then raw as in 2D and the GPU runs them for each eye. The second run starts from the
  * settings the first ended on, so the frame must write everything a draw reads before that draw: the first draw
  * writes its block, the fog table and the uniforms it uses (raw_frame_start forgets them, before the frame's first
  * clear too), and citro3d's groups are all marked (C3D_ONCE_FLAGS). The backend replay's "once" check compares the
@@ -268,7 +268,8 @@ static void PLAT_COLD raw_read_switches(void) {
     // Old 3DS.
     sRawStereo = plat_switch("DKR_RAW_STEREO", !plat_old_3ds()) != 0;
     // G5g; DKR_STEREO_FAST is its default. 2 (rule K6, the replay's "once" check): nothing forgotten at a frame's start
-    sRawOnce = plat_switch("DKR_RAW_ONCE", plat_switch("DKR_STEREO_FAST", 0) != 0);
+    // (Old 3DS default since build 11, see read_switches)
+    sRawOnce = plat_switch("DKR_RAW_ONCE", plat_switch("DKR_STEREO_FAST", plat_old_3ds()) != 0);
     // P84 A: settings written group by group (default 0 until the Old 3DS bench decides)
     sRawGroups = plat_switch("DKR_RAW_GROUPS", 0) != 0 && plat_old_3ds();
 #ifndef PORT_RELEASE

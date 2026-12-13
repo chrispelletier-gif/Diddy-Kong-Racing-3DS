@@ -245,6 +245,13 @@ controls) work there, as do these renderer switches:
   `DKR_TRIPLE_STEREO_CHECK=1` checks no buffer on screen is drawn into, `=2` is that check broken on purpose);
   `DKR_RAW_STEREO` (New 3DS default 1, Old 3DS 0) keeps raw register words on in 3D (P62 R3D; not for stereo frames made
   once). `DKR_RAW_REGS_CHECK=2` is the raw check broken on purpose (rule K6).
+- 3D at 30 fps on the Old 3DS (G5g; Old 3DS defaults since build 11, Bench 35 run 110 #715, 2026-12-12): stereo
+  frames are made once (the "3D made once" setting, `DKR_STEREO_ONCE`) with the 2D frame's fast paths
+  (`DKR_STEREO_FAST`: `DKR_RAW_ONCE` raw words, `DKR_KC_ONCE` kart chunks, `DKR_STEREO_LEAN` the lean draw,
+  `DKR_STEREO_NEAR` auto convergence noting only vertices that can change it), and the walk culls back faces with a
+  both-eyes test (`DKR_STEREO_CULL`). All three at 0 is the 3D of 0.3 (every draw sent for each eye). The New 3DS's 3D
+  is as it was. `DKR_ONCE_JOIN=1` (default 0, awaiting its bench) hands the frame to the GPU as one command list
+  instead of four; `=2` is its check broken on purpose (the right eye's target and offset left out, rule K6).
 - `DKR_SPLIT_REF=1` (roadmap P63, off by default: the walk's opaque buckets go to the two-core renderer's backend by
   pointer instead of being copied into its queue; the bucket takes a fresh block from a pool of
   `DKR_SPLIT_REF_BLOCKS` (default 16, ~29 KB each) and gets the old one back once the backend has drawn it; with no

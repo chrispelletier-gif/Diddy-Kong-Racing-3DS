@@ -5490,7 +5490,9 @@ int gfxb_cpu_cull_ok(void) {
     if (noCull < 0) {
         noCull = plat_getenv("DKR_NO_CULL") != NULL;
     }
-    return !noCull && (!stereo_maybe() || plat_switch("DKR_STEREO_CULL", 0) != 0);
+    // (Old 3DS default since build 11, with the fast 3D frame: Bench 35 run 110, Whale Bay 1% low 25.2 without it and
+    // 29.6 with it, GPU 25.1 against 16.9 ms; =0 is the walk leaving every back face to the GPU in 3D, as before)
+    return !noCull && (!stereo_maybe() || plat_switch("DKR_STEREO_CULL", plat_old_3ds()) != 0);
 }
 
 /*
@@ -5640,11 +5642,15 @@ static void read_switches(void) {
     // (found 2026-12-10; port/tools/release_switch_check.py now compares the switches the two builds read).
     kc_read_switches();
     sStereoOnce = plat_switch("DKR_STEREO_ONCE", plat_stereo_once_setting()) != 0;
-    // G5g (Old 3DS 3D at 30 fps), all default 0 until the Old 3DS 3D bench: a stereo frame made once keeps the 2D
-    // frame's fast paths. DKR_RAW_ONCE is read with the raw switches (raw_read_switches).
-    // DKR_STEREO_FAST is the four together (each one's default; the Old 3DS 3D bench's rows set it, then one off).
+    // G5g (Old 3DS 3D at 30 fps): a stereo frame made once keeps the 2D frame's fast paths. DKR_RAW_ONCE is read with
+    // the raw switches (raw_read_switches). DKR_STEREO_FAST is the four together (each one's default).
+    // Old 3DS default since build 11 (owner's OK 2026-12-13), with frames made once (the "stereoonce" setting's Old
+    // 3DS default, plat_stereo_once_setting) and the walk's culls in 3D (DKR_STEREO_CULL): Bench 35 run 110 (#715)
+    // held a 1% low of 29.6 fps on Whale Bay and Jungle Falls (each eye drawn: 19.3 on Whale Bay); Windmill Plains
+    // 20.7, for which DKR_ONCE_JOIN waits on its bench. DKR_STEREO_FAST=0 with DKR_STEREO_ONCE=0 and DKR_STEREO_CULL=0
+    // is the 3D of 0.3. The New 3DS's 3D is as it was.
     {
-        const int fast = plat_switch("DKR_STEREO_FAST", 0) != 0;
+        const int fast = plat_switch("DKR_STEREO_FAST", plat_old_3ds()) != 0;
         sKcOnce = plat_switch("DKR_KC_ONCE", fast) != 0;
         sStereoLean = plat_switch("DKR_STEREO_LEAN", fast) != 0;
         sNearFast = plat_switch("DKR_STEREO_NEAR", fast) != 0;

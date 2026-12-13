@@ -773,7 +773,10 @@ void plat_set_gpu_maths_setting(int level) {
 
 int plat_stereo_once_setting(void) {
     if (sStereoOnce < 0) {
-        sStereoOnce = settings_get("stereoonce", GFX_SURVEY_DEFAULT) != 0;
+        // On by default on an Old 3DS since build 11 (owner's OK 2026-12-13 through the task board's card "3D uses the
+        // fast path"; Bench 35 run 110: with DKR_STEREO_FAST and DKR_STEREO_CULL, Whale Bay and Jungle Falls hold a
+        // 1% low of 29.6 fps in 3D where each eye drawn gave 19.3). A value the player saved still wins.
+        sStereoOnce = settings_get("stereoonce", GFX_SURVEY_DEFAULT || plat_old_3ds()) != 0;
     }
     return sStereoOnce;
 }
