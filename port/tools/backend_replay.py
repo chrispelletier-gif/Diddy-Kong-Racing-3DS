@@ -772,6 +772,16 @@ def check_kart(head, rec, out_dir, page=False):
     runs = {"copied": {"DKR_KART_CHUNK": "1"}, "live": {"DKR_KART_CHUNK": "2"},
             "check": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "1"},
             "broken": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "2"}}
+    with open(head, "rb") as f:
+        prim = b"DKR_KC_PRIM" in f.read()
+    if prim:
+        # Build 12, DKR_KC_PRIM: the kart's colour out of the chunk's key and patched into the copied words. The
+        # registers at every draw must be the ones without it; the chunk check must find 0 wrong with it; and with the
+        # patch left out on purpose (=2, rule K6) both the registers and the check must say so.
+        runs.update({"colour": {"DKR_KART_CHUNK": "1", "DKR_KC_PRIM": "1"},
+                     "colour check": {"DKR_KART_CHUNK": "1", "DKR_KC_PRIM": "1", "DKR_KART_CHUNK_CHECK": "1"},
+                     "colour broken": {"DKR_KART_CHUNK": "1", "DKR_KC_PRIM": "2"},
+                     "colour broken check": {"DKR_KART_CHUNK": "1", "DKR_KC_PRIM": "2", "DKR_KART_CHUNK_CHECK": "1"}})
     res = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         jobs = {}
@@ -779,8 +789,9 @@ def check_kart(head, rec, out_dir, page=False):
             e = {"REPLAY_OLD3DS": "1"}
             e.update(env)
             out = name in ("copied", "live")
+            state = out or name in ("colour", "colour broken")
             jobs[name] = pool.submit(replay, head, rec, e, os.path.join(out_dir, "kart-%s.words" % name) if out else None,
-                                     os.path.join(out_dir, "kart-%s.state" % name) if out else None)
+                                     os.path.join(out_dir, "kart-%s.state" % name) if state else None)
         for name, j in jobs.items():
             try:
                 res[name] = j.result()
@@ -797,6 +808,19 @@ def check_kart(head, rec, out_dir, page=False):
     checked, wrong = int(res["check"].get("kc_checked", 0)), int(res["check"].get("kc_wrong", 0))
     bchecked, bwrong = int(res["broken"].get("kc_checked", 0)), int(res["broken"].get("kc_wrong", 0))
     ok = wdiff == 0 and sdiff == 0 and hits > 0 and checked > 0 and wrong == 0 and bwrong > 0
+    if prim:
+        with open(os.path.join(out_dir, "kart-colour-diff.txt"), "w") as d:
+            pdraws, pdiff, pshown = compare_states(os.path.join(out_dir, "kart-live.state"),
+                                                   os.path.join(out_dir, "kart-colour.state"), "kart colour registers",
+                                                   d, ("drawn", "colour patched"), raw=True)
+            _, pbdiff, _ = compare_states(os.path.join(out_dir, "kart-live.state"),
+                                          os.path.join(out_dir, "kart-colour broken.state"),
+                                          "kart colour registers, broken", d, ("drawn", "colour unpatched"), raw=True)
+        phits = int(res["colour"].get("kc_hits", 0))
+        pchecked, pwrong = int(res["colour check"].get("kc_checked", 0)), int(res["colour check"].get("kc_wrong", 0))
+        pbwrong = int(res["colour broken check"].get("kc_wrong", 0))
+        prim_ok = pdiff == 0 and phits >= hits and pchecked > 0 and pwrong == 0 and pbdiff > 0 and pbwrong > 0
+        ok = ok and prim_ok
     lines.append("| run | karts copied | kept | drawn live | compared | wrong | words/draw |")
     lines.append("|---|---|---|---|---|---|---|")
     for name in runs:
@@ -820,6 +844,19 @@ def check_kart(head, rec, out_dir, page=False):
         lines.append("Copied karts write the same words and leave the same registers as drawn ones (%d copied); the "
                      "check compared %d karts, 0 wrong, and broken on purpose reported %d of %d." % (
                          hits, checked, bwrong, bchecked))
+    if prim:
+        lines.append("")
+        if prim_ok:
+            lines.append("Colour patched (DKR_KC_PRIM=1): %d draws, 0 with other registers than drawn; %d karts copied "
+                         "(%d without it); the check compared %d karts, 0 wrong. Left unpatched on purpose (=2): %d "
+                         "draws with other registers, and the check reported %d." % (
+                             pdraws, phits, hits, pchecked, pbdiff, pbwrong))
+        else:
+            lines.append("**Colour patched (DKR_KC_PRIM=1): %d of %d draws with other registers than drawn; %d karts "
+                         "copied (%d without it); the check compared %d karts, %d wrong. Left unpatched on purpose "
+                         "(=2): %d draws with other registers (0: the compare is blind), the check reported %d (0: the "
+                         "check is blind).**" % (pdiff, pdraws, phits, hits, pchecked, pwrong, pbdiff, pbwrong))
+            lines += ["```"] + pshown[:MAX_SHOWN] + ["```"]
     for name in runs:
         for ext in (".words", ".state"):
             path = os.path.join(out_dir, "kart-%s%s" % (name, ext))

@@ -253,6 +253,12 @@ controls) work there, as do these renderer switches:
   is as it was. `DKR_ONCE_JOIN` (Old 3DS default 1 since build 12, Bench 35 run 112 #723; 0 for four lists) hands
   the frame to the GPU as one command list instead of four; `=2` is its check broken on purpose (the right eye's
   target and offset left out, rule K6).
+- `DKR_KC_PRIM=1` (build 12, off by default until Bench 35 on an Old 3DS): a kart chunk no longer depends on the
+  racer's primitive colour, a grey that follows the track's shade and changes almost every frame on Windmill Plains.
+  A kart's draws take their raw block by a fixed colour, and the combiner constants that hold the primitive colour
+  are written after the block with the draw's own (2 words a stage) and patched in a copied kart, as its matrix and
+  light are. PC replay of a 60 s Windmill Plains race: 608 of 3,027 karts missed their chunk, 193 with it.
+  `=2` (not in release builds) leaves the colour unpatched on purpose (rule K6); `backend_replay.py kart` checks it.
 - `DKR_SPLIT_REF=1` (roadmap P63, off by default: the walk's opaque buckets go to the two-core renderer's backend by
   pointer instead of being copied into its queue; the bucket takes a fresh block from a pool of
   `DKR_SPLIT_REF_BLOCKS` (default 16, ~29 KB each) and gets the old one back once the backend has drawn it; with no

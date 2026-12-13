@@ -74,6 +74,7 @@ typedef struct KcChunk {
     short lutMul, lutOffset;
     unsigned int lastKey;
     u8 unifKnown, unifModel, progFirst, rawSynced, gpuKnown, mtx2Valid;
+    u8 prim; // DKR_KC_PRIM: the combiner stages left with a kart's colour
     unsigned unifChanged;
 } KcChunk;
 
@@ -85,6 +86,8 @@ typedef struct KcCur {
 
 static int sKcMode;  // DKR_KART_CHUNK
 static int sKcCheck; // DKR_KART_CHUNK_CHECK (1 check, 2 broken on purpose)
+static u32 sKcPrim;  // DKR_KC_PRIM (gpu_raw.inc "the kart's colour"): RAW_PRIM_ON, or 0
+static int sKcPrimBreak; // DKR_KC_PRIM=2 (not in release builds): the colour never patched, rule K6
 static KcChunk *sKcTab;
 static u32 *sKcPool, *sKcScratch;
 static u32 sKcPoolUsed;  // Where the next one is written (the pool is a ring: the oldest words are written over)
@@ -137,11 +140,15 @@ static int PLAT_COLD kc_alloc(void) {
 }
 
 static void PLAT_COLD kc_read_switches(void) {
+    int i;
     sKcMode = plat_switch("DKR_KART_CHUNK", plat_old_3ds() ? 1 : 0); // Old 3DS default (Bench 30 run 97)
     sKcCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KART_CHUNK_CHECK", 0) : 0;
     if (sKcCheck && sKcMode == 0) {
         sKcMode = 1;
     }
+    i = plat_switch("DKR_KC_PRIM", 0); // Default off until the Old 3DS bench (Bench 35)
+    sKcPrim = i ? RAW_PRIM_ON : 0;
+    sKcPrimBreak = PLAT_DEBUG_TOOLS && i == 2;
     sKcEpoch++;
     if (sKcMode != 0 && sKcTab == NULL && !sKcNoRoom) {
         // Build 11: taken when the switches are first read (the renderer's start) rather than at the first kart drawn,
@@ -150,7 +157,8 @@ static void PLAT_COLD kc_read_switches(void) {
         kc_alloc();
     }
     if (sKcMode != 0) {
-        plat_log("kart chunks: DKR_KART_CHUNK %d%s%s", sKcMode, sKcNoRoom ? ", NO MEMORY: off" : "",
+        plat_log("kart chunks: DKR_KART_CHUNK %d%s%s%s", sKcMode, sKcNoRoom ? ", NO MEMORY: off" : "",
+                 sKcPrimBreak ? ", colour patch broken on purpose" : sKcPrim ? ", colour patched (DKR_KC_PRIM)" : "",
                  sKcCheck == 2 ? ", check broken on purpose" : sKcCheck ? ", check" : "");
     }
 }
@@ -217,6 +225,7 @@ static int kc_hash(const GfxKartHead *head, u32 h[2]) {
         float f;
         u32 u;
     } s;
+    u32 prim = 0;
     int i, u;
     h[0] = 0x811C9DC5u;
     h[1] = 0x01000193u;
@@ -230,7 +239,7 @@ static int kc_hash(const GfxKartHead *head, u32 h[2]) {
     kc_mix(h, s.u);
     for (i = 0; i < head->numDraws; i++) {
         const GfxKartDraw *k = &d[i];
-        u32 key[RAW_KEY_WORDS], bucket;
+        u32 key[RAW_KEY_WORDS], bucket, rgb;
         if (i > 0 && !same_words(k->params.mtx, d[0].params.mtx, 16)) {
             return 0;
         }
@@ -244,6 +253,17 @@ static int kc_hash(const GfxKartHead *head, u32 h[2]) {
             light = k->params.light;
         }
         raw_key(&k->state, key, &bucket);
+        if (sKcPrim) {
+            // DKR_KC_PRIM: the colour is patched, so the kart is the same kart in any shade. What stays in the hash
+            // is whether a draw's colour is the one before's (a colour that changes within a block is written).
+            if ((key[5] >> 8) == RAW_PRIM_RGB || (key[6] >> 8) == RAW_PRIM_RGB) {
+                return 0; // Its environment or fog colour is the fixed value: no telling them from the primitive's
+            }
+            rgb = key[4] >> 8;
+            kc_mix(h, i > 0 && rgb == prim);
+            prim = rgb;
+            key[4] = (key[4] & 0xFFu) | (RAW_PRIM_RGB << 8);
+        }
         kc_mix_n(h, key, RAW_KEY_WORDS);
         kc_mix_n(h, k->params.texScale, (int) (offsetof(GfxModelParams, light) - offsetof(GfxModelParams, texScale)) / 4);
         kc_mix(h, (u32) k->part.firstIndex); // (the mesh itself only gives the index list's address: patched)
@@ -342,10 +362,12 @@ static int kc_live(const GfxKartHead *head, KcChunk *c, u32 *pool, u32 room) {
         }
         sKcCap = sKcRec != NULL;
         sKcResident = 1;
+        sRawPrimSt |= sKcPrim;
         for (; j < head->numDraws && kc_prog(&d[j].params) == prog; j++) {
             sKcDraw = j;
             gfxb_draw_meshes(&d[j].state, &d[j].params, &d[j].part, 1);
         }
+        sRawPrimSt &= ~RAW_PRIM_ON;
         sKcCap = 0;
         sKcResident = 0;
         sKcRec = NULL;
@@ -396,6 +418,7 @@ static int kc_live(const GfxKartHead *head, KcChunk *c, u32 *pool, u32 room) {
     c->rawSynced = (u8) sRawSynced;
     c->gpuKnown = (u8) sGpu.known;
     c->mtx2Valid = (u8) sMtx2MemoValid;
+    c->prim = (u8) sRawPrimSt;
     c->epoch = epoch;
     return KCW_COUNT;
 }
@@ -454,6 +477,15 @@ static void kc_patch(const KcChunk *c, const KcSeg *g, u32 *w, const KcCur *cur,
             const GfxKartDraw *k = &d[c->noteDraw[n]];
             const C3DMesh *m = k->part.mesh;
             p[4] = (osConvertVirtToPhys(m->gpuIndices + k->part.firstIndex) - 0x18000000u) | (1u << 31);
+        } else if (src == KC_SRC_PRIM) {
+            // DKR_KC_PRIM: a combiner stage's constant, the draw's primitive colour (its alpha is the kept one)
+            const u8 *rgb = d[c->noteDraw[n]].state.prim;
+#ifndef PORT_RELEASE
+            if (sKcPrimBreak) {
+                continue; // DKR_KC_PRIM=2, broken on purpose (K6): the kept kart's colour stays
+            }
+#endif
+            p[0] = (p[0] & 0xFF000000u) | (u32) rgb[0] | (u32) rgb[1] << 8 | (u32) rgb[2] << 16;
         } else if (src == KC_SRC_MTX2) {
             const u32 *v = (const u32 *) cur->m2;
             p[2] = v[0];
@@ -501,12 +533,14 @@ static int kc_play(const GfxKartHead *head, KcChunk *c, const KcCur *cur) {
         if (__builtin_expect(sProgCur != g->prog, 0)) {
             int j;
             sKcResident = 1;
+            sRawPrimSt |= sKcPrim;
             for (j = i; j < head->numDraws; j++) {
                 if (j > i && kc_prog(&d[j].params) != kc_prog(&d[j - 1].params)) {
                     kc_seg_start(&d[j].params);
                 }
                 gfxb_draw_meshes(&d[j].state, &d[j].params, &d[j].part, 1);
             }
+            sRawPrimSt &= ~RAW_PRIM_ON;
             sKcResident = 0;
             c->epoch = ~0u;
             if (hangDraw != NULL) {
@@ -554,6 +588,8 @@ static int kc_play(const GfxKartHead *head, KcChunk *c, const KcCur *cur) {
     sRawSynced = c->rawSynced;
     sGpu.known = c->gpuKnown;
     sMtx2MemoValid = c->mtx2Valid;
+    sRawPrimSt |= c->prim; // DKR_KC_PRIM: the stages have this kart's colours
+    sRawPrimGpu = RAW_PRIM_UNKNOWN;
     if (c->mtx2Valid) {
         memcpy(sMtx2MemoIn, sMtx2, sizeof(sMtx2));
         sMtx2MemoCam[0] = sLastCam[0], sMtx2MemoCam[1] = sLastCam[1], sMtx2MemoCam[2] = sLastCam[2];
@@ -624,6 +660,8 @@ static int PLAT_COLD kc_kept_check(const GfxKartHead *head, const KcChunk *c) {
             int src = c->noteSrc[n];
             if (src == KC_SRC_IBO) {
                 p[4] ^= 0x5A5A5A5Au;
+            } else if (src == KC_SRC_PRIM) {
+                p[0] ^= 0x005A5A5Au;
             } else {
                 p[2] ^= 0x5A5A5A5Au;
                 for (k = 4; k < (src == KC_SRC_MTX2 ? 19 : 7); k++) {
@@ -673,7 +711,7 @@ static int PLAT_COLD kc_race_line(int reader, char *out, int size) {
         at += plat_snprintf(out + at, size - at,
                             ", check%s: %u compared with a kept one (%u wrong), %u tested when kept (%u wrong), %u not "
                             "reached%s",
-                            sKcCheck == 2 ? " (broken on purpose)" : "",
+                            (sKcCheck == 2 || sKcPrimBreak) ? " (broken on purpose)" : "",
                             t.checked, t.wrong, t.keptChecked, t.keptWrong, t.unchecked,
                             none ? ", NOTHING COMPARED: WRONG" : "");
         if (reader == 1 && none) {
@@ -688,6 +726,9 @@ static void PLAT_COLD kc_log(void) {
     for (i = 0; sKcTab != NULL && i < KC_SLOTS; i++) {
         held += sKcTab[i].epoch == sKcEpoch;
     }
+    if (sKcPrim) {
+        plat_log("kart chunk colours (DKR_KC_PRIM): %u colour words written", sRawPrimWords);
+    }
     plat_log("kart chunks: %u karts, %u copied (%u words), %u kept, %u drawn live, %u one by one (%s %u, %s %u, %s %u, "
              "%s %u), %u not kept (%s %u, %s %u, %s %u, %s %u), %u times round the pool, %d chunks, %lu of %d pool words; kept: %u segments, %u notes; raw blocks made %u, emptied %u%s",
              sKcStats.karts, sKcStats.hits, sKcStats.words, sKcStats.kept, sKcStats.live, sKcStats.declined,
@@ -698,7 +739,7 @@ static void PLAT_COLD kc_log(void) {
     if (sKcCheck) {
         plat_log("kart chunk check: %u karts compared, %u wrong; %u tested when kept, %u wrong; %u not reached%s",
                  sKcStats.checked, sKcStats.wrong, sKcStats.keptChecked, sKcStats.keptWrong, sKcStats.unchecked,
-                 sKcCheck == 2 ? " (broken on purpose)" : "");
+                 (sKcCheck == 2 || sKcPrimBreak) ? " (broken on purpose)" : "");
     }
 }
 

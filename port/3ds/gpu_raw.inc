@@ -70,6 +70,8 @@ typedef struct RawBlock {
     u32 texWords[2][6];       // Their words C3Di_SetTex reads, when the block was made
     u16 gid[12];              // P84 A (DKR_RAW_GROUPS): each settings group's run (RAW_GROUP_NONE: none), see below
     u8 grouped;               // The block was made group by group (its gid are valid)
+    u8 primStages;            // DKR_KC_PRIM: the combiner stages whose constant colour is the kart's (bit per stage)
+    u8 primA[6];              // and those constants' alpha
 } RawBlock;
 _Static_assert(offsetof(C3D_Tex, lodParam) == 20, "C3D_Tex's first six words are what C3Di_SetTex reads");
 
@@ -369,6 +371,8 @@ static void raw_frame_start(void) {
         sRawLutMul = RAW_LUT_UNKNOWN;
         sUnifKnown = 0;
     }
+    sRawPrimSt = 0; // (the first draw writes its whole block)
+    sRawPrimGpu = RAW_PRIM_UNKNOWN;
     sRawSynced = 0;
     if (++sRawLogFrame % 600 == 0) {
         raw_log_stats();
@@ -395,6 +399,127 @@ static inline u32 *raw_words(u32 n) {
     u32 *p = gpuCmdBuf + gpuCmdBufOffset;
     gpuCmdBufOffset += n;
     return p;
+}
+
+/*
+ * Build 12, DKR_KC_PRIM (default 0): the kart's colour. A racer's primitive colour is a grey, its brightness from
+ * the track's light and shade, and on Windmill Plains it changes almost every frame (PC count, a 60 s race: 254
+ * values of it against 5-7 of every other part of a kart's state). It is part of the draw state, so each new grey made
+ * new raw blocks (which fills the block table: raw_flush, and every kart chunk ends) and a new kart chunk: 608 of 3,027
+ * karts were misses, 360 for a state never seen and 209 after a flush; Bench 35 run 112 had 22-24% on the console.
+ *
+ * With the switch on, a kart chunk's draws (sRawPrimSt & RAW_PRIM_ON) look their block up with the primitive colour's
+ * rgb replaced by one fixed value (RAW_PRIM_RGB) and a bit in the key's padding byte that no other draw's key has, and
+ * the block is made from that state. raw_make finds the block's combiner stages whose constant colour came out as that
+ * value (raw_prim_scan): those take it from the primitive colour (const_value: a stage's constant rgb is the
+ * primitive, environment or fog colour, white, the LOD fraction as a grey, or one of add_colour_boost's fixed greys
+ * and weights; a kart whose environment or fog colour is the fixed value itself is drawn the old way, kc_hash). After
+ * the block's words (all of them, some groups of them, or none: the block the GPU has already) the stages' constants
+ * are written with the draw's own colour, 2 words a stage, whenever block words were written or the colour differs
+ * from the one last written; and again after raw_again's copy of the block. A kept kart notes those words
+ * (KC_SRC_PRIM) and a copied one gets this frame's colours in them (kc_patch), as it gets its matrix and light.
+ * The first draw that isn't a kart's then takes the stages' group runs as unknown (raw_prim_key), so it never leaves
+ * a kart's colour where its own block's group has the same id.
+ */
+#define RAW_PRIM_RGB 0xC35AA5u // (r, g, b) = (0xA5, 0x5A, 0xC3)
+_Static_assert(offsetof(GfxDrawState, prim) == 17 && offsetof(GfxDrawState, env) == 21 &&
+               offsetof(GfxDrawState, fog) == 25, "DKR_KC_PRIM: the colours in a draw state's key words 4-6");
+static const u16 sRawPrimReg[6] = { GPUREG_TEXENV0_COLOR, GPUREG_TEXENV1_COLOR, GPUREG_TEXENV2_COLOR,
+                                    GPUREG_TEXENV3_COLOR, GPUREG_TEXENV4_COLOR, GPUREG_TEXENV5_COLOR };
+static struct {
+    u32 rgb;
+    u8 stages, a[6];
+} sRawPrimCur; // The kart draw being drawn: its colour and its block's stages
+static unsigned int sRawPrimWords;
+
+/* The stages (bit per stage, their alpha in a) whose constant colour a run of command words leaves as RAW_PRIM_RGB. */
+static u32 PLAT_COLD raw_prim_scan(const u32 *w, u32 n, u8 a[6]) {
+    u32 i = 0, stages = 0;
+    while (i + 1 < n) {
+        u32 header = w[i + 1], reg = header & 0x3FF, extra = (header >> 20) & 0xFF, k;
+        for (k = 0; k <= extra; k++) {
+            u32 r = header >> 31 ? reg + k : reg, v = k == 0 ? w[i] : w[i + 1 + k];
+            int s;
+            for (s = 0; s < 6; s++) {
+                if (r == sRawPrimReg[s]) {
+                    if (((header >> 16) & 0xF) == 0xF && (v & 0xFFFFFFu) == RAW_PRIM_RGB) {
+                        stages |= 1u << s;
+                        a[s] = (u8) (v >> 24);
+                    } else {
+                        stages &= ~(1u << s);
+                    }
+                }
+            }
+        }
+        i += 2 + extra + (extra & 1);
+    }
+    return stages;
+}
+
+/* The state a kart draw's block is made from. */
+static const GfxDrawState *PLAT_COLD raw_prim_state(const GfxDrawState *state, GfxDrawState *copy) {
+    if (!(sRawPrimSt & RAW_PRIM_ON)) {
+        return state;
+    }
+    *copy = *state;
+    copy->prim[0] = (u8) RAW_PRIM_RGB;
+    copy->prim[1] = (u8) (RAW_PRIM_RGB >> 8);
+    copy->prim[2] = (u8) (RAW_PRIM_RGB >> 16);
+    return copy;
+}
+
+/* raw_set_all_state with sRawPrimSt set: a kart draw's key; or the first draw after karts that isn't one. */
+static void PLAT_COLD __attribute__((noinline)) raw_prim_key(u32 *key, u32 *hash) {
+    u32 h = sDepthOnly;
+    int i;
+    if (!(sRawPrimSt & RAW_PRIM_ON)) {
+        for (i = 0; i < 6; i++) {
+            if (sRawPrimSt & (1u << i)) {
+                sRawGLast[RG_TEXENV0 + i] = RAW_GROUP_NONE;
+            }
+        }
+        sRawPrimSt = 0;
+        sRawPrimGpu = RAW_PRIM_UNKNOWN;
+        return;
+    }
+    key[4] = (key[4] & 0xFFu) | (RAW_PRIM_RGB << 8);
+    key[9] |= 0x100u; // Byte 37, the padding raw_key masks off: a kart's blocks are no other draw's
+    for (i = 0; i < RAW_KEY_WORDS; i++) {
+        h = (h ^ key[i]) * 0x9E3779B1u;
+    }
+    *hash = (h ^ (h >> 15)) & (RAW_BUCKETS - 1);
+}
+
+/* The kart draw's colour to its block's stages. */
+static void PLAT_COLD __attribute__((noinline)) raw_prim_words(void) {
+    int s;
+    for (s = 0; s < 6; s++) {
+        if (sRawPrimCur.stages & (1u << s)) {
+            u32 *p = raw_words(2);
+            kc_note_words(KC_SRC_PRIM, p);
+            p[0] = sRawPrimCur.rgb | ((u32) sRawPrimCur.a[s] << 24);
+            p[1] = GPUCMD_HEADER(0, 0xF, sRawPrimReg[s]);
+            sRawPrimWords += 2;
+        }
+    }
+    sRawPrimGpu = sRawPrimCur.rgb;
+    sRawPrimSt |= sRawPrimCur.stages;
+}
+
+/* After a kart draw's block (b; NULL: one too big to keep, its words at sRawAgain): written, when its words were. */
+static void PLAT_COLD __attribute__((noinline)) raw_prim_after(const RawBlock *b, const GfxDrawState *state,
+                                                               int written) {
+    if (b != NULL) {
+        sRawPrimCur.stages = b->primStages;
+        memcpy(sRawPrimCur.a, b->primA, sizeof(sRawPrimCur.a));
+    } else {
+        sRawPrimCur.stages = (u8) raw_prim_scan(sRawAgain, sRawAgainWords, sRawPrimCur.a);
+        written = 1;
+    }
+    sRawPrimCur.rgb = (u32) state->prim[0] | (u32) state->prim[1] << 8 | (u32) state->prim[2] << 16;
+    if (written || sRawPrimCur.rgb != sRawPrimGpu) {
+        raw_prim_words();
+    }
 }
 
 static inline void raw_emit(const RawBlock *b) {
@@ -458,9 +583,11 @@ static inline void raw_key(const GfxDrawState *state, u32 *key, u32 *hash) {
 static RawBlock *__attribute__((noinline)) raw_make(const GfxDrawState *state, const u32 *key, u32 hash, float *su0,
                                                      float *sv0, float *su1, float *sv1) {
     RawBlock *b;
+    GfxDrawState primState;
     u32 from, words;
     u16 gid[RAW_GROUP_KINDS];
     int i, grouped = 0;
+    state = raw_prim_state(state, &primState); // DKR_KC_PRIM: a kart's block, made with the fixed colour
     raw_sync(); // Whatever citro3d has pending goes before the block, not into it
     if (sRawGroups && (sRawGUsed > RAW_GROUPS_MAX - RAW_GROUP_KINDS ||
                        sRawGPoolUsed > RAW_GPOOL_WORDS - RAW_MAX_WORDS)) {
@@ -545,6 +672,7 @@ static RawBlock *__attribute__((noinline)) raw_make(const GfxDrawState *state, c
     sRawPoolUsed += words;
     memcpy(b->gid, gid, sizeof(b->gid));
     b->grouped = (u8) grouped;
+    b->primStages = (sRawPrimSt & RAW_PRIM_ON) ? (u8) raw_prim_scan(gpuCmdBuf + from, words, b->primA) : 0;
     b->next = sRawHeads[hash];
     sRawHeads[hash] = (s16) sRawUsed;
     sRawUsed++;
@@ -577,9 +705,11 @@ static void PLAT_COLD raw_regs(const u32 *w, u32 n, u32 *regs, u8 *set) {
 
 /* DKR_RAW_REGS_CHECK: the block about to be reused against what citro3d makes of the state now. */
 static void PLAT_COLD __attribute__((noinline)) raw_check(const RawBlock *b, const GfxDrawState *state) {
+    GfxDrawState primState;
     u32 from, r, fogA, fogB;
     float su0, sv0, su1, sv1;
     int differ = 0;
+    state = raw_prim_state(state, &primState);
     raw_sync();
     forget_gpu_state();
     sRawCapturing = 1;
@@ -708,7 +838,7 @@ static void __attribute__((noinline)) raw_emit_groups(const RawBlock *b) {
  */
 static int __attribute__((noinline)) raw_set_all_state(const GfxDrawState *state, float *su0, float *sv0, float *su1, float *sv1) {
     u32 key[RAW_KEY_WORDS], hash;
-    int i;
+    int i, written = 0;
     RawBlock *b = NULL;
 
     if (sRawCapturing) {
@@ -722,6 +852,9 @@ static int __attribute__((noinline)) raw_set_all_state(const GfxDrawState *state
     }
     sRawStats.draws++;
     raw_key(state, key, &hash);
+    if (__builtin_expect(sRawPrimSt != 0, 0)) {
+        raw_prim_key(key, &hash); // DKR_KC_PRIM
+    }
     for (i = sRawHeads[hash]; i >= 0; i = sRawBlocks[i].next) {
         RawBlock *c = &sRawBlocks[i];
         if (c->depthOnly == sDepthOnly && same_words(c->key, key, RAW_KEY_WORDS)) {
@@ -739,6 +872,9 @@ static int __attribute__((noinline)) raw_set_all_state(const GfxDrawState *state
     }
     if (b == NULL) {
         sRawLast = raw_make(state, key, hash, su0, sv0, su1, sv1);
+        if (__builtin_expect(sRawPrimSt != 0, 0)) {
+            raw_prim_after(sRawLast, state, 1);
+        }
         return 1;
     }
     sRawStats.hits++;
@@ -772,6 +908,10 @@ static int __attribute__((noinline)) raw_set_all_state(const GfxDrawState *state
         }
         sRawLast = b;
         sGpu.known = 0; // citro3d's copy no longer matches the GPU (a later draw on citro3d sets everything)
+        written = 1;
+    }
+    if (__builtin_expect(sRawPrimSt != 0, 0)) {
+        raw_prim_after(b, state, written); // DKR_KC_PRIM: the kart's own colour
     }
     if (b->fogPixel) {
         raw_fog_lut(state);
@@ -787,6 +927,9 @@ static int __attribute__((noinline)) raw_again(void) {
     memcpy(raw_words(sRawAgainWords), sRawAgain, sRawAgainWords * 4);
     sRawStats.emitted++;
     sRawStats.words += sRawAgainWords;
+    if (__builtin_expect(sRawPrimSt != 0, 0)) {
+        raw_prim_words(); // DKR_KC_PRIM: the block has the fixed colour
+    }
     return 1;
 }
 

@@ -860,6 +860,12 @@ static const BenchSwitch sSwitchesAudit[] = {
  * the worst, but with other racer triangle counts: not settled), and the default with the kart page (DKR_KART_PAGE=2,
  * Bench 33 run 113: core 1 -1.4 ms on this track in 2D) twice. Read every race beside its racer triangles
  * (autorun_drawmix.csv): the pack in view decides a single race more than the row does.
+ * Build 12, second part: the kart's colour patched (DKR_KC_PRIM, gpu_raw.inc). Run 112's own files had 22-24% of
+ * karts missing their chunk in the heavy Windmill Plains 3D races; a PC count found the cause in the racer's primitive
+ * colour, a grey that follows the track's shade and is new almost every frame there (replay of a 60 s race: 608 of
+ * 3,027 karts missed, 193 with the colour patched; a larger chunk pool took off only 34). Twice in 3D and twice in 2D
+ * (the same misses cost 2D too), then the chunk check with it and the patch left out on purpose (rule K6). Read the
+ * "kart chunks:" line of each race in autorun_cores.txt first: "copied" against "karts".
  * Its own list, as Bench 32's.
  */
 #define S3D_FAST "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1"
@@ -871,6 +877,16 @@ static const BenchSwitch sSwitchesStereo3d[] = {
     { "3D default + kart page 2", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KART_PAGE=2" }, 0, 2, 1, 0, BATCH_STEREO3D },
     { "3D default + kart page 2 (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KART_PAGE=2" }, 0, 2, 1, 0,
       BATCH_STEREO3D },
+    { "3D default + kart colour patched (DKR_KC_PRIM)", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=1" }, 0, 2, 1, 0,
+      BATCH_STEREO3D },
+    { "3D default + kart colour patched (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=1" }, 0, 2, 1, 0,
+      BATCH_STEREO3D },
+    { "2D + kart colour patched (DKR_KC_PRIM)", { "DKR_KC_PRIM", NULL }, 0, 1, 1, 0, BATCH_STEREO3D },
+    { "2D + kart colour patched (2nd race)", { "DKR_KC_PRIM", NULL }, 0, 1, 1, 0, BATCH_STEREO3D },
+    { "3D kart colour patched, chunk self-check (1 lap, chk: 0 wrong)",
+      { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=1", "DKR_KART_CHUNK_CHECK=1" }, 0, 2, 1, 1, BATCH_STEREO3D },
+    { "kart colour left unpatched on purpose (1 lap, K6)",
+      { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=2", "DKR_KART_CHUNK_CHECK=1" }, 0, 2, 1, 1, BATCH_STEREO3D },
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
 /*

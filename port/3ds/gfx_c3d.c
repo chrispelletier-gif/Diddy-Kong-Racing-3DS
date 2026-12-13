@@ -4448,8 +4448,14 @@ static int sUnifTwice;        // DKR_UNIF_TWICE: changed uniforms written twice 
 /* P84 s7 #2 (DKR_KART_CHUNK, gpu_kart_chunk.inc): while a kart's command words are being kept, the uniform words they
  * will patch are noted where they are written (raw_emit_uniforms: KC_SRC_MTX + row, KC_SRC_CAMOFF, KC_SRC_LIGHT;
  * mtx2_uniforms_write: KC_SRC_MTX2; raw_draw_elements: KC_SRC_IBO, the index list's address), and a kart's draws take their indices from the mesh's own list (sKcResident) instead of a copy. */
-enum { KC_SRC_MTX, KC_SRC_CAMOFF = 4, KC_SRC_LIGHT, KC_SRC_MTX2, KC_SRC_IBO };
+enum { KC_SRC_MTX, KC_SRC_CAMOFF = 4, KC_SRC_LIGHT, KC_SRC_MTX2, KC_SRC_IBO, KC_SRC_PRIM };
 static int sKcCap, sKcResident;
+/* Build 12 (DKR_KC_PRIM, gpu_raw.inc "the kart's colour"): RAW_PRIM_ON while a kart chunk's draws are drawn with the
+ * switch on, and in bits 0-5 the combiner stages whose constant colour the GPU has from a kart (not from a block). */
+#define RAW_PRIM_ON 0x80000000u
+static u32 sRawPrimSt;
+#define RAW_PRIM_UNKNOWN 0xFFFFFFFFu
+static u32 sRawPrimGpu = RAW_PRIM_UNKNOWN; // The colour last written to those stages
 static u32 sKcEpoch; // Chunks hold while it stays (raw_flush, raw_groups_flush, read_switches change it)
 static void kc_note_words(int src, const u32 *p);
 static void kc_read_switches(void);
