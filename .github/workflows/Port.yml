@@ -687,6 +687,12 @@ jobs:
           gcc -O2 -Wall -Werror -std=gnu99 -DNET_ARENA_BREAK_MERGE -Iport/src -o "$RUNNER_TEMP/net_arena_break" \
             port/tools/net_arena_test.c port/src/plat/net_arena.c -Wl,--wrap=malloc
           if "$RUNNER_TEMP/net_arena_break"; then echo "the broken test passed"; exit 1; fi
+      - name: Bench state file written over in place
+        # DKR_STATE_IN_PLACE: the state file keeps its padded size and every value reads back; rule K6: with the padding
+        # left out (FILE_IN_PLACE_BREAK_PAD) the test must fail (owner OK'd 2026-12-13)
+        run: |
+          gcc -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/file_in_place_test" port/tools/file_in_place_test.c && (cd "$RUNNER_TEMP" && ./file_in_place_test)
+          gcc -Wall -Werror -std=gnu99 -DFILE_IN_PLACE_BREAK_PAD -Iport/src -o "$RUNNER_TEMP/file_in_place_break" port/tools/file_in_place_test.c && (cd "$RUNNER_TEMP" && ! ./file_in_place_break) || { echo "::error::file_in_place_test broken on purpose (FILE_IN_PLACE_BREAK_PAD) passed."; exit 1; }
       - name: Fused VFP vertex loop matches the C
         # P60 B: gfx_vertex_asm (DKR_VERTEX_ASM) against native_record's C passes on random vertices in an ARM11, with
         # the 3DS hot files' flags; then broken on purpose (rule K6: the C leaves the fog out), which must fail. Linked at
