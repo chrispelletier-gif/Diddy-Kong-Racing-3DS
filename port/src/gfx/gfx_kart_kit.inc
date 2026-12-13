@@ -137,7 +137,8 @@ static KitPlan *sKitPlans; // KIT_PLANS of them, from the heap when the kit firs
 static KitInst sKitInsts[KIT_INSTS];
 static u8 *sKitPool;
 static u32 sKitPoolUsed, sKitLevel = ~0u, sKitFrame, sKitFrameOf = ~0u;
-static u32 sKitBreakEpoch = ~0u;
+#define KIT_BREAK_EVERY 16u // DKR_KART_KIT_CHECK 2: one rewrite in 16 drawn from the old slot (rule K6)
+static u32 sKitBreakCount;
 static u32 sKitShown;
 static u16 sKitSrc[KIT_MAX_CORNERS];
 static u32 sKitUv[KIT_MAX_CORNERS];
@@ -653,9 +654,11 @@ static KitSlot *kit_slot(KitInst *e, const KitPlan *p, const Vertex *vtx, u32 st
     if (s->valid && stamp != 0 && s->vtx == vtx && s->stamp == stamp && s->gen == p->gen) {
         return s;
     }
-    if (PLAT_DEBUG_TOOLS && sKartKitCheck == 2 && s->valid && s->gen == p->gen && sKitBreakEpoch != plat_checks_epoch()) {
-        // Rule K6's break, once a race: a changed kart drawn from its old slot without the write. Only one whose
-        // corners really differ (a new stamp can hold the same vertices), so the check has something to find.
+    if (PLAT_DEBUG_TOOLS && sKartKitCheck == 2 && s->valid && s->gen == p->gen && (sKitBreakCount++ % KIT_BREAK_EVERY) == 0) {
+        // Rule K6's break, every KIT_BREAK_EVERY-th rewrite: a changed kart drawn from its old slot without the write.
+        // Only one whose corners really differ (a new stamp can hold the same vertices), so the check has something to
+        // find; if they don't, the next rewrite is tried. Once a race was not enough: the log's check line covers one
+        // stats period, and a period with no break read "0 wrong" (the CI K6 step missed it on a loaded runner).
         s32 c, differ = FALSE;
         const GfxModelVertex *got = gfxb_mesh_vertices(s->mesh);
         for (c = 0; c < (s32) p->numCorners && !differ; c++) {
@@ -665,10 +668,10 @@ static KitSlot *kit_slot(KitInst *e, const KitPlan *p, const Vertex *vtx, u32 st
             differ = __builtin_memcmp(&ref, &got[c], sizeof(ref)) != 0;
         }
         if (differ) {
-            sKitBreakEpoch = plat_checks_epoch();
             *broken = TRUE;
             return s;
         }
+        sKitBreakCount = 0; // Same corners: break the next rewrite instead
     }
     done = gfxb_kit_done();
     for (k = 1; k <= KIT_DEPTH; k++) {
