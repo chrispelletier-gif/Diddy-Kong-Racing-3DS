@@ -872,8 +872,9 @@ static const BenchSwitch sSwitchesStereo3d[] = {
       BATCH_STEREO3D },
     { "3D default + kart colour patched (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=1" }, 0, 2, 1, 0,
       BATCH_STEREO3D },
-    { "2D + kart colour patched (DKR_KC_PRIM)", { "DKR_KC_PRIM", NULL }, 0, 1, 1, 0, BATCH_STEREO3D },
-    { "2D + kart colour patched (2nd race)", { "DKR_KC_PRIM", NULL }, 0, 1, 1, 0, BATCH_STEREO3D },
+    // (the variable fixed, usual -1: the 3D rows above fix it too, and a plain usual 0 here was a bench conflict)
+    { "2D + kart colour patched (DKR_KC_PRIM)", { "DKR_KC_PRIM=1", NULL }, -1, 1, 1, 0, BATCH_STEREO3D },
+    { "2D + kart colour patched (2nd race)", { "DKR_KC_PRIM=1", NULL }, -1, 1, 1, 0, BATCH_STEREO3D },
     { "3D kart colour patched, chunk self-check (1 lap, chk: 0 wrong)",
       { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=1", "DKR_KART_CHUNK_CHECK=1" }, 0, 2, 1, 1, BATCH_STEREO3D },
     { "kart colour left unpatched on purpose (1 lap, K6)",
