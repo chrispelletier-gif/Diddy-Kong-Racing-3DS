@@ -246,8 +246,8 @@ enum BenchBatch {
                        // row list (sSwitchesKartPage)
     BATCH_AUDIT,       // 2026-12-10, Bench 34 (P87): the profiler's audited frame (DKR_WALK_AUDIT) on Whale Bay and
                        // Windmill Plains, lean; its own row list (sSwitchesAudit)
-    BATCH_STEREO3D,    // 2026-12-10, Bench 35 (G5g; 34 is P87's): the Old 3DS in 3D, 2D against each eye drawn, made
-                       // once and the fast frame (DKR_STEREO_FAST), lean; its own row list (sSwitchesStereo3d)
+    BATCH_STEREO3D,    // 2026-12-10, Bench 35 (G5g; 34 is P87's): the Old 3DS in 3D, lean; since build 11 2D against
+                       // the fast frame + walk culls, four lists and one (DKR_ONCE_JOIN); own rows (sSwitchesStereo3d)
     BATCH_FREEZE_LADDER, // 2026-12-10, GPU freeze ladder 2: the fixed full program switch (DKR_PROG_SWITCH 4 and 3),
                          // then each shelved shader on top of it, one lap each, safest first; its own row list
                          // (sSwitchesFreezeLadder). The last batch: its last row may lock the console
@@ -847,37 +847,34 @@ static const BenchSwitch sSwitchesAudit[] = {
  * took it 10-13 ms. Walk culls (DKR_STEREO_CULL) is the game core's part. Stop line for 0.4: the best row holds 30 fps
  * (1% low 27 or more, hitches no more than twice the 2D race's) on Whale Bay and Jungle Falls; else 3D stays a 0.5
  * item.
- * The check pairs race the first Whale Bay once, one lap, in the fast frame: chk 0 wrong; their K6 breaks (a raw
+ * Raced 2026-12-12 (run 110, 3ds/3ds-benches-04fc361-o3ds-results.md): fast 3D + walk culls met the stop line on Whale
+ * Bay (1% low 29.6) and Jungle Falls (29.6), not on Windmill Plains (20.7, 44 hitches against 26 in 2D). The settled
+ * rows went (each eye, made once, made once + culls, fast without culls, fast without raw words).
+ * Build 11's list, to confirm it and to try the cut for Windmill Plains: the default-to-be (fast 3D + walk culls)
+ * twice a track, then twice with the frame handed to the GPU as one command list (DKR_ONCE_JOIN: in run 110 the same
+ * picture took the GPU 15.6 ms as one list, each eye drawn, and 25.4 ms as four, made once, on Whale Bay; 13.8 against
+ * 22.4 on Windmill Plains). Read GPU ms, the frame end waits and "list parts" (4.0 against 1.0) beside the 1% low.
+ * The check pairs race the first Whale Bay once, one lap, in the default-to-be: chk 0 wrong; their K6 breaks (a raw
  * block reused out of key; a copied kart's camera offset unpatched) 1 wrong or more, and that lap's picture may be
- * wrong.
+ * wrong. Run 110's chunk pair compared nothing and still read "0 wrong": since build 11 a kart is also tested the
+ * moment it is kept, each race's line in autorun_cores.txt has the kart chunks' counts, and a chunk check race that
+ * compared nothing is itself reported wrong ("kart chunks compared nothing").
  * Its own list, as Bench 32's.
  */
+#define S3D_FAST "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1"
 static const BenchSwitch sSwitchesStereo3d[] = {
-    { "3D today: drawn for each eye", { "DKR_STEREO3D", "DKR_STEREO_ONCE=0", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=0" },
-      0, 2, 1, 0, BATCH_STEREO3D },
-    { "3D made once (SO)", { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=0" }, 0, 2, 1,
-      0, BATCH_STEREO3D },
-    { "3D made once, walk culls (SO + SC)",
-      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=0" }, 0, 2, 1, 0, BATCH_STEREO3D },
-    { "fast 3D: once + raw, chunks, lean, near",
-      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1" }, 0, 2, 1, 0, BATCH_STEREO3D },
-    { "fast 3D, walk culls (+ SC)", { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1" },
-      0, 2, 1, 0, BATCH_STEREO3D },
-    { "fast 3D without raw words and chunks",
-      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_RAW_ONCE=0" }, 0, 2, 1, 0,
+    { "fast 3D + walk culls", { S3D_FAST, "DKR_ONCE_JOIN=0" }, 0, 2, 1, 0, BATCH_STEREO3D },
+    { "fast 3D + walk culls (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=0" }, 0, 2, 1, 0, BATCH_STEREO3D },
+    { "+ one GPU list (DKR_ONCE_JOIN)", { S3D_FAST, "DKR_ONCE_JOIN=1" }, 0, 2, 1, 0, BATCH_STEREO3D },
+    { "+ one GPU list (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=1" }, 0, 2, 1, 0, BATCH_STEREO3D },
+    { "fast 3D raw words self-check (1 lap, chk: 0 wrong)", { S3D_FAST, "DKR_RAW_REGS_CHECK=1" }, 0, 2, 1, 1,
       BATCH_STEREO3D },
-    { "fast 3D raw words self-check (1 lap, chk: 0 wrong)",
-      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_RAW_REGS_CHECK=1" }, 0, 2,
-      1, 1, BATCH_STEREO3D },
-    { "raw words check broken on purpose (1 lap, K6)",
-      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_RAW_REGS_CHECK=2" }, 0, 2,
-      1, 1, BATCH_STEREO3D },
-    { "fast 3D chunk self-check (1 lap, chk: 0 wrong)",
-      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_KART_CHUNK_CHECK=1" }, 0,
-      2, 1, 1, BATCH_STEREO3D },
-    { "chunk check broken on purpose (1 lap, K6)",
-      { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=0", "DKR_STEREO_FAST=1", "DKR_KART_CHUNK_CHECK=2" }, 0,
-      2, 1, 1, BATCH_STEREO3D },
+    { "raw words check broken on purpose (1 lap, K6)", { S3D_FAST, "DKR_RAW_REGS_CHECK=2" }, 0, 2, 1, 1,
+      BATCH_STEREO3D },
+    { "fast 3D chunk self-check (1 lap, chk: 0 wrong)", { S3D_FAST, "DKR_KART_CHUNK_CHECK=1" }, 0, 2, 1, 1,
+      BATCH_STEREO3D },
+    { "chunk check broken on purpose (1 lap, K6)", { S3D_FAST, "DKR_KART_CHUNK_CHECK=2" }, 0, 2, 1, 1,
+      BATCH_STEREO3D },
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
 /*

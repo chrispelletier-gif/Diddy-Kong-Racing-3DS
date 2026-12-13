@@ -52,6 +52,7 @@ extern void gfxb_raw_group_stats(unsigned int *deltas, unsigned int *words, unsi
     __attribute__((weak));
 /* P84 s7 #2 (DKR_KART_CHUNK): hits, kept, live, declined, checked, wrong, words copied. Weak, as above. */
 extern void gfxb_kart_chunk_stats(unsigned int out[7]) __attribute__((weak));
+extern int gfxb_frame_cuts_line(int reader, char *out, int size) __attribute__((weak)); // (+ kart chunks)
 extern void gfxb_kart_chunk_log(void) __attribute__((weak));
 /* P85 (DKR_LOAD_VRAM_BATCH / _EARLY / _CHECK): a load's VRAM copies, and the run's totals: textures copied, GPU jobs,
  * started early, compared by the check, differing. Weak, as above (gfxb_textures_to_vram_now is older: round 3). */
@@ -213,6 +214,7 @@ static void kw_scan(int kind, unsigned int from, unsigned int to) {
 }
 static unsigned int sFrame, sDrawInFrame;
 static unsigned long long sDraws, sWordsTotal, sJobs;
+static unsigned long long sLists; // Command lists handed to the GPU (build 11: DKR_ONCE_JOIN's one a 3D frame)
 static uint32_t *sPending; // The words since the last draw
 static unsigned int sNumPending, sMaxPending;
 
@@ -398,6 +400,7 @@ static void pending_add(const uint32_t *w, unsigned int n) {
 }
 
 void replay_command_list(const uint32_t *words, uint32_t count) {
+    sLists++;
     uint32_t i = 0;
     if (words == NULL) {
         replay_log("frame %u: a command list outside the GPU's memory", sFrame);
@@ -807,6 +810,14 @@ done:
         if (gfxb_kart_chunk_log != NULL && k[1] + k[2] + k[3] != 0) {
             gfxb_kart_chunk_log(); // (its log line, before the counts line)
         }
+        if (gfxb_frame_cuts_line != NULL) {
+            // Build 11: a race's line as autorun_cores.txt gets it (the kart chunks' part; its "compared nothing"
+            // report goes to plat_check_report as in a race)
+            static char line[2048];
+            if (gfxb_frame_cuts_line(1, line, sizeof(line)) > 0) {
+                plat_log("race line:%s", line);
+            }
+        }
         printf("kc_hits %u kc_kept %u kc_live %u kc_declined %u kc_checked %u kc_wrong %u kc_words %u ", k[0], k[1],
                k[2], k[3], k[4], k[5], k[6]);
     }
@@ -825,8 +836,8 @@ done:
             }
         }
     }
-    printf("frames %d draws %llu words %llu words/draw %.2f jobs %llu\n", keptFrames, sDraws, sWordsTotal,
-           sDraws ? (double) sWordsTotal / (double) sDraws : 0.0, sJobs);
+    printf("frames %d draws %llu words %llu words/draw %.2f jobs %llu lists %llu\n", keptFrames, sDraws, sWordsTotal,
+           sDraws ? (double) sWordsTotal / (double) sDraws : 0.0, sJobs, sLists);
     if (sWordsOut != NULL) {
         fclose(sWordsOut);
     }

@@ -274,8 +274,11 @@ void plat_screen_hang_info(char *out, int size) {
 
 /* P59 E: the self-checks' totals are the test run's; the replay only reports them */
 void plat_check_report(const char *name, int wrong) {
-    (void) name;
-    (void) wrong;
+    static int sSaid;
+    if (wrong && sSaid < 4) {
+        sSaid++;
+        plat_log("check reported wrong: %s", name); // (build 11: the first few, so a host test can see a report)
+    }
 }
 
 /* P60 A2: the VFP mode is the 3DS's only. */

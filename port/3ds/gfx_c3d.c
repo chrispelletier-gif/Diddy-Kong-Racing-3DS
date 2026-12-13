@@ -238,6 +238,15 @@ static int sRawWanted;            // DKR_RAW_REGS
 static int sRawDraw;              // This frame's settings and draws are written as raw words
 static int sRawOnce;              // DKR_RAW_ONCE (G5g): raw words in a stereo frame made once (DKR_STEREO_ONCE) too
 static int sKcOnce;               // DKR_KC_ONCE (G5g): kart chunks (DKR_KART_CHUNK) in such a frame too
+// DKR_ONCE_JOIN (G5g, build 11): a stereo frame made once handed to the GPU as one command list, not four (once_join);
+// 2 is rule K6's break (the right eye's target and offset left out), 3 always finds no room. sJoinReserve: this frame's list starts that many
+// words in, kept for the left eye's target and offset, which are only known at the frame's end.
+static int sOnceJoin;
+static u32 sJoinReserve;
+static struct {
+    unsigned int joined, noRoom, split, words;
+} sJoinStats;
+#define ONCE_JOIN_WORDS 32 // (an eye's target, formats and offset are 30 words)
 static int sRawSynced;            // citro3d has nothing pending beyond what its flags say (gpu_raw.inc raw_sync)
 static const struct RawBlock *sRawLast; // The block the GPU has from the last draw, NULL if unknown
 static int raw_set_all_state(const GfxDrawState *state, float *su0, float *sv0, float *su1, float *sv1);
@@ -3618,6 +3627,13 @@ static void split_command_list(void) {
     FrameSlot *slot = &sSlots[sRec];
     u32 *addr, words;
     if (slot->numParts < MAX_LIST_PARTS && C3Di_SplitFrame(&addr, &words)) {
+        if (sJoinReserve != 0 && slot->numParts == 0) {
+            // DKR_ONCE_JOIN: a frame split in mid-list is not joined; its first part starts after the words kept
+            addr += sJoinReserve;
+            words -= sJoinReserve;
+            sJoinReserve = 0;
+            sJoinStats.split++;
+        }
         slot->partAddr[slot->numParts] = addr;
         slot->partWords[slot->numParts] = words;
         slot->numParts++;
@@ -3841,19 +3857,93 @@ static inline void draw_prims(int vertex, int count, const u16 *indices) {
  * framebuffer flush and a change of target between every two draws. The frame's commands make no assumption about
  * the settings they start with (see gfxb_start_frame), and command list splits (DKR_GPU_SPLIT) leave it off.
  */
+/* An eye's words before the frame's: its target, the target's formats and its offset. */
+static void once_eye_words(int right) {
+    bind_target(right ? sTargetRight : sTarget);
+    bind_target_formats(right ? sTargetRight : sTarget);
+    write_eye(right ? -sEyeSep : sEyeSep, right ? sEyeSep * sEyeConv : -sEyeSep * sEyeConv);
+}
+
+/*
+ * DKR_ONCE_JOIN (G5g, build 11): the stereo frame made once as ONE command list,
+ *   [left eye's words][the frame's words][right eye's words][the frame's words, copied][finalize],
+ * where stereo_once_lists queues four lists (eye, frame, eye, frame). Why: on the Old 3DS each list after the first
+ * waits for the GSP service to pass the GPU's "done" on and take the next request, and that service shares core 1
+ * with the renderer and the sound. Bench 35 (run 110): the same picture took the GPU 15.6 ms as one list (3D drawn
+ * for each eye) and 25.4 ms as four (made once) on Whale Bay, 13.8 against 22.4 on Windmill Plains.
+ *
+ * The left eye's words are only known at the frame's end (auto convergence), so the frame's list starts
+ * ONCE_JOIN_WORDS in (gfxb_start_frame) and they are written just before it. The right eye's words and a copy of the
+ * frame's go where the list ended (over its finalize). The target changes in mid-list as it does on every draw of a
+ * 3D frame drawn for each eye (draw_prims_stereo). Returns 0 with nothing changed when the copy has no room: the four
+ * lists then, as before.
+ */
+static int once_join(FrameSlot *slot, u32 *body, u32 bodyWords, u32 reserve) {
+    u32 *saved = gpuCmdBuf, savedSize = gpuCmdBufSize, n = bodyWords, own, left, *addr, words;
+    while (n >= reserve + 2 && body[n - 2] == 0x12345678u && body[n - 1] == GPUCMD_HEADER(0, 0xF, GPUREG_FINALIZE)) {
+        n -= 2; // GPUCMD_Split's finalize (twice when it pads the list to 16 bytes)
+    }
+    own = n - reserve;
+    // (3: the host check's way to the four lists of a frame that kept the words, as when the copy has no room)
+    if (own == 0 || n == bodyWords || sOnceJoin == 3 ||
+        n + ONCE_JOIN_WORDS + own + 4 + sCmdWords / 16 > bodyWords + savedSize) {
+        sJoinStats.noRoom++;
+        return 0;
+    }
+    GPUCMD_SetBuffer(slot->eyeCmd, EYE_CMD_WORDS, 0);
+    once_eye_words(0);
+    if (gpuCmdBufOffset & 3) {
+        // The list must start on 16 bytes, as every list handed over so far has: one more flush of nothing in front
+        // (bind_target's own first word)
+        gpuCmdBufOffset = 0;
+        GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH, 1);
+        once_eye_words(0);
+    }
+    left = gpuCmdBufOffset;
+    if ((left & 3) || left > reserve) {
+        GPUCMD_SetBuffer(saved, savedSize, 0);
+        sJoinStats.noRoom++;
+        return 0;
+    }
+    memcpy(body + reserve - left, slot->eyeCmd, left * 4);
+    GPUCMD_SetBuffer(body, bodyWords + savedSize, n);
+    if (sOnceJoin != 2) { // (2: rule K6, the right eye's run draws on the left eye's target with its offset)
+        once_eye_words(1);
+    }
+    memcpy(gpuCmdBuf + gpuCmdBufOffset, body + reserve, own * 4);
+    gpuCmdBufOffset += own;
+    GPUCMD_Split(&addr, &words); // (the frame's end goes on after it)
+    slot->partAddr[slot->numParts] = body + reserve - left;
+    slot->partWords[slot->numParts++] = words - (reserve - left);
+    sJoinStats.joined++;
+    sJoinStats.words += own;
+    return 1;
+}
+
 static void stereo_once_lists(FrameSlot *slot) {
     u32 *body, bodyWords, *eye[2], eyeWords[2], *saved = gpuCmdBuf, savedSize = gpuCmdBufSize;
+    u32 reserve = sJoinReserve;
     int i;
+    sJoinReserve = 0;
+    if (reserve != 0 && gpuCmdBufOffset == reserve) {
+        gpuCmdBufOffset = 0; // Nothing was drawn: no list, as without the words kept
+        reserve = 0;
+    }
     if (slot->eyeCmd == NULL || slot->numParts + 4 > MAX_LIST_PARTS || !C3Di_SplitFrame(&body, &bodyWords)) {
         return;
+    }
+    if (reserve != 0) {
+        if (once_join(slot, body, bodyWords, reserve)) {
+            return;
+        }
+        body += reserve; // The four lists: the frame's starts after the words kept
+        bodyWords -= reserve;
     }
     saved = gpuCmdBuf; // After the frame's commands: the frame's end goes on from there.
     savedSize = gpuCmdBufSize;
     GPUCMD_SetBuffer(slot->eyeCmd, EYE_CMD_WORDS, 0);
     for (i = 0; i < 2; i++) {
-        bind_target(i == 0 ? sTarget : sTargetRight);
-        bind_target_formats(i == 0 ? sTarget : sTargetRight);
-        write_eye(i == 0 ? sEyeSep : -sEyeSep, i == 0 ? -sEyeSep * sEyeConv : sEyeSep * sEyeConv);
+        once_eye_words(i);
         GPUCMD_Split(&eye[i], &eyeWords[i]);
     }
     GPUCMD_SetBuffer(saved, savedSize, 0);
@@ -5559,6 +5649,7 @@ static void read_switches(void) {
         sStereoLean = plat_switch("DKR_STEREO_LEAN", fast) != 0;
         sNearFast = plat_switch("DKR_STEREO_NEAR", fast) != 0;
     }
+    sOnceJoin = plat_switch("DKR_ONCE_JOIN", 0); // (build 11; default 0 until the Old 3DS 3D bench has raced it)
 #ifdef PICA_ALL
     // Off in the PICA_ALL build (user 2026-11-06): test run #430 (4x, 800 pixels) spent 80-100% of its frames at the
     // low resolution after only 0-6 slow anti-aliased frames in 600, the doubled holds keeping it there.
@@ -5591,11 +5682,12 @@ static void read_switches(void) {
     plat_log("switches: GPU vertex maths %s%s, stereo frames %s", sTransformWanted ? "on" : "off",
              sTransformHung ? " (but it hung before: left off)" : !sProgramTUsable ? " (shader not usable)" : "",
              sStereoOnce ? "made once, drawn twice" : "made for each eye");
-    if (sKcOnce || sStereoLean || sNearFast || sRawOnce) {
+    if (sKcOnce || sStereoLean || sNearFast || sRawOnce || sOnceJoin) {
         plat_log("switches: 3D frames made once: raw words %s, kart chunks %s; in 3D the lean draw %s, auto "
-                 "convergence notes %s",
+                 "convergence notes %s; handed to the GPU as %s",
                  sRawOnce ? "on" : "off", sKcOnce ? "on" : "off", sStereoLean ? "on" : "off",
-                 sNearFast ? "only vertices that can change it" : "every vertex");
+                 sNearFast ? "only vertices that can change it" : "every vertex",
+                 sOnceJoin == 2 ? "one list, broken on purpose" : sOnceJoin ? "one list (DKR_ONCE_JOIN)" : "four lists");
     }
     plat_log("switches: adaptive anti-aliasing %s, top screen buffers %d (in 3D %d%s), queue wake-ups %s, depth %s, "
              "sky %s",
@@ -5697,6 +5789,11 @@ void gfxb_start_frame(void) {
     GPUCMD_SetBuffer(slot->cmd, sCmdWords, 0);
     read_switches();
     sInterpFrame = interp_frame_wanted(); // DKR_INTERP60: made like a stereo frame made once (gpu_interp.inc)
+    sJoinReserve = 0;
+    if (sOnceJoin && sStereo && sStereoOnce && sSplitMode == 0 && !sInterpFrame && slot->eyeCmd != NULL &&
+        gpuCmdBufOffset == 0) {
+        gpuCmdBufOffset = sJoinReserve = ONCE_JOIN_WORDS; // DKR_ONCE_JOIN: the left eye's words go here (once_join)
+    }
     sInterpValid = 0;
     sInterpIdentity = 1;
     transform_frame_start();
@@ -5947,7 +6044,30 @@ static void fe_hand_over_lists(FrameSlot *slot) {
  * which also puts the switched-on cuts' self-checks in the results' chk cells). Returns the length written, 0 when no
  * cut is on.
  */
+static int kc_race_line(int reader, char *out, int size); // gpu_kart_chunk.inc
+
+static int frame_cuts_line(int reader, char *out, int size);
+
+/* ... and, since build 11, the kart chunks' counts in the same window (kc_race_line) after them. */
 int gfxb_frame_cuts_line(int reader, char *out, int size) {
+    int at = frame_cuts_line(reader, out, size);
+    if (size <= 0) {
+        kc_race_line(reader, out, 0); // (the window's start: its counts are taken, nothing is written)
+        return at;
+    }
+    if (at > 0 && at < size - 2) {
+        int n = kc_race_line(reader, out + at + 1, size - at - 1);
+        if (n > 0) {
+            out[at] = ';';
+            at += 1 + n;
+        }
+    } else if (at == 0) {
+        at = kc_race_line(reader, out, size);
+    }
+    return at;
+}
+
+static int frame_cuts_line(int reader, char *out, int size) {
     static unsigned int sRead[2][11];
     unsigned int now[11], d[11];
     static unsigned long long sReadBytes[2];
@@ -6087,6 +6207,12 @@ void gfxb_end_frame(void) {
                      usage * 100.0f, sMaxUsage * 100.0f, sDrainSplits, sVboUsed / 1024, sVfmtSwitches);
         }
         if (sFrameCount % 600 == 1) {
+            if (sOnceJoin && sJoinStats.joined + sJoinStats.noRoom + sJoinStats.split != 0) {
+                plat_log("3D frames as one list (DKR_ONCE_JOIN): %u joined (%u words copied a frame), %u as four lists "
+                         "(no room for the copy), %u split in mid-frame",
+                         sJoinStats.joined, sJoinStats.joined ? sJoinStats.words / sJoinStats.joined : 0,
+                         sJoinStats.noRoom, sJoinStats.split);
+            }
             sprite_gs_log();
             sprite_table_log();
         }

@@ -827,7 +827,8 @@ def check_kart(head, rec, out_dir, page=False):
     return ok, lines
 
 
-ONCE_3D = {"REPLAY_OLD3DS": "1", "DKR_STEREO3D": "2", "DKR_STEREO_ONCE": "1"}
+# (DKR_STEREO_FAST 0 said: build 11 makes the fast frame the Old 3DS default)
+ONCE_3D = {"REPLAY_OLD3DS": "1", "DKR_STEREO3D": "2", "DKR_STEREO_ONCE": "1", "DKR_STEREO_FAST": "0"}
 ONCE_FAST = {"DKR_STEREO_FAST": "1"}  # DKR_RAW_ONCE, DKR_KC_ONCE, DKR_STEREO_LEAN and DKR_STEREO_NEAR together
 EYE_UNIFORM = 0  # shader.v.pica / transform*.v.pica: "eye" is c0 in every program a 3D frame draws with
 MTX2_UNIFORMS = range(65, 69)  # transform2.v.pica's second matrix
@@ -912,6 +913,10 @@ def eye_uniform_compare(path_a, path_b):
     return draws, differing
 
 
+def fast_jobs(res):
+    return res["fast"].get("lists", 0)
+
+
 def check_once(head, rec, out_dir):
     """The once check (see the top). Returns (ok, report lines)."""
     os.makedirs(out_dir, exist_ok=True)
@@ -925,8 +930,13 @@ def check_once(head, rec, out_dir):
             "fast": dict(ONCE_3D, **ONCE_FAST),
             "fast live": dict(ONCE_3D, DKR_KART_CHUNK="2", **ONCE_FAST),
             "fast check": dict(ONCE_3D, DKR_KART_CHUNK_CHECK="1", DKR_RAW_REGS_CHECK="1", **ONCE_FAST),
-            "broken": dict(ONCE_3D, DKR_RAW_ONCE="2", **ONCE_FAST)}
-    files = {"once", "once raw", "once lean near", "fast", "fast live", "broken"}
+            "broken": dict(ONCE_3D, DKR_RAW_ONCE="2", **ONCE_FAST),
+            # Build 11, DKR_ONCE_JOIN: the frame as one command list, and rule K6's break (no right eye's words)
+            "fast join": dict(ONCE_3D, DKR_ONCE_JOIN="1", **ONCE_FAST),
+            "join broken": dict(ONCE_3D, DKR_ONCE_JOIN="2", **ONCE_FAST),
+            "join no room": dict(ONCE_3D, DKR_ONCE_JOIN="3", **ONCE_FAST)}  # (the four lists after the words kept)
+    files = {"once", "once raw", "once lean near", "fast", "fast live", "broken", "fast join", "join broken",
+             "join no room"}
     res = {}
 
     def path(name, ext):
@@ -951,16 +961,28 @@ def check_once(head, rec, out_dir):
         _, ksdiff, ksshown = compare_states(path("fast live", "state"), path("fast", "state"), "once kart registers",
                                             d, ("drawn", "copied"), raw=True)
         edraws, ediff = eye_uniform_compare(path("once", "state"), path("fast", "state"))
+        jdraws, jsdiff, _ = compare_states(path("fast", "state"), path("fast join", "state"), "one list registers", d,
+                                           ("four lists", "one list"), raw=True)
+        _, jndiff, _ = compare_states(path("fast", "state"), path("join no room", "state"),
+                                      "one list registers (no room)", d, ("four lists", "no room"), raw=True)
+        _, jbdiff, jbshown = compare_states(path("fast", "state"), path("join broken", "state"),
+                                            "one list registers (broken)", d, ("four lists", "one list"), raw=True)
         eyes = {name: eyes_compare(path(name, "state"), "eyes (%s)" % name, d)
-                for name in ("once", "once raw", "fast", "broken")}
+                for name in ("once", "once raw", "fast", "broken", "fast join")}
     fast, chk = res["fast"], res["fast check"]
     hits = int(fast.get("kc_hits", 0))
     kchecked, kwrong = int(chk.get("kc_checked", 0)), int(chk.get("kc_wrong", 0))
     rchecked, rwrong = int(chk.get("raw_checked", 0)), int(chk.get("raw_differ", 0))
-    eyes_ok = all(eyes[n][1] == 0 and eyes[n][3] == 0 and eyes[n][0] > 0 for n in ("once", "once raw", "fast"))
+    eyes_ok = all(eyes[n][1] == 0 and eyes[n][3] == 0 and eyes[n][0] > 0
+                  for n in ("once", "once raw", "fast", "fast join"))
+    join, twod = res["fast join"], res["2D"]
+    # (every 3D frame of the record has room for the copy: one list each where the fast frame hands over four)
+    join_ok = (jsdiff == 0 and jdraws > 0 and jbdiff > 0 and jndiff == 0 and
+               res["join no room"].get("lists", 0) == fast_jobs(res) and
+               join.get("lists", 0) > 0 and join.get("lists", 0) * 4 == fast_jobs(res))
     ok = (rdiff == 0 and lwdiff == 0 and lsdiff == 0 and kwdiff == 0 and ksdiff == 0 and ediff == 0 and edraws > 0 and
           hits > 0 and fast.get("raw_draws", 0) > 0 and kchecked > 0 and kwrong == 0 and rchecked > 0 and
-          rwrong == 0 and eyes_ok and eyes["broken"][1] > 0)
+          rwrong == 0 and eyes_ok and eyes["broken"][1] > 0 and join_ok)
     lines.append("| run | draws | words | raw draws | karts copied | GPU jobs |")
     lines.append("|---|---|---|---|---|---|")
     for name in runs:
@@ -976,6 +998,14 @@ def check_once(head, rec, out_dir):
         "%s %d of %d draws differ" % (n, eyes[n][1], eyes[n][0]) for n in ("once", "once raw", "fast", "broken")) + ".")
     lines.append("The backend's own checks in the fast frame: raw blocks %d compared, %d differ; karts %d compared, "
                  "%d wrong." % (rchecked, rwrong, kchecked, kwrong))
+    lines.append("One command list (DKR_ONCE_JOIN) against four: %d of %d draws with other registers, %d command "
+                 "lists against %d (2D: %d); with no room for the copy %d draws with other registers in %d "
+                 "lists; with the right eye's words left out on purpose %d draws were reported%s."
+                 % (jsdiff, jdraws, join.get("lists", 0), fast_jobs(res), twod.get("lists", 0), jndiff,
+                    res["join no room"].get("lists", 0), jbdiff,
+                    " (first: %s)" % jbshown[0] if jbshown else ""))
+    if not join_ok:
+        lines.append("**The frame as one list is not the frame as four, or its break was not reported.**")
     shown = rshown + lwshown + lsshown + kwshown + ksshown
     for n in ("once", "once raw", "fast"):
         shown += eyes[n][2]

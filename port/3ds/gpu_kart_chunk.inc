@@ -100,8 +100,41 @@ static const char *const sKcWhy[KCW_COUNT] = { "frame", "room", "matrix or light
 static struct {
     unsigned int karts, hits, kept, live, declined, unkept, flushes, checked, wrong, words, segs, notes;
     unsigned int why[KCW_COUNT];
+    // The check (build 11): karts kept and tested at once (kc_kept_check), those wrong, and karts seen with the check
+    // on that neither test reached; karts in 3D frames; a kart drawn while the pool or table could not be had
+    unsigned int keptChecked, keptWrong, unchecked, stereo, noMem;
 } sKcStats;
+#ifndef PORT_RELEASE
+/* The check's own words: not from the heap, whose largest free block on an Old 3DS is a few tens of KB late in a
+ * session (run 110), where a failed malloc left the check silently off. */
+static u32 sKcScratchWords[KC_SCRATCH_WORDS];
+#endif
 static u32 sKcLogFrame;
+
+/* The table and the pool; 0 (and chunks left off) when the heap has no room. */
+static int PLAT_COLD kc_alloc(void) {
+    int i;
+    sKcTab = malloc(KC_SLOTS * sizeof(KcChunk));
+    sKcPool = malloc(KC_POOL_WORDS * 4);
+#ifndef PORT_RELEASE
+    sKcScratch = sKcScratchWords;
+#else
+    sKcScratch = NULL;
+#endif
+    if (sKcTab == NULL || sKcPool == NULL) {
+        free(sKcTab);
+        free(sKcPool);
+        sKcTab = NULL;
+        sKcPool = NULL;
+        sKcNoRoom = 1;
+        plat_log("kart chunks: no memory, left off");
+        return 0;
+    }
+    for (i = 0; i < KC_SLOTS; i++) {
+        sKcTab[i].epoch = ~0u; // (no epoch is ever ~0: read_switches and raw flushes count it from 0 up)
+    }
+    return 1;
+}
 
 static void PLAT_COLD kc_read_switches(void) {
     sKcMode = plat_switch("DKR_KART_CHUNK", plat_old_3ds() ? 1 : 0); // Old 3DS default (Bench 30 run 97)
@@ -110,8 +143,14 @@ static void PLAT_COLD kc_read_switches(void) {
         sKcMode = 1;
     }
     sKcEpoch++;
+    if (sKcMode != 0 && sKcTab == NULL && !sKcNoRoom) {
+        // Build 11: taken when the switches are first read (the renderer's start) rather than at the first kart drawn,
+        // by when an Old 3DS's heap may have no 256 KB block left (run 110's census: largest free block 20 KB), which
+        // left the chunks off for the whole session with one log line to say so.
+        kc_alloc();
+    }
     if (sKcMode != 0) {
-        plat_log("kart chunks: DKR_KART_CHUNK %d%s", sKcMode,
+        plat_log("kart chunks: DKR_KART_CHUNK %d%s%s", sKcMode, sKcNoRoom ? ", NO MEMORY: off" : "",
                  sKcCheck == 2 ? ", check broken on purpose" : sKcCheck ? ", check" : "");
     }
 }
@@ -561,6 +600,89 @@ static int PLAT_COLD kc_compare(const KcChunk *k, const KcChunk *l, const KcCur 
 }
 #endif
 
+#ifndef PORT_RELEASE
+/*
+ * DKR_KART_CHUNK_CHECK, build 11: the kart just kept, tested at once. Its kept words with every noted word spoiled
+ * and then patched with this frame's values must be the words drawn. So the check has something to say in the frame
+ * a kart is first kept, whether or not that kart is ever met again with the same hash (the compare above needs that,
+ * and in Bench 35 run 110 never got it in 3D: "chk 1 compared", and its K6 row could not report). It proves the notes
+ * and the patch; what changes between frames without a note is still the compare's to find.
+ */
+static int PLAT_COLD kc_kept_check(const GfxKartHead *head, const KcChunk *c) {
+    const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+    KcCur cur;
+    int s, n, k;
+    kc_values(head, &cur);
+    for (s = 0; s < c->numSegs; s++) {
+        const KcSeg *g = &c->seg[s];
+        if (g->words > KC_SCRATCH_WORDS) {
+            return 0;
+        }
+        memcpy(sKcScratch, sKcPool + g->at, g->words * 4);
+        for (n = g->firstNote; n < g->firstNote + g->numNotes; n++) {
+            u32 *p = sKcScratch + c->noteAt[n];
+            int src = c->noteSrc[n];
+            if (src == KC_SRC_IBO) {
+                p[4] ^= 0x5A5A5A5Au;
+            } else {
+                p[2] ^= 0x5A5A5A5Au;
+                for (k = 4; k < (src == KC_SRC_MTX2 ? 19 : 7); k++) {
+                    p[k] ^= 0x5A5A5A5Au;
+                }
+            }
+        }
+        kc_patch(c, g, sKcScratch, &cur, d);
+        if (memcmp(sKcScratch, sKcPool + g->at, g->words * 4) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
+/*
+ * Build 11: the kart chunks' counts since this reader last read (1: the race's core window, autorun_cores.txt), so a
+ * bench says whether karts were copied in its races and why not. With the check on, a race whose karts were never
+ * tested is reported wrong ("kart chunks compared nothing"): a check that could not run no longer reads as "0 wrong".
+ */
+static int PLAT_COLD kc_race_line(int reader, char *out, int size) {
+    static unsigned int sRead[2][sizeof(sKcStats) / sizeof(unsigned int)];
+    unsigned int d[sizeof(sKcStats) / sizeof(unsigned int)];
+    const unsigned int *now = (const unsigned int *) &sKcStats;
+    const unsigned int *w = d + offsetof(__typeof__(sKcStats), why) / sizeof(unsigned int);
+    __typeof__(sKcStats) t;
+    int at = 0;
+    unsigned int k;
+    for (k = 0; k < sizeof(d) / sizeof(d[0]); k++) {
+        d[k] = now[k] - sRead[reader & 1][k];
+        sRead[reader & 1][k] = now[k];
+    }
+    memcpy(&t, d, sizeof(t));
+    if (size <= 0 || sKcMode == 0 || t.karts == 0) {
+        return 0;
+    }
+    at = plat_snprintf(out, size,
+                       " kart chunks: %u karts (%u in 3D frames), %u copied, %u kept, %u one by one (%s %u, %s %u, %s "
+                       "%u), %u not kept (%s %u, %s %u, %s %u, %s %u, %s %u)%s",
+                       t.karts, t.stereo, t.hits, t.kept, t.declined, sKcWhy[KCW_MODE], w[KCW_MODE], sKcWhy[KCW_ROOM],
+                       w[KCW_ROOM], sKcWhy[KCW_SHARED], w[KCW_SHARED], t.unkept, sKcWhy[KCW_PROG], w[KCW_PROG],
+                       sKcWhy[KCW_MADE], w[KCW_MADE], sKcWhy[KCW_PENDING], w[KCW_PENDING], sKcWhy[KCW_FULL],
+                       w[KCW_FULL], sKcWhy[KCW_SEGS], w[KCW_SEGS], t.noMem ? ", NO MEMORY for the pool" : "");
+    if (sKcCheck && at < size) {
+        int none = t.checked + t.keptChecked == 0;
+        at += plat_snprintf(out + at, size - at,
+                            ", check%s: %u compared with a kept one (%u wrong), %u tested when kept (%u wrong), %u not "
+                            "reached%s",
+                            sKcCheck == 2 ? " (broken on purpose)" : "",
+                            t.checked, t.wrong, t.keptChecked, t.keptWrong, t.unchecked,
+                            none ? ", NOTHING COMPARED: WRONG" : "");
+        if (reader == 1 && none) {
+            plat_check_report("kart chunks compared nothing", 1);
+        }
+    }
+    return at < size ? at : size - 1;
+}
+
 static void PLAT_COLD kc_log(void) {
     int i, held = 0;
     for (i = 0; sKcTab != NULL && i < KC_SLOTS; i++) {
@@ -574,7 +696,8 @@ static void PLAT_COLD kc_log(void) {
              sKcStats.why[KCW_MADE], sKcWhy[KCW_PENDING], sKcStats.why[KCW_PENDING], sKcWhy[KCW_FULL],
              sKcStats.why[KCW_FULL], sKcWhy[KCW_SEGS], sKcStats.why[KCW_SEGS], sKcStats.flushes, held, (unsigned long) sKcPoolUsed, KC_POOL_WORDS, sKcStats.segs, sKcStats.notes, sRawStats.made, sRawStats.flushes, "");
     if (sKcCheck) {
-        plat_log("kart chunk check: %u karts compared, %u wrong%s", sKcStats.checked, sKcStats.wrong,
+        plat_log("kart chunk check: %u karts compared, %u wrong; %u tested when kept, %u wrong; %u not reached%s",
+                 sKcStats.checked, sKcStats.wrong, sKcStats.keptChecked, sKcStats.keptWrong, sKcStats.unchecked,
                  sKcCheck == 2 ? " (broken on purpose)" : "");
     }
 }
@@ -617,6 +740,8 @@ void gfxb_draw_kart(const GfxKartHead *head) {
         return;
     }
     sKcStats.karts++;
+    sKcStats.stereo += sStereo != 0;
+    sKcStats.noMem += sKcNoRoom != 0;
     if (sFrameCount != sKcLogFrame && sFrameCount % 600 == 0) {
         sKcLogFrame = sFrameCount;
         kc_log();
@@ -625,32 +750,22 @@ void gfxb_draw_kart(const GfxKartHead *head) {
         sDpFrame[sRec] || sClearing ||
         sDepthOnly || sScissorClamp || sDiagAlpha != 0 || sFlushMode != 0 || sSplitMode != 0 || sRewrite == 3 ||
         sMtx2MemoCheck || sMeshArena == NULL || sKcNoRoom) {
+        sKcStats.unchecked += sKcCheck != 0;
         kc_one_by_one(head, KCW_MODE);
         return;
     }
-    if (sKcTab == NULL) {
-        sKcTab = malloc(KC_SLOTS * sizeof(KcChunk));
-        sKcPool = malloc(KC_POOL_WORDS * 4);
-        sKcScratch = PLAT_DEBUG_TOOLS ? malloc(KC_SCRATCH_WORDS * 4) : NULL;
-        if (sKcTab == NULL || sKcPool == NULL) {
-            free(sKcTab);
-            free(sKcPool);
-            sKcTab = NULL;
-            sKcPool = NULL;
-            sKcNoRoom = 1;
-            plat_log("kart chunks: no memory, left off");
-            kc_one_by_one(head, KCW_ROOM);
-            return;
-        }
-        for (i = 0; i < KC_SLOTS; i++) {
-            sKcTab[i].epoch = ~0u; // (no epoch is ever ~0: read_switches and raw flushes count it from 0 up)
-        }
+    if (sKcTab == NULL && !kc_alloc()) {
+        sKcStats.unchecked += sKcCheck != 0;
+        kc_one_by_one(head, KCW_ROOM);
+        return;
     }
     if (gpuCmdBufSize - gpuCmdBufOffset < sCmdWords / 16 + KC_ROOM_SPARE + KC_SCRATCH_WORDS || !kc_resident(head)) {
+        sKcStats.unchecked += sKcCheck != 0;
         kc_one_by_one(head, KCW_ROOM);
         return;
     }
     if (!kc_hash(head, h)) {
+        sKcStats.unchecked += sKcCheck != 0;
         kc_one_by_one(head, KCW_SHARED);
         return;
     }
@@ -677,6 +792,11 @@ void gfxb_draw_kart(const GfxKartHead *head) {
                 if (!ok) {
                     c->epoch = ~0u; // Kept again next time
                 }
+            } else {
+                // Not comparable this time (said in the race's line: before build 11 this went uncounted)
+                sKcStats.unchecked++;
+                sKcStats.unkept++;
+                sKcStats.why[why]++;
             }
             c->frame = (u32) sFrameCount;
             return;
@@ -734,6 +854,7 @@ void gfxb_draw_kart(const GfxKartHead *head) {
         c->epoch = ~0u;
         sKcStats.unkept++;
         sKcStats.why[why]++;
+        sKcStats.unchecked += sKcCheck != 0;
         return;
     }
     for (i = 0; i < c->numSegs; i++) {
@@ -749,6 +870,14 @@ void gfxb_draw_kart(const GfxKartHead *head) {
     sKcStats.kept++;
     sKcStats.segs += c->numSegs;
     sKcStats.notes += c->numNotes;
+#ifndef PORT_RELEASE
+    if (sKcCheck && sKcScratch != NULL) {
+        int ok = kc_kept_check(head, c);
+        sKcStats.keptChecked++;
+        sKcStats.keptWrong += !ok;
+        plat_check_report("kart chunks kept", !ok);
+    }
+#endif
 }
 
 void gfxb_draw_kart_call(void *payload) {
