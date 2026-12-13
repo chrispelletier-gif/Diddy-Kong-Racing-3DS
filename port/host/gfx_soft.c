@@ -1337,6 +1337,20 @@ void gfxb_kit_fence_call(void *payload) {
 void gfxb_kit_flush(void) {
 }
 
+/* P86: a kart page's texels. DKR_HOST_PAGE_NOMEM=1 (host only): none to be had, as on the Old 3DS in Bench 33 run
+ * 108, so that the bench's "kart page drew no karts" problem can be seen on the PC. */
+void *gfxb_scratch_alloc(unsigned int bytes) {
+    static int none = -1;
+    if (none < 0) {
+        none = plat_switch("DKR_HOST_PAGE_NOMEM", 0) != 0;
+    }
+    return none ? NULL : malloc(bytes);
+}
+
+void gfxb_scratch_free(void *memory) {
+    free(memory);
+}
+
 unsigned int gfxb_kit_done(void) {
     unsigned int done = sKitDone;
     __sync_synchronize();

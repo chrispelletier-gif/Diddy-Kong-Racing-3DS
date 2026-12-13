@@ -4125,6 +4125,15 @@ unsigned int gfxb_kit_done(void) {
     return done;
 }
 
+/* P86: a kart page's texels (gfx_backend.h). Linear memory has megabytes free in a race; the heap has no such block. */
+void *gfxb_scratch_alloc(unsigned int bytes) {
+    return linearAlloc(bytes);
+}
+
+void gfxb_scratch_free(void *memory) {
+    linearFree(memory);
+}
+
 /* Deletes the textures (and meshes) freed while the slot's frame was built, once the GPU has drawn it. */
 static void process_pending_frees(FrameSlot *slot) {
     int i;

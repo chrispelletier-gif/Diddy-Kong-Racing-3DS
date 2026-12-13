@@ -545,6 +545,13 @@ void gfxb_mesh_written(void *mesh, int first, int count);
 void gfxb_kit_fence_call(void *payload);
 void gfxb_kit_flush(void); /* the slots written this frame out of the CPU cache, once (before the frame end) */
 unsigned int gfxb_kit_done(void);
+/*
+ * P86: memory for a kart page's texels while it is made and uploaded (up to 256 KB). Not the game's heap: on an Old
+ * 3DS that is cut into pieces under 60 KB once a race runs (Bench 33 run 108: no page could be made). The 3DS backend
+ * gives linear memory. Called from the walk's thread with the backend idle (after gfx_split_drain).
+ */
+void *gfxb_scratch_alloc(unsigned int bytes);
+void gfxb_scratch_free(void *memory);
 
 /*
  * Wave tiles drawn by waves.v.pica (P65 rank 3, DKR_WAVE_SHADER; gfx_waves.h): a draw whose GfxModelParams.pad[1] is

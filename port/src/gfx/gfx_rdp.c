@@ -3299,9 +3299,11 @@ static s32 sKartPage;          // DKR_KART_PAGE (P86): a kit kart's textures in 
                                // group, 2 a draw a run
 static s32 sKartPageCheck;     // DKR_KART_PAGE_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
 static s32 sKartPageMips = 1;  // DKR_KART_PAGE_MIPS: the page has its first smaller level
+u32 gPortKitPageLoad[2];       // The page failure counters at the last switch read (port_autorun.c's problem text)
 static s32 sKartPageKeep;      // DKR_KART_PAGE_KEEP: a page's texels are kept after its upload (the PC's renderer
                                // reads them)
 static void kit_drop_all(void);
+static void kit_page_retry(void);
 static void kit_log(void);
 static s32 sKartMtx2;          // DKR_KART_MTX2 (P68 step 5): two-load kart batches by the two-matrix shader
 static s32 sKartMtx2Check;     // DKR_KART_MTX2_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
@@ -3529,7 +3531,9 @@ static COLD void read_switches_now(void) {
     sKartPage = plat_switch("DKR_KART_PAGE", 0);
     sKartPage = sKartPage < 0 ? 0 : sKartPage > 2 ? 2 : sKartPage;
     sKartPageMips = plat_switch("DKR_KART_PAGE_MIPS", 1) != 0;
-#ifdef __3DS__
+    // (__arm__, the compiler's own: this file is built with the game's flags, which never define __3DS__, so build
+    // 10's "#ifdef __3DS__" here kept every page's texels on the console too. The PC build is x86.)
+#ifdef __arm__
     sKartPageKeep = plat_switch("DKR_KART_PAGE_KEEP", 0) != 0;
 #else
     sKartPageKeep = plat_switch("DKR_KART_PAGE_KEEP", 1) != 0;
@@ -3544,6 +3548,9 @@ static COLD void read_switches_now(void) {
     if (!sKartKit) {
         sKartPage = 0;
     }
+    gPortKitPageLoad[0] = gPlatCounters[PLAT_COUNTER_KIT_PAGE_NOMEM];
+    gPortKitPageLoad[1] = gPlatCounters[PLAT_COUNTER_KIT_PAGE_EMPTY];
+    kit_page_retry(); // (a kart whose page found no memory or nothing to hold is asked again this race)
     {
         static s32 sKartPageWas;
         if (sKartPageWas != sKartPage + sKartPageMips * 4) {

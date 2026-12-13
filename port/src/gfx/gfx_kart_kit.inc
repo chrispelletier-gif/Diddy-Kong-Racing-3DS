@@ -814,7 +814,8 @@ static void kit_page_free(KitPage *pg) {
         gfx_split_texture_free(&pg->tex); // (in order: after the draws that use it)
     }
     if (pg->pixels != NULL) {
-        plat_free(pg->pixels);
+        gfx_split_drain(); // (gfxb_scratch_free: the backend idle)
+        gfxb_scratch_free(pg->pixels);
     }
     sKitPageBytes -= pg->tex.width * pg->tex.height * 2u * (sKartPageMips ? 5u : 4u) / 4u;
     plat_free(pg);
@@ -953,6 +954,7 @@ static COLD NOINLINE KitPage *kit_page_make(KitPlan *p, KitWant *want, s32 n, co
     s32 i, j, r, count = 0, merged, pw = 0, ph = 0, size;
     u32 x, y;
     if (pg == NULL) {
+        gPlatCounters[PLAT_COUNTER_KIT_PAGE_NOMEM]++;
         return NULL;
     }
     __builtin_memset(pg, 0, sizeof(*pg));
@@ -1003,6 +1005,7 @@ static COLD NOINLINE KitPage *kit_page_make(KitPlan *p, KitWant *want, s32 n, co
         s32 fit = FALSE;
         if (count == 0) {
             plat_free(pg);
+            gPlatCounters[PLAT_COUNTER_KIT_PAGE_EMPTY]++;
             return NULL;
         }
         for (i = 0; i < count; i++) {
@@ -1032,9 +1035,12 @@ static COLD NOINLINE KitPage *kit_page_make(KitPlan *p, KitWant *want, s32 n, co
         pg->rect[r] = pg->rect[--count];
     }
     pg->numRects = (u16) count;
-    pg->pixels = (unsigned int *) plat_malloc((u32) pw * (u32) ph * 4u);
+    // Not from the heap: an Old 3DS's has no free block this size in a race (Bench 33 run 108: every page failed here)
+    gfx_split_drain();
+    pg->pixels = (unsigned int *) gfxb_scratch_alloc((u32) pw * (u32) ph * 4u);
     if (pg->pixels == NULL) {
         plat_free(pg);
+        gPlatCounters[PLAT_COUNTER_KIT_PAGE_NOMEM]++;
         return NULL;
     }
     __builtin_memset(pg->pixels, 0, (u32) pw * (u32) ph * 4u);
@@ -1290,6 +1296,7 @@ static COLD NOINLINE s32 kit_page_pass(KitPlan *p, const u16 *ids, u32 n) {
     p->unpaged = unp;
     p->pageOn = (u8) any;
     p->pageDead = !any;
+    gPlatCounters[PLAT_COUNTER_KIT_PAGE_EMPTY] += (u32) !any;
     p->pageGen = p->gen;
     p->pageLayout = p->layout;
     p->pageMatEpoch = sNMatEpoch;
@@ -1432,6 +1439,16 @@ static NOINLINE COLD void kit_page_check(KitPlan *p, KitSlot *s, const u16 *ids)
     }
 }
 
+/* A new race: plans without a page may try for one again. */
+static COLD void kit_page_retry(void) {
+    s32 i;
+    for (i = 0; sKitPlans != NULL && i < KIT_PLANS; i++) {
+        if (sKitPlans[i].page == NULL) {
+            sKitPlans[i].pageDead = FALSE;
+        }
+    }
+}
+
 /* Once a walk frame: uploaded pages' texels given back where the backend keeps its own copy. */
 static void kit_page_frame(void) {
     s32 i;
@@ -1441,7 +1458,8 @@ static void kit_page_frame(void) {
     for (i = 0; i < KIT_PLANS; i++) {
         KitPage *pg = sKitPlans[i].page;
         if (pg != NULL && pg->pixels != NULL && (s32) (gfxb_kit_done() - pg->uploadFrame) > 0) {
-            plat_free(pg->pixels);
+            gfx_split_drain();
+            gfxb_scratch_free(pg->pixels);
             pg->pixels = NULL;
             pg->tex.pixels = NULL;
         }
@@ -1581,6 +1599,7 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
     gPlatCounters[PLAT_COUNTER_KIT_KARTS]++; // (Never cleared: port_autorun.c takes a race's difference)
     sKitStats[KIT_WRITES] += (u32) written;
     sKitStats[KIT_PAGED] += (u32) pageOn;
+    gPlatCounters[PLAT_COUNTER_KIT_PAGED] += (u32) pageOn;
     if (verdict[0] == GFX_MODEL_HIDDEN && verdict[1] == GFX_MODEL_HIDDEN) {
         sKitStats[KIT_HIDDEN]++;
         sNGpuStats[1]++;
@@ -1960,13 +1979,15 @@ static COLD void kit_log(void) {
              (unsigned) sKitStats[KIT_BAD]);
     if (sKartPage) {
         plat_log("kart page (DKR_KART_PAGE %d): %u karts drawn with a page (%u page draws, %u others), %u full looks, "
-                 "%u texture looks; %u pages made (%u rectangles), %u batches left one since; %u KB of page texels",
+                 "%u texture looks; %u pages made (%u rectangles), %u batches left one since; %u KB of page texels; "
+                 "since start-up %u pages found no memory, %u karts had nothing to page",
                  (int) sKartPage, (unsigned) sKitStats[KIT_PAGED], (unsigned) sKitStats[KIT_PAGE_DRAWS],
                  (unsigned) sKitStats[KIT_PAGE_OWN],
                  (unsigned) sKitStats[KIT_PAGE_LOOKS], (unsigned) sKitStats[KIT_PAGE_STAMPS],
                  (unsigned) sKitStats[KIT_PAGE_MADE],
                  (unsigned) sKitStats[KIT_PAGE_RECTS_MADE], (unsigned) sKitStats[KIT_PAGE_LEFT],
-                 (unsigned) (sKitPageBytes / 1024));
+                 (unsigned) (sKitPageBytes / 1024), (unsigned) gPlatCounters[PLAT_COUNTER_KIT_PAGE_NOMEM],
+                 (unsigned) gPlatCounters[PLAT_COUNTER_KIT_PAGE_EMPTY]);
         if (sKartPageCheck) {
             plat_log("kart page check: %u karts compared, %u wrong%s", (unsigned) sKitStats[KIT_PAGE_CHECKS],
                      (unsigned) sKitStats[KIT_PAGE_WRONG], sKartPageCheck == 2 ? " (broken on purpose)" : "");

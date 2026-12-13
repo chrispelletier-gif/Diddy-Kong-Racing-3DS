@@ -796,6 +796,9 @@ static const BenchSwitch sSwitchesConfirm[] = {
  * hitches a race, 1% low, and in log.txt the "kart page" line (karts drawn with a page, draws, KB of page texels).
  * The check pair races the first track once, one lap: chk 0 wrong; its K6 break (a paged batch's coordinates one texel
  * off, once a race) 1 wrong or more. Its own list, as Bench 32's.
+ * Run 108 (build 10, #713) is VOID: no page could be made on the console (its texels came from the game's heap, which
+ * has no block that size in a race), so every row raced the usual draws and the check compared nothing. Build 11
+ * takes them from linear memory, and a page race with no paged kart is now a problem (page_race_problem).
  */
 static const BenchSwitch sSwitchesKartPage[] = {
     { "kart page 2: a run of batches is one draw", { "DKR_KART_PAGE=2", NULL }, -1, 1, 1, 0, BATCH_KART_PAGE },
@@ -1565,6 +1568,8 @@ static ProfStats sRaceStats;
 static unsigned int sWalkStart[4]; // gfxb_walk_coverage at the race start (pmu_cells)
 static u32 sAudioGapsStart, sAudioDropsStart, sFlashesStart, sAaFramesStart, sAaLowStart, sLateStart, sWakesStart;
 static u32 sKitKartsStart; // PLAT_COUNTER_KIT_KARTS at the race's start (kit_race_problem)
+static u32 sKitPageStart[3]; // PLAT_COUNTER_KIT_PAGED, _NOMEM and _EMPTY then (page_race_problem)
+extern u32 gPortKitPageLoad[2]; // ... _NOMEM and _EMPTY when the renderer last read its switches (gfx_rdp.c)
 static s32 sKitZeroRaces;  // This run's kit bench races that drew no kit karts
 static u32 sLadderStart[LADDER_COUNTS]; // GPU freeze ladder 2: the proof counters at the race's start
 // The risks (LADDER_RISK_*) of the rows that locked the console in this run, or that a hang marker left off: rows that
@@ -4844,6 +4849,28 @@ s32 port_autorun_quit_race(void) {
  * the kit on but drew no kit karts measured the old kart draws, not the kit; a problem, not a result. Most likely a
  * hang marker left the two-matrix shader off (gfxb_mtx2_left_off names its file). Returns the outcome to record.
  */
+static const char *kit_race_problem(const char *outcome);
+
+/*
+ * 2026-12-13 (Bench 33 run 108): a bench race with the kart page on (DKR_KART_PAGE or its check) that finished
+ * without one kart drawn from a page measured the usual draws, and its check compared nothing: a problem, not a
+ * result. Says why: pages that found no memory, karts with nothing a page can hold.
+ */
+static const char *page_race_problem(const char *outcome) {
+    static char text[160];
+    if (!str_equal(outcome, "finished") || sMode != MODE_SWITCH ||
+        (plat_switch("DKR_KART_PAGE", 0) == 0 && (!PLAT_DEBUG_TOOLS || plat_switch("DKR_KART_PAGE_CHECK", 0) == 0)) ||
+        plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
+        gPlatCounters[PLAT_COUNTER_KIT_PAGED] != sKitPageStart[0]) {
+        return outcome;
+    }
+    // (since the race's load: its pages are tried at the karts' first draws, before the race starts)
+    plat_snprintf(text, sizeof(text), "kart page drew no karts: %u pages had no memory, %u karts nothing to page",
+                  (unsigned) (gPlatCounters[PLAT_COUNTER_KIT_PAGE_NOMEM] - gPortKitPageLoad[0]),
+                  (unsigned) (gPlatCounters[PLAT_COUNTER_KIT_PAGE_EMPTY] - gPortKitPageLoad[1]));
+    return text;
+}
+
 static const char *kit_race_problem(const char *outcome) {
     static char text[160];
     const char *file;
@@ -4927,6 +4954,7 @@ static const char *ladder_race_problem(const char *outcome) {
 static void end_race(const char *outcome, s32 position) {
     prof_window_read(PROF_WINDOW_SESSION, &sRaceStats);
     outcome = kit_race_problem(outcome);
+    outcome = page_race_problem(outcome);
     outcome = ladder_race_problem(outcome);
     port_hover_float_report(); /* (its check goes in this race's chk cells) */
     sOutcome = outcome;
@@ -5198,6 +5226,9 @@ void port_autorun_frame(s32 updateRate) {
                 }
                 sAaFramesStart = gPlatCounters[PLAT_COUNTER_AA_FRAMES];
                 sKitKartsStart = gPlatCounters[PLAT_COUNTER_KIT_KARTS];
+                sKitPageStart[0] = gPlatCounters[PLAT_COUNTER_KIT_PAGED];
+                sKitPageStart[1] = gPlatCounters[PLAT_COUNTER_KIT_PAGE_NOMEM];
+                sKitPageStart[2] = gPlatCounters[PLAT_COUNTER_KIT_PAGE_EMPTY];
                 {
                     s32 c;
                     for (c = 0; c < LADDER_COUNTS; c++) {

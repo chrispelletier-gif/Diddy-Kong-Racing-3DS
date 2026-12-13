@@ -494,6 +494,11 @@ enum PlatCounter {
     PLAT_COUNTER_TABLE_DRAWS,    /* Draws by the sprite table program (DKR_SPRITE_TABLE). */
     PLAT_COUNTER_GS_BATCHES,     /* Sprite point batches the geometry shader drew (DKR_SPRITE_GS=2), */
     PLAT_COUNTER_POINT_BATCHES_CPU, /* and those the backend's CPU made the corners of. */
+    /* P86 (never cleared; port_autorun.c takes a race's difference: a kart page race with no paged kart is a
+     * problem): */
+    PLAT_COUNTER_KIT_PAGED,      /* Karts drawn with their texture page (DKR_KART_PAGE), */
+    PLAT_COUNTER_KIT_PAGE_NOMEM, /* pages not made for want of memory, */
+    PLAT_COUNTER_KIT_PAGE_EMPTY, /* and karts with no batch a page can hold. */
     PLAT_COUNTER_COUNT
 };
 extern volatile unsigned int gPlatCounters[PLAT_COUNTER_COUNT];
