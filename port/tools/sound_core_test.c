@@ -51,8 +51,44 @@ static int race(const char *label, int breakArmed, int misplaceAt, int *rulesBad
     return wrong;
 }
 
+/*
+ * P91 (DKR_NDSP_CORE_3D, DKR_NDSP_CORE_3D_CHECK): a simulated race of 2000 DSP frames, 3D for the middle 1000, with
+ * DKR_NDSP_CORE mode and DKR_NDSP_CORE_3D mode3d. Each callback runs where its mode puts it; the check counts the 3D
+ * frames' callbacks on the wrong core. Returns that count, *seen the callbacks checked, *in2dMoved the 2D callbacks
+ * that left their own mode's core (must stay 0: the switch may not touch 2D frames).
+ */
+static int race3d(int mode, int mode3d, int breakArmed, unsigned int *seen, int *in2dMoved) {
+    unsigned int onCore[2] = { 0, 0 };
+    int i, wrong = 0;
+    *seen = 0;
+    *in2dMoved = 0;
+    for (i = 0; i < 2000; i++) {
+        int stereo = i >= 500 && i < 1500, want, used = sound_core_3d_mode(mode, mode3d, stereo, &want, &breakArmed);
+        unsigned int b0 = onCore[0], b1 = onCore[1];
+        onCore[used == 1]++; // (Modes 0 and 1 only: 2 is the choice tested above)
+        if (!stereo && (want != -1 || used != mode)) {
+            *in2dMoved += 1;
+        }
+        if (want == 0 || want == 1) {
+            *seen += 1;
+            wrong += sound_core_3d_wrong(want, onCore[0] - b0, onCore[1] - b1, 1);
+        }
+    }
+    return wrong;
+}
+
 int main(void) {
     int rulesBad = 0, ok, broken, misplaced;
+    unsigned int seen3d, seenOff;
+    int moved, moved2, moved3, wrong3d = race3d(1, 0, 0, &seen3d, &moved);
+    int broken3d = race3d(1, 0, 1, &seen3d, &moved2), off3d = race3d(1, -1, 0, &seenOff, &moved3);
+    printf("sound core 3D check: %u compared, %d on the wrong core; broken on purpose: %d wrong; switch off: %u "
+           "compared; 2D callbacks moved %d\n", seen3d, wrong3d, broken3d, seenOff, moved + moved2 + moved3);
+    if (wrong3d != 0 || broken3d != 1 || seen3d != 1000 || seenOff != 0 || off3d != 0 || moved + moved2 + moved3 != 0 ||
+        sound_core_3d_wrong(1, 1, 0, 0) || !sound_core_3d_wrong(1, 1, 0, 1) || !sound_core_3d_wrong(0, 0, 0, 1)) {
+        printf("sound core 3D test FAILED\n");
+        return 1;
+    }
     ok = !race("", 0, -1, &rulesBad);
     broken = race(" (broken on purpose: one reason left out)", 1, -1, &rulesBad); // K6
     misplaced = race(" (broken on purpose: a frame on the other core)", 0, 777, &rulesBad);

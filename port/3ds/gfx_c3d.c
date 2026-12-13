@@ -192,6 +192,7 @@ static float sScale3D = NARROW; // Clip x of 3D draws: NARROW, or 1 for widescre
 static int sGuardBandFrame = 1;
 int plat_3ds_guard_band_setting(void);
 static int sStereo;             // This frame is drawn twice, once for each eye
+volatile int gGfx3dsStereoFrame; // The same, for the sound callback (P91, audio_ndsp.c ndsp_cb_on_core1)
 static int s800;                // The screen shows 800 pixels across
 static int sWideUnsupported;    // An original 2DS, which can't show 800 pixels
 /* Stereo: the shader moves each vertex across by sEyeSep * (w - sEyeConv) in clip space, in opposite directions for
@@ -1996,6 +1997,7 @@ static void apply_screen_mode(void) {
         }
     }
     sStereo = stereo;
+    gGfx3dsStereoFrame = stereo; // P91 (DKR_NDSP_CORE_3D, audio_ndsp.c): the sound callback's core while frames are 3D
     s800 = wide800;
     link_target();
     plat_log("top screen: %s, render target %dx%d (anti-aliasing %s)", sStereo ? "3D" : s800 ? "800 pixels" : "400 pixels",

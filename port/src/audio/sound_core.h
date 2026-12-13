@@ -61,4 +61,31 @@ static inline int sound_core_wrong(const SoundCoreCounts *now, const SoundCoreCo
     }
     return sum != now->chosen - at->chosen || now->misplaced != at->misplaced;
 }
+/*
+ * P91 (DKR_NDSP_CORE_3D, 3ds/audio_ndsp.c): the callback's mode for this DSP frame. mode is DKR_NDSP_CORE, mode3d
+ * DKR_NDSP_CORE_3D (under 0: off), stereo whether frames are drawn for both eyes; *want gets the mode the check holds
+ * the callback to (-1: none). breakArmed (DKR_NDSP_CORE_3D_CHECK 2, rule K6): this one callback keeps the 2D mode.
+ */
+static inline int sound_core_3d_mode(int mode, int mode3d, int stereo, int *want, int *breakArmed) {
+    *want = -1;
+    if (mode3d < 0 || !stereo) {
+        return mode;
+    }
+    *want = mode3d;
+    if (*breakArmed) {
+        *breakArmed = 0;
+        return mode;
+    }
+    return mode3d;
+}
+
+/* Whether a 3D frame's callback ran on the wrong core: want 0 once on core 0; want 1 once on core 1, or on core 0
+ * when the helper can't run (helperOk 0). on0/on1: the DSP frames run on each core by this callback. */
+static inline int sound_core_3d_wrong(int want, unsigned int on0, unsigned int on1, int helperOk) {
+    if (want == 0) {
+        return on0 != 1 || on1 != 0;
+    }
+    return on0 + on1 != 1 || (on0 == 1 && helperOk);
+}
+
 #endif
