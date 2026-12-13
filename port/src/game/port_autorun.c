@@ -1626,6 +1626,7 @@ typedef struct IoJob {
     char *text;
     char *header;       // Appends: written first if the file doesn't exist yet or is empty (or NULL).
     s32 append;         // Added to the end of the file, else it replaces the file.
+    s32 small;          // DKR_STATE_IN_PLACE: a replace kept at a fixed size and written over in place
     unsigned long long queuedNs; // P57 A1: when it was handed over (on the timeline with when it ran)
 } IoJob;
 
@@ -1730,6 +1731,10 @@ static void io_thread(UNUSED void *arg) {
             }
             plat_append_file(job->path, job->text, strlen(job->text));
             io_set_known(hash, TRUE);
+        } else if (job->small) {
+            // DKR_STATE_IN_PLACE: the state file written over in place (run 108: 774-970 ms the safe way)
+            plat_save_small_file(job->path, job->text, strlen(job->text));
+            io_set_known(hash, job->text[0] != '\0');
         } else {
             plat_save_file(job->path, job->text, strlen(job->text));
             io_set_known(hash, job->text[0] != '\0');
@@ -1771,7 +1776,7 @@ static void io_flush(void) {
 }
 
 /* Hands a file write to the writer thread (text is copied). */
-static void io_queue(const char *name, const char *text, const char *header, s32 append) {
+static void io_queue_job(const char *name, const char *text, const char *header, s32 append, s32 small) {
     IoJob *job;
     char *copy, *headerCopy = NULL;
     u32 length = strlen(text);
@@ -1802,6 +1807,7 @@ static void io_queue(const char *name, const char *text, const char *header, s32
     job->text = copy;
     job->header = headerCopy;
     job->append = append;
+    job->small = small && !append;
     job->queuedNs = plat_time_ns();
     if (io_quiet()) {
         sIoHeld++;
@@ -1811,6 +1817,10 @@ static void io_queue(const char *name, const char *text, const char *header, s32
     __atomic_thread_fence(__ATOMIC_RELEASE);
     sIoQueued++;
     plat_sem_post(sIoWake);
+}
+
+static void io_queue(const char *name, const char *text, const char *header, s32 append) {
+    io_queue_job(name, text, header, append, FALSE);
 }
 
 /* Appends text to a file in the data directory, first writing header (if not NULL) when the file is new. */
@@ -2090,7 +2100,8 @@ static void save_state_recorded(s32 running, s32 recorded) {
                   (int) (sEnabled > 0), (unsigned int) sConfigHash, (int) sRun, (int) sNext, (int) running,
                   (int) recorded, (int) sFinished, (int) sProblems, (int) sShort, (int) sReportedAt, (int) sLeanRun,
                   (int) sBatch, (int) sLadderLocked);
-    io_queue(state_file(), text, NULL, FALSE);
+    // DKR_STATE_IN_PLACE: written over in place (file_in_place.h)
+    io_queue_job(state_file(), text, NULL, FALSE, plat_switch("DKR_STATE_IN_PLACE", 1) != 0);
 }
 
 static void save_state(s32 running) {

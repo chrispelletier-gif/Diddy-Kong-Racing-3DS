@@ -197,6 +197,9 @@ void plat_log_waits(unsigned int *count, unsigned long long *ns);
 /* How many plat_save_file_later writes have failed since start-up, so the caller can write those saves again. */
 unsigned int plat_saves_failed(void);
 /* Adds data to the end of a file, making it if there is none. Returns 0 if anything failed. */
+/* A small text replaced often (bench state files): fixed size, written in place after the first save
+   (DKR_STATE_IN_PLACE, file_in_place.h). Returns as plat_save_file. */
+int plat_save_small_file(const char *path, const char *text, unsigned int length);
 int plat_append_file(const char *path, const void *data, unsigned int size);
 /* Reads up to size bytes from the start of a file. Returns the number read, or -1 if it cannot be opened. */
 int plat_load_file_start(const char *path, void *data, unsigned int size);

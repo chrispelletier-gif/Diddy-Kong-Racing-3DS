@@ -2,6 +2,7 @@
 #include "plat.h"
 #include "recorder.h"
 #include "settings.h"
+#include "file_in_place.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -276,6 +277,24 @@ static int save_file(const char *path, const void *data, unsigned int size) {
             // The old file is gone: keep the new copy, the only one left, for open_for_reading to rename in.
             return 0;
     }
+}
+
+int plat_save_small_file(const char *path, const char *text, unsigned int length) {
+    char padded[FILE_IN_PLACE_SIZE];
+    unsigned long long start;
+    int done;
+
+    if (!file_in_place_fits(length)) {
+        return plat_save_file(path, text, length);
+    }
+    file_in_place_pad(padded, text, length);
+    start = plat_time_ns();
+    done = file_overwrite_in_place(path, padded, FILE_IN_PLACE_SIZE);
+    if (done == 0) {
+        return plat_save_file(path, padded, FILE_IN_PLACE_SIZE); // First write, or a file of another size
+    }
+    record_file_use(done > 0 ? "write in place" : "write in place FAILED", path, (long) length, start);
+    return done > 0;
 }
 
 int plat_append_file(const char *path, const void *data, unsigned int size) {
