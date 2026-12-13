@@ -31,6 +31,7 @@
 #include <sys/mman.h>
 
 #include "gfx/gfx_backend.h"
+#include "plat/plat.h" // plat_log (stubs_plat.c): an implicit declaration is an error in GCC 14
 #include "record_format.h"
 #include "replay.h"
 
