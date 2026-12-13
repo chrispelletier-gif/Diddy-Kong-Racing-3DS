@@ -3299,6 +3299,15 @@ static void kart_stamp_log(void);
 static void kart_res_drop_all(void);
 static s32 sKartKit;           // DKR_KART_KIT (P77): racers' opaque passes as one record, drawn from kept slots
 static s32 sKartKitCheck;      // DKR_KART_KIT_CHECK (test builds): 1 the check, 2 broken on purpose (K6), 3 K5's break
+static s32 sKitFast;           // DKR_KIT_FAST (P91): bit 0 the slot's box in registers, bit 1 the batches' look kept
+static s32 sKitFastCheck;      // DKR_KIT_FAST_CHECK (test builds): 1 both against the old way, 2 broken on purpose (K6)
+// P91: what a kit plan's kept look must hear of. A batch's tables changed or its triangles reported changed by the game
+// (native_kit_changed): that batch's bit in its plan's sKitDirty; tables that more than one batch holds: sNativeKitGen,
+// which has every plan look at all its batches again.
+#define NATIVE_KIT_PLANS 24
+#define NATIVE_KIT_SHARED 0xFF
+static u32 sNativeKitGen;
+static u64 sKitDirty[NATIVE_KIT_PLANS];
 static s32 sKartChunk;         // DKR_KART_CHUNK (P84 s7 #2): a kit kart's draws as one call (gfxb_draw_kart)
 static s32 sKartOneProg;       // DKR_KART_ONE_PROG (P84 s7 #2): a two-matrix kart's batches all by the two-matrix program
 static s32 sKartPage;          // DKR_KART_PAGE (P86): a kit kart's textures in one page: 1 a draw a run and cull
@@ -3522,7 +3531,13 @@ static COLD void read_switches_now(void) {
     // Old 3DS default since Bench 24 run 93, the same default as the game's side (PLAT_KART_KIT_DEFAULT): until
     // 2026-12-03 this read defaulted to 0, so the game sent kit records and the renderer drew them all the old way.
     sKartKit = plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT());
+    // P91 (proposals/3ds-o3ds-next-squeeze-p91.md, gfx_kart_kit.inc kit_write and kit_plan_frame): default 0.
+    sKitFast = plat_switch("DKR_KIT_FAST", 0);
 #if PLAT_DEBUG_TOOLS
+    sKitFastCheck = plat_switch("DKR_KIT_FAST_CHECK", 0);
+    if (sKitFastCheck != 0 && sKitFast == 0) {
+        sKitFast = 3;
+    }
     sKartKitCheck = plat_switch("DKR_KART_KIT_CHECK", 0); // 2: broken on purpose (kit_slot); 3: K5's (obj_asm.c)
     if (sKartKitCheck != 0 && sKartKit == 0) {
         sKartKit = sKartKitCheck == 3 ? 3 : 1;
@@ -6129,6 +6144,8 @@ typedef struct NativeMesh {
     u32 trisStamp;    // sTrisValid when its triangles were last compared as unchanged by the game
     u32 shared;       // sShareEpoch when the backend was last handed these tables themselves
     u8 changes;       // Tables changed in place after being made (copied to the backend from then on)
+    u8 kit, kitBatch; // P91 (DKR_KIT_FAST): the kart kit plan (its number plus 1; NATIVE_KIT_SHARED: several) and batch
+                      // that hold these tables (native_kit_changed)
     u32 *cornerUv;    // As TexCoords.texCoords
     u16 *triCorners;  // Three a triangle
     u8 *cornerVertex;
@@ -6181,6 +6198,14 @@ static COLD NOINLINE void native_unshare(void) {
 static u32 sNativeForgets; // native_forget_all's calls (native_gpu_run's guard)
 
 static void kart_res_drop_all(void);
+
+static inline void native_kit_changed(const NativeMesh *e) {
+    if (e->kit == NATIVE_KIT_SHARED) {
+        sNativeKitGen++;
+    } else if (e->kit != 0) {
+        sKitDirty[e->kit - 1] |= 1ull << e->kitBatch;
+    }
+}
 
 static COLD void native_forget_all(void) {
     sNativeForgets++;
@@ -6292,6 +6317,7 @@ static COLD s32 native_build(NativeMesh *e, const Triangle *tris, s32 count, s32
     e->boxSrc = NULL;
     e->gpuOk = 0;
     e->resGen++;
+    native_kit_changed(e);
     if (!reuse) {
         e->gpuIdx = NULL; // (made again for capTris when needed)
     }
@@ -6340,6 +6366,7 @@ static s32 native_uv_update(NativeMesh *e, const Triangle *tris, s32 count) {
     }
     e->changes = 1;
     e->resGen++; // (corners' texture coordinates rewritten below)
+    native_kit_changed(e);
     ++sNativeStamp;
     for (i = 0; i < (u32) count; i++) {
         const TexCoords *c = &tris[i].uv0;
@@ -6436,6 +6463,9 @@ static void native_tris_mark(const Triangle *tris) {
         }
         if (e->tris == tris) {
             e->trisStamp = 0;
+            if (sKitFastCheck != 2) { // (DKR_KIT_FAST_CHECK 2, rule K6: the kit's kept look doesn't hear of it)
+                native_kit_changed(e);
+            }
         }
     }
 }

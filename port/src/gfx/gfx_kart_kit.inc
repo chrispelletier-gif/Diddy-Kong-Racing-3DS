@@ -31,6 +31,7 @@
  * the game's vertices, and the plan's lists with the tables ("kart kit" check). =2 is broken on purpose: once a race, a
  * changed kart is drawn from its old slot without the write, which the compare must report.
  */
+_Static_assert(NATIVE_KIT_PLANS == 24 && PORT_KART_MAX_BATCHES <= 64, "sKitDirty: a u64 a plan");
 #define KIT_PLANS 24 // (8 a race on the host: one a racer model and start; taken from the heap with the kit on)
 #define KIT_INSTS 32
 #define KIT_DEPTH 3
@@ -48,6 +49,7 @@ typedef struct KitBatch {
     u16 firstCorner, numCorners;
     u8 hidden, textured, vtxCol, twoLoad, resGen, part;
     u8 run;             // P86: its page run (KIT_NO_RUN: not drawn from the page)
+    u8 phase;           // P91: the frame in 64 its tables are compared anyway (native_hit), kept with the plan's look
 } KitBatch;
 
 /* P86 kart page: a run of batches drawn from the page as one draw a cull group. */
@@ -88,6 +90,11 @@ typedef struct KitPlan {
     u16 maxVerts;
     u16 pageIds[PORT_KART_MAX_BATCHES];
     u8 pageOn, pageTried, pageDead, numRuns;
+    // P91 (DKR_KIT_FAST bit 1): a look at every batch stands (kit_plan_frame), from when sNativeKitGen and sTrisValid
+    // were lookGen and lookValid; since then only the batches in sKitDirty need a look
+    u8 lookOk;
+    u32 lookGen, lookValid;
+    u64 lookDue;          // The frames in 64 on which one of its batches is compared anyway (KitBatch.phase)
     KitRun run[PORT_KART_MAX_BATCHES];
 } KitPlan;
 
@@ -130,6 +137,9 @@ enum {
     KIT_PAGE_STAMPS, // ... and looks at the textures only (kit_page_stamp)
     KIT_PAGE_MADE, KIT_PAGE_RECTS_MADE, KIT_PAGE_LEFT, // Pages made, their rectangles, batches left out of one
     KIT_PAGE_CHECKS, KIT_PAGE_WRONG,
+    KIT_LOOKS_KEPT,  // P91: karts whose batches weren't looked up (the kept look stood)
+    KIT_LOOKS_PART,  // ... and those with only the batches due their 64th-frame compare
+    KIT_FAST_CHECKS, KIT_FAST_WRONG,
     KIT_STATS
 };
 static u32 sKitStats[KIT_STATS];
@@ -139,6 +149,7 @@ static u8 *sKitPool;
 static u32 sKitPoolUsed, sKitLevel = ~0u, sKitFrame, sKitFrameOf = ~0u;
 #define KIT_BREAK_EVERY 16u // DKR_KART_KIT_CHECK 2: one rewrite in 16 drawn from the old slot (rule K6)
 static u32 sKitBreakCount;
+static u32 sKitBoxBreak; // DKR_KIT_FAST_CHECK 2: one fast box in KIT_BREAK_EVERY wrong on purpose
 static u32 sKitShown;
 static u16 sKitSrc[KIT_MAX_CORNERS];
 static u32 sKitUv[KIT_MAX_CORNERS];
@@ -195,6 +206,8 @@ static COLD void kit_drop_all(void) {
     sKitLevel = gPortLevelLoads;
 }
 
+static void kit_fast_report(s32 wrong, const char *what);
+
 static u32 kit_sum(const NativeMesh *m) {
     u32 h = 2166136261u, i;
     for (i = 0; i < m->numCorners; i++) {
@@ -231,6 +244,7 @@ static COLD NOINLINE s32 kit_plan_make(KitPlan *p, const PortKitBatch *desc, s32
     u32 corners = 0, tris = 0, at, forgets;
     s32 parts = 0, open = FALSE, late = FALSE;
     *whyRoom = FALSE;
+    p->lookOk = FALSE; // P91: the next frame's look is at every batch
     for (tries = 0;; tries++) {
         forgets = sNativeForgets;
         for (i = 0; i < p->numBatches; i++) {
@@ -386,13 +400,34 @@ static COLD NOINLINE s32 kit_plan_make(KitPlan *p, const PortKitBatch *desc, s32
  */
 static inline s32 kit_plan_frame(KitPlan *p, const PortKitBatch *descIn, s32 *whyRoom) {
     s32 i, again = p->forgets != sNativeForgets, uv = FALSE, uvPaged = FALSE;
+    // P91 (DKR_KIT_FAST bit 1): the look kept: only the batches the game or a lookup changed since (sKitDirty) and
+    // those due their 64th-frame compare (native_hit) are looked up. kept 2: none of them this frame.
+    s32 kept = 0, keptWrong = FALSE;
+    const u32 phase = (u32) sFrameCount & 63u, plan = (u32) (p - sKitPlans);
+    const u32 gen = sNativeKitGen;
+    u64 need = ~0ull, looked = 0;
     *whyRoom = FALSE;
+    if ((sKitFast & 2) && !again && p->lookOk && p->lookGen == gen && p->lookValid == sTrisValid) {
+        need = sKitDirty[plan];
+        if ((p->lookDue >> phase) & 1) {
+            for (i = 0; i < p->numBatches; i++) {
+                need |= (u64) (p->batch[i].phase == phase) << i;
+            }
+        }
+        kept = need != 0 ? 1 : 2;
+        sKitStats[kept == 2 ? KIT_LOOKS_KEPT : KIT_LOOKS_PART]++;
+        if (kept == 2 && !sKitFastCheck) {
+            return TRUE;
+        }
+    }
     for (i = 0; i < p->numBatches && !again; i++) {
         KitBatch *b = &p->batch[i];
         NativeMesh *m;
-        if (b->hidden) {
+        s32 left = !((need >> i) & 1); // (looked at all the same when the check is on)
+        if (b->hidden || (left && !sKitFastCheck)) {
             continue;
         }
+        looked |= 1ull << i;
         m = kit_find(b);
         if (sNativeForgets != p->forgets) {
             again = TRUE; // (this lookup emptied the tables)
@@ -412,6 +447,42 @@ static inline s32 kit_plan_frame(KitPlan *p, const PortKitBatch *descIn, s32 *wh
                 }
                 uv = TRUE;
             }
+            keptWrong |= left;
+        }
+        keptWrong |= left && again;
+    }
+    if (UNLIKELY(sKitFastCheck) && kept) {
+        // DKR_KIT_FAST_CHECK: the batches the kept look left out, looked up as ever, must be as the plan holds them
+        kit_fast_report(keptWrong, "a kept look missed a batch's change");
+    }
+    if (!again && (sKitFast & 2)) {
+        if (kept) {
+            // Looked up batches are in the plan as they are now (what their own lookups changed too). A lookup
+            // that moved the shared count changed tables other batches hold: every batch again next frame.
+            sKitDirty[plan] &= ~looked;
+            p->lookOk = (u8) (sNativeKitGen == gen);
+        } else {
+            u64 due = 0;
+            for (i = 0; i < p->numBatches; i++) {
+                KitBatch *b = &p->batch[i];
+                NativeMesh *m = b->mesh;
+                if (b->hidden) {
+                    b->phase = 0xFF;
+                    continue;
+                }
+                // native_hit compares an entry's triangles anyway when (frame + its number) & 63 is 0
+                b->phase = (u8) ((64u - ((u32) (m - sNativeMeshes) & 63u)) & 63u);
+                due |= 1ull << b->phase;
+                if (m->kit != plan + 1 || m->kitBatch != i) {
+                    m->kit = m->kit == 0 ? (u8) (plan + 1) : NATIVE_KIT_SHARED;
+                    m->kitBatch = (u8) i;
+                }
+            }
+            p->lookDue = due;
+            p->lookGen = sNativeKitGen;
+            p->lookValid = sTrisValid;
+            sKitDirty[plan] = 0;
+            p->lookOk = TRUE;
         }
     }
     if (again) {
@@ -562,15 +633,21 @@ static KitInst *kit_inst_get(const void *inst, KitPlan *plan) {
     return e;
 }
 
-/* The slot's corners from the game's vertices and the plan, and the box of each load from all the drawn batches'
- * vertices (the same box the old records' loops made). */
-static void kit_write(const KitPlan *p, const Vertex *vtx, GfxModelVertex *out, KitSlot *s) {
-    s32 c, r, i, k;
-    const u32 *uvs = p->pageOn ? p->puv : p->uv; // (P86: the page's coordinates for its batches)
-    for (c = 0; c < (s32) p->numCorners; c++) {
-        native_gpu_corner(&out[c], &vtx[p->src[c]], uvs[c]);
-        out[c].one = p->load[c];
+/* DKR_KIT_FAST_CHECK's verdicts ("kit fast" check): a kart's kept look or a slot's box against the old way. */
+static u32 sKitFastShown;
+static NOINLINE COLD void kit_fast_report(s32 wrong, const char *what) {
+    sKitStats[KIT_FAST_CHECKS]++;
+    sKitStats[KIT_FAST_WRONG] += (u32) (wrong != 0);
+    plat_check_report("kit fast", wrong != 0);
+    if (wrong && sKitFastShown < 5) {
+        sKitFastShown++;
+        plat_log("kit fast check: %s%s", what, sKitFastCheck == 2 ? " (broken on purpose, DKR_KIT_FAST_CHECK=2)" : "");
     }
+}
+
+/* The box of each load from all the drawn batches' vertices (the same box the old records' loops made). */
+static void kit_box(const KitPlan *p, const Vertex *vtx, KitSlot *s) {
+    s32 r, i, k;
     s->seen[0] = s->seen[1] = 0;
     for (r = 0; r < p->numBatches; r++) {
         const KitBatch *b = &p->batch[r];
@@ -594,6 +671,91 @@ static void kit_write(const KitPlan *p, const Vertex *vtx, GfxModelVertex *out, 
             }
         }
     }
+}
+
+/* P91 (DKR_KIT_FAST bit 0): n vertices into a box held in registers (box: min x, y, z, then max). */
+static inline void kit_box_span(const Vertex *v, s32 n, s32 box[6]) {
+    s32 x0 = box[0], y0 = box[1], z0 = box[2], x1 = box[3], y1 = box[4], z1 = box[5];
+    const Vertex *end = v + n;
+    for (; v != end; v++) {
+        s32 x = v->x, y = v->y, z = v->z;
+        x0 = x < x0 ? x : x0;
+        x1 = x > x1 ? x : x1;
+        y0 = y < y0 ? y : y0;
+        y1 = y > y1 ? y : y1;
+        z0 = z < z0 ? z : z0;
+        z1 = z > z1 ? z : z1;
+    }
+    box[0] = x0, box[1] = y0, box[2] = z0, box[3] = x1, box[4] = y1, box[5] = z1;
+}
+
+/* kit_box's boxes without a load and a store for every vertex and axis: a batch's first load's vertices, then its
+ * second's, each a loop with the box in registers. A load without vertices keeps the box it had (as kit_box). */
+static void kit_box_fast(const KitPlan *p, const Vertex *vtx, KitSlot *s) {
+    s32 box[2][6] = { { 32767, 32767, 32767, -32768, -32768, -32768 },
+                      { 32767, 32767, 32767, -32768, -32768, -32768 } };
+    s32 r, l, k, seen0 = 0, seen1 = 0;
+    for (r = 0; r < p->numBatches; r++) {
+        const KitBatch *b = &p->batch[r];
+        const Vertex *v = &vtx[b->vtxOffset];
+        s32 n = b->numVerts, n0 = b->start < n ? b->start : n;
+        if (b->hidden) {
+            continue;
+        }
+        if (n0 > 0) {
+            kit_box_span(v, n0, box[0]);
+            seen0 = 1;
+        }
+        if (n > n0) {
+            kit_box_span(v + n0, n - n0, box[1]);
+            seen1 = 1;
+        }
+    }
+    if (UNLIKELY(sKitFastCheck == 2) && (++sKitBoxBreak % KIT_BREAK_EVERY) == 0) {
+        box[0][4] = box[0][1]; // Rule K6: the first load's box as flat as its lowest vertex
+    }
+    s->seen[0] = (u8) seen0;
+    s->seen[1] = (u8) seen1;
+    for (l = 0; l < 2; l++) {
+        if (l == 0 ? seen0 : seen1) {
+            for (k = 0; k < 3; k++) {
+                s->boxMin[l][k] = (s16) box[l][k];
+                s->boxMax[l][k] = (s16) box[l][k + 3];
+            }
+        }
+    }
+}
+
+/* DKR_KIT_FAST_CHECK: the slot's boxes (kit_box_fast) against kit_box's. */
+static NOINLINE COLD void kit_box_check(const KitPlan *p, const Vertex *vtx, const KitSlot *s) {
+    KitSlot ref = *s; // (a load without vertices keeps what it held either way)
+    s32 l, wrong;
+    kit_box(p, vtx, &ref);
+    wrong = ref.seen[0] != s->seen[0] || ref.seen[1] != s->seen[1];
+    for (l = 0; l < 2; l++) {
+        wrong |= __builtin_memcmp(ref.boxMin[l], s->boxMin[l], sizeof(ref.boxMin[l])) != 0 ||
+                 __builtin_memcmp(ref.boxMax[l], s->boxMax[l], sizeof(ref.boxMax[l])) != 0;
+    }
+    kit_fast_report(wrong, "a slot's box differs from the old loop's");
+}
+
+/* The slot's corners from the game's vertices and the plan, and the box of each load from all the drawn batches'
+ * vertices (kit_box). */
+static void kit_write(const KitPlan *p, const Vertex *vtx, GfxModelVertex *out, KitSlot *s) {
+    s32 c;
+    const u32 *uvs = p->pageOn ? p->puv : p->uv; // (P86: the page's coordinates for its batches)
+    for (c = 0; c < (s32) p->numCorners; c++) {
+        native_gpu_corner(&out[c], &vtx[p->src[c]], uvs[c]);
+        out[c].one = p->load[c];
+    }
+    if (sKitFast & 1) {
+        kit_box_fast(p, vtx, s);
+        if (UNLIKELY(sKitFastCheck)) {
+            kit_box_check(p, vtx, s);
+        }
+        return;
+    }
+    kit_box(p, vtx, s);
 }
 
 /*
@@ -1991,6 +2153,15 @@ static COLD void kit_log(void) {
         if (sKartPageCheck) {
             plat_log("kart page check: %u karts compared, %u wrong%s", (unsigned) sKitStats[KIT_PAGE_CHECKS],
                      (unsigned) sKitStats[KIT_PAGE_WRONG], sKartPageCheck == 2 ? " (broken on purpose)" : "");
+        }
+    }
+    if (sKitFast) {
+        plat_log("kit fast (DKR_KIT_FAST %d): of %u karts, %u without a look at their batches, %u with only those due",
+                 (int) sKitFast, (unsigned) karts, (unsigned) sKitStats[KIT_LOOKS_KEPT],
+                 (unsigned) sKitStats[KIT_LOOKS_PART]);
+        if (sKitFastCheck) {
+            plat_log("kit fast check: %u compared, %u wrong%s", (unsigned) sKitStats[KIT_FAST_CHECKS],
+                     (unsigned) sKitStats[KIT_FAST_WRONG], sKitFastCheck == 2 ? " (broken on purpose)" : "");
         }
     }
     if (sKartKitCheck) {
