@@ -260,6 +260,16 @@ controls) work there, as do these renderer switches:
   are written after the block with the draw's own (2 words a stage) and patched in a copied kart, as its matrix and
   light are. PC replay of a 60 s Windmill Plains race: 608 of 3,027 karts missed their chunk, 193 with it.
   `=2` (not in release builds) leaves the colour unpatched on purpose (rule K6); `backend_replay.py kart` checks it.
+- P91 (build 13, both off by default until Test run > Bench 37 on an Old 3DS; `proposals/3ds-o3ds-next-squeeze-p91.md`):
+  `DKR_NDSP_CORE_3D` (Old 3DS; -1 = as `DKR_NDSP_CORE`) is the sound callback's core while frames are 3D: 0 puts it
+  back on the game's core for those frames, where 3D leaves idle time, and off core 1, which 3D fills; 2 chooses for
+  each callback. `DKR_NDSP_CORE_3D_CHECK=1` counts 3D frames' callbacks that ran on the wrong core ("sound core 3D"),
+  `=2` places one callback a race as in 2D on purpose (rule K6; `port/tools/sound_core_test.c` runs both on the PC).
+  `DKR_KIT_FAST` is the kart kit's fast path: bit 0 makes a slot's box with the box in registers (`kit_box_fast`),
+  bit 1 keeps a kart's look at its batches and looks up only the ones the game or a lookup changed since
+  (`sKitDirty`) and those due their 64th-frame compare. `DKR_KIT_FAST_CHECK=1` compares every fast box with the old
+  loop's and every kept look with a look at all batches ("kit fast"); `=2` makes one box in 16 flat and leaves the
+  game's changes out of the kept look (rule K6). Bench 37's row 6 also races `DKR_SPLIT_SHARE=89`.
 - `DKR_SPLIT_REF=1` (roadmap P63, off by default: the walk's opaque buckets go to the two-core renderer's backend by
   pointer instead of being copied into its queue; the bucket takes a fresh block from a pool of
   `DKR_SPLIT_REF_BLOCKS` (default 16, ~29 KB each) and gets the old one back once the backend has drawn it; with no
@@ -598,7 +608,7 @@ programs a kart: 3 and 4; GPU vertex maths off with sprite points: 8 to 12), and
 that locked in this run, or that an earlier lock's hang marker left off, is recorded as `not raced: ...`. That is
 three locks at worst, none expected before row 12. The report sent at the end opens with a table of the rows (passed
 / LOCKED / not tested / not raced). On the PC the same batch is
-`DKR_AUTORUN=1 DKR_AUTORUN_SWITCH=1 DKR_AUTORUN_SWITCH_BATCH=15 DKR_HOST_OLD3DS=1`; the host has no shader programs,
+`DKR_AUTORUN=1 DKR_AUTORUN_SWITCH=1 DKR_AUTORUN_SWITCH_BATCH=17 DKR_HOST_OLD3DS=1`; the host has no shader programs,
 so its rows 7 to 12 read `not tested` (the proof check's standing negative control).
 
 ## Profiler (debug build only)
