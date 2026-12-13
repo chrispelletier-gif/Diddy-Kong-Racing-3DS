@@ -63,7 +63,7 @@ endif
 ifeq ($(RELEASE),1)
   PORT_GAME_SRC := $(filter-out src/game/port_autorun.c src/game/port_profile.c src/game/port_recorder.c,$(PORT_GAME_SRC)) \
                    src/release/debug_stubs.c
-  PORT_SYS_SRC  := $(filter-out src/plat/bugreport.c src/plat/net_arena.c src/plat/recorder.c 3ds/net_3ds.c 3ds/gfx_ref.c,$(PORT_SYS_SRC))
+  PORT_SYS_SRC  := $(filter-out src/plat/bugreport.c src/plat/net_arena.c src/plat/recorder.c 3ds/net_3ds.c 3ds/alloc_3ds.c 3ds/gfx_ref.c,$(PORT_SYS_SRC))
 endif
 
 #### Flags ####

@@ -33,6 +33,13 @@ void net_3ds_arena_off(int off);
 void *net_3ds_list_alloc(size_t size);
 void net_3ds_list_free(void *p);
 
+/* DKR_TLS_ARENA (src/plat/alloc_route.h, 3ds/alloc_3ds.c): whether a calloc on this thread now comes from the arena
+ * (between net_3ds_begin and net_3ds_end on the sending thread), and the arena's side of calloc and free. */
+int net_3ds_tls_routed(void);
+void *net_3ds_tls_alloc(size_t size);
+int net_3ds_tls_owns(const void *p);
+void net_3ds_tls_free(void *p);
+
 /* Root certificates for libcurl: sdmc:/3ds/dkr/cacert.pem if it exists (net_3ds_ca_file), else the built in ones. */
 const char *net_3ds_ca_file(void);
 const char *net_3ds_ca_pem(void);

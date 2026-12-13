@@ -278,6 +278,36 @@ void net_3ds_list_free(void *p) {
     }
 }
 
+/* DKR_TLS_ARENA: the sending thread's callocs (mbedTLS's record buffers and certificates) come from the arena. A
+ * depth per thread, as begin and end nest. Counted for net_3ds_mem_text. */
+static __thread int sTlsDepth;
+static int sTlsOn = -1;
+static unsigned long sTlsAllocs, sTlsMisses;
+
+int net_3ds_tls_routed(void) {
+    return sTlsDepth > 0;
+}
+
+void *net_3ds_tls_alloc(size_t size) {
+    void *p = arena_take(size);
+    if (p != NULL) {
+        sTlsAllocs++;
+    } else {
+        sTlsMisses++;
+    }
+    return p;
+}
+
+int net_3ds_tls_owns(const void *p) {
+    return arena_owns(p);
+}
+
+void net_3ds_tls_free(void *p) {
+    LightLock_Lock(&sArenaLock);
+    net_arena_free(p);
+    LightLock_Unlock(&sArenaLock);
+}
+
 void net_3ds_arena_off(int off) {
     sArenaOff = off;
 }
@@ -299,7 +329,7 @@ static void arena_reserve(void) {
 }
 
 void net_3ds_mem_text(char *out, size_t size) {
-    char arena[120] = "";
+    char arena[160] = "";
     size_t used;
     out[0] = '\0';
     if (sArenaOn) {
@@ -307,9 +337,12 @@ void net_3ds_mem_text(char *out, size_t size) {
         LightLock_Lock(&sArenaLock);
         net_arena_stats(&st);
         LightLock_Unlock(&sArenaLock);
-        snprintf(arena, sizeof(arena), "; arena %lu KB: most used %lu KB, largest free %lu KB, %lu to malloc%s",
+        snprintf(arena, sizeof(arena),
+                 "; arena %lu KB: most used %lu KB, largest free %lu KB, %lu to malloc%s; TLS callocs %lu in it, %lu "
+                 "not",
                  (unsigned long) (st.size / 1024), (unsigned long) (st.peak / 1024),
-                 (unsigned long) (st.largest / 1024), sArenaFallbacks, sArenaOff ? " (off for this send)" : "");
+                 (unsigned long) (st.largest / 1024), sArenaFallbacks, sArenaOff ? " (off for this send)" : "",
+                 sTlsAllocs, sTlsMisses);
     }
     if (sCurlFailCount > 0) {
         snprintf(out, size, "; libcurl holds %lu KB (most %lu KB), %lu of its allocations failed, the first %lu bytes "
@@ -383,6 +416,12 @@ int net_3ds_begin(char *error, size_t errorSize) {
     }
     LightLock_Unlock(&sLock);
     if (status == 0) {
+        if (sTlsOn < 0) {
+            sTlsOn = plat_switch("DKR_TLS_ARENA", 1) != 0;
+        }
+        if (sTlsOn && sArenaOn) {
+            sTlsDepth++; // DKR_TLS_ARENA: this thread's callocs from the arena until net_3ds_end
+        }
         // Old 3DS: the game waits while the transfer runs (DKR_NET_HOLD), and the sender then steps below it.
         if (plat_3ds_hold_game_for_net(1) && plat_old_3ds()) {
             held_priority(1);
@@ -392,6 +431,9 @@ int net_3ds_begin(char *error, size_t errorSize) {
 }
 
 void net_3ds_end(void) {
+    if (sTlsDepth > 0) {
+        sTlsDepth--; // (Blocks given out stay the arena's until freed, whichever thread frees them)
+    }
     held_priority(0); // Back to its own priority before the game goes on
     plat_3ds_hold_game_for_net(0);
     LightLock_Lock(&sLock);
