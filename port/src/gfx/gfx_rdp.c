@@ -2432,7 +2432,10 @@ static inline void kind_switch(u32 tag) {
  * the wave rows all step aside and everything is drawn the old way. On an Old 3DS that frame's walk is about twice
  * the others' (run 97-100 slow frames: 20-25 ms against ~12), and the test runs' in-race hitches fall on it. A
  * player's build has no audit.
- * DKR_WALK_AUDIT (default 1, the old way): 0 = no frame is audited (the draw mix's waste columns read 0).
+ * DKR_WALK_AUDIT: 0 = no frame is audited (the draw mix's waste columns read 0). Default 1 (the old way), but 0 in an
+ * Old 3DS console's test runs since Bench 34 (run on 04fc361: Windmill Plains 21-28 hitches a race with the audited
+ * frame, 0-3 without; owner's OK 2026-12-13). The Profiler row by hand and the PC build keep 1, so CI's runs still
+ * walk the old paths one frame in 8; DKR_HOST_WALK_AUDIT_3DS=1 gives the PC the console's default.
  * DKR_WALK_BY8 (default 0): 1 = the walk's time is summed by frame number modulo 8 (two clock reads a frame) and
  * printed as "walk by frame of 8" in the log and autorun_cores.txt: frame 4 is the audited one, frame 0 the one timed
  * per kind. It is also the audit switch's self-check, chk cell "walk audit": a frame audited although the switch is
@@ -2440,6 +2443,16 @@ static inline void kind_switch(u32 tag) {
  * 1 wrong.
  */
 static s32 sWalkAudit = 1;
+
+static COLD s32 walk_audit_default(void) {
+#ifdef __3DS__
+    s32 console = TRUE;
+#else
+    const char *value = plat_getenv("DKR_HOST_WALK_AUDIT_3DS");
+    s32 console = value != NULL && value[0] == '1';
+#endif
+    return !(console && plat_old_3ds() && port_autorun_enabled());
+}
 static s32 sWalkBy8;
 static unsigned long long sBy8Ticks[8], sBy8WaitNs[8], sBy8Start, sBy8Wait0;
 static u32 sBy8Frames[8], sBy8Audited[8], sBy8Bucket;
@@ -3511,7 +3524,7 @@ static COLD void read_switches_now(void) {
     // of batches is one draw whatever their textures (a plane: ~23 draws become ~6). Default off until an Old 3DS
     // bench.
     // P87: the profiler's audited frame (one in 8, drawn the old way), and the walk's time by frame of 8
-    sWalkAudit = plat_switch("DKR_WALK_AUDIT", 1) != 0;
+    sWalkAudit = plat_switch("DKR_WALK_AUDIT", walk_audit_default()) != 0;
     sWalkBy8 = PLAT_DEBUG_TOOLS ? plat_switch("DKR_WALK_BY8", 0) : 0;
     sKartPage = plat_switch("DKR_KART_PAGE", 0);
     sKartPage = sKartPage < 0 ? 0 : sKartPage > 2 ? 2 : sKartPage;

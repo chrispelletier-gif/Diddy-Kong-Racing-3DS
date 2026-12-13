@@ -654,7 +654,11 @@ is drawn the old way (no native track, native models or sprite table) so its tri
 draw mix's waste columns, and on an Old 3DS that frame's walk is about twice the others'. A player's build never
 audits. `DKR_WALK_BY8=1` prints the walk's ms by frame number modulo 8 ("walk by frame of 8", log and
 autorun_cores.txt; frame 4 is the audited one) and is the switch's self-check (chk "walk audit"); `=2` is its K6
-break. Test run > Bench 34 races both.
+break. Since build 11 an Old 3DS console's test runs (every lean, autorun and bench row) default to `DKR_WALK_AUDIT=0`
+(Bench 34 on 04fc361: Windmill Plains 21-28 in-race hitches a race with the audited frame, 0-3 without), so their
+draw mix waste columns read 0. The Profiler row by hand, the New 3DS and the PC build keep 1; `DKR_HOST_WALK_AUDIT_3DS=1`
+gives the PC the console's default. Test run > Bench 34 keeps a row that turns the audited frame back on, and the
+check pair.
 
 
 Where the game core's time goes, in more detail (roadmap P61 M, 2026-11-22; off unless set, so the usual races are

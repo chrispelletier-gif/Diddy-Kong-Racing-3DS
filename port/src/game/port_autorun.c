@@ -815,19 +815,17 @@ static const BenchSwitch sSwitchesKartPage[] = {
  * hitches all fall on one frame number modulo 8. A player's build never audits. Whale Bay, Windmill Plains, Whale Bay,
  * lean, one full race a row and track. Every row times the walk by frame of 8 ("walk by frame of 8" in
  * autorun_cores.txt: the audited frame against the other six). Read per row: hitches a race, 1% low, game core ms.
- * Row 2 is the question (the hitches a player gets); row 3 adds the kart page (Bench 33's winner if it wins); row 4
- * adds the old render-ahead 2 setting (a frame more lag, the owner's call, measurement only). The check pair races
- * Whale Bay once, one lap: chk "walk audit" 0 wrong (no frame audited with the switch off); its K6 break audits one
- * frame a race all the same, 1 wrong or more.
+ * Run on 04fc361: Windmill Plains 21-28 in-race hitches a race with the audited frame, 0-3 without, so an Old 3DS
+ * console's test runs draw no audited frame since build 11 (owner's OK 2026-12-13; gfx_rdp.c walk_audit_default).
+ * Row 1 is the usual settings, row 2 turns the audited frame back on (what every bench before build 11 raced, and the
+ * way to walk the old paths one frame in 8 on the console). The check pair races Whale Bay once, one lap: chk
+ * "walk audit" 0 wrong (no frame audited with the switch off); its K6 break audits one frame a race all the same,
+ * 1 wrong or more.
  */
 static const BenchSwitch sSwitchesAudit[] = {
-    { "walk timed by frame of 8 (usual settings, audited frame on)", { "DKR_WALK_BY8", NULL }, 0, 1, 1, 0, BATCH_AUDIT },
-    { "no audited frame (what a player's build draws)", { "DKR_WALK_AUDIT", "DKR_WALK_BY8=1", NULL }, 1, 0, 1, 0,
-      BATCH_AUDIT },
-    { "no audited frame + kart page 2", { "DKR_WALK_AUDIT", "DKR_WALK_BY8=1", "DKR_KART_PAGE=2", NULL }, 1, 0, 1, 0,
-      BATCH_AUDIT },
-    { "no audited frame + render ahead 2 (a frame more lag)",
-      { "DKR_WALK_AUDIT", "DKR_WALK_BY8=1", "BENCH_RENDER_AHEAD=2", NULL }, 1, 0, 1, 0, BATCH_AUDIT },
+    { "walk timed by frame of 8 (usual settings, no audited frame)", { "DKR_WALK_BY8", NULL }, 0, 1, 1, 0, BATCH_AUDIT },
+    { "audited frame back on (the walk's check frame, as before build 11)", { "DKR_WALK_AUDIT", "DKR_WALK_BY8=1", NULL },
+      0, 1, 1, 0, BATCH_AUDIT },
     { "audit switch self-check (1 lap, chk: 0 wrong)", { "DKR_WALK_BY8", "DKR_WALK_AUDIT=0", NULL }, 0, 1, 1, 1,
       BATCH_AUDIT },
     { "audit check broken on purpose (1 lap, K6)", { "DKR_WALK_BY8", "DKR_WALK_AUDIT=0", NULL }, 0, 2, 1, 1,
