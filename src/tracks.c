@@ -3525,6 +3525,100 @@ LevelModel *get_current_level_model(void) {
     return gCurrentLevelModel;
 }
 
+#ifdef TARGET_PORT
+/**
+ * Steps a cutscene camera across the plane of a level wall that it would otherwise stop on.
+ * In the intro's Banjo shot the camera moves about 12 units a frame and crosses the plane of a one-sided cave wall
+ * (segment 3, triangle 362 of the intro level). On one frame it lands 0.4 units in front of that plane, so it sees
+ * the wall exactly edge-on and the whole wall is squeezed into a 1-pixel line down the screen. The N64 draws that
+ * line too. On the next frame the camera is behind the wall and the wall is culled. The Bumper shot does the same
+ * with a rock face (a brown wedge for one frame).
+ * When a camera will cross a one-sided wall's plane before its next frame and is within a few units in front of it,
+ * it is taken on along its own move until it is just behind the wall, so the wall is culled one frame early. That is
+ * at most one more frame's move along the path it is already flying (about 2 units in the Banjo shot), and never
+ * after a cut. A camera
+ * that holds still, or moves along or away from a wall, is never moved.
+ * Floors and ceilings are left alone, so a low camera never drops below the ground.
+ * (prevX, prevY, prevZ) is where this camera was on the previous frame.
+ */
+void track_camera_off_wall(f32 prevX, f32 prevY, f32 prevZ, f32 *x, f32 *y, f32 *z) {
+    const f32 reach = 8.0f;   // A wall this close to edge-on is at most a few pixels wide on screen.
+    const f32 around = 256.0f; // Walls further than this from the camera are too small to matter.
+    LevelModel *model = gCurrentLevelModel;
+    f32 ahead = 0.0f; // How far along this frame's move to take the camera on (1 = one more whole move).
+    s32 si, bi, ti, k;
+
+    if (model == NULL || !plat_switch("DKR_CAM_OFF_WALL", 1)) {
+        return;
+    }
+    if ((*x - prevX) * (*x - prevX) + (*y - prevY) * (*y - prevY) + (*z - prevZ) * (*z - prevZ) > 100.0f * 100.0f) {
+        return; // A cut to another shot, not a move.
+    }
+    for (si = 0; si < model->numberOfSegments; si++) {
+        LevelModelSegmentBoundingBox *box = &model->segmentsBoundingBoxes[si];
+        LevelModelSegment *seg = &model->segments[si];
+        if (*x < box->x1 - around || *x > box->x2 + around || *y < box->y1 - around || *y > box->y2 + around ||
+            *z < box->z1 - around || *z > box->z2 + around) {
+            continue;
+        }
+        for (bi = 0; bi < seg->numberOfBatches; bi++) {
+            TriangleBatchInfo *batch = &seg->batches[bi];
+            if (batch->flags & RENDER_HIDDEN) {
+                continue;
+            }
+            for (ti = batch->facesOffset; ti < batch[1].facesOffset; ti++) {
+                Triangle *tri = &seg->triangles[ti];
+                Vertex *v[3];
+                f32 nx, ny, nz, len, dist, close, ax, ay, az, bx, by, bz;
+                s32 nearby = FALSE;
+                if (tri->flags & 0x40) {
+                    continue; // Drawn from both sides: stepping across would not hide it.
+                }
+                v[0] = &seg->vertices[batch->verticesOffset + tri->vi0];
+                v[1] = &seg->vertices[batch->verticesOffset + tri->vi1];
+                v[2] = &seg->vertices[batch->verticesOffset + tri->vi2];
+                ax = v[1]->x - v[0]->x, ay = v[1]->y - v[0]->y, az = v[1]->z - v[0]->z;
+                bx = v[2]->x - v[0]->x, by = v[2]->y - v[0]->y, bz = v[2]->z - v[0]->z;
+                nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+                len = sqrtf(nx * nx + ny * ny + nz * nz);
+                if (len < 1.0f) {
+                    continue;
+                }
+                nx /= len, ny /= len, nz /= len;
+                if (ny > 0.7f || ny < -0.7f) {
+                    continue; // A floor or a ceiling.
+                }
+                // Positive on the side the wall is drawn from.
+                dist = (*x - v[0]->x) * nx + (*y - v[0]->y) * ny + (*z - v[0]->z) * nz;
+                if (dist <= 0.0f || dist >= reach) {
+                    continue;
+                }
+                // Only a camera that will cross the wall's plane before its next frame.
+                close = (prevX - *x) * nx + (prevY - *y) * ny + (prevZ - *z) * nz;
+                if (close <= dist) {
+                    continue;
+                }
+                for (k = 0; k < 3 && !nearby; k++) {
+                    f32 dx = *x - v[k]->x, dy = *y - v[k]->y, dz = *z - v[k]->z;
+                    nearby = dx * dx + dy * dy + dz * dz < around * around;
+                }
+                if (nearby && (dist + 0.5f) / close > ahead) {
+                    ahead = (dist + 0.5f) / close;
+                }
+            }
+        }
+    }
+    if (ahead > 0.0f) {
+        if (ahead > 1.0f) {
+            ahead = 1.0f;
+        }
+        *x += (*x - prevX) * ahead;
+        *y += (*y - prevY) * ahead;
+        *z += (*z - prevZ) * ahead;
+    }
+}
+#endif
+
 /**
  * Frees and unloads level data from RAM.
  */
