@@ -9870,6 +9870,16 @@ static void water2_bind(shaderProgram_s *p, C3D_AttrInfo *attr) {
     gPlatCounters[PLAT_COUNTER_PROG_FULL]++;
 }
 
+/* DKR_GX_WATER2_RAW (default 1): with raw words, the draw's settings written again as its raw block (draw_water2). */
+static int water2_raw_again(void) {
+    static int sEpoch = -1, sOn;
+    if (sEpoch != gPlatSwitchEpoch) {
+        sEpoch = gPlatSwitchEpoch;
+        sOn = plat_switch("DKR_GX_WATER2_RAW", 1) != 0;
+    }
+    return sOn;
+}
+
 /* The draw; 0: it can't be (nothing done). */
 static int __attribute__((noinline)) draw_water2(const GfxWater2Draw *d, const GfxWater2Vertex *verts,
                                                  const u16 *idx) {
@@ -9951,11 +9961,17 @@ static int __attribute__((noinline)) draw_water2(const GfxWater2Draw *d, const G
     water2_tev();
     C3D_LightEnvBind(&sWater2Env);
     C3Di_UpdateContext();
-    // Every setting of the draw once more (the GPU misses some settings written right after a draw)
+    // Every setting of the draw once more (the GPU misses some settings written right after a draw). With raw words
+    // (DKR_RAW_REGS) set_all_state wrote the draw's block and left citro3d's copy of the settings as an older draw's,
+    // so the block goes again (raw_again) before the combiner (the block has the draw state's own stages);
+    // DKR_GX_WATER2_RAW=0 marks citro3d's groups as before, which drew the water with the last draw's textures and
+    // depth offset (backend replay, raw words against citro3d).
+    if (!(sRawDraw && water2_raw_again() && raw_again())) {
+        __C3D_Context.flags |= C3D_SETTINGS_FLAGS & ~(0x3Fu << 26);
+    }
     sWater2Env.flags |= C3DF_LightEnv_Dirty;
     sWater2Light.flags |= C3DF_Light_Dirty;
     __C3D_Context.flags |= (0x3Fu << 26) | (1u << 10); // C3DiF_TexEnvAll, C3DiF_LightEnv (the enable words)
-    __C3D_Context.flags |= C3D_SETTINGS_FLAGS & ~(0x3Fu << 26);
     C3Di_UpdateContext();
     sFrameDraws++;
     if (sStereo && !sOnceFrame) {
