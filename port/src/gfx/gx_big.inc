@@ -446,7 +446,9 @@ static COLD NOINLINE void gx_sun_bake(LevelModel *lm) {
     __builtin_memset(sSun.any, 0, GXB_ANY * GXB_ANY);
     for (z = 0; z < N; z++) {
         for (x = 0; x < N; x++) {
-            u32 v = (u32) (a[z * N + x] >> 4) * 17u;
+            // (The soft edge made steeper about its middle: 2 to 3 texels from lit to dark, not 8)
+            s32 steep = ((s32) a[z * N + x] - 128) * 3 + 128;
+            u32 v = (u32) ((steep < 0 ? 0 : steep > 255 ? 255 : steep) >> 4) * 17u;
             u8 *any = &sSun.any[(z / (N / GXB_ANY)) * GXB_ANY + x / (N / GXB_ANY)];
             sSun.img[z * N + x] = 0x00FFFFFFu | (v << 24);
             if (v > *any) {
@@ -903,8 +905,9 @@ static NOINLINE void gx_sun_scene_end(s32 flush) {
             remote_end(which);
         }
     }
-    // The ground shadows: the picture's alpha is the shadow, blurred; cut at its half (the alpha test) the edge is
-    // crisp and smooth however coarse the texels, and soft just inside. Colour and strength are the env colour's.
+    // The ground shadows: the picture's alpha is the shadow, with a soft edge 2 to 3 texels wide, blended as it is.
+    // (Cut at its half by the alpha test the edge was crisp, and near the camera, where a texel is 20 pixels, it
+    // showed the texels' corners as square steps.) Colour and strength are the env colour's.
     gx_state_init(&st, &sSun.tex, GFX_BLEND_ALPHA);
     st.combiner.rgb[0] = sEnvOnly;
     st.combiner.alpha[0] = sTexEnv;
@@ -913,7 +916,7 @@ static NOINLINE void gx_sun_scene_end(s32 flush) {
     st.env[2] = (u8) (GXB_SHADOW_RGB >> 16);
     st.env[3] = GXB_STRENGTH;
     st.alphaTest = 1;
-    st.alphaRef = GXB_STRENGTH / 2;
+    st.alphaRef = 2; // (Only what has no shadow at all is left out)
     st.depthTest = 1;
     st.decal = 1;
     if (sSun.fog.fogEnabled) {
@@ -1042,8 +1045,8 @@ static NOINLINE void gx_sun_scene_end(s32 flush) {
 #define GXM_TRIS 8192
 #define GXM_BATCHES 512
 #define GXM_WATER_VERTS 2304
-#define GXM_MIN 0.12f /* How much of the mirror image shows looking straight down */
-#define GXM_MAX 0.65f /* and at a grazing angle */
+#define GXM_MIN 0.08f /* How much of the mirror image shows looking straight down */
+#define GXM_MAX 0.42f /* and at a grazing angle (more, and a bright sky greys the water: its own colour must lead) */
 
 typedef struct GxMirBatch {
     GfxDrawState st;

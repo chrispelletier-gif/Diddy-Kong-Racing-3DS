@@ -126,6 +126,15 @@ void gx_option_change(int i, int step) {
 }
 
 const char *gx_option_hint(int i) {
+    load();
+    // Reflections and Mirror water are one or the other (gx_option_change): while one is on, the other's tip says
+    // what turning it on does.
+    if (i == GX_REFLECT && sSetting[GX_MIRROR] != 0) {
+        return "Turns Mirror water off";
+    }
+    if (i == GX_MIRROR && sSetting[GX_REFLECT] != 0) {
+        return "Turns Reflections off";
+    }
     return (i >= 0 && i < GX_COUNT) ? sRows[i].hint : NULL;
 }
 
