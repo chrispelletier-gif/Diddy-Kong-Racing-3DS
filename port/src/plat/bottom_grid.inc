@@ -2693,6 +2693,29 @@ static void gdescription(const BsMenu *m, int x0, int y0, int x1, int y1, const 
 #define GMENU_ROWS 4
 /* Each row's value chip as last drawn (x0 .. x1), for a tap's step back on the chip's left half */
 static volatile short sGRowChipX0[GMENU_ROWS], sGRowChipX1[GMENU_ROWS];
+/*
+ * DKR_GMENU_TIP_CASE (default on): a tip that names another row of its page ("Turns Mirror water off") writes that
+ * name as the row's label is written. Only the title case looks (Dock, Jungle) differ: there the label reads "Mirror
+ * Water", and the tip said "Mirror water". The capitals looks keep the tip's prose as written. Off: the tip as given.
+ */
+static const char *gtip_cased(const BsMenu *m, const char *hint) {
+    static char sTip[80];
+    int i;
+    if (sStyle != 3 || port_text_french() || !plat_switch("DKR_GMENU_TIP_CASE", 1)) {
+        return hint;
+    }
+    for (i = 0; i < m->rowCount && i < GMENU_ROWS; i++) {
+        const char *label = m->rows[i].label;
+        const char *at = label[0] != '\0' && strchr(label, ' ') != NULL ? strstr(hint, label) : NULL;
+        char cased[64];
+        if (at != NULL && strcmp(glabel(label, cased, sizeof(cased)), label) != 0) {
+            snprintf(sTip, sizeof(sTip), "%.*s%s%s", (int) (at - hint), hint, cased, at + strlen(label));
+            return sTip;
+        }
+    }
+    return hint;
+}
+
 static void gmenu_rows(const BsMenu *m, int x0, int x1, int firstSlot, const char **tip, const char **name) {
     int i;
     sGPageChipW = 0;
@@ -2716,7 +2739,7 @@ static void gmenu_rows(const BsMenu *m, int x0, int x1, int firstSlot, const cha
         gbox(x0, y0, x1, y1, lit ? SK_LIT : SK_ROW);
         if (lit) {
             if (row->hint[0] != '\0') {
-                *tip = row->hint;
+                *tip = gtip_cased(m, row->hint);
             }
             *name = row->label;
         }
