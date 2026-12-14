@@ -881,6 +881,34 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
                         out[k] = d < 0.0f ? 0.0f : d;
                     }
                     break;
+                case GFX_BLEND_DSTA_ZERO:
+                case GFX_BLEND_DSTA_SET:
+                case GFX_BLEND_KEEP:
+                case GFX_BLEND_DSTA_MIX: {
+                    // Mirror water: the 3DS's picture has an alpha channel; here it is kept beside the picture
+                    // (the picture's own alpha byte is what the dumps and tests read as opaque).
+                    static uint8_t *sDstA;
+                    static int sDstAN;
+                    uint8_t *da;
+                    float a;
+                    if (sDstAN != W * H) {
+                        free(sDstA);
+                        sDstA = calloc((size_t) W * H, 1);
+                        sDstAN = W * H;
+                    }
+                    da = &sDstA[y * W + x];
+                    if (st->blend == GFX_BLEND_DSTA_ZERO) {
+                        *da = 0;
+                    } else if (st->blend == GFX_BLEND_DSTA_SET) {
+                        float v = out[3] < 0.0f ? 0.0f : (out[3] > 1.0f ? 1.0f : out[3]);
+                        *da = (uint8_t) (v * 255.0f + 0.5f);
+                    }
+                    a = st->blend == GFX_BLEND_DSTA_MIX ? *da / 255.0f : 0.0f;
+                    for (k = 0; k < 3; k++) {
+                        out[k] = out[k] * a + dst[k] / 255.0f * (1.0f - a);
+                    }
+                    break;
+                }
                 default:
                     break;
             }
@@ -1126,6 +1154,15 @@ static void w2_triangle(const GfxWater2Draw *d, const GfxDrawState *st, const fl
             w2_pixel(d, rot, sun, sky, sunc, v0, v1, v2, w0, w1, w2, dw, &sColor[(y * W + x) * 4]);
         }
     }
+}
+
+int gfxb_gx_big_ok(int which) {
+    (void) which;
+    return 1;
+}
+
+void gfxb_gx_big_call(void *payload) {
+    (void) payload;
 }
 
 int gfxb_water2_ok(void) {

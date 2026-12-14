@@ -61,6 +61,8 @@ static Viewport sGxW2Vp;        // and the viewport
 static u32 sGxW2Stats[4];       // Water draws, triangles, batches with no usable matrix, draws refused by the backend
 static u32 sGxW2Checked, sGxW2Wrong;
 static void gx_water2_textures(void);
+static s32 gx_big_frame(void);
+static void gx_big_tag(u32 tag);
 
 static void gx_draw(const GfxDrawState *st, const GfxVertex *verts, s32 numVerts, const u16 *indices, s32 numTris) {
     OPAQUE_FLUSH();
@@ -108,7 +110,8 @@ static COLD NOINLINE void gx_fx_textures(void) {
 /* Once a walk frame, after gx_tex_frame (which read the settings). */
 static NOINLINE void gx_fx_frame(void) {
     static const u8 sThreshold[3] = { 0, 170, 140 };
-    s32 water = gx_get(GX_REFLECT) ? 4 : 0; // (Bits 0 and 1 were the sparkles and ripples)
+    // (Bits 0 and 1 were the sparkles and ripples. Mirror water, gx_big.inc, takes the reflections' place.)
+    s32 water = gx_get(GX_REFLECT) && !gx_get(GX_MIRROR) ? 4 : 0;
     s32 want = 0;
     if (gx_get(GX_WATER2) && sGxW2Made >= 0 && gfxb_water2_ok()) {
         water |= 8;
@@ -128,6 +131,7 @@ static NOINLINE void gx_fx_frame(void) {
     gGfxScreenWant = want;
     sGxWaterFx = water;
     sGxFxOn = water || sGxBloom || sGxBoostBlur || sGxCinema;
+    sGxFxOn |= gx_big_frame(); // (gx_big.inc: sun shadows, mirror water)
     sGxWater = FALSE;
     sGxWorldSeen = sGxPostDone = FALSE;
     sGxReflectTris = 0;
@@ -140,7 +144,7 @@ static NOINLINE void gx_fx_frame(void) {
             gx_fx_textures();
         }
         if (sGxTexturesMade < 0) {
-            sGxFxOn = sGxWaterFx = 0; // No memory for one small texture: nothing
+            sGxFxOn = sGxWaterFx = sGxBigOn = 0; // No memory for one small texture: nothing
             gGfxScreenWant = 0;
         }
         if (sGxWaterFx & 8) {
@@ -824,6 +828,9 @@ static NOINLINE void gx_post(void) {
 static NOINLINE void gx_fx_kind(u32 tag) {
     u32 kind = tag & (PROF_KINDS - 1);
     s32 water = (tag >> 12) & 1;
+    if (sGxBigOn) {
+        gx_big_tag(tag);
+    }
     if (water != sGxWater) {
         flush_batch(); // The batch so far is (or isn't) water
         sGxWater = water;

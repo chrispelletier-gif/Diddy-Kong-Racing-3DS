@@ -61,7 +61,12 @@ enum GfxBlendMode {
     GFX_BLEND_ALPHA_CVG, /* opaque, alpha tested (cutout) */
     /* Graphics upgrades (gx_fx.inc), only on screen-sized draws the walk adds itself: */
     GFX_BLEND_GAIN,     /* dst + dst * src: brightens what is there by the source colour */
-    GFX_BLEND_SUB       /* dst - src * a */
+    GFX_BLEND_SUB,      /* dst - src * a */
+    /* Mirror water (gx_big.inc): the picture's own alpha channel as each pixel's weight, on draws the walk adds: */
+    GFX_BLEND_DSTA_ZERO, /* The colour stays; the picture's alpha becomes 0 */
+    GFX_BLEND_DSTA_SET,  /* The colour stays; the picture's alpha becomes the draw's */
+    GFX_BLEND_KEEP,      /* Colour and alpha stay (a draw for its depth alone) */
+    GFX_BLEND_DSTA_MIX   /* src * picture alpha + dst * (1 - picture alpha); the picture's alpha stays */
 };
 
 /* GfxDrawState.decal: every pixel at the farthest depth, behind whatever was drawn. Nothing sets it now; it goes with the next simplify batch. */
@@ -595,6 +600,17 @@ typedef struct GfxWater2Draw {
 } GfxWater2Draw;
 void gfxb_draw_water2_call(void *payload);
 int gfxb_water2_ok(void);
+
+/*
+ * The two big upgrades (gx_big.inc): 0 sun shadows, 1 mirror water. They are ordinary draws (mirror water with the
+ * GFX_BLEND_DSTA_* modes); the backend only keeps each one's hang marker, as for a new shader. gfxb_gx_big_ok: it may
+ * be drawn (the 3DS: it has not hung the GPU in an earlier run); asking arms the marker at the next frame start.
+ * gfxb_gx_big_call (a queued call, its payload one int: which): its draws for this frame follow.
+ */
+#define GFX_BIG_SUN 0
+#define GFX_BIG_MIRROR 1
+int gfxb_gx_big_ok(int which);
+void gfxb_gx_big_call(void *payload);
 
 /* GFX_MODEL_PROG_MTX2's second matrix (P68 step 5), copied; _call takes the 16 floats as a queued call's payload.
  * gfxb_model_mtx2_ok: the two-matrix program can draw (found in the blob, not hung the GPU in an earlier run). */

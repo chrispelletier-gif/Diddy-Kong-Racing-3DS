@@ -23,8 +23,10 @@ enum {
     GX_SHARPNESS,    /* G19: mipmap level bias. 0 normal, 1 sharp, 2 sharper */
     GX_HD_SKY,       /* G20: sky textures upscaled 4x, smooth */
     GX_SOFT_SHADOWS, /* G21: shadow textures upscaled and blurred */
+    GX_SUN_SHADOWS,  /* G27: the level's, the racers' and the trees' shadows from the sun (gfx/gx_big.inc) */
     GX_WATER2,       /* G22b: shader water, lit per pixel by the GPU (gx_water2.h). (G22 sparkles, G23 ripples: removed) */
     GX_REFLECT,      /* G13: water reflections. 0 off, 1 subtle, 2 strong */
+    GX_MIRROR,       /* G26: the scene itself mirrored on the water (gfx/gx_big.inc); takes the place of GX_REFLECT */
     GX_CLOUDS,       /* G24: the sky dome turns slowly, so its clouds drift */
     GX_BLOOM,        /* G10a: bloom. 0 off, 1 soft, 2 strong */
     GX_BOOST_BLUR,   /* G10b: radial blur while boosting */

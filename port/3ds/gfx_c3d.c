@@ -4853,6 +4853,7 @@ struct ShaderTest {
     int pending; // Drawn before it was armed: "testing" written once a frame is done (model_programs_frame_drawn)
 };
 static ShaderTest sWater2Test; // (Defined with draw_water2)
+static ShaderTest sGxBigTest[2]; // (Defined after it: the two big upgrades' markers)
 static ShaderTest sSlimTest = { { "track_slim.txt", "track_slim_m1.txt", "track_slim_m2.txt", "track_slim_m3.txt",
                                   "track_slim_m4.txt" },
                                 "slim track shader", SLIM_TEST_VERSION, 0, -1, -1, 0, 0 };
@@ -4913,7 +4914,9 @@ static void PLAT_COLD shader_test_read(ShaderTest *t, int mode) {
     if (got > 0) {
         int action;
         text[got] = '\0';
-        action = shader_marker_action(text, t->version, (t == &sMtx2Test && sMtx2RaceArm) || t == &sWater2Test);
+        action = shader_marker_action(text, t->version,
+                                      (t == &sMtx2Test && sMtx2RaceArm) || t == &sWater2Test ||
+                                          t == &sGxBigTest[0] || t == &sGxBigTest[1]);
         if (action == SHM_HUNG) {
             t->hung = 1;
             shader_test_write(t, "hung");
@@ -7676,6 +7679,20 @@ PLAT_HOT static void set_draw_state(const GfxDrawState *state) {
             case GFX_BLEND_SUB:
                 C3D_AlphaBlend(GPU_BLEND_REVERSE_SUBTRACT, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_ZERO, GPU_ONE);
                 break;
+            // Mirror water (gfx_backend.h): the colour buffer's alpha channel (the target is RGBA8) as a weight
+            case GFX_BLEND_DSTA_ZERO:
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ZERO, GPU_ONE, GPU_ZERO, GPU_ZERO);
+                break;
+            case GFX_BLEND_DSTA_SET:
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ZERO, GPU_ONE, GPU_ONE, GPU_ZERO);
+                break;
+            case GFX_BLEND_KEEP:
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ZERO, GPU_ONE, GPU_ZERO, GPU_ONE);
+                break;
+            case GFX_BLEND_DSTA_MIX:
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_DST_ALPHA, GPU_ONE_MINUS_DST_ALPHA, GPU_ZERO,
+                               GPU_ONE);
+                break;
             default:
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
                 break;
@@ -9720,6 +9737,8 @@ static void PLAT_COLD init_water2(void) {
     AttrInfo_AddLoader(&sWater2Attr, 2, GPU_FLOAT, 4);
     plat_log("shader water: program %s", sWater2Usable ? "found" : "NOT usable");
     shader_test_read(&sWater2Test, 0);
+    shader_test_read(&sGxBigTest[0], 0);
+    shader_test_read(&sGxBigTest[1], 0);
 }
 
 /* The light set-up, made once: material = the sky as emission and white highlights, one directional light. */
@@ -10008,8 +10027,35 @@ static int __attribute__((noinline)) draw_water2(const GfxWater2Draw *d, const G
     return 1;
 }
 
+/*
+ * The two big upgrades (gx_big.inc: 0 sun shadows, 1 mirror water) are ordinary draws the walk adds; mirror water's
+ * use four blend settings nothing else does (GFX_BLEND_DSTA_*). Each has a hang marker like a new shader's
+ * (sunshadow.txt, mirror.txt: "testing" from the frame start after the walk first asks, "passed" and kept once 30
+ * frames were drawn with it; a start that finds "testing" leaves it off).
+ */
+static ShaderTest sGxBigTest[2] = {
+    { { "sunshadow.txt", "sunshadow.txt", "sunshadow.txt", "sunshadow.txt", "sunshadow.txt" }, "sun shadows", 1, 0,
+      -1, -1, 0, 0 },
+    { { "mirror.txt", "mirror.txt", "mirror.txt", "mirror.txt", "mirror.txt" }, "mirror water", 1, 0, -1, -1, 0, 0 },
+};
+static volatile int sGxBigAsked[2];
+
+int gfxb_gx_big_ok(int which) {
+    // The walk asks in each frame it has such draws. Not until the marker is on the SD card (armed at the frame start
+    // after the first asking), or it passed in an earlier start.
+    const ShaderTest *t = &sGxBigTest[which];
+    sGxBigAsked[which] = 1;
+    return !plat_old_3ds() && !t->hung && (t->armed || t->testFrame != -1);
+}
+
+void gfxb_gx_big_call(void *payload) {
+    shader_test_used(&sGxBigTest[*(const int *) payload & 1]);
+}
+
 static void water2_frame_drawn(int frame) {
     shader_test_drawn(&sWater2Test, frame);
+    shader_test_drawn(&sGxBigTest[0], frame);
+    shader_test_drawn(&sGxBigTest[1], frame);
 }
 
 void gfxb_draw_water2_call(void *payload) {
@@ -10031,6 +10077,14 @@ static void water2_frame_start(void) {
     int asked = sWater2Asked;
     sWater2Asked = 0;
     shader_test_arm(&sWater2Test, sWater2Usable && !sWater2Test.hung && (asked || sWater2Test.armed));
+    {
+        int i;
+        for (i = 0; i < 2; i++) {
+            int big = sGxBigAsked[i];
+            sGxBigAsked[i] = 0;
+            shader_test_arm(&sGxBigTest[i], !sGxBigTest[i].hung && big); // (Not asked again before a draw: "unused")
+        }
+    }
     if (sFrameCount % 600 == 0 && sWater2Stats[0] != 0) {
         plat_log("shader water: %u draws, %u triangles in, %u drawn, %u cut to the band, declined 0x%x, in 600 frames",
                  sWater2Stats[0], sWater2Stats[1], sWater2Stats[2], sWater2Stats[3], sWater2Stats[4]);

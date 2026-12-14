@@ -164,6 +164,9 @@ extern void gfxb_model_mtx2(const float m[4][4]) __attribute__((weak));
 #ifdef GFX_HAS_WATER2
 extern void gfxb_draw_water2_call(void *payload) __attribute__((weak));
 #endif
+#ifdef GFX_BIG_SUN
+extern void gfxb_gx_big_call(void *payload) __attribute__((weak));
+#endif
 static void replay_kart(const GfxKartHead *head) {
     const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
     int i;
@@ -760,6 +763,17 @@ int main(int argc, char **argv) {
                 read_bytes((GfxWater2Vertex *) (d + 1) + head.numVerts, 6 * (size_t) head.numTriangles);
                 if (gfxb_draw_water2_call != NULL) {
                     gfxb_draw_water2_call(d);
+                }
+                break;
+            }
+#endif
+#ifdef GFX_BIG_SUN
+            case REC_GX_BIG: {
+                // The two big upgrades: the marker call before a pass's draws (which are ordinary draws)
+                int which;
+                read_bytes(&which, sizeof(which));
+                if (gfxb_gx_big_call != NULL) {
+                    gfxb_gx_big_call(&which);
                 }
                 break;
             }

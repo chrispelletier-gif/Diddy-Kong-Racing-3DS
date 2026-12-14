@@ -472,9 +472,32 @@ static const BenchSwitch sSwitchesNew3dsBatches[] = {
     { "boost blur (picture as a texture)", { "GX_BOOST_BLUR" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "reflections: subtle", { "GX_REFLECT" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "reflections: strong", { "GX_REFLECT" }, 0, 2, 1, 1, BATCH_N3DS_GX },
-    { "every upgrade at once", { "GX_ALL" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "every upgrade, self-checks (chk: 0 wrong)", { "GX_ALL", "DKR_GX_TEX_CHECK=1", "DKR_GX_FX_CHECK=1" }, 0, 1, 1, 1,
+    // The two big ones (P92, 2026-12-14, gfx/gx_big.inc): sun shadows (the level's own shadows from a picture worked
+    // out at the load, the karts' and trees' from their outlines) and mirror water (the scene drawn a second time,
+    // upside down, where the water is: two blends that read the picture's own alpha). Each alone for a lap, in 3D,
+    // mirror water with shader water under it, both together; then a full race each for its cost (GPU time and
+    // frames at 60 against the usual race, which is a full one because of these two); then both self-checks and
+    // each one's K6 break. A stop's marker on the SD card (sunshadow.txt, mirror.txt) names which of the two it was.
+    { "sun shadows", { "GX_SUN_SHADOWS" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "sun shadows in 3D", { "GX_SUN_SHADOWS", "DKR_STEREO3D=2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "mirror water", { "GX_MIRROR" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "mirror water over shader water", { "GX_MIRROR", "GX_WATER2=1" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "mirror water in 3D", { "GX_MIRROR", "DKR_STEREO3D=2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "sun shadows and mirror water", { "GX_SUN_SHADOWS", "GX_MIRROR=1" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "sun shadows, full race (speed)", { "GX_SUN_SHADOWS" }, 0, 1, 1, 0, BATCH_N3DS_GX },
+    { "mirror water, full race (speed)", { "GX_MIRROR" }, 0, 1, 1, 0, BATCH_N3DS_GX },
+    { "sun shadows and mirror water self-checks (chk: 0 wrong)",
+      { "GX_SUN_SHADOWS", "GX_MIRROR=1", "DKR_GX_SUN_SHADOWS_CHECK=1", "DKR_GX_MIRROR_CHECK=1" }, 0, 1, 1, 1,
       BATCH_N3DS_GX },
+    { "sun shadow check broken on purpose (K6)", { "GX_SUN_SHADOWS", "DKR_GX_SUN_SHADOWS_CHECK=2" }, 0, 1, 1, 1,
+      BATCH_N3DS_GX },
+    { "mirror water check broken on purpose (K6)", { "GX_MIRROR", "DKR_GX_MIRROR_CHECK=2" }, 0, 1, 1, 1,
+      BATCH_N3DS_GX },
+    // (Every upgrade: mirror water takes the place of the reflections, so the self-check row turns it off to
+    // measure those.)
+    { "every upgrade at once", { "GX_ALL" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "every upgrade, self-checks (chk: 0 wrong)",
+      { "GX_ALL", "DKR_GX_TEX_CHECK=1", "DKR_GX_FX_CHECK=1", "GX_MIRROR=0" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "texture check broken on purpose (K6)", { "GX_ALL", "DKR_GX_TEX_CHECK=2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "reflection check broken on purpose (K6)", { "GX_REFLECT", "DKR_GX_FX_CHECK=2" }, 0, 2, 1, 1, BATCH_N3DS_GX },
     { "shader water self-check (chk: 0 wrong)", { "GX_WATER2", "DKR_GX_WATER2_CHECK=1" }, 0, 1, 1, 1, BATCH_N3DS_GX },
@@ -1174,7 +1197,8 @@ static const s8 sN3dsBatchTracks[] = { ASSET_LEVEL_HAUNTEDWOODS, ASSET_LEVEL_CRE
 static const s8 sCostTracks[] = { 8, 29, 8 };
 /* The Intro line check: Jungle Falls only (every row is a 1-lap check, so one track). */
 static const s8 sIntroLineTracks[] = { ASSET_LEVEL_JUNGLEFALLS };
-/* Graphics upgrades: Whale Bay only (every row is a 1-lap check): water, an open sky, shadows and zippers. */
+/* Graphics upgrades: Whale Bay only (1-lap rows, and a full race each for the two big ones' cost): water, an open
+ * sky, shadows and zippers. */
 static const s8 sGxTracks[] = { 8 };
 /* Bench 26 (P79 leftover records): Whale Bay twice, Jungle Falls, EverFrost Peak (the snow). */
 static const s8 sLeftoverTracks[] = { 8, 29, 13, 8 };
@@ -1217,7 +1241,8 @@ static const s8 *batch_tracks(s32 batch) {
 static s32 batch_track_count(s32 batch) {
     s32 rows, checks;
     batch_rows(batch, &rows, &checks);
-    return rows > checks ? (batch >= BATCH_O3DS_END ? (s32) ARRAY_COUNT(sN3dsBatchTracks)
+    return rows > checks ? (batch == BATCH_N3DS_GX ? (s32) ARRAY_COUNT(sGxTracks) // (its two full-race rows, P92)
+                            : batch >= BATCH_O3DS_END ? (s32) ARRAY_COUNT(sN3dsBatchTracks)
                             : batch == BATCH_AUDIT ? (s32) ARRAY_COUNT(sAuditTracks)
                             : batch == BATCH_UNISON || batch == BATCH_BALANCE ? (s32) ARRAY_COUNT(sUnisonTracks)
                             : batch == BATCH_KART_KIT                         ? (s32) ARRAY_COUNT(sKitTracks)

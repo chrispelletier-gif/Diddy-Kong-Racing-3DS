@@ -421,6 +421,15 @@ void __wrap_gfxb_texture_share(GfxTexture *dst, const GfxTexture *src) {
     __real_gfxb_texture_share(dst, src);
 }
 
+void __real_gfxb_gx_big_call(void *payload);
+void __wrap_gfxb_gx_big_call(void *payload) {
+    if (draws_kept()) {
+        put_op(REC_GX_BIG);
+        put(payload, sizeof(int));
+    }
+    __real_gfxb_gx_big_call(payload);
+}
+
 void __real_gfxb_draw_water2_call(void *payload);
 void __wrap_gfxb_draw_water2_call(void *payload) {
     if (draws_kept()) {

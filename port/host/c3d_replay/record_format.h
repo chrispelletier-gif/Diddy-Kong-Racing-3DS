@@ -38,6 +38,7 @@ enum RecOp {
                           with DKR_RECORD_TO_VRAM=1 */
     REC_WATER2,        /* Shader water (gfxb_draw_water2_call): GfxDrawState, the rest of the GfxWater2Draw after its
                           state, GfxWater2Vertex[numVerts], u16[numTriangles * 3] */
+    REC_GX_BIG,        /* The two big upgrades' marker call (gfxb_gx_big_call): s32 which */
     REC_END = 0xFF
 };
 

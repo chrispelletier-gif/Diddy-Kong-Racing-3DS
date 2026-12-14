@@ -2408,6 +2408,10 @@ static s32 sOpaqueSortSwitch; // (Defined with the opaque sort, below)
 static s32 sGxFxOn, sGxWater, sGxWaterFx;
 static void gx_fx_kind(u32 tag);
 static void gx_water_passes(void);
+/* The two big upgrades (gx_big.inc: sun shadows, mirror water): one is on this frame; the frame's camera matrix is
+ * still wanted (load_vertices_core). While one is on the walk's fast paths step aside, as on an audited frame. */
+static s32 sGxBigOn, sGxMirrorOn; // (sGxMirrorOn: nothing off the screen is left out, the mirror image may show it)
+static s32 gx_big_batch(void);
 static inline void kind_switch(u32 tag) {
     u32 obj = ((tag >> 4) & 0xFF) - 1; // No object (0) wraps round to a big number
     if (UNLIKELY(sGxFxOn)) {
@@ -2949,7 +2953,8 @@ static s32 opaque_hold(void) {
  * conditions under which opaque_hold would have taken its batch. */
 static inline s32 opaque_direct_ok(const GfxDrawState *st) {
     return sOpaqueSortSwitch && opaque_sortable(st) && sDrawKind != PORT_DRAW_SKY && !REF_ACTIVE() &&
-           !UNLIKELY(sTracing) && (st->textures[0] == NULL || !st->textures[0]->atlas);
+           !UNLIKELY(sTracing) && (st->textures[0] == NULL || !st->textures[0]->atlas) &&
+           !UNLIKELY(sGxBigOn); // (gx_big.inc reads every batch as the walk's batch holds it)
 }
 
 /* The bucket of this state (made if need be), for a native draw writing into it directly. */
@@ -3029,6 +3034,13 @@ static NOINLINE HOT void flush_cpu_batch(void) {
             trace_batch();
         }
         part = walk_switch(WALK_DRAWS);
+        if (UNLIKELY(sGxBigOn) && gx_big_batch()) {
+            walk_switch(part); // (gx_big.inc: one of the game's round shadows, left out for a sun shadow)
+            sBatchCount = 0;
+            sBatchVertices = 0;
+            sBatchGeneration++;
+            return;
+        }
         if (opaque_hold()) {
             prof_count(PROF_TRIANGLES, sBatchCount);
             sMix.kinds[sDrawKind].tris += sBatchCount;
@@ -5270,7 +5282,7 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat)
     float(*m)[4];
     u8 frontCull = g.vpScale[0] < 0.0f ? 2 : 1;
 
-    if (!sNativeTrack || remaining < 2 || g.billboard || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame) ||
+    if (!sNativeTrack || remaining < 2 || g.billboard || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame | sGxBigOn) ||
         UNLIKELY(gGfxSweep) || REF_ACTIVE()) {
         return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
     }
@@ -6011,7 +6023,7 @@ static inline __attribute__((always_inline)) void draw_triangles_impl(const RspV
         if (UNLIKELY(sAuditFrame) && !flat) {
             audit_triangle(V, idx, state.cullMode != 0, keepSign, &vp);
         }
-        if (!flat &&
+        if (!flat && !UNLIKELY(sGxMirrorOn) &&
             (vertex_outcode(&V[idx[0]], &vp) & vertex_outcode(&V[idx[1]], &vp) &
              vertex_outcode(&V[idx[2]], &vp)) != 0) {
             sWalkRejectedTris++;
@@ -6611,7 +6623,7 @@ static NOINLINE HOT_WALK s32 native_mesh(const Gfx *dl, s32 remaining) {
         }
     }
     if (used == 0 || numLoads == 0 || total > MAX_VERTICES || g.billboard || UNLIKELY(sTracing) ||
-        UNLIKELY(sAuditFrame) || UNLIKELY(gGfxSweep) || sAnyPending ||
+        UNLIKELY(sAuditFrame | sGxBigOn) || UNLIKELY(gGfxSweep) || sAnyPending ||
         (sGpuTransform && ((sGpuKinds >> sDrawKind) & 1))) {
         sNativeDeclined++;
         return 0;
@@ -7426,7 +7438,7 @@ static NOINLINE s32 sprite_point_try(const RspVertex *V, const Triangle *tris, s
     u8 corner[4];
     s32 i, j, fog, opaque;
     float ps, ts;
-    if (count != 2 || !textured || REF_ACTIVE() || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame) ||
+    if (count != 2 || !textured || REF_ACTIVE() || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame | sGxBigOn) ||
         ((t0->flags ^ t1->flags) & BACKFACE_DRAW) != 0) {
         sSprStats[7]++;
         return FALSE;
@@ -7721,7 +7733,8 @@ static NOINLINE s32 sprite_table_try(const Triangle *tris, s32 count, s32 textur
         sTabStats[2]++;
         return FALSE;
     }
-    if (count <= 0 || count * 3 > GFX_TAB_MAX_VERTS || REF_ACTIVE() || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame)) {
+    if (count <= 0 || count * 3 > GFX_TAB_MAX_VERTS || REF_ACTIVE() || UNLIKELY(sTracing) ||
+        UNLIKELY(sAuditFrame | sGxBigOn)) {
         sTabStats[4]++;
         return FALSE;
     }
@@ -7855,7 +7868,7 @@ static NOINLINE s32 sprite_kit_tile(const NMat *mat, const RspVertex *V, const T
 
     if (count > SKIT_TRIS || !mat->axReady || sTriState.textures[0] == NULL || sTriState.textures[1] != NULL ||
         !sWalkLean || sSprPinned || (sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1)) ||
-        UNLIKELY(sAuditFrame) || UNLIKELY(sTracing) || UNLIKELY(sSprCheckOn) || REF_ACTIVE()) {
+        UNLIKELY(sAuditFrame | sGxBigOn) || UNLIKELY(sTracing) || UNLIKELY(sSprCheckOn) || REF_ACTIVE()) {
         return FALSE;
     }
     for (i = 0; i < count; i++) {
@@ -8842,6 +8855,7 @@ static inline s32 ordered_remote_ok(const GfxDrawState *st) {
 }
 
 #include "gx_fx.inc" // Graphics upgrades, round two: water and screen effects
+#include "gx_big.inc" // The two big ones (P92): sun shadows, mirror water
 #include "gfx_governor_rule.h"
 #include "gfx_governor.inc" // P75 U3: the remote share and the frame governor (DKR_REMOTE_AUTO, DKR_NDSP_CORE 2)
 
@@ -10644,7 +10658,7 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
         } else if (UNLIKELY(sBoxCheck)) {
             box_check(mesh, vtx, total);
         }
-        if (box_off_screen(mesh->boxMin, mesh->boxMax, g.matrices[loads[0].matrix])) {
+        if (!UNLIKELY(sGxMirrorOn) && box_off_screen(mesh->boxMin, mesh->boxMax, g.matrices[loads[0].matrix])) {
             g.curMatrix = cur;
             g.vertexIndex = 0;
             g.flatVerts &= ~(((total >= 64) ? ~0ULL : ((1ULL << total) - 1)));
@@ -11213,7 +11227,7 @@ static NOINLINE s32 native_wave(const Gfx *dl, s32 remaining) {
     if (t == NULL) {
         return 1;
     }
-    if (!sWaveOn || UNLIKELY(sWaveCheck) || g.billboard || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame) ||
+    if (!sWaveOn || UNLIKELY(sWaveCheck) || g.billboard || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame | sGxBigOn) ||
         UNLIKELY(gGfxSweep) || REF_ACTIVE() || t->skip < 2 || t->skip > remaining || t->sub < 1 ||
         t->sub > WAVE_MAX_SUB) {
         return wave_cpu(t);
@@ -12566,7 +12580,7 @@ static NOINLINE HOT s32 native_ext(u32 w0, u32 w1, const Gfx *where, s32 depth) 
 static u32 sCensusCount[PORT_DRAW_KINDS][CENSUS_CLASSES];
 static s32 sCensusDepth; /* The depth of the list being walked, for the records' notes */
 static s32 sCensusRecords; /* Counting for the record dispatcher (R4): list calls and fills are records there */
-extern s32 level_id(void);
+s32 level_id(void);
 
 static inline void census_add(const Gfx *at, s32 depth, s32 cls, s32 op, const void *list) {
     u32 kind = (u32) sDrawKind < PORT_DRAW_KINDS ? sDrawKind : 0;
@@ -14092,6 +14106,7 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     sLightOn = FALSE;
     // The native track (NR4) works with the two-core renderer on either console, as the Old 3DS's model draws do.
     sGpuTransform = (plat_old_3ds() || !gfx_split_active() || sNativeTrackSwitch || sNativeGpuSwitch || sWaveSwitch) &&
+                    !sGxBigOn && // (gx_big.inc: every corner is made by the CPU, as the New 3DS's are)
                     gfxb_gpu_transform();
     sCpuCull = sCpuCullSwitch && gfxb_cpu_cull_ok() && !gGfxSweep;
     sCullMargin = sCpuCull ? gfxb_cpu_cull_margin() : 0.0f;
@@ -14151,6 +14166,9 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     STALL_MARK("batch flush", 0, 0);
     flush_batch();
     if (UNLIKELY(sGxFxOn)) {
+        if (sGxBigOn) {
+            gx_big_frame_end();
+        }
         gx_fx_frame_end(); // Graphics upgrades: the screen effects, when no HUD followed the scene
     }
     if (UNLIKELY(sCensusOn > 0) && !sCensusSkip) {
