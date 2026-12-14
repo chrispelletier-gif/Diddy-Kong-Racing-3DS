@@ -24,6 +24,7 @@
 #define GXB_HMAP 512          /* The kept height map's */
 #define GXB_ANY 128           /* The "any shadow near here" map's */
 #define GXB_TRIS 3072         /* Ground shadow triangles a frame */
+#define GXB_ROOFED 256        /* and of those, the ones partly under a roof (a tunnel's mouth) */
 #define GXB_GROUPS 64         /* Racers and objects with an outline a frame */
 #define GXB_HULL 20           /* Corners of an outline */
 #define GXB_BLOBS 48          /* The game's round shadows a frame */
@@ -31,7 +32,7 @@
 #define GXB_POINTS 640        /* Corners gathered for one object before its outline is reduced */
 #define GXB_MARGIN 14.0f      /* World units a corner may lie under the highest surface and still be on it */
 #define GXB_STRENGTH 105      /* A shadow's alpha (0.41: what is left of the light is about 0.6) */
-#define GXB_SHADOW_RGB 0x00300C04u /* 0xBBGGRR: a shadow is the sky's blue, not black */
+#define GXB_SHADOW_RGB 0x000C1C38u /* 0xBBGGRR: a dark warm brown. (Blue or black turned yellow sand olive.) */
 
 s32 level_id(void);
 
@@ -62,7 +63,8 @@ static struct GxSun {
     u32 sig;
     GfxTexture tex;
     s32 made;       // 1 baked, -1 no memory
-    GfxVertex *verts; // This frame's ground shadow triangles (GXB_TRIS * 3)
+    GfxVertex *verts; // This frame's ground shadow triangles (GXB_TRIS * 3), then the roofed ones (GXB_ROOFED * 3)
+    s32 roofed;
     s32 tris;
     GxSunBlob blobs[GXB_BLOBS];
     s32 numBlobs;
@@ -318,7 +320,7 @@ static COLD NOINLINE void gx_sun_bake(LevelModel *lm) {
         sSun.img = plat_malloc((u32) N * N * 4);
         sSun.h = plat_malloc(GXB_HMAP * GXB_HMAP * sizeof(s16));
         sSun.any = plat_malloc(GXB_ANY * GXB_ANY);
-        sSun.verts = plat_malloc(GXB_TRIS * 3 * sizeof(GfxVertex));
+        sSun.verts = plat_malloc((GXB_TRIS + GXB_ROOFED) * 3 * sizeof(GfxVertex));
     }
     cast = plat_malloc((u32) N * N * sizeof(s16));
     all = plat_malloc((u32) N * N * sizeof(s16));
@@ -571,18 +573,22 @@ static void gx_sun_receivers(void) {
         float nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2];
         float nz = e1[0] * e2[1] - e1[1] * e2[0];
         float x0, x1, z0, z1;
-        s32 ax0, ax1, az0, az1, ix, iz, any = 0;
+        s32 ax0, ax1, az0, az1, ix, iz, any = 0, open[3];
         if (ny * ny < 0.5f * (nx * nx + ny * ny + nz * nz)) {
             continue; // A wall or a cliff (steeper than 45 degrees: a picture from above smears down it)
         }
         if (sBatchVerts[idx[0]].w < 1.0f && sBatchVerts[idx[1]].w < 1.0f && sBatchVerts[idx[2]].w < 1.0f) {
             continue; // Behind the camera
         }
+        open[0] = gx_sun_open(a);
+        open[1] = gx_sun_open(b);
+        open[2] = gx_sun_open(c);
         {
-            // Open to the sky: two of its corners, or its middle
+            // Open to the sky: one of its corners, or its middle. (Two corners were asked for at first: a long
+            // triangle of sand running in under a tunnel's wall has one, and was left out whole.)
             const float mid[3] = { (a[0] + b[0] + c[0]) * (1.0f / 3.0f), (a[1] + b[1] + c[1]) * (1.0f / 3.0f),
                                    (a[2] + b[2] + c[2]) * (1.0f / 3.0f) };
-            if (gx_sun_open(a) + gx_sun_open(b) + gx_sun_open(c) < 2 && !gx_sun_open(mid)) {
+            if (open[0] + open[1] + open[2] < 1 && !gx_sun_open(mid)) {
                 continue;
             }
         }
@@ -608,6 +614,38 @@ static void gx_sun_receivers(void) {
             }
         }
         if (!any) {
+            continue;
+        }
+        if (open[0] + open[1] + open[2] < 3 && sSun.roofed < GXB_ROOFED) {
+            // Partly under a roof (a tunnel's mouth): there the picture shows the roof's top, in the light, and the
+            // ground under it came out as a bright wedge beside the shadow outside. These few are drawn by their
+            // corners: an open corner takes the picture's shadow at its place, a roofed one the darkest shadow near
+            // it, so the shadow outside carries on under the roof's edge and fades over the triangle.
+            for (k = 0; k < 3; k++) {
+                const GfxVertex *v = &sBatchVerts[idx[k]];
+                const float *p = sGxbWorld[idx[k]];
+                GfxVertex *o = &sSun.verts[(GXB_TRIS + sSun.roofed) * 3 + k];
+                s32 shade = gx_sun_shade(p[0], p[2]);
+                if (!open[k]) {
+                    s32 cx = (s32) ((p[0] - sSun.x0) * toAny), cz = (s32) ((p[2] - sSun.z0) * toAny), jx, jz;
+                    shade = 0;
+                    for (jz = MAX(cz - 1, 0); jz <= MIN(cz + 1, GXB_ANY - 1); jz++) {
+                        for (jx = MAX(cx - 1, 0); jx <= MIN(cx + 1, GXB_ANY - 1); jx++) {
+                            shade = MAX(shade, (s32) sSun.any[jz * GXB_ANY + jx]);
+                        }
+                    }
+                }
+                if (fog) {
+                    shade = shade * (255 - v->a) / 255; // (No fog on these: they fade with it instead)
+                }
+                *o = *v;
+                o->u0 = o->v0 = o->u1 = o->v1 = 0.0f;
+                o->r = (u8) GXB_SHADOW_RGB;
+                o->g = (u8) (GXB_SHADOW_RGB >> 8);
+                o->b = (u8) (GXB_SHADOW_RGB >> 16);
+                o->a = (u8) (shade * GXB_STRENGTH / 255);
+            }
+            sSun.roofed++;
             continue;
         }
         if (sSun.tris >= GXB_TRIS) {
@@ -854,6 +892,27 @@ static void gx_sun_caster(void) {
         }
     }
     sSun.batches++;
+    // In the level's shadow the thing itself is darker too, corner by corner (a kart in the shade of a cliff was as
+    // bright as in the sun, and looked pasted on): each corner takes the shadow of the ground the sun's ray through
+    // it lands on. Under a roof, as on the ground there, nothing.
+    for (i = 0; i < sBatchVertices; i++) {
+        const float *p = sGxbWorld[i];
+        GfxVertex *v = &sBatchVerts[i];
+        s32 h = gx_sun_height(p[0], p[2]), shade, keep;
+        float t;
+        if (h == -32768 || p[1] < (float) h - GXB_MARGIN) {
+            continue;
+        }
+        t = MAX(p[1] - (float) h, 0.0f) / sSun.sun[1];
+        shade = gx_sun_shade(p[0] - sSun.sun[0] * t, p[2] - sSun.sun[2] * t);
+        if (shade == 0) {
+            continue;
+        }
+        keep = 255 - shade * GXB_STRENGTH / 255;
+        v->r = (u8) (v->r * keep / 255);
+        v->g = (u8) (v->g * keep / 255);
+        v->b = (u8) (v->b * keep / 255);
+    }
     for (i = 0; i < sBatchVertices; i++) {
         const float *p = sGxbWorld[i];
         if (sSun.numPts >= GXB_POINTS) {
@@ -892,7 +951,7 @@ static NOINLINE void gx_sun_scene_end(s32 flush) {
     GfxDrawState st;
     s32 g2, i, n = 0;
     gx_sun_group_end();
-    if (sSun.tris == 0 && sSun.numGroups == 0 && sSun.numTrees == 0) {
+    if (sSun.tris == 0 && sSun.roofed == 0 && sSun.numGroups == 0 && sSun.numTrees == 0) {
         return;
     }
     if (flush) {
@@ -944,6 +1003,9 @@ static NOINLINE void gx_sun_scene_end(s32 flush) {
     st.depthTest = 1;
     st.decal = 1;
     __builtin_memcpy(st.scissor, sSun.scissor, sizeof(st.scissor));
+    if (sSun.roofed > 0) {
+        gx_sun_emit(&st, &sSun.verts[GXB_TRIS * 3], sSun.roofed); // (The ground at a roof's edge, by its corners)
+    }
     for (g2 = 0; g2 < sSun.numGroups; g2++) {
         const GxSunGroup *gr = &sSun.groups[g2];
         const GxSunBlob *blob = NULL;
@@ -1013,7 +1075,7 @@ static NOINLINE void gx_sun_scene_end(s32 flush) {
     if (n > 0) {
         gx_sun_emit(&st, sV, n / 3);
     }
-    sSun.tris = sSun.numGroups = sSun.numTrees = sSun.numBlobs = 0;
+    sSun.tris = sSun.roofed = sSun.numGroups = sSun.numTrees = sSun.numBlobs = 0;
 }
 
 /******************************** Mirror water (G26) ********************************/
@@ -1532,7 +1594,7 @@ static NOINLINE s32 gx_big_frame(void) {
         sGxMirrorCheck = plat_switch("DKR_GX_MIRROR_CHECK", 0);
     }
     sGxMirrorOn = mirror && sMir.made > 0 && gfxb_gx_big_ok(GFX_BIG_MIRROR);
-    sSun.tris = sSun.numGroups = sSun.numTrees = sSun.numBlobs = 0;
+    sSun.tris = sSun.roofed = sSun.numGroups = sSun.numTrees = sSun.numBlobs = 0;
     sSun.fog.fogEnabled = 0;
     sSun.through = FALSE;
     gx_sun_group_end();
