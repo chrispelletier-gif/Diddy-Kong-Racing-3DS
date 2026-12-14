@@ -486,10 +486,10 @@ static const BenchSwitch sSwitchesNew3dsBatches[] = {
     { "mirror water check broken on purpose (K6)", { "GX_MIRROR", "DKR_GX_MIRROR_CHECK=2" }, 0, 1, 1, 1,
       BATCH_N3DS_GX },
     // (Every upgrade: mirror water takes the place of the reflections, so the self-check row turns it off to
-    // measure those: GX_ALL 2, every upgrade but mirror water, gx_settings.c.)
-    { "every upgrade at once", { "GX_ALL" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    // measure those: GX_ALL 1 is every upgrade but mirror water, GX_ALL 2 every one, gx_settings.c.)
+    { "every upgrade at once", { "GX_ALL" }, 0, 2, 1, 1, BATCH_N3DS_GX },
     { "every upgrade, self-checks (chk: 0 wrong)",
-      { "GX_ALL", "DKR_GX_TEX_CHECK=1", "DKR_GX_FX_CHECK=1" }, 0, 2, 1, 1, BATCH_N3DS_GX },
+      { "GX_ALL", "DKR_GX_TEX_CHECK=1", "DKR_GX_FX_CHECK=1" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "texture check broken on purpose (K6)", { "GX_ALL", "DKR_GX_TEX_CHECK=2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "reflection check broken on purpose (K6)", { "GX_REFLECT", "DKR_GX_FX_CHECK=2" }, 0, 2, 1, 1, BATCH_N3DS_GX },
     { "shader water self-check (chk: 0 wrong)", { "GX_WATER2", "DKR_GX_WATER2_CHECK=1" }, 0, 1, 1, 1, BATCH_N3DS_GX },
