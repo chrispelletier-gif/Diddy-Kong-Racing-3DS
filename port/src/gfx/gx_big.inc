@@ -72,6 +72,7 @@ static struct GxSun {
     s32 numTrees;
     float pts[GXB_POINTS][2];
     s32 numPts, batches;
+    s32 through;      // The last batch was water or another see-through piece of the track
     float sum[3], minY, maxY;
     s32 sumN;
     GxSunTree first;  // The object's first batch, when it may be a standing sprite
@@ -365,6 +366,17 @@ static COLD NOINLINE void gx_sun_bake(LevelModel *lm) {
         cast[i] = all[i] = -32768;
     }
     gx_sun_level(lm, 1, cast, all, bounds);
+    // The casters' map, each texel the highest of itself and the three after it: a thin wall is a line of texels
+    // joined at their corners, and so is a line of the sweep below, and two such lines can cross with no texel in
+    // common. The light then leaked through the wall in stripes (Ancient Lake's first bend). (In place: only texels
+    // not yet widened are read.)
+    for (z = 0; z < N - 1; z++) {
+        s16 *r = &cast[z * N];
+        for (x = 0; x < N - 1; x++) {
+            s32 v = MAX(MAX(r[x], r[x + 1]), MAX(r[N + x], r[N + x + 1]));
+            r[x] = (s16) v;
+        }
+    }
     // The sweep: along lines the way the light travels over the ground, the height the shadow's edge has come down
     // to is carried from texel to texel. Each texel is visited once (the lines step along the light's larger axis,
     // and at each step the starts one apart land on texels one apart).
@@ -387,16 +399,33 @@ static COLD NOINLINE void gx_sun_bake(LevelModel *lm) {
             at = major ? mn * N + mj : mj * N + mn;
             horizon -= drop;
             if (all[at] > -32768 && (float) all[at] < horizon - bias) {
-                a[at] = 255;
+                // (A slope's own texels are a step apart in height, and the widened casters' map is its neighbour's:
+                // the steeper the ground here, the further under the edge it must be, or a slope the light only
+                // grazes comes out striped.)
+                s32 here = all[at], steep = 0, k2;
+                static const s8 sNear[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+                s32 tx = at % N, tz = at / N;
+                for (k2 = 0; k2 < 4; k2++) {
+                    s32 xx = tx + sNear[k2][0], zz = tz + sNear[k2][1], d;
+                    if (xx < 0 || zz < 0 || xx >= N || zz >= N || all[zz * N + xx] == -32768) {
+                        continue;
+                    }
+                    d = all[zz * N + xx] - here;
+                    d = d < 0 ? -d : d;
+                    steep = MAX(steep, d);
+                }
+                if ((float) here < horizon - bias - 1.5f * (float) steep) {
+                    a[at] = 255;
+                }
             }
             if ((float) cast[at] > horizon) {
                 horizon = (float) cast[at];
             }
         }
     }
-    // Soft edges: a 3 x 3 average, twice.
+    // Soft edges: a 3 x 3 average, four times (twice left a cliff's shadow edge notched texel by texel).
     row = a + N * N;
-    for (pass = 0; pass < 2; pass++) {
+    for (pass = 0; pass < 4; pass++) {
         for (z = 0; z < N; z++) {
             u8 *r = &a[z * N];
             __builtin_memcpy(row, r, (u32) N);
@@ -852,7 +881,8 @@ static void gx_sun_emit(const GfxDrawState *st, const GfxVertex *verts, s32 tris
 
 /* The scene's end (the HUD's first tag, or the frame's end): every shadow kept this frame is drawn, on the ground
  * (tested against depth, pulled towards the camera, depth not written). */
-static NOINLINE void gx_sun_scene_end(void) {
+/* flush: FALSE from gx_big_batch, where the batch that is being flushed stays as it is. */
+static NOINLINE void gx_sun_scene_end(s32 flush) {
     GfxVertex *sV = sGxbV;
     static const GfxCCEquation sShadeOnly = { GFX_CC_ZERO, GFX_CC_ZERO, GFX_CC_ZERO, GFX_CC_SHADE };
     static const GfxCCEquation sEnvOnly = { GFX_CC_ZERO, GFX_CC_ZERO, GFX_CC_ZERO, GFX_CC_ENV };
@@ -863,7 +893,9 @@ static NOINLINE void gx_sun_scene_end(void) {
     if (sSun.tris == 0 && sSun.numGroups == 0 && sSun.numTrees == 0) {
         return;
     }
-    flush_batch();
+    if (flush) {
+        flush_batch();
+    }
     {
         s32 *which = (s32 *) remote_begin(gfxb_gx_big_call, sizeof(s32));
         if (which != NULL) {
@@ -995,8 +1027,9 @@ static NOINLINE void gx_sun_scene_end(void) {
  *     fog) (GFX_BLEND_DSTA_SET);
  *  3. depth is cleared in the rectangle, by a draw at the farthest depth (GFX_BLEND_KEEP), as each frame's is;
  *  4. the kept batches are drawn again, each corner mirrored in clip space (one matrix: back to the world, mirrored
- *     about the water's height, forward again), what lies under the water cut away, culling turned round, mixed into
- *     the picture by its alpha channel (GFX_BLEND_DSTA_MIX): they show on the marked water and nowhere else;
+ *     about the water's height, forward again), what lies under the water cut away, culling turned round: first for
+ *     their depth alone, then mixed into the picture by its alpha channel (GFX_BLEND_DSTA_MIX), so each place takes
+ *     the nearest mirrored thing once; they show on the marked water and nowhere else;
  *  5. depth is cleared once more and the kept batches drawn a third time, as they were, for their depth alone
  *     (GFX_BLEND_KEEP), so what is drawn afterwards (spray, smoke, the sun shadows) is hidden by the scene as before.
  * Ordinary draws, into the frame's own picture: no second picture, no copy, nothing a frame late; in 3D each eye
@@ -1010,7 +1043,7 @@ static NOINLINE void gx_sun_scene_end(void) {
 #define GXM_BATCHES 512
 #define GXM_WATER_VERTS 2304
 #define GXM_MIN 0.12f /* How much of the mirror image shows looking straight down */
-#define GXM_MAX 0.75f /* and at a grazing angle */
+#define GXM_MAX 0.65f /* and at a grazing angle */
 
 typedef struct GxMirBatch {
     GfxDrawState st;
@@ -1045,7 +1078,13 @@ static void gx_mirror_capture(void) {
                 sMir.waterState = sBatchState;
             }
             for (i = 0; i < sBatchCount * 3; i++) {
-                sMir.water[sMir.numWater++] = sBatchVerts[sBatchIndices[i]];
+                GfxVertex *v = &sMir.water[sMir.numWater++];
+                *v = sBatchVerts[sBatchIndices[i]];
+                // A corner's alpha is the fog's share only in a fogged batch (Pirate Lagoon's sea is some of each: read
+                // as fog, its plain batches' 255 took the whole mirror image away)
+                if (!sBatchState.fogEnabled) {
+                    v->a = 0;
+                }
             }
         }
         return;
@@ -1155,6 +1194,63 @@ static void gx_mirror_quad(const GfxDrawState *st) {
     gx_draw(st, v, 4, sIdx, 2);
 }
 
+/* How strongly the water mirrors at a corner (weak looking down, strong at a grazing angle, gone in fog), into the
+ * corner's alpha, which held the fog's share there (gx_mirror_capture); the rest made ready for step 2's draw. */
+static void gx_mirror_weight(GfxVertex *v, const float cam[3]) {
+    float p[4], d[3], len, graze, weight = GXM_MIN;
+    gx_mirror_mul(v, sGxbInv, p);
+    if (__builtin_fabsf(p[3]) > 1e-20f) {
+        d[0] = cam[0] - p[0] / p[3];
+        d[1] = cam[1] - p[1] / p[3];
+        d[2] = cam[2] - p[2] / p[3];
+        len = __builtin_sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        graze = len > 1e-3f ? 1.0f - __builtin_fabsf(d[1]) / len : 0.0f;
+        weight = GXM_MIN + (GXM_MAX - GXM_MIN) * graze * graze;
+    }
+    weight *= (float) (255 - v->a) * (1.0f / 255.0f);
+    v->r = v->a; // (Kept for gx_mirror_split's middles: step 2 writes no colour)
+    v->a = (u8) (weight * 255.0f);
+    v->g = v->b = 255;
+    v->u0 = v->v0 = v->u1 = v->v1 = 0.0f;
+}
+
+/* A water triangle (its corners weighted) into the pass's corners, cut in four while its weights are far apart.
+ * Returns the corners held; a full buffer is drawn. */
+static s32 gx_mirror_split(const GfxDrawState *st, const GfxVertex *t, const float cam[3], s32 depth, s32 n) {
+    GfxVertex *sV = sGxbV;
+    s32 lo = MIN(t[0].a, MIN(t[1].a, t[2].a)), hi = MAX(t[0].a, MAX(t[1].a, t[2].a)), k;
+    if (depth < 4 && hi - lo > 24) {
+        GfxVertex m[3], q[3];
+        for (k = 0; k < 3; k++) {
+            const GfxVertex *a = &t[k], *b = &t[(k + 1) % 3];
+            m[k] = *a;
+            m[k].x = (a->x + b->x) * 0.5f;
+            m[k].y = (a->y + b->y) * 0.5f;
+            m[k].z = (a->z + b->z) * 0.5f;
+            m[k].w = (a->w + b->w) * 0.5f;
+            m[k].a = (u8) ((a->r + b->r + 1) >> 1); // The fog's share
+            gx_mirror_weight(&m[k], cam);
+        }
+        q[0] = t[0], q[1] = m[0], q[2] = m[2];
+        n = gx_mirror_split(st, q, cam, depth + 1, n);
+        q[0] = m[0], q[1] = t[1], q[2] = m[1];
+        n = gx_mirror_split(st, q, cam, depth + 1, n);
+        q[0] = m[2], q[1] = m[1], q[2] = t[2];
+        n = gx_mirror_split(st, q, cam, depth + 1, n);
+        q[0] = m[0], q[1] = m[1], q[2] = m[2];
+        return gx_mirror_split(st, q, cam, depth + 1, n);
+    }
+    if (n + 3 > GFX_MAX_BATCH_VERTICES) {
+        gx_sun_emit(st, sV, n / 3);
+        sMir.stats[5] += (u32) n / 3;
+        n = 0;
+    }
+    sV[n++] = t[0];
+    sV[n++] = t[1];
+    sV[n++] = t[2];
+    return n;
+}
+
 static void gx_mirror_reset(void) {
     sMir.numVerts = sMir.numTris = sMir.numBatches = sMir.numWater = 0;
     sMir.full = FALSE;
@@ -1168,7 +1264,7 @@ static NOINLINE void gx_mirror_scene_end(s32 flush) {
     float R[4][4], Rsky[4][4], cam[3], h, x0 = 1.0f, x1 = -1.0f, y0 = 1.0f, y1 = -1.0f, sign;
     GfxDrawState st;
     short scissor[4];
-    s32 i, k, n = 0, fog, b2, *which;
+    s32 i, k, n = 0, b2, pass, *which;
     if (sMir.numWater == 0 || sMir.numBatches == 0 || !sGxbVpOk || __builtin_fabs(sGxbInvD[2][3]) < 1e-30) {
         gx_mirror_reset();
         return;
@@ -1240,29 +1336,20 @@ static NOINLINE void gx_mirror_scene_end(s32 flush) {
     st.decal = 1;
     st.cullMode = sMir.waterState.cullMode;
     __builtin_memcpy(st.scissor, scissor, sizeof(scissor));
-    fog = sMir.waterState.fogEnabled;
     for (i = 0; i < sMir.numWater; i++) {
-        GfxVertex *v = &sMir.water[i];
-        float p[4], d[3], len, graze, weight;
-        gx_mirror_mul(v, sGxbInv, p);
-        weight = GXM_MIN;
-        if (__builtin_fabsf(p[3]) > 1e-20f) {
-            d[0] = cam[0] - p[0] / p[3];
-            d[1] = cam[1] - p[1] / p[3];
-            d[2] = cam[2] - p[2] / p[3];
-            len = __builtin_sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-            graze = len > 1e-3f ? 1.0f - __builtin_fabsf(d[1]) / len : 0.0f;
-            weight = GXM_MIN + (GXM_MAX - GXM_MIN) * graze * graze;
-        }
-        if (fog) {
-            weight *= (float) (255 - v->a) * (1.0f / 255.0f);
-        }
-        v->a = (u8) (weight * 255.0f);
-        v->r = v->g = v->b = 255;
-        v->u0 = v->v0 = v->u1 = v->v1 = 0.0f;
+        gx_mirror_weight(&sMir.water[i], cam);
     }
-    gx_sun_emit(&st, sMir.water, sMir.numWater / 3);
-    sMir.stats[5] += (u32) sMir.numWater / 3;
+    // (A weight is right at a corner and a straight line between corners, and the curve it follows is steep near the
+    // camera: a sea made of a few big squares came out with almost no mirror image, Pirate Lagoon's. So a triangle
+    // whose corners' weights are far apart is cut in four, and again, until they are near or it has been cut 4 times.)
+    n = 0;
+    for (i = 0; i + 2 < sMir.numWater; i += 3) {
+        n = gx_mirror_split(&st, &sMir.water[i], cam, 0, n);
+    }
+    if (n > 0) {
+        gx_sun_emit(&st, sV, n / 3);
+        sMir.stats[5] += (u32) n / 3;
+    }
     // 3. Depth cleared: a draw at the farthest depth, as the frame's own clear
     gx_state_init(&st, NULL, GFX_BLEND_KEEP);
     st.depthWrite = 1;
@@ -1277,87 +1364,100 @@ static NOINLINE void gx_mirror_scene_end(s32 flush) {
         gx_mirror_mul(&sMir.water[0], sGxbInv, p);
         sign = p[3] < 0.0f ? -1.0f : 1.0f;
     }
-    for (b2 = 0; b2 < sMir.numBatches; b2++) {
-        const GxMirBatch *b = &sMir.batches[b2];
-        const GfxVertex *bv = &sMir.verts[b->firstVert];
-        const u16 *idx = &sMir.idx[b->firstIdx];
-        s32 sky = b->kind == PORT_DRAW_SKY, t;
-        float(*m)[4] = sky ? Rsky : R;
-        st = b->st;
-        st.blend = GFX_BLEND_DSTA_MIX;
-        if (b->st.blend == GFX_BLEND_ALPHA_CVG && !st.alphaTest) {
-            st.alphaTest = 1;
-            st.alphaRef = 128;
-        }
-        st.cullMode = st.cullMode == 1 ? 2 : (st.cullMode == 2 ? 1 : 0);
-        __builtin_memcpy(st.scissor, scissor, sizeof(scissor));
-        n = 0;
-        for (t = 0; t < b->numTris; t++) {
-            GfxVertex in[3], poly[4];
-            float dist[3];
-            s32 np = 0, below = 0;
-            for (k = 0; k < 3; k++) {
-                float p[4];
-                in[k] = bv[idx[t * 3 + k]];
-                gx_mirror_mul(&in[k], sGxbInv, p);
-                dist[k] = sky ? 1.0f : sign * (p[1] - h * p[3]); // Above the water: more than 0
-                below += dist[k] < 0.0f;
-            }
-            if (below == 3) {
+    // (Twice. First for depth alone, then for the picture: a place on the water then takes the mirror image of the one
+    // thing nearest there, once. Drawn once, each mirrored thing behind another was mixed in as well, and the water's
+    // own share shrank with every layer until a sea was all mirror.)
+    for (pass = 0; pass < 2; pass++) {
+        for (b2 = 0; b2 < sMir.numBatches; b2++) {
+            const GxMirBatch *b = &sMir.batches[b2];
+            const GfxVertex *bv = &sMir.verts[b->firstVert];
+            const u16 *idx = &sMir.idx[b->firstIdx];
+            s32 sky = b->kind == PORT_DRAW_SKY, t;
+            float(*m)[4] = sky ? Rsky : R;
+            if (pass == 0 && (sky || !b->st.depthTest || !b->st.depthWrite)) {
                 continue;
             }
-            for (k = 0; k < 3 && below; k++) {
-                const GfxVertex *a = &in[k], *c = &in[(k + 1) % 3];
-                float da = dist[k], dc = dist[(k + 1) % 3];
-                if (da >= 0.0f) {
-                    poly[np++] = *a;
+            st = b->st;
+            st.blend = pass == 0 ? GFX_BLEND_KEEP : GFX_BLEND_DSTA_MIX;
+            if (sky) {
+                st.depthTest = 1; // Where nothing else is mirrored: at the farthest depth, which step 3 left there
+                st.depthWrite = 0;
+                st.decal = GFX_DEPTH_FAR;
+            }
+            if (b->st.blend == GFX_BLEND_ALPHA_CVG && !st.alphaTest) {
+                st.alphaTest = 1;
+                st.alphaRef = 128;
+            }
+            st.cullMode = st.cullMode == 1 ? 2 : (st.cullMode == 2 ? 1 : 0);
+            __builtin_memcpy(st.scissor, scissor, sizeof(scissor));
+            n = 0;
+            for (t = 0; t < b->numTris; t++) {
+                GfxVertex in[3], poly[4];
+                float dist[3];
+                s32 np = 0, below = 0;
+                for (k = 0; k < 3; k++) {
+                    float p[4];
+                    in[k] = bv[idx[t * 3 + k]];
+                    gx_mirror_mul(&in[k], sGxbInv, p);
+                    dist[k] = sky ? 1.0f : sign * (p[1] - h * p[3]); // Above the water: more than 0
+                    below += dist[k] < 0.0f;
                 }
-                if ((da >= 0.0f) != (dc >= 0.0f)) {
-                    float s2 = da / (da - dc);
-                    GfxVertex *o = &poly[np++];
-                    o->x = a->x + (c->x - a->x) * s2;
-                    o->y = a->y + (c->y - a->y) * s2;
-                    o->z = a->z + (c->z - a->z) * s2;
-                    o->w = a->w + (c->w - a->w) * s2;
-                    o->u0 = a->u0 + (c->u0 - a->u0) * s2;
-                    o->v0 = a->v0 + (c->v0 - a->v0) * s2;
-                    o->u1 = a->u1 + (c->u1 - a->u1) * s2;
-                    o->v1 = a->v1 + (c->v1 - a->v1) * s2;
-                    o->r = (u8) (a->r + (c->r - a->r) * s2);
-                    o->g = (u8) (a->g + (c->g - a->g) * s2);
-                    o->b = (u8) (a->b + (c->b - a->b) * s2);
-                    o->a = (u8) (a->a + (c->a - a->a) * s2);
+                if (below == 3) {
+                    continue;
+                }
+                for (k = 0; k < 3 && below; k++) {
+                    const GfxVertex *a = &in[k], *c = &in[(k + 1) % 3];
+                    float da = dist[k], dc = dist[(k + 1) % 3];
+                    if (da >= 0.0f) {
+                        poly[np++] = *a;
+                    }
+                    if ((da >= 0.0f) != (dc >= 0.0f)) {
+                        float s2 = da / (da - dc);
+                        GfxVertex *o = &poly[np++];
+                        o->x = a->x + (c->x - a->x) * s2;
+                        o->y = a->y + (c->y - a->y) * s2;
+                        o->z = a->z + (c->z - a->z) * s2;
+                        o->w = a->w + (c->w - a->w) * s2;
+                        o->u0 = a->u0 + (c->u0 - a->u0) * s2;
+                        o->v0 = a->v0 + (c->v0 - a->v0) * s2;
+                        o->u1 = a->u1 + (c->u1 - a->u1) * s2;
+                        o->v1 = a->v1 + (c->v1 - a->v1) * s2;
+                        o->r = (u8) (a->r + (c->r - a->r) * s2);
+                        o->g = (u8) (a->g + (c->g - a->g) * s2);
+                        o->b = (u8) (a->b + (c->b - a->b) * s2);
+                        o->a = (u8) (a->a + (c->a - a->a) * s2);
+                    }
+                }
+                if (!below) {
+                    poly[0] = in[0], poly[1] = in[1], poly[2] = in[2];
+                    np = 3;
+                }
+                if (n + 6 > GFX_MAX_BATCH_VERTICES) {
+                    gx_sun_emit(&st, sV, n / 3);
+                    sMir.stats[3] += (u32) (pass * n) / 3;
+                    n = 0;
+                }
+                for (k = 0; k < (np == 4 ? 6 : 3); k++) {
+                    static const u8 sFan[6] = { 0, 1, 2, 0, 2, 3 };
+                    const GfxVertex *src = &poly[sFan[k]];
+                    GfxVertex *o = &sV[n];
+                    float c[4];
+                    gx_mirror_mul(src, m, c);
+                    if (UNLIKELY(sGxMirrorCheck) && pass == 1 && !sky && (n & 7) == 0) {
+                        gx_mirror_check(src, c, h);
+                    }
+                    *o = *src;
+                    o->x = c[0];
+                    o->y = c[1];
+                    o->z = c[2];
+                    o->w = c[3];
+                    n++;
                 }
             }
-            if (!below) {
-                poly[0] = in[0], poly[1] = in[1], poly[2] = in[2];
-                np = 3;
-            }
-            if (n + 6 > GFX_MAX_BATCH_VERTICES) {
+            if (n > 0) {
                 gx_sun_emit(&st, sV, n / 3);
-                sMir.stats[3] += (u32) n / 3;
-                n = 0;
+                sMir.stats[3] += (u32) (pass * n) / 3;
             }
-            for (k = 0; k < (np == 4 ? 6 : 3); k++) {
-                static const u8 sFan[6] = { 0, 1, 2, 0, 2, 3 };
-                const GfxVertex *src = &poly[sFan[k]];
-                GfxVertex *o = &sV[n];
-                float c[4];
-                gx_mirror_mul(src, m, c);
-                if (UNLIKELY(sGxMirrorCheck) && !sky && (n & 7) == 0) {
-                    gx_mirror_check(src, c, h);
-                }
-                *o = *src;
-                o->x = c[0];
-                o->y = c[1];
-                o->z = c[2];
-                o->w = c[3];
-                n++;
-            }
-        }
-        if (n > 0) {
-            gx_sun_emit(&st, sV, n / 3);
-            sMir.stats[3] += (u32) n / 3;
         }
     }
     // 5. The scene's own depth back
@@ -1431,6 +1531,7 @@ static NOINLINE s32 gx_big_frame(void) {
     sGxMirrorOn = mirror && sMir.made > 0 && gfxb_gx_big_ok(GFX_BIG_MIRROR);
     sSun.tris = sSun.numGroups = sSun.numTrees = sSun.numBlobs = 0;
     sSun.fog.fogEnabled = 0;
+    sSun.through = FALSE;
     gx_sun_group_end();
     if (sun) {
         /* Daytime, open-air levels only: the hub, Fossil Canyon, Pirate Lagoon, Ancient Lake, Whale Bay, Snowball
@@ -1475,6 +1576,14 @@ static NOINLINE s32 gx_big_batch(void) {
         }
     }
     if (sGxSunOn) {
+        // The shadows gathered so far are drawn whenever the frame goes from solid things to see-through ones (water,
+        // a waterfall, glass) or back: before the see-through thing, or it would be darkened by the shadow on the
+        // rock behind it (a grey sliver on Crescent Island's waterfall); and the water's own before the spray on it.
+        s32 through = sGxWater || sDrawKind == PORT_DRAW_SEE_THROUGH;
+        if (through != sSun.through) {
+            sSun.through = through;
+            gx_sun_scene_end(FALSE);
+        }
         if (sDrawKind == PORT_DRAW_TRACK) {
             gx_sun_receivers();
         } else if (sDrawKind == PORT_DRAW_SHADOWS) {
@@ -1493,7 +1602,7 @@ static NOINLINE void gx_big_tag(u32 tag) {
     if (sGxSunOn) {
         gx_sun_group_end();
         if (kind == PORT_DRAW_HUD && sGxbVpOk) {
-            gx_sun_scene_end();
+            gx_sun_scene_end(TRUE);
         }
     }
     if (sGxMirrorOn && kind == PORT_DRAW_HUD) {
@@ -1505,7 +1614,7 @@ static NOINLINE void gx_big_frame_end(void) {
     if (sGxSunOn) {
         flush_batch();
         if (sGxbVpOk) {
-            gx_sun_scene_end();
+            gx_sun_scene_end(TRUE);
         }
         if (sFrameCount % 600 == 0) {
             plat_log("gx sun shadows: %u frames, %u ground triangles (%u times no room), %u outlines, %u trees, round "

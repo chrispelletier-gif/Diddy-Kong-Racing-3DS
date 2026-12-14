@@ -24,7 +24,7 @@ static const GxRow sRows[GX_COUNT] = {
     { "gxsharp", "GX_SHARPNESS", "Sharpness", 3, { "Normal", "Sharp", "Sharper" }, "Less blur on distant textures" },
     { "gxhdsky", "GX_HD_SKY", "Smooth sky", 2, { "Off", "On" }, "No blocky clouds" },
     { "gxsoftshadow", "GX_SOFT_SHADOWS", "Soft shadows", 2, { "Off", "On" }, "Shadows with soft edges" },
-    { "gxsunshadow", "GX_SUN_SHADOWS", "Sun shadows", 2, { "Off", "On" }, "Hills, trees and karts cast shadows" },
+    { "gxsunshadow", "GX_SUN_SHADOWS", "Sun shadows", 2, { "Off", "On" }, "The sun casts real shadows" },
     { "gxwater2", "GX_WATER2", "Shader water", 2, { "Off", "On" }, "Lit waves, sun glints and sky sheen" },
     { "gxreflect", "GX_REFLECT", "Reflections", 3, { "None", "Subtle", "Strong" }, "Scenery mirrored on water" },
     { "gxmirror", "GX_MIRROR", "Mirror water", 2, { "Off", "On" }, "The scene itself mirrored on water" },
@@ -51,6 +51,9 @@ static void load(void) {
     for (i = 0; i < GX_COUNT; i++) {
         int v = plat_old_3ds() ? 0 : settings_get(sRows[i].key, 0);
         sSetting[i] = (v < 0 || v >= sRows[i].count) ? 0 : v;
+    }
+    if (sSetting[GX_MIRROR]) {
+        sSetting[GX_REFLECT] = 0; // (gx_option_change: one or the other)
     }
     sLoaded = 1;
 }
@@ -110,6 +113,15 @@ void gx_option_change(int i, int step) {
     }
     sSetting[i] = (sSetting[i] + step + sRows[i].count) % sRows[i].count;
     settings_set(sRows[i].key, sSetting[i]);
+    // Reflections (G13) and Mirror water (G26) are two ways to do one thing, and the mirror takes the water over
+    // while it is on (gx_fx.inc): turning one on turns the other off, so the page shows what is drawn.
+    if (sSetting[i] != 0 && (i == GX_MIRROR || i == GX_REFLECT)) {
+        int other = i == GX_MIRROR ? GX_REFLECT : GX_MIRROR;
+        if (sSetting[other] != 0) {
+            sSetting[other] = 0;
+            settings_set(sRows[other].key, 0);
+        }
+    }
     sEpoch = -1; // Read again, with the switches, at the next frame
 }
 
