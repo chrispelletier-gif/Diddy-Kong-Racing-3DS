@@ -52,6 +52,11 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          the harness (REPLAY_GS_PROBE: the records hold no sprite points), must be reported without DKR_GS_GUARD (the
          fourth unit's job changed right behind a draw) and clean with it. The lint's model broken on purpose (rule
          K6: vertex shader writes no longer reach the fourth unit) must report the light run.
+  water  (G22b, once the backend has DKR_GX_WATER2_RAW) the bench tracks recorded as a New 3DS with shader water on
+         (GX_WATER2=1), replayed with raw words (the default) against citro3d (DKR_RAW_REGS=0), in 2D and in forced 3D
+         (DKR_STEREO3D=2 DKR_STEREO_ONCE=0 DKR_RAW_STEREO=1): the registers must be the same at every draw, and the backend's raw check
+         (DKR_RAW_REGS_CHECK=1) must count 0 differ. Broken on purpose (DKR_GX_WATER2_RAW=0, rule K6: the water draw
+         writes citro3d's stale settings over its raw block) must be reported, which also proves the water drew.
   vram   (P85, once the backend has DKR_LOAD_VRAM_BATCH) an Old 3DS levels record with the loads' VRAM copy calls
          (DKR_RECORD_TO_VRAM=1) replayed with the copies batched and started during the load: the backend's copy check
          (DKR_LOAD_VRAM_CHECK=1: each copy read back and compared with its source) must compare textures and count 0
@@ -64,6 +69,7 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
   backend_replay.py prog --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py kart --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR [--page]
   backend_replay.py switch --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
+  backend_replay.py water --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py vram --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py ci --deps DEPS --exe dkr --rom baserom.z64 --work DIR [--base-port OLD/port]
 
@@ -1155,6 +1161,75 @@ def record_vram(exe, rom, out_dir, every=RECORD_EVERY):
     return record_one(exe, rom, scenario, out_dir, every, VRAM_RECORD_ENV, "-vram")
 
 
+WATER2_RECORD_ENV = {"GX_WATER2": "1"}
+
+
+def check_water2(head, rec, out_dir):
+    """G22b (DKR_GX_WATER2_RAW): the bench tracks with shader water, raw words against citro3d (2D and forced 3D), the
+    backend's raw check, and the fix broken on purpose (K6). Returns (ok, lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = ["### Shader water (GX_WATER2) under raw words (DKR_GX_WATER2_RAW): New 3DS, bench tracks", ""]
+    n3ds = {"REPLAY_OLD3DS": "0"}
+    # (Each eye drawn on its own: a stereo frame made once stays on citro3d unless DKR_RAW_ONCE.)
+    stereo = dict(n3ds, DKR_STEREO3D="2", DKR_STEREO_ONCE="0", DKR_RAW_STEREO="1")
+    runs = {"raw": n3ds, "citro3d": dict(n3ds, DKR_RAW_REGS="0"), "check": dict(n3ds, DKR_RAW_REGS_CHECK="1"),
+            "broken": dict(n3ds, DKR_GX_WATER2_RAW="0"), "raw 3D": stereo,
+            "citro3d 3D": dict(stereo, DKR_RAW_REGS="0")}
+    paths = {name: os.path.join(out_dir, "water2-%s.state" % name.replace(" ", "-")) for name in runs}
+    res = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {name: pool.submit(replay, head, rec, env, None, paths[name]) for name, env in runs.items()}
+        for name, j in jobs.items():
+            try:
+                res[name] = j.result()
+            except RuntimeError as e:
+                lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
+                return False, lines
+    shown = []
+    table = {}
+    with open(os.path.join(out_dir, "water2-diff.txt"), "w") as diff:
+        for label, a, b in (("raw", "citro3d", "raw"), ("raw 3D", "citro3d 3D", "raw 3D"),
+                            ("broken", "citro3d", "broken")):
+            draws, differing, sh = compare_states(paths[a], paths[b], "water " + label, diff, names=(a, b), raw=True)
+            table[label] = (draws, differing)
+            if label != "broken":
+                shown += sh
+    cdiffer, cchecked = int(res["check"].get("raw_differ", 0)), int(res["check"].get("raw_checked", 0))
+    ok = (table["raw"][0] > 0 and table["raw"][1] == 0 and table["raw 3D"][0] > 0 and table["raw 3D"][1] == 0 and
+          table["broken"][1] > 0 and cchecked > 0 and cdiffer == 0)
+    lines.append("| comparison | draws | draws whose registers differ |")
+    lines.append("|---|---|---|")
+    lines.append("| raw words against citro3d | %d | %d |" % table["raw"])
+    lines.append("| raw words against citro3d, forced 3D | %d | %d |" % table["raw 3D"])
+    lines.append("| broken on purpose (DKR_GX_WATER2_RAW=0) against citro3d | %d | %d |" % table["broken"])
+    lines.append("")
+    lines.append("The backend's raw check: %d blocks compared, %d differ." % (cchecked, cdiffer))
+    lines.append("")
+    if table["broken"][1] == 0:
+        lines.append("**Broken on purpose reported nothing: no shader water was drawn, or the comparison is blind.**")
+    if table["raw"][1] or table["raw 3D"][1] or cdiffer or cchecked == 0:
+        lines.append("**Shader water leaves other GPU registers under raw words than under citro3d.**")
+        lines.append("")
+        lines.append("```")
+        lines += shown[:MAX_SHOWN]
+        lines.append("```")
+    if ok:
+        lines.append("With shader water on, raw words leave the same registers as citro3d at every draw (2D and 3D), "
+                     "and broken on purpose reported %d draws." % table["broken"][1])
+    return ok, lines
+
+
+def has_water2_raw(port_dir):
+    with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
+        return "DKR_GX_WATER2_RAW" in f.read()
+
+
+def record_water2(exe, rom, out_dir, every=RECORD_EVERY):
+    frame_regression.prepare_scenarios()
+    scenario = [s for s in frame_regression.SCENARIOS if s["name"] == "bench-tracks"][0]
+    return record_one(exe, rom, scenario, out_dir, every, WATER2_RECORD_ENV, "-water2")
+
+
 def has_kart_chunk(port_dir):
     return os.path.exists(os.path.join(port_dir, "3ds", "gpu_kart_chunk.inc"))
 
@@ -1253,6 +1328,13 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--record", help="a vram record made before (else one is made)")
     p.add_argument("--every", type=int, default=RECORD_EVERY)
+    p = sub.add_parser("water")
+    p.add_argument("--exe", required=True)
+    p.add_argument("--rom", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", help="a shader water record made before (else one is made)")
+    p.add_argument("--every", type=int, default=RECORD_EVERY)
     p = sub.add_parser("ci")
     p.add_argument("--deps", required=True)
     p.add_argument("--exe", required=True)
@@ -1296,6 +1378,11 @@ def main():
     elif args.cmd == "vram":
         rec = args.record or record_vram(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
         ok, lines = check_vram(args.head, rec, args.out)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
+    elif args.cmd == "water":
+        rec = args.record or record_water2(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
+        ok, lines = check_water2(args.head, rec, args.out)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
     else:
@@ -1376,6 +1463,17 @@ def main():
                     f.write("\n" + text)
             print(text)
             ok = ok and vram_ok
+        if has_water2_raw(PORT_DIR):
+            rec = record_water2(args.exe, args.rom, os.path.join(args.work, "records"), args.every)
+            water_ok, lines = check_water2(head, rec, out)
+            text = "\n".join(lines) + "\n"
+            with open(os.path.join(out, "report.md"), "a") as f:
+                f.write("\n" + text)
+            if os.environ.get("GITHUB_STEP_SUMMARY"):
+                with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                    f.write("\n" + text)
+            print(text)
+            ok = ok and water_ok
         # The replays' outputs are hundreds of MB; the report and the diffs stay.
         for name in os.listdir(out):
             if name.endswith(".words") or name.endswith(".state"):
