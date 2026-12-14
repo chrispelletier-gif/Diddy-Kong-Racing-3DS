@@ -769,9 +769,10 @@ def check_kart(head, rec, out_dir, page=False):
     os.makedirs(out_dir, exist_ok=True)
     lines = ["### Kart chunks (DKR_KART_CHUNK)%s: copied against drawn, Old 3DS, bench tracks"
              % (" with the kart page (DKR_KART_PAGE=2)" if page else ""), ""]
-    runs = {"copied": {"DKR_KART_CHUNK": "1"}, "live": {"DKR_KART_CHUNK": "2"},
-            "check": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "1"},
-            "broken": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "2"}}
+    # (DKR_KC_PRIM 0 said: build 13 makes the colour patch the Old 3DS default; an older backend ignores it)
+    runs = {"copied": {"DKR_KART_CHUNK": "1", "DKR_KC_PRIM": "0"}, "live": {"DKR_KART_CHUNK": "2", "DKR_KC_PRIM": "0"},
+            "check": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "1", "DKR_KC_PRIM": "0"},
+            "broken": {"DKR_KART_CHUNK": "1", "DKR_KART_CHUNK_CHECK": "2", "DKR_KC_PRIM": "0"}}
     with open(head, "rb") as f:
         prim = b"DKR_KC_PRIM" in f.read()
     if prim:

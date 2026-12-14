@@ -253,7 +253,8 @@ controls) work there, as do these renderer switches:
   is as it was. `DKR_ONCE_JOIN` (Old 3DS default 1 since build 12, Bench 35 run 112 #723; 0 for four lists) hands
   the frame to the GPU as one command list instead of four; `=2` is its check broken on purpose (the right eye's
   target and offset left out, rule K6).
-- `DKR_KC_PRIM=1` (build 12, off by default until Bench 35 on an Old 3DS): a kart chunk no longer depends on the
+- `DKR_KC_PRIM=1` (build 12; Old 3DS default since build 13, Bench 35 run 116 #732: karts copied 82-85% -> 95-97%
+  on Windmill Plains in 3D; `=0` for the kart's colour in the chunk's key as before): a kart chunk no longer depends on the
   racer's primitive colour, a grey that follows the track's shade and changes almost every frame on Windmill Plains.
   A kart's draws take their raw block by a fixed colour, and the combiner constants that hold the primitive colour
   are written after the block with the draw's own (2 words a stage) and patched in a copied kart, as its matrix and

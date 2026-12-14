@@ -146,7 +146,10 @@ static void PLAT_COLD kc_read_switches(void) {
     if (sKcCheck && sKcMode == 0) {
         sKcMode = 1;
     }
-    i = plat_switch("DKR_KC_PRIM", 0); // Default off until the Old 3DS bench (Bench 35)
+    // Old 3DS default since build 13 (Bench 35 run 116, #732, Windmill Plains; owner OK 2026-12-14): karts copied
+    // 82-85% -> 95-97% in 3D and 88% -> 95-96% in 2D, check 7,104 compared 0 wrong, K6 reported. Never raced on a New
+    // 3DS, whose karts are not chunks by default.
+    i = plat_switch("DKR_KC_PRIM", plat_old_3ds());
     sKcPrim = i ? RAW_PRIM_ON : 0;
     sKcPrimBreak = PLAT_DEBUG_TOOLS && i == 2;
     sKcEpoch++;

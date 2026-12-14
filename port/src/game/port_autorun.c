@@ -857,28 +857,23 @@ static const BenchSwitch sSwitchesAudit[] = {
  * 3,027 karts missed, 193 with the colour patched; a larger chunk pool took off only 34). Twice in 3D and twice in 2D
  * (the same misses cost 2D too), then the chunk check with it and the patch left out on purpose (rule K6). Read the
  * "kart chunks:" line of each race in autorun_cores.txt first: "copied" against "karts".
+ * Raced 2026-12-14 (run 116, #732, build 12, 3ds/3ds-benches-ccbb2ff-results.md): Windmill Plains held a 1% low of
+ * 29.6 in all eight full 3D races. The colour patch took karts copied from 82-85% to 95-97% (check 7,104 compared, 0
+ * wrong; K6 651 wrong) and is the Old 3DS default since build 13; four lists cost the GPU 4 ms for 1-1.5 ms of core 1
+ * and no fewer hitches, so one list stays. Those rows went.
+ * What is left, build 13's list: the 3D hitches, 9-35 a race against 3 in 2D. And the kart page in 3D, which run 116
+ * did NOT test: the page was already the Old 3DS default on build 12, so its "3D default + kart page 2" rows were the
+ * default rows again (113 and 122 draws a frame against 113 and 109), and no 3D race had the page off. So: the
+ * default twice, and the page off twice. Read hitches beside racer triangles.
  * Its own list, as Bench 32's.
  */
 #define S3D_FAST "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1"
 static const BenchSwitch sSwitchesStereo3d[] = {
     { "3D default: fast + culls + one list", { S3D_FAST, "DKR_ONCE_JOIN=1" }, 0, 2, 1, 0, BATCH_STEREO3D },
     { "3D default (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=1" }, 0, 2, 1, 0, BATCH_STEREO3D },
-    { "four GPU lists (DKR_ONCE_JOIN 0)", { S3D_FAST, "DKR_ONCE_JOIN=0" }, 0, 2, 1, 0, BATCH_STEREO3D },
-    { "four GPU lists (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=0" }, 0, 2, 1, 0, BATCH_STEREO3D },
-    { "3D default + kart page 2", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KART_PAGE=2" }, 0, 2, 1, 0, BATCH_STEREO3D },
-    { "3D default + kart page 2 (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KART_PAGE=2" }, 0, 2, 1, 0,
+    { "3D, kart page off (DKR_KART_PAGE 0)", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KART_PAGE=0" }, 0, 2, 1, 0,
       BATCH_STEREO3D },
-    { "3D default + kart colour patched (DKR_KC_PRIM)", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=1" }, 0, 2, 1, 0,
-      BATCH_STEREO3D },
-    { "3D default + kart colour patched (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=1" }, 0, 2, 1, 0,
-      BATCH_STEREO3D },
-    // (the variable fixed, usual -1: the 3D rows above fix it too, and a plain usual 0 here was a bench conflict)
-    { "2D + kart colour patched (DKR_KC_PRIM)", { "DKR_KC_PRIM=1", NULL }, -1, 1, 1, 0, BATCH_STEREO3D },
-    { "2D + kart colour patched (2nd race)", { "DKR_KC_PRIM=1", NULL }, -1, 1, 1, 0, BATCH_STEREO3D },
-    { "3D kart colour patched, chunk self-check (1 lap, chk: 0 wrong)",
-      { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=1", "DKR_KART_CHUNK_CHECK=1" }, 0, 2, 1, 1, BATCH_STEREO3D },
-    { "kart colour left unpatched on purpose (1 lap, K6)",
-      { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KC_PRIM=2", "DKR_KART_CHUNK_CHECK=1" }, 0, 2, 1, 1, BATCH_STEREO3D },
+    { "3D, kart page off (2nd race)", { S3D_FAST, "DKR_ONCE_JOIN=1", "DKR_KART_PAGE=0" }, 0, 2, 1, 0, BATCH_STEREO3D },
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
 /*
