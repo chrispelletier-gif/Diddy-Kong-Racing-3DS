@@ -5982,7 +5982,8 @@ PLAT_COLD static void draw_test_pattern(void) {
  * strip with a sharp edge at one side of the screen for one frame, the line flashing at the left of the top screen as
  * Banjo's plane passes the cave in the title intro (Wide, 800 pixels). It looked bigger once raw words (7ce7ebd) made
  * the renderer reach its first draws sooner. So the wait is the default on both consoles; DKR_FILL_RACE (gpu_cuts.inc,
- * fill_race_take) counts the frames that still race, and Test run > Intro line check races the old way (K6) and this.
+ * fill_race_take) counts the frames that still race (Test run > Intro line check raced the old way, K6, and this
+ * until build 13).
  */
 static unsigned long long sFillWaitTicks;
 static u32 sFillWaits;
