@@ -67,9 +67,12 @@ void gx_refresh(void) {
     sEpoch = gPlatSwitchEpoch;
     // The switch bench pins every upgrade off (BENCH_GX 0, port_autorun.c sBenchRender); a row then turns its own on.
     pinned = plat_switch("BENCH_GX", 1) == 0;
-    all = plat_switch("GX_ALL", 0) != 0; // Test run > Graphics upgrades: every one at its highest
+    // Test run > Graphics upgrades: every one at its highest; GX_ALL=2 all but mirror water, which takes the place of
+    // the reflections (the self-check row measures those; a fixed GX_MIRROR=0 there was a switch bench conflict).
+    all = plat_switch("GX_ALL", 0);
     for (i = 0; i < GX_COUNT; i++) {
-        int v = plat_old_3ds() ? 0 : plat_switch(sRows[i].bench, all ? sRows[i].count - 1 : pinned ? 0 : sSetting[i]);
+        int top = all == 2 && i == GX_MIRROR ? 0 : sRows[i].count - 1;
+        int v = plat_old_3ds() ? 0 : plat_switch(sRows[i].bench, all ? top : pinned ? 0 : sSetting[i]);
         v = v < 0 ? 0 : (v >= sRows[i].count ? sRows[i].count - 1 : v);
         if (v != sValue[i]) {
             sValue[i] = v;
