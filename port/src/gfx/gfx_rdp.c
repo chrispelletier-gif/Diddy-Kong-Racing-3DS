@@ -2447,7 +2447,11 @@ static inline void kind_switch(u32 tag) {
 static s32 sWalkAudit = 1;
 
 static COLD s32 walk_audit_default(void) {
-#ifdef __3DS__
+    // (__arm__, the compiler's own: this file is built with the game's flags, which never define __3DS__. Until build
+    // 13 this read "#ifdef __3DS__", so the console took the PC's branch and its test runs kept the audited frame:
+    // Bench 35 run 116 (#732, build 12) still has the draw mix's waste columns filled, and all 71 of the 50 ms slow
+    // frames its hitch file lists in races are one frame in 8, the audited one.)
+#ifdef __arm__
     s32 console = TRUE;
 #else
     const char *value = plat_getenv("DKR_HOST_WALK_AUDIT_3DS");
