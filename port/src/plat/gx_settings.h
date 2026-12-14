@@ -12,7 +12,7 @@
  * Where each one is made:
  *  - textures (upscaling, HUD upscaling, HD sky, soft shadows, sharpness): src/gfx/gx_tex.inc, where the walk decodes
  *    a texture, so both renderers just see a larger texture;
- *  - water (sparkles, ripples, reflections) and the screen (bloom, boost blur, cinematic look): src/gfx/gx_fx.inc,
+ *  - water (shader water, reflections) and the screen (bloom, boost blur, cinematic look): src/gfx/gx_fx.inc,
  *    as ordinary extra draws the walk adds; the only thing a renderer does for them is keep a copy of the last
  *    frame's picture (gfxb_screen_texture);
  *  - clouds, kart detail and draw distance: the game's own code (tracks.c, objects.c).
@@ -23,9 +23,7 @@ enum {
     GX_SHARPNESS,    /* G19: mipmap level bias. 0 normal, 1 sharp, 2 sharper */
     GX_HD_SKY,       /* G20: sky textures upscaled 4x, smooth */
     GX_SOFT_SHADOWS, /* G21: shadow textures upscaled and blurred */
-    GX_SPARKLE,      /* G22: sun glints on water */
-    GX_RIPPLES,      /* G23: a second moving ripple layer on water */
-    GX_WATER2,       /* G22b: shader water, lit per pixel by the GPU (gx_water2.h); replaces G22 and G23 while on */
+    GX_WATER2,       /* G22b: shader water, lit per pixel by the GPU (gx_water2.h). (G22 sparkles, G23 ripples: removed) */
     GX_REFLECT,      /* G13: water reflections. 0 off, 1 subtle, 2 strong */
     GX_CLOUDS,       /* G24: the sky dome turns slowly, so its clouds drift */
     GX_BLOOM,        /* G10a: bloom. 0 off, 1 soft, 2 strong */

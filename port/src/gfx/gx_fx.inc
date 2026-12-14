@@ -5,9 +5,7 @@
  * (gfx_split_draw_indexed), with textures uploaded like any other. The first version (2026-11-06, never merged) made
  * them inside the 3DS renderer with copies between the GPU's buffers in the middle of a frame, and one of those froze
  * the console. Nothing here asks the GPU for anything a race doesn't already do thousands of times a frame:
- *  - G22 sparkles and G23 ripples: the water's own triangles drawn again (tracks.c tags them, PORT_DRAW_WATER) with a
- *    small generated texture, added on top;
- *  - G13 reflections: the water's triangles drawn again with the last finished picture (gGfxScreenTex, which the
+ *  - G13 reflections: the water's own triangles (tracks.c tags them, PORT_DRAW_WATER) drawn again with the last finished picture (gGfxScreenTex, which the
  *    renderer's CPU reads from the screen buffer: gfx_backend.h) mirrored about the water's horizon, stronger towards
  *    the horizon as real water is. A picture mirrored on the screen isn't a perspective mapping of the water, so the
  *    triangles are cut up until each one's error is under a texel (gx_reflect_tri);
@@ -16,8 +14,8 @@
  *  - G10b boost blur: the last picture drawn over the scene a little larger, see-through, fading to nothing at the
  *    middle of the screen, while player one boosts (gGxBoost);
  *  - G22b shader water (DKR_GX_WATER2, gx_water2.h): the water's triangles once more, lit per pixel by the GPU's
- *    fragment lighting (a normal map, the sun's glints, the sky's sheen at a grazing angle); it replaces the
- *    sparkles and ripples while it is on;
+ *    fragment lighting (a normal map, the sun's glints, the sky's sheen at a grazing angle). (It replaced the G22
+ *    sparkle and G23 ripple layers, removed 2026-12-14 at the owner's word; their settings keys are left unread.)
  *  - G25 cinematic look: the scene's contrast raised about its middle (two screen-sized blends: GFX_BLEND_GAIN, then
  *    GFX_BLEND_SUB) and a vignette.
  * The last finished picture is one or two frames old. For a glow or a blur that can't be seen; a reflection trails a
@@ -33,7 +31,7 @@
 #define GX_REFLECT_FRAME_TRIS 3072 /* The most reflection triangles a frame (then the rest of the water has none) */
 
 static const u8 sBloomStrength[3] = { 0, 90, 150 }; // (150 and 220 turned bright snow white on the PC, 2026-12-10)
-static GfxTexture sGxSparkleTex, sGxRippleTex, sGxVignetteTex;
+static GfxTexture sGxVignetteTex;
 static s32 sGxTexturesMade;
 static s32 sGxBloom, sGxBoostBlur, sGxCinema;
 static s32 sGxWorldSeen, sGxPostDone;
@@ -44,7 +42,7 @@ static u16 sGxIndices[GX_FX_TRIS * 3];
 static s32 sGxTris;
 static GfxDrawState sGxState;
 static u32 sGxReflectTris;      // This frame's
-static u32 sGxFxStats[6];       // Frames with an effect; water passes; reflection draws, triangles; frames cut short; post
+static u32 sGxFxStats[6];       // Frames with an effect; (unused since the water layers went); reflection draws, triangles; frames cut short; post
 static s32 sGxFxCheck;          // DKR_GX_FX_CHECK: every reflection piece's mapping measured (gx_reflect_check)
 static s32 sGxFxBreak;          // DKR_GX_FX_CHECK 2 (K6): the water's triangles aren't cut up
 static u32 sGxFxChecked, sGxFxWrong;
@@ -81,56 +79,18 @@ static void gx_texture_init(GfxTexture *tex, u32 *pixels, u32 size, u8 wrap) {
     tex->format = GFX_TEXFMT_LA8;
     tex->filter = GFX_FILTER_BILINEAR;
     tex->wrapS = tex->wrapT = wrap;
-    tex->atlas = 1; // No mipmaps: averaged out, glints and thin ripple lines would vanish a few metres away
+    tex->atlas = 1; // No mipmaps: the vignette is only ever drawn screen-sized
     gfx_split_texture_upload(tex);
 }
 
-/* The three generated textures, 64x64, once: luminance and alpha (LA8), the picture in the alpha. */
+/* The generated texture, 64x64, once: luminance and alpha (LA8), the picture in the alpha. */
 static COLD NOINLINE void gx_fx_textures(void) {
-    u32 *sparkle = plat_malloc(64 * 64 * 4), *ripple = plat_malloc(64 * 64 * 4), *vignette = plat_malloc(64 * 64 * 4);
-    u32 seed = 0x2545F491u;
-    s32 x, y, i;
+    u32 *vignette = plat_malloc(64 * 64 * 4);
+    s32 x, y;
     sGxTexturesMade = TRUE;
-    if (sparkle == NULL || ripple == NULL || vignette == NULL) {
-        plat_free(sparkle);
-        plat_free(ripple);
-        plat_free(vignette);
+    if (vignette == NULL) {
         sGxTexturesMade = -1;
         return;
-    }
-    // Sparkles: a few dozen glints, each a bright texel with a faint cross.
-    for (i = 0; i < 64 * 64; i++) {
-        sparkle[i] = 0x00FFFFFFu;
-    }
-    for (i = 0; i < 24; i++) {
-        static const s8 dx[9] = { 0, 1, -1, 0, 0, 2, -2, 0, 0 }, dy[9] = { 0, 0, 0, 1, -1, 0, 0, 2, -2 };
-        static const u8 a[9] = { 255, 120, 120, 120, 120, 36, 36, 36, 36 };
-        s32 k, big;
-        seed = seed * 1664525u + 1013904223u;
-        x = (seed >> 8) & 63;
-        y = (seed >> 16) & 63;
-        big = (seed >> 24) & 3;
-        for (k = 0; k < (big == 0 ? 9 : 5); k++) {
-            u32 *p = &sparkle[((y + dy[k]) & 63) * 64 + ((x + dx[k]) & 63)];
-            u32 v = (u32) a[k] * (big == 0 ? 255u : 170u) / 255u;
-            if ((*p >> 24) < v) {
-                *p = (v << 24) | 0x00FFFFFFu;
-            }
-        }
-    }
-    // Ripples: two sets of wavy bright lines crossing, the light the surface's ridges catch. Whole waves across the
-    // texture, so it repeats without a seam.
-    for (y = 0; y < 64; y++) {
-        for (x = 0; x < 64; x++) {
-            const float tau = 6.2831853f, fx = x / 64.0f, fy = y / 64.0f;
-            float a1 = __builtin_fabsf(__builtin_sinf(tau * (2.0f * fx + 0.25f * __builtin_sinf(tau * fy))));
-            float a2 = __builtin_fabsf(__builtin_sinf(tau * (3.0f * fy + 0.20f * __builtin_sinf(tau * 2.0f * fx))));
-            float r1 = 1.0f - a1, r2 = 1.0f - a2, v;
-            r1 = r1 * r1 * r1;
-            r2 = r2 * r2 * r2;
-            v = (r1 * r1 + r2 * r2) * 230.0f;
-            ripple[y * 64 + x] = ((u32) (v > 255.0f ? 255.0f : v) << 24) | 0x00FFFFFFu;
-        }
     }
     // The vignette: black, see-through in the middle, darker towards the corners (a little more top and bottom than
     // at the sides).
@@ -142,18 +102,16 @@ static COLD NOINLINE void gx_fx_textures(void) {
             vignette[y * 64 + x] = (u32) (k * k * 150.0f) << 24;
         }
     }
-    gx_texture_init(&sGxSparkleTex, sparkle, 64, GFX_WRAP_REPEAT);
-    gx_texture_init(&sGxRippleTex, ripple, 64, GFX_WRAP_REPEAT);
     gx_texture_init(&sGxVignetteTex, vignette, 64, GFX_WRAP_CLAMP);
 }
 
 /* Once a walk frame, after gx_tex_frame (which read the settings). */
 static NOINLINE void gx_fx_frame(void) {
     static const u8 sThreshold[3] = { 0, 170, 140 };
-    s32 water = (gx_get(GX_SPARKLE) ? 1 : 0) | (gx_get(GX_RIPPLES) ? 2 : 0) | (gx_get(GX_REFLECT) ? 4 : 0);
+    s32 water = gx_get(GX_REFLECT) ? 4 : 0; // (Bits 0 and 1 were the sparkles and ripples)
     s32 want = 0;
     if (gx_get(GX_WATER2) && sGxW2Made >= 0 && gfxb_water2_ok()) {
-        water = (water & ~3) | 8; // Shader water replaces the sparkles and ripples
+        water |= 8;
     }
     sGxBloom = gx_get(GX_BLOOM);
     sGxBoostBlur = gx_get(GX_BOOST_BLUR);
@@ -182,7 +140,7 @@ static NOINLINE void gx_fx_frame(void) {
             gx_fx_textures();
         }
         if (sGxTexturesMade < 0) {
-            sGxFxOn = sGxWaterFx = 0; // No memory for three small textures: nothing
+            sGxFxOn = sGxWaterFx = 0; // No memory for one small texture: nothing
             gGfxScreenWant = 0;
         }
         if (sGxWaterFx & 8) {
@@ -221,26 +179,6 @@ static void gx_water_state(GfxDrawState *st, GfxTexture *tex, u8 blend) {
 /* The frame's count times a speed, as a fraction of a texture (0..1), so a scroll never loses precision. */
 static inline float gx_scroll(u32 speed) {
     return (float) (((u32) sFrameCount * speed) & 0xFFFF) * (1.0f / 65536.0f);
-}
-
-/* Sparkles (bit 0) or ripples (bit 1): the batch's triangles again with their texture coordinates scaled and moved. */
-static void gx_water_layer(GfxTexture *tex, float scale, float du, float dv, u32 rgb, u32 alpha) {
-    GfxDrawState st;
-    s32 i, fog = sBatchState.fogEnabled;
-    gx_water_state(&st, tex, GFX_BLEND_ADD);
-    for (i = 0; i < sBatchVertices; i++) {
-        GfxVertex *v = &sGxVerts[i];
-        *v = sBatchVerts[i];
-        v->u0 = v->u0 * scale + du;
-        v->v0 = v->v0 * scale + dv;
-        v->r = (u8) rgb;
-        v->g = (u8) (rgb >> 8);
-        v->b = (u8) (rgb >> 16);
-        // Fogged water's vertex alpha is its fog factor: the layer fades into the fog with it.
-        v->a = (u8) (fog ? alpha * (255u - sBatchVerts[i].a) / 255u : alpha);
-    }
-    gx_draw(&st, sGxVerts, sBatchVertices, sBatchIndices, sBatchCount);
-    sGxFxStats[1]++;
 }
 
 /* The reflection's working vertex: clip space, and the fog factor. */
@@ -756,13 +694,7 @@ static NOINLINE void gx_water_passes(void) {
         gx_water_reflect(); // First: the lights below are added on top of what the water mirrors
     }
     if (sGxWaterFx & 8) {
-        gx_water2_pass(); // (Sparkles and ripples are left off while it is on: gx_fx_frame)
-    }
-    if (sGxWaterFx & 2) {
-        gx_water_layer(&sGxRippleTex, 2.0f, gx_scroll(131), 1.0f - gx_scroll(89), 0xFFE6C8u, 40);
-    }
-    if (sGxWaterFx & 1) {
-        gx_water_layer(&sGxSparkleTex, 3.0f, 1.0f - gx_scroll(211), gx_scroll(157), 0xD6F4FFu, 210);
+        gx_water2_pass();
     }
 }
 

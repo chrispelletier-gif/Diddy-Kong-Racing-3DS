@@ -2404,7 +2404,7 @@ static void track_flush(void);
 static s32 sOpaqueSortSwitch; // (Defined with the opaque sort, below)
 #include "gfx_interp.inc" // DKR_INTERP60 (S8 / P39): the 60 Hz picture's deltas
 /* Graphics upgrades, round two (gx_fx.inc, included further down): an effect is on; the water tag is in force; which
- * water effects are on (bit 0 sparkles, 1 ripples, 2 reflections). */
+ * water effects are on (bit 2 reflections, 3 shader water). */
 static s32 sGxFxOn, sGxWater, sGxWaterFx;
 static void gx_fx_kind(u32 tag);
 static void gx_water_passes(void);
@@ -3048,7 +3048,7 @@ static NOINLINE HOT void flush_cpu_batch(void) {
         sMix.kinds[sDrawKind].tris += sBatchCount;
         REF_CALL(refb_draw_indexed(&sBatchState, sBatchVerts, sBatchVertices, sBatchIndices, sBatchCount));
         if (UNLIKELY(sGxWater) && sGxWaterFx) {
-            gx_water_passes(); // Graphics upgrades (gx_fx.inc): sparkles, ripples, reflections
+            gx_water_passes(); // Graphics upgrades (gx_fx.inc): reflections, shader water
         }
         walk_switch(part);
         sBatchCount = 0;

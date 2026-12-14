@@ -461,11 +461,9 @@ static const BenchSwitch sSwitchesNew3dsBatches[] = {
     { "kart detail: highest", { "GX_KART_DETAIL" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "draw distance: far", { "GX_DRAW_DIST" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "drifting clouds", { "GX_CLOUDS" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "water sparkles (extra draws)", { "GX_SPARKLE" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "water ripples (extra draws)", { "GX_RIPPLES" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     // Shader water (DKR_GX_WATER2, 2026-12-14): the water lit per pixel by the GPU (a program switch and fragment
-    // lighting); sparkles and ripples are left off while it is on. Its cost: the row's GPU time against the usual lap;
-    // then the same in 3D (each eye drawn).
+    // lighting). Its cost: the row's GPU time against the usual lap; then the same in 3D (each eye drawn). (The
+    // sparkle and ripple rows went with those layers, 2026-12-14.)
     { "shader water (lit waves, sun glints)", { "GX_WATER2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "shader water in 3D", { "GX_WATER2", "DKR_STEREO3D=2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "cinematic look (two new blends)", { "GX_CINEMATIC" }, 0, 1, 1, 1, BATCH_N3DS_GX },
