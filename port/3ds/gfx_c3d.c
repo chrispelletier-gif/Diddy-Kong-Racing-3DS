@@ -7906,7 +7906,8 @@ static u8 *sVcStage[VC_STAGES_MAX];
 static int sVcStages;
 static u8 *sVcStageNow;   // The staging buffer being filled (sVcRunSize bytes so far), or NULL
 static int sVcStageOn = -1;
-/* DKR_LOAD_VRAM_CPU (0.4 loading, 2026-12-10): no GPU job at all: the CPU copies each texture into its VRAM (mapped
+/* DKR_LOAD_VRAM_CPU (0.4 loading, 2026-12-10; REFUSED on the 3DS since crash #730, the CPU can't write VRAM there,
+ * so it only runs in the PC's backend replay): no GPU job at all: the CPU copies each texture into its VRAM (mapped
  * for the application at 0x1F000000) and flushes it out of its data cache. Run 98's ~2 ms a job was fixed cost (the
  * GSP's handling and interrupt), not bytes: ~1 MB by the CPU is est. 10-40 ms. Needs BATCH (the same lists, waits and
  * frees, with an empty queue); the check reads the VRAM back with the GPU, so it checks this path too. */
@@ -8014,6 +8015,15 @@ PLAT_COLD static unsigned int vc_queue_all(void) {
         sVcCheck = plat_switch("DKR_LOAD_VRAM_CHECK", 0);
         sVcStageOn = plat_switch("DKR_LOAD_VRAM_STAGE", 0);
         sVcCpuOn = plat_switch("DKR_LOAD_VRAM_CPU", 0);
+#ifndef DKR_BACKEND_REPLAY
+        if (sVcCpuOn > 0) {
+            // Refused on the 3DS (crash #730, build 11, Bench 31 run 115): the application's VRAM mapping is read-only
+            // to the CPU, so the first memcpy into it was a write permission fault. The normal path runs instead. The
+            // code stays for the PC's backend replay, which has no such mapping, until the owner decides on it.
+            plat_log("textures to VRAM: DKR_LOAD_VRAM_CPU refused (the CPU can't write VRAM on a 3DS, #730): GPU copies");
+            sVcCpuOn = 0;
+        }
+#endif
     }
     for (t = sTextures; t != NULL && n < sToVram; t = t->next) {
         if (!t->toVram) {

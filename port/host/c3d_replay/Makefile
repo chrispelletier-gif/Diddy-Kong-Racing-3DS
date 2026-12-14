@@ -26,7 +26,7 @@ ARCH   := -m32 -msse2 -mfpmath=sse
 CFLAGS := $(ARCH) -std=gnu11 -O2 -g -fno-math-errno -funsigned-char -fno-strict-aliasing -fwrapv -fno-common \
           -D__3DS__ -DARM11 -I$(HERE)shim -I$(CTRU)/include -I$(C3D)/include -w
 BACKEND_CFLAGS := $(CFLAGS) -DPORT_NATIVE_OPS=1 -I$(PORT)/include -I$(PORT)/src -I$(OUT)/shader \
-                  -DPORT_VERSION=\"replay\" -DPORT_BUILD_VERSION=\"replay\" -DPORT_BUILD_COMMIT=\"replay\" $(BACKEND_EXTRA)
+                  -DDKR_BACKEND_REPLAY=1 -DPORT_VERSION=\"replay\" -DPORT_BUILD_VERSION=\"replay\" -DPORT_BUILD_COMMIT=\"replay\" $(BACKEND_EXTRA)
 HARNESS_CFLAGS := $(CFLAGS) -I$(PORT)/src -I$(HERE)
 
 C3D_SRC  := $(wildcard $(C3D)/source/*.c) $(wildcard $(C3D)/source/maths/*.c)
