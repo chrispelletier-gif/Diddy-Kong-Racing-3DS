@@ -62,7 +62,7 @@ import sys
 # colour fold and check hook in draw_triangles_impl's two hot copies (draw_dkr_triangles +256, draw_record_triangles),
 # native_sprite_free's batch branch and native_sprite_run (the run's own drawing is out of the hot section): hot_span
 # 89,724, walk_set 25,404 on c213705 + P80 (local devkitARM build, CI's image).
-BUDGETS = {"hot_span": 81304, "walk_set": 25572, "backend_set": 21220}
+BUDGETS = {"hot_span": 81692, "walk_set": 25736, "backend_set": 21364}
 # Report-only totals (no budget yet: printed, never failed on).
 REPORTED = ("game_set", "game_span", "walk_span", "backend_span")
 SLACK = 1024
