@@ -15,6 +15,9 @@
  *    scene, before the HUD is drawn;
  *  - G10b boost blur: the last picture drawn over the scene a little larger, see-through, fading to nothing at the
  *    middle of the screen, while player one boosts (gGxBoost);
+ *  - G22b shader water (DKR_GX_WATER2, gx_water2.h): the water's triangles once more, lit per pixel by the GPU's
+ *    fragment lighting (a normal map, the sun's glints, the sky's sheen at a grazing angle); it replaces the
+ *    sparkles and ripples while it is on;
  *  - G25 cinematic look: the scene's contrast raised about its middle (two screen-sized blends: GFX_BLEND_GAIN, then
  *    GFX_BLEND_SUB) and a vignette.
  * The last finished picture is one or two frames old. For a glow or a blur that can't be seen; a reflection trails a
@@ -46,6 +49,20 @@ static s32 sGxFxCheck;          // DKR_GX_FX_CHECK: every reflection piece's map
 static s32 sGxFxBreak;          // DKR_GX_FX_CHECK 2 (K6): the water's triangles aren't cut up
 static u32 sGxFxChecked, sGxFxWrong;
 static s32 sGxBoostShow;        // DKR_GX_BOOST_SHOW (developers' pictures): the boost blur at full strength always
+#include "gx_water2.h"
+static GfxTexture sGxBumpTex, sGxMaskTex; // Shader water: the normal map and the glint mask (made at its first use)
+static s32 sGxW2Made;           // 1 made, -1 no memory
+static double sGxW2Inv[4][4];   // The water's matrix (track to clip space, viewport folded in) inverted (doubles:
+                                // in floats a far corner came back 0.15% off, run on the PC)
+static float sGxW2Cam[3];       // The camera, world
+static s32 sGxW2Ok;             // The inverse and camera are good for the water batch in force
+static s32 sGxW2Check;          // DKR_GX_WATER2_CHECK: 1 each corner's world point put back through the matrix, 2 (K6)
+static float sGxW2Mtx[4][4];    // The water's matrix with the viewport folded in (what is inverted)
+static float sGxW2Game[4][4];   // The matrix in force at the water's tag, as it was (for the check)
+static Viewport sGxW2Vp;        // and the viewport
+static u32 sGxW2Stats[4];       // Water draws, triangles, batches with no usable matrix, draws refused by the backend
+static u32 sGxW2Checked, sGxW2Wrong;
+static void gx_water2_textures(void);
 
 static void gx_draw(const GfxDrawState *st, const GfxVertex *verts, s32 numVerts, const u16 *indices, s32 numTris) {
     OPAQUE_FLUSH();
@@ -135,6 +152,9 @@ static NOINLINE void gx_fx_frame(void) {
     static const u8 sThreshold[3] = { 0, 170, 140 };
     s32 water = (gx_get(GX_SPARKLE) ? 1 : 0) | (gx_get(GX_RIPPLES) ? 2 : 0) | (gx_get(GX_REFLECT) ? 4 : 0);
     s32 want = 0;
+    if (gx_get(GX_WATER2) && sGxW2Made >= 0 && gfxb_water2_ok()) {
+        water = (water & ~3) | 8; // Shader water replaces the sparkles and ripples
+    }
     sGxBloom = gx_get(GX_BLOOM);
     sGxBoostBlur = gx_get(GX_BOOST_BLUR);
     sGxCinema = gx_get(GX_CINEMATIC);
@@ -164,6 +184,15 @@ static NOINLINE void gx_fx_frame(void) {
         if (sGxTexturesMade < 0) {
             sGxFxOn = sGxWaterFx = 0; // No memory for three small textures: nothing
             gGfxScreenWant = 0;
+        }
+        if (sGxWaterFx & 8) {
+            sGxW2Check = plat_switch("DKR_GX_WATER2_CHECK", 0); // (Each frame: a test run's rows set it)
+        }
+        if ((sGxWaterFx & 8) && !sGxW2Made) {
+            gx_water2_textures();
+            if (sGxW2Made < 0) {
+                sGxWaterFx &= ~8;
+            }
         }
     }
 }
@@ -435,6 +464,289 @@ static void gx_water_reflect(void) {
     }
 }
 
+/******************************** Shader water (G22b) ********************************/
+
+/* The normal map: a tiling field of small waves, as the wind makes them: 28 sine waves whose wave vectors are whole
+ * numbers of turns across the texture (so it repeats with no seam), most of them within 70 degrees of one wind
+ * direction, shorter ones weaker. None is longer than 16 texels: the 8x8 mipmap (the smallest the renderers make)
+ * then averages every wave away, so the far water lies flat and smooth instead of shimmering with what is left of
+ * long waves (3 turns across did, on the PC). Each texel is the field's normal, worked out from its exact slope (no
+ * differences of neighbours), in RGBA8: x, y, z as 0..255 (z, which the GPU makes again from x and y, is stored
+ * for the PC).
+ * The glint mask: soft blobs (smooth value noise, 8 cells across), 0.30..1, in a luminance and alpha texture. */
+static COLD NOINLINE void gx_water2_textures(void) {
+    enum { N = GX_WATER2_BUMP_SIZE, M = GX_WATER2_MASK_SIZE, WAVES = 28 };
+    const float tau = 6.2831853f;
+    u32 *bump = plat_malloc(N * N * 4), *mask = plat_malloc(M * M * 4);
+    float kx[WAVES], ky[WAVES], amp[WAVES], phase[WAVES];
+    u8 cells[8][8];
+    u32 seed = 0x9E3779B9u;
+    s32 i, x, y;
+    sGxW2Made = 1;
+    if (bump == NULL || mask == NULL) {
+        plat_free(bump);
+        plat_free(mask);
+        sGxW2Made = -1;
+        return;
+    }
+    for (i = 0; i < WAVES; i++) {
+        float ang, len, fx, fy;
+        seed = seed * 1664525u + 1013904223u;
+        ang = 0.6f + (((seed >> 8) & 0xFFFF) / 65535.0f - 0.5f) * (i < 20 ? 2.4f : 6.28f); // Most near the wind
+        seed = seed * 1664525u + 1013904223u;
+        len = 8.0f + ((seed >> 8) & 0xFFFF) / 65535.0f * 12.0f; // 8 to 20 waves across the texture
+        fx = __builtin_roundf(len * __builtin_cosf(ang));
+        fy = __builtin_roundf(len * __builtin_sinf(ang));
+        if (fx == 0.0f && fy == 0.0f) {
+            fx = 8.0f;
+        }
+        kx[i] = fx;
+        ky[i] = fy;
+        len = __builtin_sqrtf(fx * fx + fy * fy);
+        amp[i] = 1.0f / (len * len); // A slope of 1 / len: short waves are steeper for their height, but weaker
+        seed = seed * 1664525u + 1013904223u;
+        phase[i] = ((seed >> 8) & 0xFFFF) / 65535.0f * tau;
+    }
+    for (y = 0; y < N; y++) {
+        for (x = 0; x < N; x++) {
+            float sx = 0.0f, sy = 0.0f, nx, ny, nz, l;
+            for (i = 0; i < WAVES; i++) {
+                float t = tau * (kx[i] * x + ky[i] * y) / N + phase[i], c = __builtin_cosf(t) * amp[i] * tau;
+                sx += c * kx[i]; // d height / d x (per texel; GX_WATER2_SLOPE scales the waves' height)
+                sy += c * ky[i];
+            }
+            nx = -sx * GX_WATER2_SLOPE;
+            ny = -sy * GX_WATER2_SLOPE;
+            nz = 1.0f;
+            l = 1.0f / __builtin_sqrtf(nx * nx + ny * ny + nz * nz);
+            nx *= l;
+            ny *= l;
+            nz *= l;
+            bump[y * N + x] = (u32) (nx * 127.0f + 128.0f) | ((u32) (ny * 127.0f + 128.0f) << 8) |
+                              ((u32) (nz * 127.0f + 128.0f) << 16) | 0xFF000000u;
+        }
+    }
+    for (y = 0; y < 8; y++) {
+        for (x = 0; x < 8; x++) {
+            seed = seed * 1664525u + 1013904223u;
+            cells[y][x] = (u8) (seed >> 24);
+        }
+    }
+    for (y = 0; y < M; y++) {
+        for (x = 0; x < M; x++) {
+            float fx = x * 8.0f / M, fy = y * 8.0f / M, ax, ay, v;
+            s32 cx = (s32) fx, cy = (s32) fy;
+            u32 a;
+            ax = fx - cx;
+            ay = fy - cy;
+            ax = ax * ax * (3.0f - 2.0f * ax); // Smooth between cells
+            ay = ay * ay * (3.0f - 2.0f * ay);
+            v = (cells[cy][cx] * (1.0f - ax) + cells[cy][(cx + 1) & 7] * ax) * (1.0f - ay) +
+                (cells[(cy + 1) & 7][cx] * (1.0f - ax) + cells[(cy + 1) & 7][(cx + 1) & 7] * ax) * ay;
+            a = (u32) (77.0f + v * (178.0f / 255.0f));
+            mask[y * M + x] = (a << 24) | (a << 16) | (a << 8) | a;
+        }
+    }
+    __builtin_memset(&sGxBumpTex, 0, sizeof(sGxBumpTex));
+    sGxBumpTex.width = sGxBumpTex.height = N;
+    sGxBumpTex.pixels = (const unsigned int *) bump;
+    sGxBumpTex.format = GFX_TEXFMT_RGBA8;
+    sGxBumpTex.filter = GFX_FILTER_BILINEAR;
+    sGxBumpTex.wrapS = sGxBumpTex.wrapT = GFX_WRAP_REPEAT;
+    // Mipmaps on: far off, the averaged normals lie flatter and the glints merge into one gleam, as on real water.
+    gfx_split_texture_upload(&sGxBumpTex);
+    __builtin_memset(&sGxMaskTex, 0, sizeof(sGxMaskTex));
+    sGxMaskTex.width = sGxMaskTex.height = M;
+    sGxMaskTex.pixels = (const unsigned int *) mask;
+    sGxMaskTex.format = GFX_TEXFMT_LA8;
+    sGxMaskTex.filter = GFX_FILTER_BILINEAR;
+    sGxMaskTex.wrapS = sGxMaskTex.wrapT = GFX_WRAP_REPEAT;
+    gfx_split_texture_upload(&sGxMaskTex);
+}
+
+/* A 4x4 matrix inverted (Gauss-Jordan with the largest pivot, in doubles); FALSE when it has none. */
+static s32 gx_invert4(float (*in)[4], double (*out)[4]) {
+    double a[4][8];
+    s32 r, c, k;
+    for (r = 0; r < 4; r++) {
+        for (c = 0; c < 4; c++) {
+            a[r][c] = in[r][c];
+            a[r][c + 4] = r == c ? 1.0f : 0.0f;
+        }
+    }
+    for (c = 0; c < 4; c++) {
+        s32 best = c;
+        double p;
+        for (r = c + 1; r < 4; r++) {
+            if (__builtin_fabs(a[r][c]) > __builtin_fabs(a[best][c])) {
+                best = r;
+            }
+        }
+        if (__builtin_fabs(a[best][c]) < 1e-30) {
+            return FALSE;
+        }
+        if (best != c) {
+            for (k = 0; k < 8; k++) {
+                double t = a[c][k];
+                a[c][k] = a[best][k];
+                a[best][k] = t;
+            }
+        }
+        p = 1.0 / a[c][c];
+        for (k = 0; k < 8; k++) {
+            a[c][k] *= p;
+        }
+        for (r = 0; r < 4; r++) {
+            if (r != c && a[r][c] != 0.0) {
+                double f = a[r][c];
+                for (k = 0; k < 8; k++) {
+                    a[r][k] -= f * a[c][k];
+                }
+            }
+        }
+    }
+    for (r = 0; r < 4; r++) {
+        for (c = 0; c < 4; c++) {
+            out[r][c] = a[r][c + 4];
+        }
+    }
+    return TRUE;
+}
+
+/* At the water's tag (gx_fx_kind): the matrix in force (the track's: a world point p as (x, y, z, 1) times it is
+ * the point in clip space, gx_horizon) with the N64 viewport folded in as the batch's vertices have it, inverted;
+ * and the camera, the point the matrix sends to w = 0 at the middle of the screen. */
+static NOINLINE void gx_water2_matrix(void) {
+    float(*m)[4] = g.matrices[g.curMatrix];
+    Viewport vp;
+    s32 i;
+    viewport_init(&vp);
+    __builtin_memcpy(sGxW2Game, m, sizeof(sGxW2Game));
+    sGxW2Vp = vp;
+    for (i = 0; i < 4; i++) {
+        sGxW2Mtx[i][0] = m[i][0] * vp.scaleX + m[i][3] * vp.transX;
+        sGxW2Mtx[i][1] = m[i][1] * vp.scaleY + m[i][3] * vp.transY;
+        sGxW2Mtx[i][2] = m[i][2];
+        sGxW2Mtx[i][3] = m[i][3];
+    }
+    if (UNLIKELY(sGxW2Check == 2)) {
+        sGxW2Mtx[3][0] = sGxW2Mtx[3][1] = sGxW2Mtx[3][2] = 0.0f; // Broken on purpose (K6): the matrix's offset left out
+    }
+    sGxW2Ok = gx_invert4(sGxW2Mtx, sGxW2Inv) && __builtin_fabs(sGxW2Inv[2][3]) > 1e-30;
+    if (sGxW2Ok) {
+        // (0, 0, 1, 0) times the inverse: the point sent to x = y = w = 0, the eye.
+        double q = 1.0 / sGxW2Inv[2][3];
+        sGxW2Cam[0] = (float) (sGxW2Inv[2][0] * q);
+        sGxW2Cam[1] = (float) (sGxW2Inv[2][1] * q);
+        sGxW2Cam[2] = (float) (sGxW2Inv[2][2] * q);
+    }
+}
+
+/*
+ * DKR_GX_WATER2_CHECK=1 (rule K6; 2 leaves the matrix's offset row out, gx_water2_matrix): a corner's world point,
+ * put back through the matrix the game's vertices were made with, must land where the game's corner is (within 1/2000
+ * of the corner's size: corners behind the camera have w near 0 and x, y in the hundreds): else the inverse, the
+ * camera and every view vector the GPU lights with are wrong. One corner in eight is measured. Reported as the
+ * "gx water2" check.
+ */
+static COLD NOINLINE void gx_water2_check(const GfxVertex *v, const float p[3]) {
+    // Put back through the game's own matrix and viewport as they were at the tag, folded here again (not through
+    // sGxW2Mtx, which a break of gx_water2_matrix would share).
+    float(*m)[4] = sGxW2Game;
+    float c[4], tol = 0.0005f * (__builtin_fabsf(v->x) + __builtin_fabsf(v->y) + __builtin_fabsf(v->z) +
+                                 __builtin_fabsf(v->w) + 1.0f);
+    const Viewport vp = sGxW2Vp;
+    s32 j, wrong;
+    for (j = 0; j < 4; j++) {
+        c[j] = p[0] * m[0][j] + p[1] * m[1][j] + p[2] * m[2][j] + m[3][j];
+    }
+    c[0] = c[0] * vp.scaleX + c[3] * vp.transX;
+    c[1] = c[1] * vp.scaleY + c[3] * vp.transY;
+    wrong = __builtin_fabsf(c[0] - v->x) > tol || __builtin_fabsf(c[1] - v->y) > tol ||
+            __builtin_fabsf(c[2] - v->z) > tol || __builtin_fabsf(c[3] - v->w) > tol;
+    sGxW2Checked++;
+    sGxW2Wrong += (u32) wrong;
+    plat_check_report("gx water2", wrong);
+}
+
+/* The world units a normal map and a glint mask repeat over. */
+#define GX_WATER2_BUMP_UNITS 400.0f
+#define GX_WATER2_MASK_UNITS 1200.0f
+
+/* After a water batch was drawn: the shader water pass, as one queued call (gfxb_draw_water2_call). */
+static NOINLINE void gx_water2_pass(void) {
+    u32 vertBytes = (u32) sBatchVertices * sizeof(GfxWater2Vertex);
+    u32 bytes = sizeof(GfxWater2Draw) + vertBytes + (((u32) sBatchCount * 3u * sizeof(u16) + 3u) & ~3u);
+    GfxWater2Draw *d;
+    GfxWater2Vertex *out;
+    s32 i, fog = sBatchState.fogEnabled;
+    float bu = 1.0f / GX_WATER2_BUMP_UNITS, mu = 1.0f / GX_WATER2_MASK_UNITS;
+    float su = gx_scroll(23), sv = gx_scroll(37), mu0 = 1.0f - gx_scroll(13), mv0 = gx_scroll(7);
+    if (!sGxW2Ok) {
+        sGxW2Stats[2]++;
+        return;
+    }
+    OPAQUE_FLUSH();
+    d = (GfxWater2Draw *) remote_begin(gfxb_draw_water2_call, bytes);
+    if (d == NULL) {
+        return;
+    }
+    gx_water_state(&d->state, &sGxBumpTex, GFX_BLEND_ADD);
+    d->state.textures[1] = &sGxMaskTex;
+    d->sun[0] = GX_WATER2_SUN_X;
+    d->sun[1] = GX_WATER2_SUN_Y;
+    d->sun[2] = GX_WATER2_SUN_Z;
+    d->sun[3] = 0.0f;
+    // The normal map's tangent space (x across, y along, z its normal) onto the world's water: x to x, y to -z, z to
+    // up (y). As a quaternion: a quarter turn about x, backwards.
+    d->quat[0] = -0.70710678f;
+    d->quat[1] = 0.0f;
+    d->quat[2] = 0.0f;
+    d->quat[3] = 0.70710678f;
+    d->sunRgb = GX_WATER2_SUN_RGB;
+    d->skyRgb = GX_WATER2_SKY_RGB;
+    d->numVerts = sBatchVertices;
+    d->numTriangles = sBatchCount;
+    out = (GfxWater2Vertex *) (d + 1);
+    for (i = 0; i < sBatchVertices; i++) {
+        const GfxVertex *v = &sBatchVerts[i];
+        double ph[4], hw;
+        float p[3];
+        s32 j;
+        for (j = 0; j < 4; j++) {
+            ph[j] = v->x * sGxW2Inv[0][j] + v->y * sGxW2Inv[1][j] + v->z * sGxW2Inv[2][j] + v->w * sGxW2Inv[3][j];
+        }
+        hw = __builtin_fabs(ph[3]) > 1e-30 ? 1.0 / ph[3] : 0.0;
+        p[0] = (float) (ph[0] * hw);
+        p[1] = (float) (ph[1] * hw);
+        p[2] = (float) (ph[2] * hw);
+        if (UNLIKELY(sGxW2Check) && (i & 7) == 0) {
+            gx_water2_check(v, p);
+        }
+        out[i].x = v->x;
+        out[i].y = v->y;
+        out[i].z = v->z;
+        out[i].w = v->w;
+        out[i].u0 = p[0] * bu + su;
+        out[i].v0 = p[2] * bu + sv;
+        out[i].u1 = p[0] * mu + mu0;
+        out[i].v1 = p[2] * mu + mv0;
+        out[i].vx = sGxW2Cam[0] - p[0];
+        out[i].vy = sGxW2Cam[1] - p[1];
+        out[i].vz = sGxW2Cam[2] - p[2];
+        // Fogged water's vertex alpha is its fog factor: the pass fades into the fog with it.
+        out[i].a = fog ? (255u - v->a) * (1.0f / 255.0f) : 1.0f;
+    }
+    __builtin_memcpy((u8 *) out + vertBytes, sBatchIndices, (u32) sBatchCount * 3u * sizeof(u16));
+    remote_end(d);
+    prof_count(PROF_TRIANGLES, sBatchCount);
+    prof_count(PROF_DRAWS, 1);
+    sMix.kinds[sDrawKind].draws++;
+    sMix.kinds[sDrawKind].tris += sBatchCount;
+    sGxW2Stats[0]++;
+    sGxW2Stats[1] += (u32) sBatchCount;
+}
+
 /* From flush_cpu_batch, after a water batch was drawn (sGxWater and a water effect on): its extra passes. */
 static NOINLINE void gx_water_passes(void) {
     if (sBatchState.flat || sBatchCount <= 0 || sBatchVertices > GX_FX_TRIS * 3) {
@@ -442,6 +754,9 @@ static NOINLINE void gx_water_passes(void) {
     }
     if (sGxWaterFx & 4) {
         gx_water_reflect(); // First: the lights below are added on top of what the water mirrors
+    }
+    if (sGxWaterFx & 8) {
+        gx_water2_pass(); // (Sparkles and ripples are left off while it is on: gx_fx_frame)
     }
     if (sGxWaterFx & 2) {
         gx_water_layer(&sGxRippleTex, 2.0f, gx_scroll(131), 1.0f - gx_scroll(89), 0xFFE6C8u, 40);
@@ -583,6 +898,9 @@ static NOINLINE void gx_fx_kind(u32 tag) {
         if (water && (sGxWaterFx & 4)) {
             gx_horizon();
         }
+        if (water && (sGxWaterFx & 8)) {
+            gx_water2_matrix();
+        }
     }
     if (kind == PORT_DRAW_TRACK || kind == PORT_DRAW_SKY) {
         sGxWorldSeen = TRUE;
@@ -604,6 +922,14 @@ static NOINLINE void gx_fx_frame_end(void) {
                  "%u frames with screen effects; picture ready %d",
                  (unsigned) sGxFxStats[0], (unsigned) sGxFxStats[1], (unsigned) sGxFxStats[2],
                  (unsigned) sGxFxStats[3], (unsigned) sGxFxStats[4], (unsigned) sGxFxStats[5], (int) gGfxScreenReady);
+        if (sGxWaterFx & 8) {
+            plat_log("gx shader water: %u draws, %u triangles, %u water batches with no usable matrix",
+                     (unsigned) sGxW2Stats[0], (unsigned) sGxW2Stats[1], (unsigned) sGxW2Stats[2]);
+        }
+        if (sGxW2Check) {
+            plat_log("gx water2 check: %u corners measured, %u wrong%s", (unsigned) sGxW2Checked,
+                     (unsigned) sGxW2Wrong, sGxW2Check == 2 ? " (broken on purpose, DKR_GX_WATER2_CHECK=2)" : "");
+        }
         if (sGxFxCheck) {
             plat_log("gx reflections check: %u pieces measured, %u wrong%s", (unsigned) sGxFxChecked,
                      (unsigned) sGxFxWrong, sGxFxBreak ? " (broken on purpose, DKR_GX_FX_CHECK=2)" : "");

@@ -421,6 +421,19 @@ void __wrap_gfxb_texture_share(GfxTexture *dst, const GfxTexture *src) {
     __real_gfxb_texture_share(dst, src);
 }
 
+void __real_gfxb_draw_water2_call(void *payload);
+void __wrap_gfxb_draw_water2_call(void *payload) {
+    if (draws_kept()) {
+        const GfxWater2Draw *d = (const GfxWater2Draw *) payload;
+        put_op(REC_WATER2);
+        put_state(&d->state);
+        put((const char *) d + sizeof(GfxDrawState), sizeof(GfxWater2Draw) - sizeof(GfxDrawState));
+        put(d + 1, sizeof(GfxWater2Vertex) * (size_t) d->numVerts);
+        put((const GfxWater2Vertex *) (d + 1) + d->numVerts, 6 * (size_t) d->numTriangles);
+    }
+    __real_gfxb_draw_water2_call(payload);
+}
+
 void __real_gfxb_gpu_kind(int kind);
 void __wrap_gfxb_gpu_kind(int kind) {
     if (draws_kept()) {

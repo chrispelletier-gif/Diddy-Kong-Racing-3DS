@@ -37,6 +37,8 @@
 #define gfxb_wave_tile refb_wave_tile
 #define gfxb_wave_tile_call refb_wave_tile_call
 #define gfxb_wave_shader_ok refb_wave_shader_ok
+#define gfxb_draw_water2_call refb_draw_water2_call
+#define gfxb_water2_ok refb_water2_ok
 #define gfxb_model_mtx2 refb_model_mtx2
 #define gfxb_model_mtx2_call refb_model_mtx2_call
 #define gfxb_model_mtx2_ok refb_model_mtx2_ok

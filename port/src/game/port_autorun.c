@@ -463,6 +463,11 @@ static const BenchSwitch sSwitchesNew3dsBatches[] = {
     { "drifting clouds", { "GX_CLOUDS" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "water sparkles (extra draws)", { "GX_SPARKLE" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "water ripples (extra draws)", { "GX_RIPPLES" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    // Shader water (DKR_GX_WATER2, 2026-12-14): the water lit per pixel by the GPU (a program switch and fragment
+    // lighting); sparkles and ripples are left off while it is on. Its cost: the row's GPU time against the usual lap;
+    // then the same in 3D (each eye drawn).
+    { "shader water (lit waves, sun glints)", { "GX_WATER2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "shader water in 3D", { "GX_WATER2", "DKR_STEREO3D=2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "cinematic look (two new blends)", { "GX_CINEMATIC" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "bloom: soft (picture read back)", { "GX_BLOOM" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "bloom: strong", { "GX_BLOOM" }, 0, 2, 1, 1, BATCH_N3DS_GX },
@@ -474,6 +479,9 @@ static const BenchSwitch sSwitchesNew3dsBatches[] = {
       BATCH_N3DS_GX },
     { "texture check broken on purpose (K6)", { "GX_ALL", "DKR_GX_TEX_CHECK=2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "reflection check broken on purpose (K6)", { "GX_REFLECT", "DKR_GX_FX_CHECK=2" }, 0, 2, 1, 1, BATCH_N3DS_GX },
+    { "shader water self-check (chk: 0 wrong)", { "GX_WATER2", "DKR_GX_WATER2_CHECK=1" }, 0, 1, 1, 1, BATCH_N3DS_GX },
+    { "shader water check broken on purpose (K6)", { "GX_WATER2", "DKR_GX_WATER2_CHECK=2" }, 0, 1, 1, 1,
+      BATCH_N3DS_GX },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 /*

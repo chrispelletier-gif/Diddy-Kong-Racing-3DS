@@ -36,6 +36,8 @@ enum RecOp {
                           GfxMeshPart with mesh = id) */
     REC_TO_VRAM,       /* P85: s32 early (1 gfxb_textures_to_vram_early, 0 gfxb_textures_to_vram_now); recorded only
                           with DKR_RECORD_TO_VRAM=1 */
+    REC_WATER2,        /* Shader water (gfxb_draw_water2_call): GfxDrawState, the rest of the GfxWater2Draw after its
+                          state, GfxWater2Vertex[numVerts], u16[numTriangles * 3] */
     REC_END = 0xFF
 };
 

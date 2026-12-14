@@ -26,6 +26,7 @@ static const GxRow sRows[GX_COUNT] = {
     { "gxsoftshadow", "GX_SOFT_SHADOWS", "Soft shadows", 2, { "Off", "On" }, "Shadows with soft edges" },
     { "gxsparkle", "GX_SPARKLE", "Water sparkles", 2, { "Off", "On" }, "Sunlight glints on the water" },
     { "gxripples", "GX_RIPPLES", "Water ripples", 2, { "Off", "On" }, "A second moving ripple layer" },
+    { "gxwater2", "GX_WATER2", "Shader water", 2, { "Off", "On" }, "Lit waves, sun glints and sky sheen" },
     { "gxreflect", "GX_REFLECT", "Reflections", 3, { "None", "Subtle", "Strong" }, "Scenery mirrored on water" },
     { "gxclouds", "GX_CLOUDS", "Drifting clouds", 2, { "Off", "On" }, "The sky turns slowly" },
     { "gxbloom", "GX_BLOOM", "Bloom", 3, { "None", "Soft", "Strong" }, "Bright things glow" },

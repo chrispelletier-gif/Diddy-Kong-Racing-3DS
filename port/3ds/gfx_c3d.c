@@ -16,6 +16,7 @@
 #include "gfx/gfx_frame_cuts.h"
 #include "gfx/gfx_split.h"
 #include "gfx/gfx_waves.h"
+#include "gfx/gx_water2.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
 #include "plat/recorder.h"
@@ -255,6 +256,10 @@ static int raw_again(void);
 static void raw_emit_uniforms(unsigned changed);
 static void init_model_programs(void);            // P65 slim programs (below, with model_program)
 static void model_programs_frame_drawn(int frame); // Their hang markers: a frame drawn with them
+static void init_water2(void);                     // Shader water (DKR_GX_WATER2, with draw_water2)
+typedef struct ShaderTest ShaderTest;
+static void water2_frame_start(void);
+static void water2_frame_drawn(int frame);
 static void raw_draw_elements(int count, const u16 *indices);
 static void raw_frame_start(void);
 static void raw_read_switches(void);
@@ -4840,13 +4845,14 @@ static void transform_frame_drawn(int frame) {
 // kart_mtx2_m1.txt, no GPU hang) goes stale, so the kit draws again with no file to delete.
 #define MTX2_TEST_VERSION 3
 enum { PROG_T, PROG_K, PROG_W, PROG_2 };
-typedef struct ShaderTest {
+struct ShaderTest {
     const char *file[5], *what; // file: the marker for each DKR_PROG_SWITCH mode (0 keeps the name it always had)
     int version, hung, testFrame; // testFrame: the first frame drawn with it, -1 before, -2 once it passed
     int mode;    // The DKR_PROG_SWITCH mode file[] was read for, -1 before
     int armed;   // "testing" is on the SD card for this mode (written at a frame start that wanted the shader)
     int pending; // Drawn before it was armed: "testing" written once a frame is done (model_programs_frame_drawn)
-} ShaderTest;
+};
+static ShaderTest sWater2Test; // (Defined with draw_water2)
 static ShaderTest sSlimTest = { { "track_slim.txt", "track_slim_m1.txt", "track_slim_m2.txt", "track_slim_m3.txt",
                                   "track_slim_m4.txt" },
                                 "slim track shader", SLIM_TEST_VERSION, 0, -1, -1, 0, 0 };
@@ -4907,7 +4913,7 @@ static void PLAT_COLD shader_test_read(ShaderTest *t, int mode) {
     if (got > 0) {
         int action;
         text[got] = '\0';
-        action = shader_marker_action(text, t->version, t == &sMtx2Test && sMtx2RaceArm);
+        action = shader_marker_action(text, t->version, (t == &sMtx2Test && sMtx2RaceArm) || t == &sWater2Test);
         if (action == SHM_HUNG) {
             t->hung = 1;
             shader_test_write(t, "hung");
@@ -4959,6 +4965,7 @@ static void model_programs_frame_drawn(int frame) {
     shader_test_drawn(&sSlimTest, frame);
     shader_test_drawn(&sWaveTest, frame);
     shader_test_drawn(&sMtx2Test, frame);
+    water2_frame_drawn(frame);
 }
 
 /* Whether a program of the blob has transform.v.pica's uniforms at transform.v.pica's registers. */
@@ -5099,6 +5106,7 @@ static void PLAT_COLD init_model_programs(void) {
     shader_test_read(&sSlimTest, sProgSwitchMode);
     shader_test_read(&sWaveTest, sProgSwitchMode);
     shader_test_read(&sMtx2Test, sProgSwitchMode);
+    init_water2();
 }
 
 /* Whether a switch between p and transform.v.pica can be the light one (DKR_PROG_SWITCH=1): the same shader code (one
@@ -5443,6 +5451,7 @@ static void model_programs_frame_start(void) {
         C3D_BindProgram(sProgBase); // Before the frame's first draw, in a new command list: the full set-up
     }
     sProgCur = PROG_T;
+    water2_frame_start();
     if (sProgSwitchMode != sSlimTest.mode) { // DKR_PROG_SWITCH changed (a bench race): that mode's markers
         shader_test_read(&sSlimTest, sProgSwitchMode);
         shader_test_read(&sWaveTest, sProgSwitchMode);
@@ -9655,6 +9664,362 @@ static void draw_table_model(const GfxDrawState *state, const GfxTabGroup *gr, f
     }
     gfxb_draw_model(state, &p, sMv, numVerts, sMi, numVerts / 3);
     sStabStats[4]++;
+}
+
+/*
+ * Shader water (DKR_GX_WATER2, New 3DS Picture page "Shader water"; gx_fx.inc gx_water2_pass, gx_water2.h): the
+ * water's triangles a second time through water.v.pica (DVLE 9), lit per pixel by the GPU's fragment lighting. The
+ * normal map (texture unit 0) bends the normal (bump mode), the sun is one directional light: its highlight through
+ * the D0 table (on |N.H|, 0 where N.L <= 0: clamp highlights) makes the secondary colour, which the glint mask
+ * (texture unit 1) thins out; the Fresnel table (FR, on |N.V|) goes to the primary colour's alpha and lets the
+ * material's emission, the sky's colour, in at grazing angles. Combiner: stage 0 = secondary x mask, the vertex alpha
+ * (fog fade); stage 1 = primary x primary alpha + stage 0. Added to the water with that alpha (GFX_BLEND_ADD).
+ * The program set-up is citro3d's whole one, in its order (program, then attributes), written twice, as
+ * DKR_PROG_SWITCH=3 does (proposals/3ds-o3ds-gpu-freeze-root.md): its outputs differ from every other program's (the
+ * normal quaternion and the view vector), so the light switch can't be used. After the draw the program and
+ * attribute set-up in use before it are put back the same way, lighting is turned off (twice), and the draw state the
+ * renderer knows is forgotten. Its hang marker is water2.txt ("testing" from a frame start that wanted it until 30
+ * frames were drawn with it; a start that finds "testing" leaves it off, as the other shaders).
+ */
+#define WATER2_TEST_VERSION 1
+static ShaderTest sWater2Test = { { "water2.txt", "water2.txt", "water2.txt", "water2.txt", "water2.txt" },
+                                  "shader water", WATER2_TEST_VERSION, 0, -1, -1, 0, 0 };
+static shaderProgram_s sProgramWater2;
+static int sWater2Usable;
+static int sWater2Asked; // A draw came before the marker was armed (both on the renderer's core)
+static C3D_AttrInfo sWater2Attr;
+static C3D_LightEnv sWater2Env;
+static C3D_Light sWater2Light;
+static C3D_LightLut sWater2LutD0, sWater2LutFR;
+static int sWater2EnvMade, sWater2LutFrame = -1;
+static unsigned int sWater2Stats[5]; // Draws, triangles in, triangles out, cut, declined (bits of why)
+
+typedef struct Water2Gpu {
+    float pos[4], tc[4], view[4];
+} Water2Gpu;
+
+static float water2_d0(float x, float unused) {
+    (void) unused;
+    return gx_water2_d0(x);
+}
+
+static float water2_fr(float x, float unused) {
+    (void) unused;
+    return gx_water2_fresnel(x);
+}
+
+/* At start-up (init_model_programs): the program, its eye uniform at the other programs' register, the marker. */
+static void PLAT_COLD init_water2(void) {
+    shaderProgramInit(&sProgramWater2);
+    sWater2Usable = sShaderDvlb->numDVLE >= 10 && shaderProgramSetVsh(&sProgramWater2, &sShaderDvlb->DVLE[9]) == 0 &&
+                    sEyeUniformP >= 0 &&
+                    shaderInstanceGetUniformLocation(sProgramWater2.vertexShader, "eye") == sEyeUniformP;
+    AttrInfo_Init(&sWater2Attr);
+    AttrInfo_AddLoader(&sWater2Attr, 0, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(&sWater2Attr, 1, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(&sWater2Attr, 2, GPU_FLOAT, 4);
+    plat_log("shader water: program %s", sWater2Usable ? "found" : "NOT usable");
+    shader_test_read(&sWater2Test, 0);
+}
+
+/* The light set-up, made once: material = the sky as emission and white highlights, one directional light. */
+static void PLAT_COLD water2_env_make(const GfxWater2Draw *d) {
+    C3D_Material m;
+    C3D_FVec sun;
+    memset(&m, 0, sizeof(m));
+    // citro3d's colour arrays are blue, green, red (C3D_LightAmbient)
+    m.emission[0] = (float) ((d->skyRgb >> 16) & 0xFF) / 255.0f;
+    m.emission[1] = (float) ((d->skyRgb >> 8) & 0xFF) / 255.0f;
+    m.emission[2] = (float) (d->skyRgb & 0xFF) / 255.0f;
+    m.specular0[0] = m.specular0[1] = m.specular0[2] = 1.0f;
+    C3D_LightEnvInit(&sWater2Env);
+    C3D_LightEnvMaterial(&sWater2Env, &m);
+    LightLut_FromFunc(&sWater2LutD0, water2_d0, 0.0f, false);
+    LightLut_FromFunc(&sWater2LutFR, water2_fr, 0.0f, false);
+    C3D_LightEnvLut(&sWater2Env, GPU_LUT_D0, GPU_LUTINPUT_NH, false, &sWater2LutD0);
+    C3D_LightEnvLut(&sWater2Env, GPU_LUT_FR, GPU_LUTINPUT_NV, false, &sWater2LutFR);
+    C3D_LightEnvFresnel(&sWater2Env, GPU_PRI_ALPHA_FRESNEL);
+    C3D_LightEnvBumpMode(&sWater2Env, GPU_BUMP_AS_BUMP);
+    C3D_LightEnvBumpSel(&sWater2Env, 0);
+    C3D_LightEnvClampHighlights(&sWater2Env, true);
+    C3D_LightInit(&sWater2Light, &sWater2Env);
+    C3D_LightColor(&sWater2Light, 0.0f, 0.0f, 0.0f);
+    C3D_LightSpecular0(&sWater2Light, (float) (d->sunRgb & 0xFF) / 255.0f, (float) ((d->sunRgb >> 8) & 0xFF) / 255.0f,
+                       (float) ((d->sunRgb >> 16) & 0xFF) / 255.0f);
+    C3D_LightSpecular1(&sWater2Light, 0.0f, 0.0f, 0.0f);
+    sun.x = d->sun[0];
+    sun.y = d->sun[1];
+    sun.z = d->sun[2];
+    sun.w = 0.0f; // Directional
+    C3D_LightPosition(&sWater2Light, &sun);
+    sWater2EnvMade = 1;
+}
+
+/* The combiner: stage 0 = secondary (the sun's highlight) x mask, alpha the vertex's; stage 1 = primary (the sky) x
+ * primary alpha (Fresnel) + stage 0; the rest pass it on. */
+static void water2_tev(void) {
+    C3D_TexEnv st;
+    int i;
+    C3D_TexEnvInit(&st);
+    C3D_TexEnvSrc(&st, C3D_RGB, GPU_FRAGMENT_SECONDARY_COLOR, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
+    C3D_TexEnvSrc(&st, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(&st, C3D_RGB, GPU_MODULATE);
+    C3D_TexEnvFunc(&st, C3D_Alpha, GPU_REPLACE);
+    C3D_SetTexEnv(0, &st);
+    C3D_TexEnvInit(&st);
+    C3D_TexEnvSrc(&st, C3D_RGB, GPU_FRAGMENT_PRIMARY_COLOR, GPU_FRAGMENT_PRIMARY_COLOR, GPU_PREVIOUS);
+    C3D_TexEnvOpRgb(&st, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_COLOR);
+    C3D_TexEnvSrc(&st, C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+    C3D_TexEnvFunc(&st, C3D_RGB, GPU_MULTIPLY_ADD);
+    C3D_TexEnvFunc(&st, C3D_Alpha, GPU_REPLACE);
+    C3D_SetTexEnv(1, &st);
+    for (i = 2; i < 6; i++) {
+        C3D_TexEnvInit(&st);
+        C3D_TexEnvSrc(&st, C3D_Both, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+        C3D_TexEnvFunc(&st, C3D_Both, GPU_REPLACE);
+        C3D_SetTexEnv(i, &st);
+    }
+}
+
+/* A corner as the GPU reads it: the position as to_screen_scaled makes it, t flipped as every texture's. */
+static inline void water2_put(Water2Gpu *o, const GfxWater2Vertex *v, float scale3D, float su0, float sv0, float su1,
+                              float sv1) {
+    float z = 0.5f * (v->z - v->w);
+    o->pos[0] = v->y;
+    o->pos[1] = -v->x * scale3D;
+    o->pos[2] = z < 0.0f ? z : 0.0f;
+    o->pos[3] = v->w;
+    o->tc[0] = v->u0 * su0;
+    o->tc[1] = 1.0f - v->v0 * sv0;
+    o->tc[2] = v->u1 * su1;
+    o->tc[3] = 1.0f - v->v1 * sv1;
+    o->view[0] = v->vx;
+    o->view[1] = v->vy;
+    o->view[2] = v->vz;
+    o->view[3] = v->a;
+}
+
+static inline float water2_dist(const GfxWater2Vertex *v, int plane) {
+    switch (plane) {
+        case 0: return sBandX * v->w - v->x;
+        case 1: return sBandX * v->w + v->x;
+        case 2: return sBandY * v->w - v->y;
+        default: return sBandY * v->w + v->y;
+    }
+}
+
+static void water2_lerp(GfxWater2Vertex *o, const GfxWater2Vertex *a, const GfxWater2Vertex *b, float t) {
+    const float *pa = &a->x, *pb = &b->x;
+    float *po = &o->x;
+    int k;
+    for (k = 0; k < (int) (sizeof(GfxWater2Vertex) / sizeof(float)); k++) {
+        po[k] = pa[k] + (pb[k] - pa[k]) * t;
+    }
+}
+
+/* One triangle cut to the guard band (as clip_triangle_band), its fan written to out; returns the corners written. */
+static int __attribute__((noinline)) water2_cut(const GfxWater2Vertex *a, const GfxWater2Vertex *b,
+                                                const GfxWater2Vertex *c, GfxWater2Vertex *out) {
+    GfxWater2Vertex poly[2][16];
+    int j, k, n = 3, m = 0, plane;
+    poly[0][0] = *a;
+    poly[0][1] = *b;
+    poly[0][2] = *c;
+    for (plane = 0; plane < 4 && n >= 3; plane++) {
+        const GfxWater2Vertex *pin = poly[plane & 1];
+        GfxWater2Vertex *pout = poly[(plane & 1) ^ 1];
+        int cnt = 0;
+        for (j = 0; j < n; j++) {
+            const GfxWater2Vertex *p = &pin[j], *q = &pin[(j + 1) % n];
+            float dp = water2_dist(p, plane), dq = water2_dist(q, plane);
+            if (dp >= 0.0f) {
+                pout[cnt++] = *p;
+            }
+            if ((dp >= 0.0f) != (dq >= 0.0f)) {
+                water2_lerp(&pout[cnt++], p, q, dp / (dp - dq));
+            }
+        }
+        n = cnt;
+    }
+    for (k = 1; k + 1 < n; k++) {
+        if (poly[0][0].w <= 0.0f || poly[0][k].w <= 0.0f || poly[0][k + 1].w <= 0.0f) {
+            continue;
+        }
+        out[m++] = poly[0][0];
+        out[m++] = poly[0][k];
+        out[m++] = poly[0][k + 1];
+    }
+    return m;
+}
+
+static inline int water2_outside(const GfxWater2Vertex *v) {
+    float gx = sBandX * v->w, gy = sBandY * v->w;
+    return (v->x > gx) | ((-v->x > gx) << 1) | ((v->y > gy) << 2) | ((-v->y > gy) << 3) |
+           (v->w <= 0.0f ? OUTSIDE_BEHIND : 0);
+}
+
+/* The program and attribute set-up of p (with attr) in citro3d's order, written twice (DKR_PROG_SWITCH=3's way). */
+static void water2_bind(shaderProgram_s *p, C3D_AttrInfo *attr) {
+    C3D_BindProgram(p);
+    if (attr != NULL) {
+        C3D_SetAttrInfo(attr);
+    }
+    C3Di_UpdateContext();
+    __C3D_Context.flags |= (1u << 8) | (1u << 2); // C3DiF_Program, C3DiF_AttrInfo
+    C3Di_UpdateContext();
+    gPlatCounters[PLAT_COUNTER_PROG_FULL]++;
+}
+
+/* The draw; 0: it can't be (nothing done). */
+static int __attribute__((noinline)) draw_water2(const GfxWater2Draw *d, const GfxWater2Vertex *verts,
+                                                 const u16 *idx) {
+    HangDraw *hangDraw;
+    float su0, sv0, su1, sv1;
+    const float scale3D = sScale3D;
+    shaderProgram_s *old = (shaderProgram_s *) __C3D_Context.program;
+    int first, i, n = 0, cut = 0, why = 0, base, oldAttr = sVfmtAttrSet;
+    int room = (VBO_BYTES - 16 - ((sVboUsed + 15) & ~15)) / (int) sizeof(Water2Gpu);
+    Water2Gpu *o;
+    if (!sWater2Usable || sWater2Test.hung) {
+        why = 1;
+    } else if (!sWater2Test.armed && sWater2Test.testFrame != -2) { // (-2: passed in an earlier start, kept)
+        sWater2Asked = 1; // The next frame start writes "testing"; the draws after it go ahead
+        why = 32;
+    } else if (sVfmtOld || old == NULL || sInterpBound) {
+        why = 2;
+    } else if (room < d->numTriangles * 3 || gpuCmdBufSize - gpuCmdBufOffset < sCmdWords / 16) {
+        why = 4;
+    } else if (sKcCap) {
+        why = 8; // (Never inside a kart chunk's words)
+    }
+    if (why) {
+        sWater2Stats[4] |= (unsigned) why;
+        return 0;
+    }
+    // The corners first (cut to the band where they must be), straight into the vertex buffer.
+    base = (sVboUsed + 15) & ~15;
+    o = (Water2Gpu *) (sVbo + base);
+    texture_scales(d->state.textures[0], &su0, &sv0);
+    texture_scales(d->state.textures[1], &su1, &sv1);
+    for (i = 0; i < d->numTriangles; i++) {
+        const GfxWater2Vertex *a = &verts[idx[i * 3]], *b = &verts[idx[i * 3 + 1]], *c = &verts[idx[i * 3 + 2]];
+        int oa = sGuardBandFrame ? water2_outside(a) : 0, ob = sGuardBandFrame ? water2_outside(b) : 0,
+            oc = sGuardBandFrame ? water2_outside(c) : 0;
+        if ((oa | ob | oc) == 0) {
+            if (n + 3 > room) {
+                break;
+            }
+            water2_put(&o[n++], a, scale3D, su0, sv0, su1, sv1);
+            water2_put(&o[n++], b, scale3D, su0, sv0, su1, sv1);
+            water2_put(&o[n++], c, scale3D, su0, sv0, su1, sv1);
+        } else if ((oa & ob & oc & OUTSIDE_PLANES) == 0 && n + 15 <= room) {
+            GfxWater2Vertex fan[15];
+            int k, m = water2_cut(a, b, c, fan);
+            for (k = 0; k < m; k++) {
+                water2_put(&o[n++], &fan[k], scale3D, su0, sv0, su1, sv1);
+            }
+            cut++;
+        }
+    }
+    if (n == 0) {
+        return 1; // All of it off the screen
+    }
+    dp_draw(&d->state, n / 3, 0, NULL, 0);
+    hangDraw = hang_draw_start(&d->state, n / 3);
+    first = drain_before_draw(&d->state, n / 3);
+    if (first) {
+        forget_gpu_state();
+    }
+    set_all_state(&d->state, &su0, &sv0, &su1, &sv1); // Blending, depth, culling, scissor and both textures
+    if (first) {
+        write_settings_twice(&d->state, &su0, &sv0, &su1, &sv1);
+    }
+    if (!sWater2EnvMade) {
+        water2_env_make(d);
+    }
+    if (sWater2LutFrame != sFrameCount) {
+        // The tables once a frame (the HOME menu may have used the lighting's memory)
+        sWater2Env.flags |= C3DF_LightEnv_LutDirty(0) | C3DF_LightEnv_LutDirty(2);
+        sWater2LutFrame = sFrameCount;
+    }
+    {
+        C3D_BufInfo *buf = C3D_GetBufInfo();
+        BufInfo_Init(buf);
+        BufInfo_Add(buf, o, sizeof(Water2Gpu), 3, 0x210);
+    }
+    water2_bind(&sProgramWater2, &sWater2Attr);
+    water2_tev();
+    C3D_LightEnvBind(&sWater2Env);
+    C3Di_UpdateContext();
+    // Every setting of the draw once more (the GPU misses some settings written right after a draw)
+    sWater2Env.flags |= C3DF_LightEnv_Dirty;
+    sWater2Light.flags |= C3DF_Light_Dirty;
+    __C3D_Context.flags |= (0x3Fu << 26) | (1u << 10); // C3DiF_TexEnvAll, C3DiF_LightEnv (the enable words)
+    __C3D_Context.flags |= C3D_SETTINGS_FLAGS & ~(0x3Fu << 26);
+    C3Di_UpdateContext();
+    sFrameDraws++;
+    if (sStereo && !sOnceFrame) {
+        bind_target(sTarget);
+        write_eye(sEyeSep, -sEyeSep * sEyeConv);
+        C3D_DrawArrays(GPU_TRIANGLES, 0, n);
+        bind_target(sTargetRight);
+        write_eye(-sEyeSep, sEyeSep * sEyeConv);
+        C3D_DrawArrays(GPU_TRIANGLES, 0, n);
+    } else {
+        C3D_DrawArrays(GPU_TRIANGLES, 0, n);
+    }
+    if (hangDraw != NULL) {
+        hangDraw->cmdEnd = cmd_position();
+    }
+    sVboUsed = base + n * (int) sizeof(Water2Gpu);
+    sFrameTriangles += n / 3;
+    // Back: lighting off (twice), the program and attribute set-up from before, the buffer setting made again by the
+    // next draw (sVfmtBound), and the settings the renderer knows forgotten.
+    C3D_LightEnvBind(NULL);
+    C3Di_UpdateContext();
+    GPUCMD_AddWrite(GPUREG_LIGHTING_ENABLE0, 0);
+    GPUCMD_AddWrite(GPUREG_LIGHTING_ENABLE1, 1);
+    water2_bind(old, oldAttr >= 0 ? &sVfmtAttr[oldAttr] : NULL);
+    sVfmtBound = -1;
+    sBufMesh = NULL;
+    forget_gpu_state();
+    sWater2Stats[0]++;
+    sWater2Stats[1] += (unsigned) d->numTriangles;
+    sWater2Stats[2] += (unsigned) n / 3;
+    sWater2Stats[3] += (unsigned) cut;
+    shader_test_used(&sWater2Test);
+    gPlatCounters[PLAT_COUNTER_WATER2]++; // (A test run row that drew none proved nothing)
+    return 1;
+}
+
+static void water2_frame_drawn(int frame) {
+    shader_test_drawn(&sWater2Test, frame);
+}
+
+void gfxb_draw_water2_call(void *payload) {
+    const GfxWater2Draw *d = (const GfxWater2Draw *) payload;
+    const GfxWater2Vertex *verts = (const GfxWater2Vertex *) (d + 1);
+    if (d->numTriangles <= 0 || d->numVerts <= 0 || skip_invisible(&d->state)) {
+        return;
+    }
+    draw_water2(d, verts, (const u16 *) (verts + d->numVerts));
+}
+
+int gfxb_water2_ok(void) {
+    // (Its first draw arms the marker at the next frame start: draw_water2. No interpolation delta in water.v.pica.)
+    return sWater2Usable && !plat_old_3ds() && !sWater2Test.hung && !sInterpWanted;
+}
+
+/* At a frame start (model_programs_frame_start): the marker armed once the walk asked; the counts now and then. */
+static void water2_frame_start(void) {
+    int asked = sWater2Asked;
+    sWater2Asked = 0;
+    shader_test_arm(&sWater2Test, sWater2Usable && !sWater2Test.hung && (asked || sWater2Test.armed));
+    if (sFrameCount % 600 == 0 && sWater2Stats[0] != 0) {
+        plat_log("shader water: %u draws, %u triangles in, %u drawn, %u cut to the band, declined 0x%x, in 600 frames",
+                 sWater2Stats[0], sWater2Stats[1], sWater2Stats[2], sWater2Stats[3], sWater2Stats[4]);
+        memset(sWater2Stats, 0, sizeof(sWater2Stats));
+    }
 }
 
 /* A sprite table batch (the walk's flush_table_batch). DKR_SPRITE_TABLE: 1 one-load draws by the transform program and

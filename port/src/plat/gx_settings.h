@@ -25,6 +25,7 @@ enum {
     GX_SOFT_SHADOWS, /* G21: shadow textures upscaled and blurred */
     GX_SPARKLE,      /* G22: sun glints on water */
     GX_RIPPLES,      /* G23: a second moving ripple layer on water */
+    GX_WATER2,       /* G22b: shader water, lit per pixel by the GPU (gx_water2.h); replaces G22 and G23 while on */
     GX_REFLECT,      /* G13: water reflections. 0 off, 1 subtle, 2 strong */
     GX_CLOUDS,       /* G24: the sky dome turns slowly, so its clouds drift */
     GX_BLOOM,        /* G10a: bloom. 0 off, 1 soft, 2 strong */

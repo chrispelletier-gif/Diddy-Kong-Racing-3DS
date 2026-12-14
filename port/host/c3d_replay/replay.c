@@ -161,6 +161,9 @@ typedef struct GfxKartHead {
 #endif
 extern void gfxb_draw_kart(const GfxKartHead *head) __attribute__((weak));
 extern void gfxb_model_mtx2(const float m[4][4]) __attribute__((weak));
+#ifdef GFX_HAS_WATER2
+extern void gfxb_draw_water2_call(void *payload) __attribute__((weak));
+#endif
 static void replay_kart(const GfxKartHead *head) {
     const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
     int i;
@@ -743,6 +746,24 @@ int main(int argc, char **argv) {
             case REC_GPU_TRANSFORM:
                 gfxb_gpu_transform();
                 break;
+#ifdef GFX_HAS_WATER2
+            case REC_WATER2: {
+                // Shader water: the payload made again as the walk queued it (GfxWater2Draw, vertices, indices)
+                GfxWater2Draw head;
+                GfxWater2Draw *d;
+                read_state(&head.state);
+                read_bytes((char *) &head + sizeof(GfxDrawState), sizeof(GfxWater2Draw) - sizeof(GfxDrawState));
+                d = scratch(0, sizeof(GfxWater2Draw) + sizeof(GfxWater2Vertex) * (size_t) head.numVerts +
+                                   6 * (size_t) head.numTriangles + 4);
+                *d = head;
+                read_bytes(d + 1, sizeof(GfxWater2Vertex) * (size_t) head.numVerts);
+                read_bytes((GfxWater2Vertex *) (d + 1) + head.numVerts, 6 * (size_t) head.numTriangles);
+                if (gfxb_draw_water2_call != NULL) {
+                    gfxb_draw_water2_call(d);
+                }
+                break;
+            }
+#endif
             case REC_TO_VRAM:
                 if (read_s32() == 0) {
                     gfxb_textures_to_vram_now();
@@ -779,7 +800,8 @@ int main(int argc, char **argv) {
                 return 2;
         }
         if (sKindWords && (op == REC_DRAW_TRIANGLES || op == REC_DRAW_INDEXED || op == REC_DRAW_MODEL ||
-                           op == REC_DRAW_MESHES || op == REC_KART || op == REC_CLEAR_COLOR || op == REC_CLEAR_DEPTH)) {
+                           op == REC_DRAW_MESHES || op == REC_KART || op == REC_WATER2 || op == REC_CLEAR_COLOR ||
+                           op == REC_CLEAR_DEPTH)) {
             int k = sKindNow & 15;
             sKindCalls[k]++;
             sKindWordsN[k] += gpuCmdBufOffset >= kindAt ? gpuCmdBufOffset - kindAt : 0;

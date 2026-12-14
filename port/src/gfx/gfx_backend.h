@@ -571,6 +571,31 @@ void gfxb_wave_tile(const float unif[16]);
 void gfxb_wave_tile_call(void *payload);
 int gfxb_wave_shader_ok(void); // The wave program can draw (found in the blob, not hung the GPU in an earlier run)
 
+/*
+ * Shader water (DKR_GX_WATER2, gx_water2.h): the water's triangles lit per pixel by a normal map and the sun. One
+ * queued call (gfx_split_call_reserve); its payload is a GfxWater2Draw, then numVerts GfxWater2Vertex, then
+ * 3 * numTriangles unsigned shorts. state carries the depth test, culling, scissor and the two textures (0 the
+ * normal map, 1 the glint mask); its combiner is not used. The backend cuts the triangles to its guard band as for
+ * any draw (every vertex field is linear in clip space). gfxb_water2_ok: the backend can draw it now (the 3DS: the
+ * water program is in the blob and has not hung the GPU in an earlier run); when it says no, the walk draws nothing.
+ */
+#define GFX_HAS_WATER2 1 /* (The backend replay harness also builds against older ports) */
+typedef struct GfxWater2Vertex {
+    float x, y, z, w;     /* Clip space, as GfxVertex */
+    float u0, v0, u1, v1; /* Normal map, glint mask */
+    float vx, vy, vz;     /* From the corner to the camera, world units (not normalised) */
+    float a;              /* Strength 0..1: the fog fade */
+} GfxWater2Vertex;
+typedef struct GfxWater2Draw {
+    GfxDrawState state;
+    float sun[4];         /* Unit vector towards the sun, world */
+    float quat[4];        /* The normal map's tangent space to world: x, y, z, w (w the real part, as the PICA's) */
+    unsigned int sunRgb, skyRgb; /* 0xBBGGRR */
+    int numVerts, numTriangles;
+} GfxWater2Draw;
+void gfxb_draw_water2_call(void *payload);
+int gfxb_water2_ok(void);
+
 /* GFX_MODEL_PROG_MTX2's second matrix (P68 step 5), copied; _call takes the 16 floats as a queued call's payload.
  * gfxb_model_mtx2_ok: the two-matrix program can draw (found in the blob, not hung the GPU in an earlier run). */
 void gfxb_model_mtx2(const float m[4][4]);
