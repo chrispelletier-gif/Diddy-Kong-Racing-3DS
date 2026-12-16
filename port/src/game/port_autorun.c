@@ -651,14 +651,13 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // pattern (run 98's left-out copy found the same texture already in VRAM and reported in the next race instead).
     // Aims: ST cuts load_vram_jobs to under 40 and load_ms by 300+ ms on Whale Bay against the usual; start_worst and
     // start_excess as usual. Bug-check rows end after 1 lap (all rows here do).
-    { "control: no VRAM copies (TEX_VRAM 0)", { "DKR_TEX_VRAM", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
-    { "one copy job a texture (BATCH 0)", { "DKR_LOAD_VRAM_BATCH=0", NULL }, -1, 0, 1, 0, BATCH_RACE_START },
-    { "ST staged copies (LOAD_VRAM_STAGE)", { "DKR_LOAD_VRAM_STAGE=1", NULL }, -1, 1, 1, 0, BATCH_RACE_START },
+    // Bench 31 run 117 (2026-12-16, build 13, #735): ST (staged copies) Whale Bay 1.6 -> 1.2 s, hub 1.6 -> 1.3, Jungle
+    // Falls 1.6 = 1.6, 0 start hitches; now the Old 3DS default (owner OK 2026-12-16), and the settled rows (control,
+    // BATCH 0, ST, ST check) removed. Left: the copy check and its K6 break with the defaults (staged), 1 lap, every
+    // track; the usual races time the load (ld cells) and the start (start_worst / start_excess).
     { "C copy check (1 lap, chk: 0 wrong)", { "DKR_LOAD_VRAM_CHECK", NULL }, 0, 1, 1, 1, BATCH_RACE_START },
-    { "C ST copy check (1 lap, chk: 0 wrong)", { "DKR_LOAD_VRAM_STAGE=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 1, 1, 1,
+    { "C copy check broken on purpose (K6, 1 lap, chk: 1+ wrong)", { "DKR_LOAD_VRAM_CHECK", NULL }, 0, 2, 1, 1,
       BATCH_RACE_START },
-    { "C ST copy check broken on purpose (K6, 1 lap, chk: 1+ wrong)",
-      { "DKR_LOAD_VRAM_STAGE=1", "DKR_LOAD_VRAM_CHECK", NULL }, 0, 2, 1, 1, BATCH_RACE_START },
     // 0.4 loading (2026-12-10, brief F): the three DKR_LOAD_VRAM_CPU rows (the CPU writing textures into VRAM) were
     // removed 2026-12-14: run 115 (build 11) crashed at the first one (#730, a write permission fault in memcpy to
     // 0x1F0C6F00): the CPU can't write VRAM on a 3DS, and the switch is now refused there (gfx_c3d.c).
@@ -2628,7 +2627,9 @@ static s32 hitch_summary(char *out, s32 size) {
 
 /* Whether a stop ended as it should: a race finished, a battle arena played for its time, a hub toured. */
 static s32 outcome_ok(const char *outcome) {
-    return str_equal(outcome, "finished") || str_equal(outcome, "played") || str_equal(outcome, "toured");
+    // "held": Bench 31's hub entry ends by design after HUB_ENTRY_SECONDS (hub_entry_frame), not a problem (2026-12-16)
+    return str_equal(outcome, "finished") || str_equal(outcome, "played") || str_equal(outcome, "toured") ||
+           str_equal(outcome, "held");
 }
 
 /* The core that was the longest on most of a race's frames, for its ceiling. */

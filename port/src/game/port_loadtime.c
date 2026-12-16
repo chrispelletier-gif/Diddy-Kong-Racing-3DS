@@ -14,6 +14,7 @@
 #include "types.h"
 #include "port.h"
 #include "plat/plat.h"
+#include "gfx/gfx_split.h"
 
 #define MAX_STEPS 12
 #define LONG_FRAME_MS 150
@@ -81,6 +82,7 @@ void port_load_begin(void) {
         sBgQueuedNs = 0;
     }
     sStepCount = 0;
+    gfx_load_vram_check_clear(); // P85: a race's chk cells count only its own load's VRAM copy check
     sLoadStartNs = sLastMarkNs = plat_time_ns();
     sActive = TRUE;
     sPrewarmLoad = plat_switch("DKR_LOAD_PREWARM", 1) != 0 && !bgload_active();

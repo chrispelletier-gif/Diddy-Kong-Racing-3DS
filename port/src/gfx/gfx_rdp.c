@@ -13841,6 +13841,12 @@ int gfx_load_vram_cells(char *out, int size) {
                          gGfxLoadVram.jobs);
 }
 
+/* A level load begins (port_load_begin): an earlier load's copy check result is dropped, so a race's chk cells count
+ * only its own load's (Bench 31 run 117: the K6 row's menu load after its race left 1 wrong for the next race). */
+void gfx_load_vram_check_clear(void) {
+    gGfxLoadVram.checkRan = 0;
+}
+
 int gfx_load_vram_check_take(int *wrong) {
     if (!gGfxLoadVram.checkRan) {
         return FALSE;
