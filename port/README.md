@@ -271,8 +271,10 @@ controls) work there, as do these renderer switches:
   loop's and every kept look with a look at all batches ("kit fast"); `=2` makes one box in 16 flat and leaves the
   game's changes out of the kept look (rule K6). Bench 37 run 119 (#738, build 13): neither won on an Old 3DS (the
   sound callback's cost only moved to the game's core; the kit's fast path showed nothing at equal racer triangles),
-  so both stay off. The sound core checks' reports reach the race's "chk" cells since build 14
-  (`plat_audio_checks_report`; on the PC `DKR_HOST_AUDIO_CHECK=1` or `2` stands in for the console's callback).
+  so both stay off. The sound core checks' reports reach the race's "chk" cells since build 15
+  (`plat_audio_checks_report`; on the PC `DKR_HOST_AUDIO_CHECK=1` or `2` stands in for the console's callback), and
+  Bench 37 is only that check pair now. Test run > 3D: every track (Old 3DS, build 15) races each of the 20 race
+  tracks once in 3D on the defaults, profiler lean, to find the tracks that do not hold 30 fps.
 - `DKR_SPLIT_REF=1` (roadmap P63, off by default: the walk's opaque buckets go to the two-core renderer's backend by
   pointer instead of being copied into its queue; the bucket takes a fresh block from a pool of
   `DKR_SPLIT_REF_BLOCKS` (default 16, ~29 KB each) and gets the old one back once the backend has drawn it; with no

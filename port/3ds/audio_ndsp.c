@@ -664,7 +664,7 @@ void plat_audio_callback_reasons(unsigned int out[5]) {
 
 /*
  * The sound core checks' verdicts for the race's "chk" cells (plat.h; port_autorun.c record_result calls it just before
- * it takes the race's checks). Until build 14 plat_audio_callback_line made these reports, and the bench writes that
+ * it takes the race's checks). Until build 15 plat_audio_callback_line made these reports, and the bench writes that
  * line after it has taken the checks: Bench 37 run 119's sound core 3D rows read "chk 1 / 0" while the line itself said
  * "12798 compared, 0 on the wrong core" and, broken on purpose, "1 on the wrong core, WRONG". Once a race: a second
  * call before the next window (reset 1) reports nothing.

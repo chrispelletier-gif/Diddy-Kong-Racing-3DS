@@ -48,9 +48,9 @@
  *                                     8 Bench 31 (load time, race start and hub entry; was Bench 28), 9 Bench 29
  *                                     (draw cost), 10 Bench 32 (kart detail, lean), 11 the Confirm bench, 12 Bench
  *                                     33 (kart page, lean), 13 Bench 34 (audit frame, lean), 14 Bench 35 (Old
- *                                     3DS 3D, lean), 15 Bench 36 (shaders, lean), 16 Bench 37 (next squeeze,
- *                                     lean), 17 GPU freeze ladder 2); New
- *                                     3DS: 18 the 3D bench, 19 the Texture pack test, 20 the Graphics upgrades;
+ *                                     3DS 3D, lean), 15 Bench 36 (shaders, lean), 16 Bench 37 (the sound core 3D
+ *                                     check, lean), 17 3D: every track (lean), 18 GPU freeze ladder 2); New
+ *                                     3DS: 19 the 3D bench, 20 the Texture pack test, 21 the Graphics upgrades;
  *                                     the
  *                                     Test run menu's buttons start them on the console, no env.txt needed).
  * Its files are switch_bench_state.txt and switch_bench_results.csv (with "config" and "pct_60fps" columns, as the
@@ -253,9 +253,11 @@ enum BenchBatch {
     BATCH_SHADERS,     // 2026-12-13, Bench 36 (P90): the sprite kit (DKR_SPRITE_KIT) and the shelved shaders with the
                        // full program switch that passed the freeze ladder, 2D and 3D, lean; its own row list
                        // (sSwitchesShaders)
-    BATCH_SQUEEZE,     // 2026-12-13, Bench 37 (P91): the sound callback's core in 3D (DKR_NDSP_CORE_3D) and the kart
-                       // kit's fast path (DKR_KIT_FAST) on Windmill Plains and Whale Bay, lean; its own row list
+    BATCH_SQUEEZE,     // 2026-12-13, Bench 37 (P91): since build 15 only the sound core 3D check pair
+                       // (DKR_NDSP_CORE_3D_CHECK), one lap of Windmill Plains each, lean; its own row list
                        // (sSwitchesSqueeze)
+    BATCH_3D_ALL,      // 2026-12-16, 3D: every track (P91): each of the 20 race tracks once in 3D on the Old 3DS's
+                       // defaults, lean, no 2D race beside it (batch_skips); its own row list (sSwitches3dAll)
     BATCH_FREEZE_LADDER, // 2026-12-10, GPU freeze ladder 2: the fixed full program switch (DKR_PROG_SWITCH 4 and 3),
                          // then each shelved shader on top of it, one lap each, safest first; its own row list
                          // (sSwitchesFreezeLadder). The last batch: its last row may lock the console
@@ -287,7 +289,8 @@ static const struct {
     { "Bench 34: audit frame", 1 }, // (the same)
     { "Bench 35: Old 3DS 3D", 1 }, // (the same)
     { "Bench 36: shaders", 1 }, // (the wave, slim track and sprite table shaders, each with the full switch)
-    { "Bench 37: next squeeze", 1 }, // (karts are drawn with the two-matrix shader, as the usual races)
+    { "Bench 37: sound check", 1 }, // (karts are drawn with the two-matrix shader, as the usual races)
+    { "3D: every track", 1 }, // (the same)
     { "GPU freeze ladder 2", 1 }, // (every row is a shader that locked the console before, or its fix)
     { "3D bench", 0 }, // New 3DS
     { "Texture pack test", 0 }, // New 3DS (needs a pack in sdmc:/3ds/dkr/textures/)
@@ -953,45 +956,38 @@ static const BenchSwitch sSwitchesShaders[] = {
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
 /*
- * Bench 37 (P91, 2026-12-13, proposals/3ds-o3ds-next-squeeze-p91.md): the next things to try on the Old 3DS, on
- * Windmill Plains (the track that misses 30 fps in 3D: Bench 35 run 112, 1% low 19.9 with the pack in view) and Whale
- * Bay, one full race a row and track, profiler lean, no audited frame.
- *   1     the line to compare with in 2D;
- *   2     the kart kit's fast path in 2D (DKR_KIT_FAST 3, gfx_kart_kit.inc: a slot's box in registers, and a kart's
- *         batches looked up only when the game or a lookup changed them). PC: a kit kart's record 47k model cycles to
- *         about 36k (est.), so 0.3 ms of the game core on Windmill Plains and more with the pack in view: read the
- *         game core ms against racer triangles (drawmix), and its "kit fast" log line;
- *   3     the 3D default (build 12's: the fast frame, walk culls, one list);
- *   4     3D with the sound callback on core 0 while frames are 3D (DKR_NDSP_CORE_3D 0);
- *   5     3D with the kart kit's fast path.
- * The check pairs race Windmill Plains once, one lap: chk "kit fast" 0 wrong (each fast box against the old loop's,
- * each kept look against a look at every batch) and its K6 break (one box in 16 flat, the game's changes not passed to
- * the kept look) wrong; chk "sound core 3D" 0 wrong (every 3D frame's callback ran on core 0) and its K6 break (one
- * callback a race placed as in 2D) 1 wrong.
+ * Bench 37 (P91, 2026-12-13, proposals/3ds-o3ds-next-squeeze-p91.md): tried the sound callback on core 0 while frames
+ * are 3D (DKR_NDSP_CORE_3D 0) and the kart kit's fast path (DKR_KIT_FAST 3) on Windmill Plains and Whale Bay.
  * Run 119 (#738, build 13): no row won. The sound callback on core 0 in 3D moved its cost (game core +1.3..+1.9 ms,
  * core 1 -0.4..-0.7, 1% low 29.2); the kit's fast path showed nothing at equal racer triangles (Whale Bay 2D: game
- * -0.26, core 1 +0.45); the callback's core chosen each time and core 1's share at 89% were flat, and their rows and
- * the all-together row went in build 14. The sound core 3D pair read "chk 1 / 0" although the race's sound line said
- * 12798 compared, 0 wrong, and 1 wrong broken on purpose: the report was made after the row had taken the race's
- * checks. plat_audio_checks_report makes it before since build 14; the pair is the row to read.
+ * -0.26, core 1 +0.45), its check 13171 compared, 0 wrong, and 2063 wrong broken on purpose; the callback's core
+ * chosen each time and core 1's share at 89% were flat. Both switches stay off and their speed rows and the kit's
+ * check pair went in build 15.
+ * What is left is the pair that has not passed on a console: the sound core 3D pair read "chk 1 / 0" although the
+ * race's sound line said 12798 compared, 0 wrong, and 1 wrong broken on purpose: the report was made after the row
+ * had taken the race's checks. plat_audio_checks_report makes it before since build 15. The pair races Windmill
+ * Plains, one lap each, profiler lean: chk "sound core 3D" 0 wrong (every 3D frame's callback ran on core 0) and its
+ * K6 break (one callback a race placed as in 2D) 1 wrong. Drop the batch when the pair reads so.
  * Its own list, as Bench 32's. No row changes a default.
  */
 #define SQ_3D "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1", "DKR_WALK_AUDIT=0"
 static const BenchSwitch sSwitchesSqueeze[] = {
-    { "2D, no audited frame (the line to compare with)", { "DKR_WALK_AUDIT=0", NULL }, -1, 1, 1, 0, BATCH_SQUEEZE },
-    { "2D + kart kit fast path (DKR_KIT_FAST 3)", { "DKR_KIT_FAST=3", "DKR_WALK_AUDIT=0", NULL }, -1, 1, 1, 0,
-      BATCH_SQUEEZE },
-    { "3D default (the line to compare with in 3D)", { SQ_3D, NULL }, 0, 2, 1, 0, BATCH_SQUEEZE },
-    { "3D + sound callback on core 0 in 3D", { SQ_3D, "DKR_NDSP_CORE_3D=0", NULL }, 0, 2, 1, 0, BATCH_SQUEEZE },
-    { "3D + kart kit fast path", { SQ_3D, "DKR_KIT_FAST=3", NULL }, 0, 2, 1, 0, BATCH_SQUEEZE },
-    { "kit fast self-check (1 lap, chk: 0 wrong)", { "DKR_KIT_FAST_CHECK", "DKR_WALK_AUDIT=0", NULL }, 0, 1, 1, 1,
-      BATCH_SQUEEZE },
-    { "kit fast check broken on purpose (1 lap, K6)", { "DKR_KIT_FAST_CHECK", "DKR_WALK_AUDIT=0", NULL }, 0, 2, 1, 1,
-      BATCH_SQUEEZE },
     { "sound core 3D self-check (1 lap, chk: 0 wrong)",
       { SQ_3D, "DKR_NDSP_CORE_3D=0", "DKR_NDSP_CORE_3D_CHECK=1", NULL }, 0, 2, 1, 1, BATCH_SQUEEZE },
     { "sound core 3D check broken on purpose (1 lap, K6)",
       { SQ_3D, "DKR_NDSP_CORE_3D=0", "DKR_NDSP_CORE_3D_CHECK=2", NULL }, 0, 2, 1, 1, BATCH_SQUEEZE },
+    { NULL, { NULL }, 0, 0, 0, 0, 0 },
+};
+/*
+ * 3D: every track (2026-12-16, P91; Test run > 3D: every track, Old 3DS, lean): run 119 held 30 fps in 3D on Windmill
+ * Plains, the heaviest of the three tracks the 3D benches race. This button races each of the 20 race tracks once, a
+ * full race in 3D with the Old 3DS's defaults (frames made once is pinned on: it is a saved setting, on in a new
+ * settings.txt), to find the tracks that do not hold it. No 2D race beside it (batch_skips leaves config 0 out):
+ * read each race's 1% low and hitches against 29.6 and the track's own 2D numbers from earlier benches.
+ * Its own list, as Bench 32's. It changes no default.
+ */
+static const BenchSwitch sSwitches3dAll[] = {
+    { "3D on the defaults", { "DKR_STEREO3D", "DKR_STEREO_ONCE=1", NULL }, 0, 2, 1, 0, BATCH_3D_ALL },
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
 /*
@@ -1119,13 +1115,15 @@ static const BenchSwitch *batch_source(s32 batch) {
            : batch == BATCH_STEREO3D && plat_old_3ds()  ? sSwitchesStereo3d
            : batch == BATCH_SHADERS && plat_old_3ds()   ? sSwitchesShaders
            : batch == BATCH_SQUEEZE && plat_old_3ds()   ? sSwitchesSqueeze
+           : batch == BATCH_3D_ALL && plat_old_3ds()    ? sSwitches3dAll
            : batch == BATCH_FREEZE_LADDER && plat_old_3ds() ? sSwitchesFreezeLadder
                                                         : BATCH_SOURCE;
 }
 /* Whether a batch's races are lean (the profiler's timing parts off): Bench 32 and the Confirm bench. */
 #define BATCH_LEAN(batch)                                                                                              \
     ((batch) == BATCH_KART_DETAIL || (batch) == BATCH_CONFIRM || (batch) == BATCH_KART_PAGE ||                         \
-     (batch) == BATCH_STEREO3D || (batch) == BATCH_AUDIT || (batch) == BATCH_SHADERS || (batch) == BATCH_SQUEEZE)
+     (batch) == BATCH_STEREO3D || (batch) == BATCH_AUDIT || (batch) == BATCH_SHADERS || (batch) == BATCH_SQUEEZE ||   \
+     (batch) == BATCH_3D_ALL)
 #define BATCH_FIRST (plat_old_3ds() ? 1 : BATCH_O3DS_END)
 #define BATCH_END (plat_old_3ds() ? BATCH_O3DS_END : BATCH_COUNT)
 /* The switch bench's list, and its races a track: the usual settings, then each switch flipped. */
@@ -1202,7 +1200,15 @@ static const s8 sAuditTracks[] = { 8, ASSET_LEVEL_WINDMILLPLAINS, 8 };
 /* Bench 35 (Old 3DS 3D): Whale Bay, Jungle Falls and Windmill Plains, one full race each. */
 static const s8 sStereo3dTracks[] = { 8, 29, ASSET_LEVEL_WINDMILLPLAINS };
 static const s8 sStereo3dWpTracks[] = { ASSET_LEVEL_WINDMILLPLAINS }; // Bench 35 since build 12
-static const s8 sSqueezeTracks[] = { ASSET_LEVEL_WINDMILLPLAINS, 8 }; // Bench 37 (the 1-lap checks race the first)
+static const s8 sSqueezeTracks[] = { ASSET_LEVEL_WINDMILLPLAINS }; // Bench 37 (its checks, one lap)
+/* 3D: every track: the 20 race tracks, world by world (no boss, challenge arena or hub). */
+static const s8 s3dAllTracks[] = {
+    ASSET_LEVEL_ANCIENTLAKE,    ASSET_LEVEL_FOSSILCANYON,     ASSET_LEVEL_JUNGLEFALLS,    ASSET_LEVEL_HOTTOPVOLCANO,
+    ASSET_LEVEL_WHALEBAY,       ASSET_LEVEL_CRESCENTISLAND,   ASSET_LEVEL_PIRATELAGOON,   ASSET_LEVEL_TREASURECAVES,
+    ASSET_LEVEL_EVERFROSTPEAK,  ASSET_LEVEL_WALRUSCOVE,       ASSET_LEVEL_SNOWBALLVALLEY, ASSET_LEVEL_FROSTYVILLAGE,
+    ASSET_LEVEL_BOULDERCANYON,  ASSET_LEVEL_GREENWOODVILLAGE, ASSET_LEVEL_WINDMILLPLAINS, ASSET_LEVEL_HAUNTEDWOODS,
+    ASSET_LEVEL_SPACEDUSTALLEY, ASSET_LEVEL_DARKMOONCAVERNS,  ASSET_LEVEL_SPACEPORTALPHA, ASSET_LEVEL_STARCITY,
+};
 static const s8 *batch_tracks(s32 batch) {
     return batch == BATCH_AUDIT ? sAuditTracks
            : batch == BATCH_N3DS_GX ? sGxTracks
@@ -1218,6 +1224,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_STEREO3D                         ? sStereo3dWpTracks
            : batch == BATCH_SHADERS                          ? sStereo3dTracks
            : batch == BATCH_SQUEEZE                          ? sSqueezeTracks
+           : batch == BATCH_3D_ALL                           ? s3dAllTracks
            : batch == BATCH_DRAW_COST                        ? sDrawCostTracks
                                                              : sBatchTracks;
 }
@@ -1239,6 +1246,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_STEREO3D                         ? (s32) ARRAY_COUNT(sStereo3dWpTracks)
                             : batch == BATCH_SHADERS                          ? (s32) ARRAY_COUNT(sStereo3dTracks)
                             : batch == BATCH_SQUEEZE                          ? (s32) ARRAY_COUNT(sSqueezeTracks)
+                            : batch == BATCH_3D_ALL                           ? (s32) ARRAY_COUNT(s3dAllTracks)
                             : batch == BATCH_DRAW_COST                        ? (s32) ARRAY_COUNT(sDrawCostTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
@@ -1246,6 +1254,9 @@ static s32 batch_track_count(s32 batch) {
 
 /* Whether a bench batch leaves out config (a race's settings) on its track t: its 1-lap checks race the first only. */
 static s32 batch_skips(s32 t, s32 config) {
+    if (BENCH_BATCH && sBatch == BATCH_3D_ALL && config == 0) {
+        return TRUE; // 3D: every track has no race at the usual settings: one race a track
+    }
     return BENCH_BATCH && t > 0 && config >= 1 && config < SWITCH_CONFIGS &&
            (sSwitches[config - 1].check ||
             (sSwitches[config - 1].twice &&
@@ -1294,6 +1305,7 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
                         : 0;
         }
     }
+    full -= batch == BATCH_3D_ALL ? tracks : 0;                // (no usual races: batch_skips)
     ones = checks + (rows > checks ? 0 : 1);                  // Checks (and an all-check batch's usual race)
     *races = full + ones;
     *minutes = (full * 25 + ones * 12 + 9) / 10;
@@ -5021,7 +5033,7 @@ static const char *page_race_problem(const char *outcome) {
         // 3DS's usual since Bench 33 run 113)
         (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM &&
          sBatch != BATCH_KART_PAGE && sBatch != BATCH_STEREO3D && sBatch != BATCH_AUDIT && sBatch != BATCH_SHADERS &&
-         sBatch != BATCH_SQUEEZE) ||
+         sBatch != BATCH_SQUEEZE && sBatch != BATCH_3D_ALL) ||
         (plat_switch("DKR_KART_PAGE", PLAT_KART_PAGE_DEFAULT()) == 0 &&
          (!PLAT_DEBUG_TOOLS || plat_switch("DKR_KART_PAGE_CHECK", 0) == 0)) ||
         plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
@@ -5042,7 +5054,7 @@ static const char *kit_race_problem(const char *outcome) {
     if (!str_equal(outcome, "finished") || sMode != MODE_SWITCH ||
         (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM &&
          sBatch != BATCH_KART_PAGE && sBatch != BATCH_STEREO3D && sBatch != BATCH_AUDIT && sBatch != BATCH_SHADERS &&
-         sBatch != BATCH_SQUEEZE) ||
+         sBatch != BATCH_SQUEEZE && sBatch != BATCH_3D_ALL) ||
         plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
         gPlatCounters[PLAT_COUNTER_KIT_KARTS] != sKitKartsStart) {
         return outcome;
