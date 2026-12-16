@@ -253,9 +253,9 @@ enum BenchBatch {
     BATCH_SHADERS,     // 2026-12-13, Bench 36 (P90): the sprite kit (DKR_SPRITE_KIT) and the shelved shaders with the
                        // full program switch that passed the freeze ladder, 2D and 3D, lean; its own row list
                        // (sSwitchesShaders)
-    BATCH_SQUEEZE,     // 2026-12-13, Bench 37 (P91): the sound callback's core in 3D (DKR_NDSP_CORE_3D), core 1's
-                       // share (DKR_SPLIT_SHARE 89) and the kart kit's fast path (DKR_KIT_FAST) on Windmill Plains
-                       // and Whale Bay, lean; its own row list (sSwitchesSqueeze)
+    BATCH_SQUEEZE,     // 2026-12-13, Bench 37 (P91): the sound callback's core in 3D (DKR_NDSP_CORE_3D) and the kart
+                       // kit's fast path (DKR_KIT_FAST) on Windmill Plains and Whale Bay, lean; its own row list
+                       // (sSwitchesSqueeze)
     BATCH_FREEZE_LADDER, // 2026-12-10, GPU freeze ladder 2: the fixed full program switch (DKR_PROG_SWITCH 4 and 3),
                          // then each shelved shader on top of it, one lap each, safest first; its own row list
                          // (sSwitchesFreezeLadder). The last batch: its last row may lock the console
@@ -962,18 +962,18 @@ static const BenchSwitch sSwitchesShaders[] = {
  *         about 36k (est.), so 0.3 ms of the game core on Windmill Plains and more with the pack in view: read the
  *         game core ms against racer triangles (drawmix), and its "kit fast" log line;
  *   3     the 3D default (build 12's: the fast frame, walk culls, one list);
- *   4, 5  3D with the sound callback on core 0 while frames are 3D (DKR_NDSP_CORE_3D 0), and chosen for each callback
- *         (2). Run 112: core 1 was busy 28-30 ms of each 34.4 ms frame in Windmill Plains' heavy 3D races (all its
- *         80% share gives), the callback 4.3 ms of that, and core 0 idled about 14 ms: read the 1% low, hitches and
- *         both cores' busy ms;
- *   6     3D with core 1's share at 89% (DKR_SPLIT_SHARE; 80 until now, 89 the most the system grants): read the log's
- *         "system core time limit 89%" line (ok, or refused), the 1% low and the sound's dropped frames;
- *   7     3D with the kart kit's fast path;
- *   8     3D with 4, 6 and 7 together.
+ *   4     3D with the sound callback on core 0 while frames are 3D (DKR_NDSP_CORE_3D 0);
+ *   5     3D with the kart kit's fast path.
  * The check pairs race Windmill Plains once, one lap: chk "kit fast" 0 wrong (each fast box against the old loop's,
  * each kept look against a look at every batch) and its K6 break (one box in 16 flat, the game's changes not passed to
  * the kept look) wrong; chk "sound core 3D" 0 wrong (every 3D frame's callback ran on core 0) and its K6 break (one
  * callback a race placed as in 2D) 1 wrong.
+ * Run 119 (#738, build 13): no row won. The sound callback on core 0 in 3D moved its cost (game core +1.3..+1.9 ms,
+ * core 1 -0.4..-0.7, 1% low 29.2); the kit's fast path showed nothing at equal racer triangles (Whale Bay 2D: game
+ * -0.26, core 1 +0.45); the callback's core chosen each time and core 1's share at 89% were flat, and their rows and
+ * the all-together row went in build 14. The sound core 3D pair read "chk 1 / 0" although the race's sound line said
+ * 12798 compared, 0 wrong, and 1 wrong broken on purpose: the report was made after the row had taken the race's
+ * checks. plat_audio_checks_report makes it before since build 14; the pair is the row to read.
  * Its own list, as Bench 32's. No row changes a default.
  */
 #define SQ_3D "DKR_STEREO3D", "DKR_STEREO_ONCE=1", "DKR_STEREO_CULL=1", "DKR_STEREO_FAST=1", "DKR_WALK_AUDIT=0"
@@ -983,12 +983,7 @@ static const BenchSwitch sSwitchesSqueeze[] = {
       BATCH_SQUEEZE },
     { "3D default (the line to compare with in 3D)", { SQ_3D, NULL }, 0, 2, 1, 0, BATCH_SQUEEZE },
     { "3D + sound callback on core 0 in 3D", { SQ_3D, "DKR_NDSP_CORE_3D=0", NULL }, 0, 2, 1, 0, BATCH_SQUEEZE },
-    { "3D + sound callback's core chosen each time", { SQ_3D, "DKR_NDSP_CORE_3D=2", NULL }, 0, 2, 1, 0,
-      BATCH_SQUEEZE },
-    { "3D + core 1 share 89%", { SQ_3D, "DKR_SPLIT_SHARE=89", NULL }, 0, 2, 1, 0, BATCH_SQUEEZE },
     { "3D + kart kit fast path", { SQ_3D, "DKR_KIT_FAST=3", NULL }, 0, 2, 1, 0, BATCH_SQUEEZE },
-    { "3D + sound on core 0 + share 89% + kit fast",
-      { SQ_3D, "DKR_NDSP_CORE_3D=0", "DKR_SPLIT_SHARE=89", "DKR_KIT_FAST=3" }, 0, 2, 1, 0, BATCH_SQUEEZE },
     { "kit fast self-check (1 lap, chk: 0 wrong)", { "DKR_KIT_FAST_CHECK", "DKR_WALK_AUDIT=0", NULL }, 0, 1, 1, 1,
       BATCH_SQUEEZE },
     { "kit fast check broken on purpose (1 lap, K6)", { "DKR_KIT_FAST_CHECK", "DKR_WALK_AUDIT=0", NULL }, 0, 2, 1, 1,
@@ -2983,6 +2978,9 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
         prof_unison_map(umap, (s32) sizeof(umap));
     } else {
         plat_snprintf(umap, sizeof(umap), ",umap,-,-,-,-,-,-,-,-");
+    }
+    if (stats != &empty) {
+        plat_audio_checks_report(); // (before the checks are taken: record_cores' sound line comes after this row)
     }
     screen_check_cells(line + length, sizeof(line) - length, stats == &empty ? NULL : stats);
     // Then (2026-11-30, P75 U1) the idle map, after the "umap" mark: the game's frame period, core 0 busy and idle,

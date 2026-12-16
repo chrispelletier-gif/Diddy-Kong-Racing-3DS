@@ -662,11 +662,33 @@ void plat_audio_callback_reasons(unsigned int out[5]) {
     }
 }
 
+/*
+ * The sound core checks' verdicts for the race's "chk" cells (plat.h; port_autorun.c record_result calls it just before
+ * it takes the race's checks). Until build 14 plat_audio_callback_line made these reports, and the bench writes that
+ * line after it has taken the checks: Bench 37 run 119's sound core 3D rows read "chk 1 / 0" while the line itself said
+ * "12798 compared, 0 on the wrong core" and, broken on purpose, "1 on the wrong core, WRONG". Once a race: a second
+ * call before the next window (reset 1) reports nothing.
+ */
+static u32 s3dSeenAt, s3dWrongAt;
+static int sCbChecksReported;
+void plat_audio_checks_report(void) {
+    if (!plat_old_3ds() || sCbChecksReported) {
+        return;
+    }
+    sCbChecksReported = 1;
+    if (plat_switch("DKR_NDSP_CORE", 1) == 2 && plat_switch("DKR_NDSP_CORE_CHECK", 0) && sCbOnCore[0] + sCbOnCore[1]) {
+        plat_check_report("sound core", sound_core_wrong(&sCbCounts, &sCbCountsAt));
+    }
+    if (plat_switch("DKR_NDSP_CORE_3D", -1) >= 0 && plat_switch("DKR_NDSP_CORE_3D_CHECK", 0)) {
+        // (No 3D frame's callback seen: nothing was checked, which must not read as a pass.)
+        plat_check_report("sound core 3D", sCb3dSeen == s3dSeenAt || sCb3dWrong != s3dWrongAt);
+    }
+}
+
 /* The per-race line (port_profile.c prof_core_breakdown; reset 1 starts the window): "" when no callback ran. */
 int plat_audio_callback_line(int reset, char *out, int size) {
     static u32 sCore0At, sCore1At, sHandoffsAt, sLateAt, sDroppedAt;
     static unsigned long long sHandoffNsAt;
-    static u32 s3dSeenAt, s3dWrongAt;
     u32 dropped = sDspAvailable ? ndspGetDroppedFrames() : 0;
     u32 core0 = sCbOnCore[0] - sCore0At, core1 = sCbOnCore[1] - sCore1At, handoffs = sCbHandoffs - sHandoffsAt;
     int n = 0;
@@ -676,6 +698,7 @@ int plat_audio_callback_line(int reset, char *out, int size) {
         sCb3dBreakArmed = plat_switch("DKR_NDSP_CORE_3D_CHECK", 0) >= 2;
         s3dSeenAt = sCb3dSeen;
         s3dWrongAt = sCb3dWrong;
+        sCbChecksReported = 0;
         sCore0At = sCbOnCore[0];
         sCore1At = sCbOnCore[1];
         sHandoffsAt = sCbHandoffs;
@@ -706,8 +729,7 @@ int plat_audio_callback_line(int reset, char *out, int size) {
         n += snprintf(out + n, size - n, "; chosen: core 1 idle %u, core 0 idle %u, both busy to core 1 %u, to core 0 %u, "
                       "helper off %u", cb[0], cb[1], cb[2], cb[3], cb[4]);
         if (check && n < size) {
-            int wrong = sound_core_wrong(&sCbCounts, &sCbCountsAt);
-            plat_check_report("sound core", wrong);
+            int wrong = sound_core_wrong(&sCbCounts, &sCbCountsAt); // (reported by plat_audio_checks_report)
             n += snprintf(out + n, size - n, "; sound core check%s: %u chosen, %u misplaced, %s",
                           check >= 2 ? " (broken on purpose)" : "", sCbCounts.chosen - sCbCountsAt.chosen,
                           sCbCounts.misplaced - sCbCountsAt.misplaced, wrong ? "WRONG" : "ok");
@@ -719,8 +741,7 @@ int plat_audio_callback_line(int reset, char *out, int size) {
         n += snprintf(out + n, size - n, "; in 3D frames (DKR_NDSP_CORE_3D %d): %lu callbacks",
                       plat_switch("DKR_NDSP_CORE_3D", -1), (unsigned long) seen);
         if (check && n < size) {
-            // (No 3D frame's callback seen: nothing was checked, which must not read as a pass.)
-            plat_check_report("sound core 3D", seen == 0 ? 1 : (int) wrong);
+            // (plat_audio_checks_report makes the report, with no callback seen as wrong too)
             n += snprintf(out + n, size - n, "; sound core 3D check%s: %lu compared, %lu on the wrong core, %s",
                           check >= 2 ? " (broken on purpose)" : "", (unsigned long) seen, (unsigned long) wrong,
                           wrong || seen == 0 ? "WRONG" : "ok");

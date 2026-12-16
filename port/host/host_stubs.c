@@ -45,6 +45,13 @@ int plat_audio_callback_line(int reset, char *out, int size) {
     return 0;
 }
 
+void plat_audio_checks_report(void) {
+    int mode = plat_switch("DKR_HOST_AUDIO_CHECK", 0);
+    if (mode) {
+        plat_check_report("sound core 3D", mode >= 2);
+    }
+}
+
 void plat_audio_callback_reasons(unsigned int out[5]) {
     int i;
     for (i = 0; i < 5; i++) {

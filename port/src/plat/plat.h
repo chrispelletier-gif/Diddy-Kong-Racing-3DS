@@ -445,6 +445,10 @@ int plat_renderer_syscore_share(void);
 /* P73 (DKR_NDSP_CORE): the sound callback's per-race line (which core ran it, the hand-overs to the system core, the
  * DSP's dropped frames) since the last call with reset 1; "" (0) where there is none (host, no callback). */
 int plat_audio_callback_line(int reset, char *out, int size);
+/* The sound core checks (DKR_NDSP_CORE_CHECK, DKR_NDSP_CORE_3D_CHECK) into the race's checks (plat_check_report), once
+ * a window; called before the race's checks are taken. The host: DKR_HOST_AUDIO_CHECK=1 reports one right, 2 one wrong
+ * (the test that the bench's "chk" cells get it). */
+void plat_audio_checks_report(void);
 /* P75 U3 (DKR_NDSP_CORE 2, DKR_REMOTE_AUTO; proposals/3ds-old3ds-core-balance-u3-plan.md): the four sound callback
  * reasons' counts (core 1 idle, core 0 idle, both busy to core 1, both busy to core 0) and the helper-off fallbacks
  * since the per-race window's start (plat_audio_callback_line with reset 1); zeros where there is none (host). */
