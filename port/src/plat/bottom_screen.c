@@ -2549,6 +2549,47 @@ static void button_span(int i, int count, int *x0, int *x1) {
     *x1 = *x0 + w;
 }
 
+/*
+ * A dry run of a draw: the rows its light ink would cover (dark outline and shadow left out), in *top..*bottom
+ * (both -1 when it drew nothing).
+ */
+#define DRY_ROWS(expr, top, bottom)                                                                                   \
+    do {                                                                                                              \
+        int dTop_ = sClipTop, dEnd_ = sClipEnd, dDry_ = sDryInk, dTrack_ = sTrack;                                    \
+        int dX0_ = sInkX0, dY0_ = sInkY0, dX1_ = sInkX1, dY1_ = sInkY1;                                               \
+        sClipTop = -100000, sClipEnd = 100000, sDryInk = 1;                                                           \
+        sInkX0 = sInkY0 = 99999, sInkX1 = sInkY1 = -99999;                                                            \
+        expr;                                                                                                         \
+        (top) = sInkY1 >= sInkY0 ? sInkY0 : -1, (bottom) = sInkY1 >= sInkY0 ? sInkY1 : -1;                           \
+        sClipTop = dTop_, sClipEnd = dEnd_, sDryInk = dDry_, sTrack = dTrack_;                                        \
+        sInkX0 = dX0_, sInkY0 = dY0_, sInkX1 = dX1_, sInkY1 = dY1_;                                                   \
+    } while (0)
+
+/*
+ * DKR_BS_BTN_MIDDLE (default on): in the classic layout, a button's label (beside its icon or alone) has its capitals'
+ * rows centred on the icon's, which sits in the button's middle: the label used to sit at a fixed row, 2-5 px above
+ * the icon in looks 1 and 2 and 1 px in look 3. Returns the y to draw the label at (y as before when off, or when the
+ * rows can't be measured). An odd difference can't be split: the label then sits half a row up, logged.
+ */
+static int button_label_y(int font, int asIs, const char *label, int y, int cy, int x0, int y0, int x1, int y1) {
+    int lt, lb, it, ib;
+    if (!plat_switch("DKR_BS_BTN_MIDDLE", 1)) {
+        return y;
+    }
+    (void) label; /* its capitals' band ("H"), so a descender (g, p) doesn't lift a word */
+    DRY_ROWS(asIs ? (void) text_clipped_as_is(font, x0, y, "H", WHITE, 0, 100000)
+                  : (void) text_clipped(font, x0, y, "H", WHITE, 0, 100000),
+             lt, lb);
+    DRY_ROWS(draw_icon("Close", 100, cy, WHITE, (Colour){ 0, 0, 0, 255 }), it, ib);
+    if (lt < 0 || it < 0) {
+        return y;
+    }
+    if (((it + ib) - (lt + lb)) & 1) {
+        log_rec('E', x0, y0, x1, y1, 0, "uneven-button-rows");
+    }
+    return y + ((it + ib) - (lt + lb)) / 2;
+}
+
 static void draw_buttons_styled(const char (*buttons)[40], int count) {
     int i;
     int y0 = BS_BUTTONS_Y + 2, y1 = BS_STATUS_Y - 3;
@@ -2625,7 +2666,8 @@ static void draw_buttons_styled(const char (*buttons)[40], int count) {
                     iconW = 0;
                     tx = x0 + (x1 - x0 - w2) / 2;
                 }
-                text_clipped_as_is(FONT_SMALL, tx + iconW, cy - 5, title, dockInk, 0, x1);
+                text_clipped_as_is(FONT_SMALL, tx + iconW, button_label_y(FONT_SMALL, 1, title, cy - 5, cy, x0, y0, x1, y1),
+                                   title, dockInk, 0, x1);
             } else {
                 int iconW = 0;
                 Colour hole = sStyle == 1 ? (Colour){ 40, 100, 235, 255 } : (Colour){ 245, 90, 30, 255 };
@@ -2649,9 +2691,13 @@ static void draw_buttons_styled(const char (*buttons)[40], int count) {
                 if (iconW) {
                     int tx = x0 + (x1 - x0 - w - iconW) / 2;
                     draw_icon(t, tx + 7, cy, ink, hole);
-                    text_clipped(FONT_FUN, tx + iconW, y0 + 5 + sButtonNudge[sStyle], upper, ink, !grey, x1);
+                    text_clipped(FONT_FUN, tx + iconW,
+                                 button_label_y(FONT_FUN, 0, upper, y0 + 5 + sButtonNudge[sStyle], cy, x0, y0, x1, y1),
+                                 upper, ink, !grey, x1);
                 } else {
-                    text_centred(FONT_FUN, x0, x1, y0 + 5 + sButtonNudge[sStyle], upper, ink, !grey);
+                    text_centred(FONT_FUN, x0, x1,
+                                 button_label_y(FONT_FUN, 0, upper, y0 + 5 + sButtonNudge[sStyle], cy, x0, y0, x1, y1),
+                                 upper, ink, !grey);
                 }
                 sNoGap = 0;
             }
