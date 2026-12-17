@@ -217,6 +217,36 @@ def record(exe, rom, out_dir, every=RECORD_EVERY):
         return [j.result() for j in jobs]
 
 
+def failure_details(cmd, env, rec):
+    """Why a replay failed (build 16, CI run 50092165973: adventure.rec "exit 2" with nothing else, as REPLAY_QUIET
+    hides the harness's own reason): the record's size and first bytes, the replay's last lines run again without
+    REPLAY_QUIET, and the end of the host build's log from recording it (record_one's run-NAME/log.txt)."""
+    lines = []
+    try:
+        size = os.path.getsize(rec)
+        with open(rec, "rb") as f:
+            head = f.read(32)
+        lines.append("record: %d bytes, first bytes %s" % (size, head.hex()))
+    except OSError as e:
+        lines.append("record: can't read (%s)" % e)
+    loud = {k: v for k, v in env.items() if k != "REPLAY_QUIET"}
+    try:
+        again = subprocess.run(cmd, env=loud, capture_output=True, text=True, timeout=1800)
+        tail = [l for l in again.stderr.splitlines() if l.strip()][-12:]
+        lines.append("run again without REPLAY_QUIET: exit %d, last lines:" % again.returncode)
+        lines += ["  " + l for l in tail]
+    except subprocess.TimeoutExpired:
+        lines.append("run again without REPLAY_QUIET: timed out")
+    name = os.path.basename(rec)[:-len(".rec")] if rec.endswith(".rec") else ""
+    log = os.path.join(os.path.dirname(rec), "run-" + name, "log.txt")
+    if name and os.path.exists(log):
+        with open(log, errors="replace") as f:
+            tail = [l.rstrip() for l in f if l.strip()][-8:]
+        lines.append("recording log (%s), last lines:" % log)
+        lines += ["  " + l for l in tail]
+    return "\n".join(lines)
+
+
 def replay(exe, rec, env, words=None, state=None, frames=0):
     cmd = [exe, rec] + (["--words", words] if words else []) + (["--state", state] if state else [])
     cmd += ["--frames", str(frames)] if frames else []
@@ -225,7 +255,7 @@ def replay(exe, rec, env, words=None, state=None, frames=0):
     full_env.update(env)
     result = subprocess.run(cmd, env=full_env, capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError("%s %s: exit %d\n%s" % (exe, rec, result.returncode, result.stderr[-2000:]))
+        raise RuntimeError("%s %s: exit %d\n%s" % (exe, rec, result.returncode, failure_details(cmd, full_env, rec)))
     # "frames N draws N words N words/draw X jobs N"
     f = result.stdout.split()
     return {f[i]: float(f[i + 1]) for i in range(0, len(f) - 1, 2)}
