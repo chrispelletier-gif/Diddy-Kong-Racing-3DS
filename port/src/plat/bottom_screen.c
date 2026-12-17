@@ -2605,7 +2605,9 @@ static void draw_buttons_styled(const char (*buttons)[40], int count) {
         const char *label = buttons[i];
         int grey = label[0] == '-', on = label[0] == '+', x0, x1;
         button_span(i, count, &x0, &x1);
-        const char *t = label + (grey || on);
+        /* DKR_BS_BTN_MARKS (default on): the grid's pressed (*) and focus (^) marks are taken off too (the classic
+           bar has no such states), so a marked label keeps its icon instead of reading "*SETTINGS" */
+        const char *t = label + (grey || on || ((label[0] == '*' || label[0] == '^') && plat_switch("DKR_BS_BTN_MARKS", 1)));
         char upper[40];
         Colour ink = grey ? (Colour){ 130, 135, 160, 255 } : WHITE;
         if (grey && label[1] == '\0') {
