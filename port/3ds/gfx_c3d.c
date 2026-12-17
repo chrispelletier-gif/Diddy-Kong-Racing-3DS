@@ -7926,7 +7926,8 @@ static int sVcCount, sVcCap;
 static int sVcFreed;           // sVc[0 .. sVcFreed) done and their linear memory freed
 static int sVcOpen;            // The GPU was found idle and citro3d's queue started: copies can be added to it
 static u32 sVcRunSrc, sVcRunDst, sVcRunSize; // The job being gathered (textures next to each other)
-/* DKR_LOAD_VRAM_STAGE (default on an Old 3DS since Bench 31 run 117, #735, build 13, owner OK 2026-12-16: Whale Bay
+/* DKR_LOAD_VRAM_STAGE (default 0 again since build 14, #742: textures failed to allocate, linear memory exhausted; was
+ * the Old 3DS default from Bench 31 run 117, #735, build 13, owner OK 2026-12-16: Whale Bay
  * load 1.6 -> 1.2 s, hub 1.6 -> 1.3, Jungle Falls 1.6 = 1.6, 0 start hitches, check 0 wrong, K6 reported; run 98: ~2 ms a GPU job however queued, 286 jobs for 298 textures, as their linear
  * copies are never next to each other): textures whose VRAM is next to each other are first copied by the CPU into
  * one staging buffer in linear memory, sent as one job. The buffers are freed after the wait. */
@@ -8043,7 +8044,7 @@ PLAT_COLD static unsigned int vc_queue_all(void) {
     unsigned int copied = 0;
     if (sVcCheck < 0) {
         sVcCheck = plat_switch("DKR_LOAD_VRAM_CHECK", 0);
-        sVcStageOn = plat_switch("DKR_LOAD_VRAM_STAGE", plat_old_3ds()); // Old 3DS default since Bench 31 run 117
+        sVcStageOn = plat_switch("DKR_LOAD_VRAM_STAGE", 0); // Off again: build 14 #742, linear memory ran out (missing textures)
         sVcCpuOn = plat_switch("DKR_LOAD_VRAM_CPU", 0);
 #ifndef DKR_BACKEND_REPLAY
         if (sVcCpuOn > 0) {
