@@ -1165,6 +1165,72 @@ def check_vram(head, rec, out_dir):
     return ok, lines
 
 
+def check_home(head, rec, out_dir):
+    """DKR_HOME_SAFE (plat_3ds.c): the HOME menu asked for in the middle of a load's GPU copies to VRAM (the title
+    screen's scenes load textures at every camera cut). After the n-th copy job no other copy may be handed to the GPU
+    before the renderer stops for it (the frame being drawn may end) (replay stubs: REPLAY_AWAY_AT_COPY); the load then finishes with the same copies, and the copy
+    check still finds every texture right. Broken on purpose (rule K6): DKR_HOME_SAFE=0 must report a job let through.
+    Returns (ok, lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = ["### HOME menu during a load's GPU copies (DKR_HOME_SAFE): Old 3DS, level loads", ""]
+    base = {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "1", "DKR_LOAD_VRAM_EARLY": "1"}
+    runs = {"batched, no HOME": dict(base),
+            "batched, HOME after copy 1": dict(base, REPLAY_AWAY_AT_COPY="1"),
+            "batched, HOME after copy 40": dict(base, REPLAY_AWAY_AT_COPY="40", DKR_LOAD_VRAM_CHECK="1"),
+            "batched, HOME after copy 90": dict(base, REPLAY_AWAY_AT_COPY="90"),
+            "staged, HOME after copy 20": dict(base, DKR_LOAD_VRAM_STAGE="1", REPLAY_AWAY_AT_COPY="20"),
+            "one by one, HOME after copy 5": {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "0",
+                                              "DKR_LOAD_VRAM_EARLY": "0", "REPLAY_AWAY_AT_COPY": "5"},
+            "broken (DKR_HOME_SAFE=0), HOME after copy 40": dict(base, REPLAY_AWAY_AT_COPY="40", DKR_HOME_SAFE="0")}
+    res = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {name: pool.submit(replay, head, rec, env) for name, env in runs.items()}
+        for name, j in jobs.items():
+            try:
+                res[name] = j.result()
+            except RuntimeError as e:
+                lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
+                return False, lines
+    lines.append("| run | GPU copies | renderer stopped | copies let through before it stopped | textures copied | "
+                 "compared | differ | verdict |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    ok = True
+    plain = int(res["batched, no HOME"].get("lv_copies", 0))
+    for name in runs:
+        r = res[name]
+        asked = "home_wrong" in r
+        wrong = int(r.get("home_wrong", 0))
+        broken = name.startswith("broken")
+        if not asked:
+            verdict = "no HOME asked"
+        elif broken:
+            verdict = "reported (as it must)" if wrong else "**NOT reported: the check is blind**"
+            ok = ok and wrong == 1
+        else:
+            verdict = "right" if not wrong else "**WRONG**"
+            ok = ok and wrong == 0 and int(r.get("home_copies", 0)) >= int(r.get("home_asked_after_copy", 1))
+        if asked and not broken and name.startswith(("batched", "staged")):
+            ok = ok and int(r.get("lv_copies", 0)) == plain and int(r.get("lv_wrong", 0)) == 0
+        lines.append("| %s | %d | %s | %d | %d | %d | %d | %s |" % (
+            name, r.get("home_copies", 0), ("yes" if r.get("home_stopped", 0) else "no") if asked else "-",
+            r.get("home_jobs_before_stop", 0), r.get("lv_copies", 0), r.get("lv_checked", 0), r.get("lv_wrong", 0),
+            verdict))
+    lines.append("")
+    if plain == 0:
+        lines.append("**No texture was copied to VRAM in a batch: the record has no loads to ask the HOME menu in.**")
+        ok = False
+    if ok:
+        lines.append("Asked in the middle of a load's copies, the renderer stopped before handing the GPU another copy "
+                     "every time, and the load then copied the same %d textures (compared after a stop: 0 differ). "
+                     "Broken on purpose (DKR_HOME_SAFE=0) reported the copies let through." % plain)
+    return ok, lines
+
+
+def has_home_safe(port_dir):
+    with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
+        return "plat_3ds_away_requested" in f.read()
+
+
 def has_load_vram_batch(port_dir):
     with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
         return "DKR_LOAD_VRAM_BATCH" in f.read()
@@ -1336,6 +1402,13 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--record", help="an Old 3DS levels record made before (else one is made)")
     p.add_argument("--plain", help="a plain levels record made before (else one is made)")
+    p = sub.add_parser("home")
+    p.add_argument("--exe", required=True)
+    p.add_argument("--rom", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", help="a vram record made before (else one is made)")
+    p.add_argument("--every", type=int, default=RECORD_EVERY)
     p = sub.add_parser("vram")
     p.add_argument("--exe", required=True)
     p.add_argument("--rom", required=True)
@@ -1388,6 +1461,11 @@ def main():
         rec = args.record or record_prog(args.exe, args.rom, os.path.join(args.out, "records"))
         plain = args.plain or record_plain(args.exe, args.rom, os.path.join(args.out, "records"))
         ok, lines = check_switch(args.head, rec, plain, args.out)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
+    elif args.cmd == "home":
+        rec = args.record or record_vram(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
+        ok, lines = check_home(args.head, rec, args.out)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
     elif args.cmd == "vram":
@@ -1470,6 +1548,10 @@ def main():
         if has_load_vram_batch(PORT_DIR):
             rec = record_vram(args.exe, args.rom, os.path.join(args.work, "records"), args.every)
             vram_ok, lines = check_vram(head, rec, out)
+            if has_home_safe(PORT_DIR):
+                home_ok, more = check_home(head, rec, out)
+                lines += [""] + more
+                vram_ok = vram_ok and home_ok
             text = "\n".join(lines) + "\n"
             with open(os.path.join(out, "report.md"), "a") as f:
                 f.write("\n" + text)

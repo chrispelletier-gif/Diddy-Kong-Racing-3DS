@@ -859,6 +859,10 @@ done:
         printf("kc_hits %u kc_kept %u kc_live %u kc_declined %u kc_checked %u kc_wrong %u kc_words %u ", k[0], k[1],
                k[2], k[3], k[4], k[5], k[6]);
     }
+    {
+        void replay_away_line(void); // stubs_plat.c: the "home" check
+        replay_away_line();
+    }
     if (gfxb_load_vram_stats != NULL) {
         unsigned int v[5];
         gfxb_load_vram_stats(v);

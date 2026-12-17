@@ -76,6 +76,7 @@ static void apt_hook(APT_HookType hook, void *param) {
         case APTHOOK_ONSUSPEND:
         case APTHOOK_ONSLEEP:
             plat_log("%s: pausing", hook == APTHOOK_ONSLEEP ? "sleep" : "home menu");
+            plat_3ds_home_trace(hook == APTHOOK_ONSLEEP ? "(sleep) saves, then the renderer" : "saves, then the renderer");
             port_si_flush();
             plat_request_game_pause();
             plat_3ds_pause_renderer(1);
@@ -83,13 +84,39 @@ static void apt_hook(APT_HookType hook, void *param) {
             break;
         case APTHOOK_ONRESTORE:
         case APTHOOK_ONWAKEUP:
-            plat_3ds_pause_renderer(0);
+            // DKR_HOME_SAFE (plat_3ds.c): the renderer waits for the main loop, once every hook has run (citro3d's
+            // marks its GPU state to be sent again after ours). 0: released here, as before.
+            if (!plat_3ds_home_safe()) {
+                plat_3ds_pause_renderer(0);
+            }
             dim_3ds_away(0);
+            plat_3ds_home_trace(hook == APTHOOK_ONWAKEUP ? "(sleep) back, citro3d's restore next"
+                                                         : "back, citro3d's restore next");
             break;
         case APTHOOK_ONEXIT:
             port_si_flush();
             dim_3ds_away(1);
             plat_pmu_exit(); // P56: the CPU counters unlocked even if the exit doesn't reach plat_3ds_exit
+            break;
+        default:
+            break;
+    }
+}
+
+/*
+ * DKR_HOME_SAFE (plat_3ds.c): hooked before citro3d (C3D_Init, in port_boot), so libctru calls it after citro3d's
+ * own hook both ways: the step lines then say whether citro3d's wait for the GPU queue (on the way to the HOME menu)
+ * and its restore (on the way back) were passed.
+ */
+static aptHookCookie sAptLastCookie;
+static void apt_hook_last(APT_HookType hook, void *param) {
+    (void) param;
+    switch (hook) {
+        case APTHOOK_ONSUSPEND:
+            plat_3ds_home_trace("citro3d's GPU queue is idle: the GPU and screens go to the HOME menu");
+            break;
+        case APTHOOK_ONRESTORE:
+            plat_3ds_home_trace("citro3d's state restored; sound next, then the renderer");
             break;
         default:
             break;
@@ -333,6 +360,7 @@ int main(int argc, char **argv) {
         gfxInit(GSP_BGR8_OES, GSP_BGR8_OES, env != NULL && atoi(env) != 0);
     }
     gfxSet3D(false);
+    aptHook(&sAptLastCookie, apt_hook_last, NULL); // Before citro3d's (port_boot): runs after it
     hidInit();
     mkdir("sdmc:/3ds", 0777);
     mkdir(plat_data_dir(), 0777);

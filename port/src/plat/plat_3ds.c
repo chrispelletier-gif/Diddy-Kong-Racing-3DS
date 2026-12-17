@@ -327,19 +327,75 @@ int plat_3ds_renderer_should_park(void) {
 }
 
 /*
+ * DKR_HOME_SAFE (default 1 on both consoles; 0 = as build 14). The HOME menu froze the console from the title screen
+ * (build 13, both consoles, #740). Three holes in the way there and back, closed here, in main_3ds.c and in
+ * gfx_c3d.c:
+ *  - Back from the HOME menu, libctru calls the application's hooks newest first: ours (added last, in main) released
+ *    the renderer before citro3d's own hook had marked its GPU state to be sent again. The HOME menu leaves its own
+ *    shaders and registers in the GPU; a frame drawn in that moment (the renderer, above the main thread, woke within
+ *    the millisecond) bound the same program as before, which citro3d then does not send again, and ran on the HOME
+ *    menu's shader code. Now the renderer is released by the main loop, once aptMainLoop has returned: every hook has
+ *    run, citro3d's included, and the DSP is back.
+ *  - A load's GPU copies (the title screen's scenes load textures at every camera cut) went on while the HOME hook
+ *    waited, and the hook gave up after 2 s: they now stop between two copies, with the GPU idle
+ *    (plat_3ds_away_requested, gfx_c3d.c vc_issue_run and the one-by-one copies).
+ *  - A frame's start drew a pending capture or changed the screen mode (GPU work) before its HOME check: the renderer
+ *    now stops first thing in a frame (plat_3ds_away_point).
+ * Each step logs a line and waits for it to reach the SD card (plat_3ds_home_trace), so a freeze's report says where.
+ */
+int plat_3ds_home_safe(void) {
+    static int sEpoch = -1, sOn;
+    if (sEpoch != gPlatSwitchEpoch) {
+        sEpoch = gPlatSwitchEpoch;
+        sOn = plat_switch("DKR_HOME_SAFE", 1) != 0;
+    }
+    return sOn;
+}
+
+int plat_3ds_away_requested(void) {
+    return sAwayPause && !sQuitting && plat_3ds_home_safe();
+}
+
+/* With the GPU idle or finishing work already handed to it (citro3d's own HOME hook waits for that): the HOME menu or
+ * sleep waited out here. Not for a network hold, which keeps stopping at the frame start as before. */
+void plat_3ds_away_point(void) {
+    if (plat_3ds_away_requested()) {
+        plat_3ds_quit_point(PLAT_3DS_PARKED_GPU_IDLE);
+    }
+}
+
+void plat_3ds_home_trace(const char *what) {
+    if (!plat_3ds_home_safe()) {
+        return;
+    }
+    plat_log("home menu: %s", what);
+    plat_log_drain();
+}
+
+/*
  * The HOME menu takes the GPU away while the application is suspended. The renderer kept drawing frames meanwhile,
  * and the GPU hung when the game was resumed. So it waits at the start of a frame, with the GPU idle, until the
  * application is restored.
  */
 void plat_3ds_pause_renderer(int pause) {
     unsigned long long start = plat_time_ns();
+    int was = sAwayPause;
     sAwayPause = pause;
     sPauseRequested = sAwayPause || sNetHold;
     if (!pause) {
+        if (was && plat_3ds_home_safe()) {
+            plat_log("home menu: the renderer goes on");
+        }
         return;
     }
     while (!sRendererPaused && plat_time_ns() - start < 2000000000ULL) {
         svcSleepThread(1000000);
+    }
+    if (!was && plat_3ds_home_safe()) {
+        char line[128];
+        snprintf(line, sizeof(line), "renderer %s after %u ms (%s)", sRendererPaused ? "stopped" : "NOT stopped",
+                 (unsigned) ((plat_time_ns() - start) / 1000000ULL), gPlatGfxStage != NULL ? gPlatGfxStage : "-");
+        plat_3ds_home_trace(line);
     }
 }
 

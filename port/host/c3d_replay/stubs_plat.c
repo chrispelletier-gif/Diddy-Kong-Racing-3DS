@@ -198,8 +198,70 @@ int plat_stereo_once_setting(void) {
 void plat_3ds_quit_point(int parkedState) {
     (void) parkedState;
 }
+
+/*
+ * The replay's "home" check (backend_replay.py home; DKR_HOME_SAFE, plat_3ds.c): REPLAY_AWAY_AT_COPY=n asks for the
+ * HOME menu's pause right after the load's n-th GPU copy, as libctru's hook would while a load copies textures to
+ * VRAM. From then on no copy may be handed to the GPU until the renderer stops for it (plat_3ds_away_point, which
+ * here counts as the HOME menu closing at once); the frame being drawn may end. replay_away_line prints what
+ * happened; "home_wrong 1" if a copy went through first or the renderer never stopped.
+ */
+static int sAwayAt = -2;
+static int sAwayOn, sAwayStopped;
+static unsigned int sAwayCopies, sAwayJobsBefore;
+
+static void away_read(void) {
+    if (sAwayAt == -2) {
+        const char *env = getenv("REPLAY_AWAY_AT_COPY");
+        sAwayAt = env != NULL ? atoi(env) : -1;
+    }
+}
+
+static int sFrameCopies;
+
+/* gfx_c3d.c promote_textures: copies queued in the frame being drawn (which may end before the renderer stops). */
+void replay_frame_copies(int on) {
+    sFrameCopies = on;
+}
+
+/* From the GX job stubs (stubs_ctru.c): copy nonzero for a texture copy. */
+void replay_away_job(int copy) {
+    away_read();
+    if (sAwayOn && copy && !sFrameCopies) {
+        sAwayJobsBefore++; // A load's copy handed to the GPU after the HOME menu asked (the frame being drawn ends)
+    }
+    if (copy && sAwayAt > 0 && ++sAwayCopies == (unsigned int) sAwayAt && !sAwayStopped) {
+        sAwayOn = 1;
+    }
+}
+
 int plat_3ds_renderer_should_park(void) {
-    return 0;
+    return sAwayOn;
+}
+int plat_3ds_home_safe(void) {
+    return plat_switch("DKR_HOME_SAFE", 1) != 0;
+}
+int plat_3ds_away_requested(void) {
+    return sAwayOn && plat_3ds_home_safe();
+}
+void plat_3ds_away_point(void) {
+    if (plat_3ds_away_requested()) {
+        sAwayOn = 0; // Back from the HOME menu at once
+        sAwayStopped = 1;
+    }
+}
+void plat_3ds_home_trace(const char *what) {
+    (void) what;
+}
+
+void replay_away_line(void) {
+    away_read();
+    if (sAwayAt <= 0) {
+        return;
+    }
+    printf("home_asked_after_copy %d home_copies %u home_stopped %d home_jobs_before_stop %u home_wrong %d ", sAwayAt,
+           sAwayCopies, sAwayStopped, sAwayJobsBefore,
+           sAwayCopies >= (unsigned int) sAwayAt && (!sAwayStopped || sAwayJobsBefore > 0));
 }
 
 /* The two-core renderer: on the 3DS the backend runs on its own core (DKR_SPLIT_RENDER, on by default). */

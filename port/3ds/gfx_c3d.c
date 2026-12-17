@@ -473,6 +473,12 @@ static void move_shares(const void *from, void *to) {
  * frame's command list, which already uses the VRAM copy; the frame being drawn now may still read the linear one,
  * which is freed with this frame's other deleted textures.
  */
+#ifdef DKR_BACKEND_REPLAY
+void replay_frame_copies(int on); // The replay's "home" check: these copies are the frame's, not a load's
+#else
+#define replay_frame_copies(on) ((void) 0)
+#endif
+
 static void promote_textures(void) {
     C3DTexture *t;
     int done = 0;
@@ -482,6 +488,7 @@ static void promote_textures(void) {
         // to the queue at once. The textures go to VRAM on a later frame.
         return;
     }
+    replay_frame_copies(1);
     for (t = sTextures; t != NULL && sToVram > 0 && done < PROMOTE_PER_FRAME; t = t->next) {
         u32 total;
         void *vram;
@@ -507,6 +514,7 @@ static void promote_textures(void) {
         defer_delete(old);
         done++;
     }
+    replay_frame_copies(0);
     sPromotedFrame = (unsigned int) done;
     if (done > 0) {
         forget_gpu_state(); // The bound textures' addresses changed.
@@ -5784,6 +5792,9 @@ void gfxb_start_frame(void) {
     }
 #endif
     plat_vfp_frame("renderer backend"); // P60 A2: logs the VFP mode once; DKR_VFP_RUNFAST
+    // DKR_HOME_SAFE (plat_3ds.c): the HOME menu or sleep waited out before anything here touches the GPU (a pending
+    // capture, a screen mode change). Work already handed to the GPU is finished by citro3d's own HOME hook.
+    plat_3ds_away_point();
     // No vblank throttling here: the emulated VI already paces the game.
     capture_pending_frame(); // Outside a frame, so the copy waits for the GPU to finish the previous one.
     apply_screen_mode();
@@ -7960,6 +7971,7 @@ static u32 sVcLinearLow = 0xFFFFFFFFu; // The least linear memory free seen duri
 static int sVcCpuOn = -1;
 static int sVcCheck = -1;      // DKR_LOAD_VRAM_CHECK, read at the load's first copy
 static unsigned int sVcJobs, sVcCopies, sVcEarly, sVcBytes, sVcWaits, sVcLateWaits;
+static unsigned int sVcAwayStops; // DKR_HOME_SAFE: loads stopped between two copies for the HOME menu or sleep
 GfxLoadVram gGfxLoadVram;
 static unsigned int sVcTotals[5]; // Since start-up: copied, jobs, early, compared by the check, differing
 
@@ -8033,6 +8045,8 @@ PLAT_COLD static void vc_job(u32 src, u32 dst, u32 size) {
     sVcJobs++;
 }
 
+PLAT_COLD static int vc_open(unsigned long long waitNs);
+
 /* Hands the gathered job to the GPU queue (waiting for room first when it is full). A run whose textures are next to
  * each other in VRAM only (DKR_LOAD_VRAM_STAGE) is first copied into a staging buffer of its size. */
 PLAT_COLD static void vc_issue_run(void) {
@@ -8041,6 +8055,17 @@ PLAT_COLD static void vc_issue_run(void) {
         return;
     }
     vc_linear_mark();
+    if (sVcOpen && plat_3ds_away_requested()) {
+        // DKR_HOME_SAFE (plat_3ds.c): the HOME menu or sleep, between two copies: those queued are waited for, the
+        // load stops with the GPU idle, and the queue (stopped by citro3d's HOME hook meanwhile) is started again.
+        vc_wait();
+        plat_3ds_away_point();
+        sVcOpen = 0;
+        sVcAwayStops++;
+        if (!vc_open(1000000000ULL)) {
+            plat_log("textures to VRAM: the GPU still busy a second after the HOME menu");
+        }
+    }
     if (sVcCheck == 2 && sVcJobs == 0) {
         // K6: the load's first job is not copied, its VRAM filled with a pattern instead (run 98: left out, the VRAM
         // still held the same texture from the race before, so the check found nothing).
@@ -8215,6 +8240,7 @@ PLAT_COLD static void vc_check(void) {
     int i;
     for (i = sVcFreed; i < sVcCount; i++) {
         const VramCopy *c = &sVc[i];
+        plat_3ds_away_point(); // DKR_HOME_SAFE: between two read-backs (each waited for), the GPU idle
         if (c->total > backSize) {
             linearFree(back);
             backSize = c->total;
@@ -8322,12 +8348,16 @@ PLAT_COLD static void textures_to_vram_batched(unsigned long long start) {
     sVcStagePeak = 0;
     sVcStageRefused = 0;
     sVcLinearLow = 0xFFFFFFFFu;
+    if (sVcAwayStops > 0) {
+        plat_log("textures to VRAM at the load: stopped %u times for the HOME menu or sleep (DKR_HOME_SAFE)",
+                 sVcAwayStops);
+    }
     sVcFreed = sVcCount = 0;
     sVcOpen = 0;
     sVcCheck = -1;
     sVcStageOn = -1;
     sVcCpuOn = -1;
-    sVcJobs = sVcCopies = sVcEarly = sVcBytes = sVcWaits = sVcLateWaits = 0;
+    sVcJobs = sVcCopies = sVcEarly = sVcBytes = sVcWaits = sVcLateWaits = sVcAwayStops = 0;
 }
 
 PLAT_COLD void gfxb_textures_to_vram_now(void) {
@@ -8360,6 +8390,7 @@ PLAT_COLD void gfxb_textures_to_vram_now(void) {
             if (!t->toVram) {
                 continue;
             }
+            plat_3ds_away_point(); // DKR_HOME_SAFE: between two copies (each waited for), the GPU idle
             t->toVram = 0;
             sToVram--;
             total = C3D_TexCalcTotalSize(t->tex.size, t->levels);

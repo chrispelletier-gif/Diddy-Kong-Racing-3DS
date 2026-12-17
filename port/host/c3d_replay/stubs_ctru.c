@@ -198,8 +198,11 @@ static void replay_fill(u32 *start, u32 value, u32 *end, u16 control) {
         p += width;
     }
 }
+void replay_away_job(int copy); // stubs_plat.c: the "home" check
+
 Result GX_MemoryFill(u32 *buf0a, u32 buf0v, u32 *buf0e, u16 control0, u32 *buf1a, u32 buf1v, u32 *buf1e,
                      u16 control1) {
+    replay_away_job(0);
     replay_fill(buf0a, buf0v, buf0e, control0);
     replay_fill(buf1a, buf1v, buf1e, control1);
     replay_gx_job("fill", osConvertVirtToPhys(buf0a), buf0v, osConvertVirtToPhys(buf0e), control0,
@@ -207,10 +210,12 @@ Result GX_MemoryFill(u32 *buf0a, u32 buf0v, u32 *buf0e, u16 control0, u32 *buf1a
     return 0;
 }
 Result GX_DisplayTransfer(u32 *inadr, u32 indim, u32 *outadr, u32 outdim, u32 flags) {
+    replay_away_job(0);
     replay_gx_job("transfer", osConvertVirtToPhys(inadr), indim, osConvertVirtToPhys(outadr), outdim, flags, 0, 0, 0);
     return 0;
 }
 Result GX_TextureCopy(u32 *inadr, u32 indim, u32 *outadr, u32 outdim, u32 size, u32 flags) {
+    replay_away_job(1);
     // Textures moved to VRAM (promote_textures): the copy is made, so later frames read the same texels.
     void *out = outadr;
     if (inadr != NULL && out != NULL && size > 0) {
