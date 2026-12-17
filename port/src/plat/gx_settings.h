@@ -41,7 +41,8 @@ void gx_refresh(void);
 /* Counts up whenever a value changed (gx_refresh), for code that keeps something made from them. */
 unsigned int gx_epoch(void);
 
-/* The settings rows (bottom screen Upgrades page): none on an Old 3DS. */
+/* The settings rows (bottom screen Upgrades page): none on an Old 3DS. i is the row on the page, which since 0.4
+ * holds only the upgrades proven on a console (DKR_GX_MENU_TRIM, gx_settings.c), not the GX_ number. */
 int gx_option_count(void);
 const char *gx_option_label(int i);
 void gx_option_value(int i, char *out, int size);

@@ -447,54 +447,30 @@ static const BenchSwitch sSwitchesNew3dsBatches[] = {
     // what asks most (extra draws; the two new blends; the last picture read back by the CPU and uploaded as a
     // texture every frame), so a console that stops says which step did it by the row it stopped in. Judge the looks
     // by eye and the cost by each row's GPU time and frames at 60 against the usual lap.
-    { "world textures 2x", { "GX_UPSCALE" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "world textures 4x", { "GX_UPSCALE" }, 0, 2, 1, 1, BATCH_N3DS_GX },
-    { "HUD textures 2x", { "GX_UPSCALE_HUD" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "smooth sky", { "GX_HD_SKY" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "soft shadows", { "GX_SOFT_SHADOWS" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "sharpness: sharper", { "GX_SHARPNESS" }, 0, 2, 1, 1, BATCH_N3DS_GX },
-    { "kart detail: highest", { "GX_KART_DETAIL" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "draw distance: far", { "GX_DRAW_DIST" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "drifting clouds", { "GX_CLOUDS" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     // Shader water (DKR_GX_WATER2, 2026-12-14): the water lit per pixel by the GPU (a program switch and fragment
     // lighting). Its cost: the row's GPU time against the usual lap; then the same in 3D (each eye drawn). (The
     // sparkle and ripple rows went with those layers, 2026-12-14.)
     { "shader water (lit waves, sun glints)", { "GX_WATER2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "shader water in 3D", { "GX_WATER2", "DKR_STEREO3D" }, 0, 2, 1, 1, BATCH_N3DS_GX },
-    { "cinematic look (two new blends)", { "GX_CINEMATIC" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "bloom: soft (picture read back)", { "GX_BLOOM" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "bloom: strong", { "GX_BLOOM" }, 0, 2, 1, 1, BATCH_N3DS_GX },
-    { "boost blur (picture as a texture)", { "GX_BOOST_BLUR" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "reflections: subtle", { "GX_REFLECT" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "reflections: strong", { "GX_REFLECT" }, 0, 2, 1, 1, BATCH_N3DS_GX },
     // The two big ones (P92, 2026-12-14, gfx/gx_big.inc): sun shadows (the level's own shadows from a picture worked
     // out at the load, the karts' and trees' from their outlines) and mirror water (the scene drawn a second time,
     // upside down, where the water is: two blends that read the picture's own alpha). Each alone for a lap, in 3D,
     // mirror water with shader water under it, both together; then a full race each for its cost (GPU time and
     // frames at 60 against the usual race, which is a full one because of these two); then both self-checks and
     // each one's K6 break. A stop's marker on the SD card (sunshadow.txt, mirror.txt) names which of the two it was.
+    // 0.4 (2026-12-17, owner: graphics move to 0.5): the Picture page shows only the upgrades proven on a console
+    // (Sharpness, Shader water, Sun shadows; DKR_GX_MENU_TRIM, gx_settings.c), and this batch races only those. The
+    // other upgrades' rows (textures, sky, clouds, kart detail, draw distance, cinematic, bloom, boost blur,
+    // reflections, mirror water, every upgrade at once and their checks) left with their rows; CI's "Graphics
+    // upgrades self-checks" still runs their checks on the PC. Bring the rows back with the upgrades in 0.5.
     { "sun shadows", { "GX_SUN_SHADOWS" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "sun shadows in 3D", { "GX_SUN_SHADOWS", "DKR_STEREO3D" }, 0, 2, 1, 1, BATCH_N3DS_GX },
-    { "mirror water", { "GX_MIRROR" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "mirror water over shader water", { "GX_MIRROR", "GX_WATER2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "mirror water in 3D", { "GX_MIRROR", "DKR_STEREO3D" }, 0, 2, 1, 1, BATCH_N3DS_GX },
-    { "sun shadows and mirror water", { "GX_SUN_SHADOWS", "GX_MIRROR" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "sun shadows, full race (speed)", { "GX_SUN_SHADOWS" }, 0, 1, 1, 0, BATCH_N3DS_GX },
-    { "mirror water, full race (speed)", { "GX_MIRROR" }, 0, 1, 1, 0, BATCH_N3DS_GX },
-    { "sun shadows and mirror water self-checks (chk: 0 wrong)",
-      { "GX_SUN_SHADOWS", "GX_MIRROR", "DKR_GX_SUN_SHADOWS_CHECK=1", "DKR_GX_MIRROR_CHECK=1" }, 0, 1, 1, 1,
+    { "sun shadows self-check (chk: 0 wrong)", { "GX_SUN_SHADOWS", "DKR_GX_SUN_SHADOWS_CHECK=1" }, 0, 1, 1, 1,
       BATCH_N3DS_GX },
     { "sun shadow check broken on purpose (K6)", { "GX_SUN_SHADOWS", "DKR_GX_SUN_SHADOWS_CHECK=2" }, 0, 1, 1, 1,
       BATCH_N3DS_GX },
-    { "mirror water check broken on purpose (K6)", { "GX_MIRROR", "DKR_GX_MIRROR_CHECK=2" }, 0, 1, 1, 1,
-      BATCH_N3DS_GX },
-    // (Every upgrade: mirror water takes the place of the reflections, so the self-check row turns it off to
-    // measure those: GX_ALL 1 is every upgrade but mirror water, GX_ALL 2 every one, gx_settings.c.)
-    { "every upgrade at once", { "GX_ALL" }, 0, 2, 1, 1, BATCH_N3DS_GX },
-    { "every upgrade, self-checks (chk: 0 wrong)",
-      { "GX_ALL", "DKR_GX_TEX_CHECK=1", "DKR_GX_FX_CHECK=1" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "texture check broken on purpose (K6)", { "GX_ALL", "DKR_GX_TEX_CHECK=2" }, 0, 1, 1, 1, BATCH_N3DS_GX },
-    { "reflection check broken on purpose (K6)", { "GX_REFLECT", "DKR_GX_FX_CHECK=2" }, 0, 2, 1, 1, BATCH_N3DS_GX },
     { "shader water self-check (chk: 0 wrong)", { "GX_WATER2", "DKR_GX_WATER2_CHECK=1" }, 0, 1, 1, 1, BATCH_N3DS_GX },
     { "shader water check broken on purpose (K6)", { "GX_WATER2", "DKR_GX_WATER2_CHECK=2" }, 0, 1, 1, 1,
       BATCH_N3DS_GX },
