@@ -478,6 +478,7 @@ jobs:
             (cd "$d" && DKR_DATA_DIR=. DKR_HOST_OLD3DS=1 DKR_KART_KIT_CHECK=$c DKR_AUTORUN_QUICK=1 \
               DKR_AUTORUN_QUICK_TRACKS=8 DKR_FRAMES=1500 "$GITHUB_WORKSPACE/port/build/host/dkr" > log.txt 2>&1) || true
             grep -a "kart kit (DKR_KART_KIT\|kart kit check: " "$d/log.txt" | tail -2 | tee "$d/kit.txt"
+            grep -a "kart kit check: a kart's slot" "$d/log.txt" | head -5 || true
           done
           grep -Eq "kart kit \(DKR_KART_KIT 3\): [1-9][0-9]* karts drawn by the kit .* \(0 kit off," "$RUNNER_TEMP/kit-0/kit.txt" || { echo "::error::With the Old 3DS defaults the renderer did not draw the karts by the kart kit (DKR_KART_KIT default split between the game and the renderer?)."; exit 1; }
           grep -Eq "kart kit check: [1-9][0-9]* karts compared, 0 wrong" "$RUNNER_TEMP/kit-1/kit.txt" || { echo "::error::The kart kit check compared nothing or found a slot that differs from the old way."; exit 1; }
