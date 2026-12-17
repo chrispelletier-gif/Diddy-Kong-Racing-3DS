@@ -368,7 +368,12 @@ controls) work there, as do these renderer switches:
   turns the kit on) compares every kit kart's slot with corners made the old way and the plan's lists with the tables
   (chk "kart kit"); with `DKR_KART_KIT=3` it also runs each skipped shade and compares the colours (chk "kart kit
   shade"). `=2` (rule K6) draws one changed kart a race from its old slot (must report 1 wrong); `=3` takes one shade
-  with changed inputs as a skip a race (must report "kart kit shade" wrong). Test run > Bench 24: kart kit.
+  with changed inputs as a skip a race (must report "kart kit shade" wrong). `DKR_KIT_CHECK_LATE` (test builds,
+  default 1): a kart whose corners differ while the game is shading its buffer in place, or has stamped it since the
+  walk read the stamp, is left out of the check and counted apart ("n left out"): the check reads the game's buffer
+  a second time, and a late walk (a race's first frames) can meet the next update there; the slot is written again
+  at the next walk. `=0` counts it as wrong, as before. `DKR_KART_KIT_CHECK=4` (rule K6) acts such a write out once a
+  race: 1 left out with the rule on, 1 wrong with it off. Test run > Bench 24: kart kit.
 - `DKR_SPLIT_LINES=1` (roadmap P66, off by default: the two-core renderer's queue hands its head to the backend every
   `DKR_SPLIT_PUBLISH_KB` (default 2; 0 = every record, as before) instead of after every record, the walk reads the
   backend's tail only when its copy says the queue is short of room, and the backend reads the head only when it has

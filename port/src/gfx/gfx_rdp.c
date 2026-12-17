@@ -3461,7 +3461,9 @@ static u32 sKartStampBreakEpoch = ~0u; // DKR_KART_STAMP_CHECK 2 breaks once a r
 static void kart_stamp_log(void);
 static void kart_res_drop_all(void);
 static s32 sKartKit;           // DKR_KART_KIT (P77): racers' opaque passes as one record, drawn from kept slots
-static s32 sKartKitCheck;      // DKR_KART_KIT_CHECK (test builds): 1 the check, 2 broken on purpose (K6), 3 K5's break
+static s32 sKartKitCheck;      // DKR_KART_KIT_CHECK (test builds): 1 the check, 2 broken on purpose (K6), 3 K5's break,
+                               // 4 a game write acted out during a compare (K6 for DKR_KIT_CHECK_LATE)
+static s32 sKitCheckLate = 1;  // DKR_KIT_CHECK_LATE (test builds): a kart shaded during its compare is left out
 static s32 sKitFast;           // DKR_KIT_FAST (P91): bit 0 the slot's box in registers, bit 1 the batches' look kept
 static s32 sKitFastCheck;      // DKR_KIT_FAST_CHECK (test builds): 1 both against the old way, 2 broken on purpose (K6)
 // P91: what a kit plan's kept look must hear of. A batch's tables changed or its triangles reported changed by the game
@@ -3705,6 +3707,7 @@ static COLD void read_switches_now(void) {
     if (sKartKitCheck != 0 && sKartKit == 0) {
         sKartKit = sKartKitCheck == 3 ? 3 : 1;
     }
+    sKitCheckLate = plat_switch("DKR_KIT_CHECK_LATE", 1); // 0: counted as wrong, as before (kit_check)
 #endif
     // P84 s7 #2: a kit kart's draws handed to the backend as one call, whose command words the 3DS backend keeps and
     // copies the next time (gpu_kart_chunk.inc). Old 3DS default since Bench 30 run 97 (C + P, fit on racer triangles:

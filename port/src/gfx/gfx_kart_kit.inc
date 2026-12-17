@@ -30,6 +30,9 @@
  * DKR_KART_KIT_CHECK (test builds, rule K6): every kit kart's slot is compared with its corners made the old way from
  * the game's vertices, and the plan's lists with the tables ("kart kit" check). =2 is broken on purpose: once a race, a
  * changed kart is drawn from its old slot without the write, which the compare must report.
+ * DKR_KIT_CHECK_LATE (test builds, default 1): a kart whose corners differ while the game is shading its buffer, or has
+ * stamped it since the walk read the stamp, is left out and counted apart (kit_check). 0 counts it as wrong, as before.
+ * DKR_KART_KIT_CHECK=4 (rule K6) acts such a write out once a race: left out with the rule on, wrong with it off.
  */
 _Static_assert(NATIVE_KIT_PLANS == 24 && PORT_KART_MAX_BATCHES <= 64, "sKitDirty: a u64 a plan");
 #define KIT_PLANS 24 // (8 a race on the host: one a racer model and start; taken from the heap with the kit on)
@@ -130,6 +133,7 @@ enum {
     KIT_BAND,    // ... past the guard band
     KIT_BAD,     // Records that don't add up (left out)
     KIT_PLANS_MADE, KIT_UV, KIT_LAYOUT, KIT_CHECKS, KIT_WRONG,
+    KIT_LATE,        // DKR_KIT_CHECK_LATE: karts left out of the check (the game wrote their buffer during the compare)
     KIT_PAGED,       // P86: karts drawn with a page
     KIT_PAGE_DRAWS,  // ... their draws from the page
     KIT_PAGE_OWN,    // ... and their other draws (batches the page doesn't hold)
@@ -151,6 +155,7 @@ static u32 sKitPoolUsed, sKitLevel = ~0u, sKitFrame, sKitFrameOf = ~0u;
 static u32 sKitBreakCount;
 static u32 sKitBoxBreak; // DKR_KIT_FAST_CHECK 2: one fast box in KIT_BREAK_EVERY wrong on purpose
 static u32 sKitShown;
+static u32 sKitActEpoch = ~0u; // DKR_KART_KIT_CHECK 4 acts a game write out once a race (plat_checks_epoch)
 static u16 sKitSrc[KIT_MAX_CORNERS];
 static u32 sKitUv[KIT_MAX_CORNERS];
 static u8 sKitLoad[KIT_MAX_CORNERS];
@@ -760,19 +765,44 @@ static void kit_write(const KitPlan *p, const Vertex *vtx, GfxModelVertex *out, 
 
 /*
  * DKR_KART_KIT_CHECK (rule K6): the slot drawn (its memory as the GPU reads it) against the corners made the old way
- * from the game's vertices, and the plan's lists against the batches' tables. A kart whose buffer the game has written
- * (and stamped) again since its record is left out: the walk reads the newer vertices, the slot was made from the
- * record's. TRUE when compared.
+ * from the game's vertices, and the plan's lists against the batches' tables.
+ * The compare reads the game's buffer a second time, after the slot's copy (or, for a slot kept, after the walk read
+ * its stamp). The game's next update can shade that buffer in place in between when the walk runs late (a race's first
+ * frames, a loaded PC): the slot then holds what the walk read and the buffer something newer, which is not a slot
+ * gone wrong (the next walk sees the new stamp and writes the slot again; the old way reads the buffer once too). So
+ * a kart whose corners differ while the game is in that update (port_kit_writing) or whose stamp has moved since the
+ * walk read it (stamp) is left out and counted apart (DKR_KIT_CHECK_LATE; found as "2 wrong" in a CI run, 2026-12-17).
+ * The order matters: the update marks the instance, writes, stamps, unmarks; here the mark is read before the stamp.
  */
-static NOINLINE COLD void kit_check(const KitPlan *p, KitSlot *s, const Vertex *vtx, s32 broken) {
+static NOINLINE COLD void kit_check(const KitPlan *p, KitSlot *s, const Vertex *vtx, s32 broken, const void *inst,
+                                    u32 stamp) {
     const GfxModelVertex *got = gfxb_mesh_vertices(s->mesh);
     const u32 *uvs = p->pageOn ? p->puv : p->uv;
-    s32 i, c, wrong = FALSE;
+    s32 i, c, wrong = FALSE, act = FALSE;
+    if (sKartKitCheck == 4 && !broken && stamp != 0 && sKitActEpoch != plat_checks_epoch()) {
+        // Rule K6 for the rule below, once a race: the game's shade of this buffer acted out before the compare
+        sKitActEpoch = plat_checks_epoch();
+        act = TRUE;
+        port_kit_write_act(inst, vtx, p->src[0], TRUE);
+    }
     for (c = 0; c < (s32) p->numCorners; c++) {
         GfxModelVertex ref;
         native_gpu_corner(&ref, &vtx[p->src[c]], uvs[c]);
         ref.one = p->load[c];
         wrong |= __builtin_memcmp(&ref, &got[c], sizeof(ref)) != 0;
+    }
+    if (wrong && sKitCheckLate) {
+        s32 writing = port_kit_writing() == inst; // (before the stamp: an update that ends in between has stamped)
+        if (writing || port_kart_stamp_now(inst, vtx) != stamp) {
+            if (act) {
+                port_kit_write_act(inst, vtx, p->src[0], FALSE);
+            }
+            sKitStats[KIT_LATE]++;
+            return;
+        }
+    }
+    if (act) {
+        port_kit_write_act(inst, vtx, p->src[0], FALSE);
     }
     for (i = 0; i < p->numBatches; i++) {
         const KitBatch *b = &p->batch[i];
@@ -801,7 +831,9 @@ static NOINLINE COLD void kit_check(const KitPlan *p, KitSlot *s, const Vertex *
     if (wrong && sKitShown < 5) {
         sKitShown++;
         plat_log("kart kit check: a kart's slot (%d corners, %d parts) differs from its corners made the old way%s",
-                 (int) p->numCorners, (int) p->numParts, broken ? " (broken on purpose, DKR_KART_KIT_CHECK=2)" : "");
+                 (int) p->numCorners, (int) p->numParts,
+                 broken ? " (broken on purpose, DKR_KART_KIT_CHECK=2)"
+                        : act ? " (a game write acted out, DKR_KART_KIT_CHECK=4 with DKR_KIT_CHECK_LATE=0)" : "");
     }
 }
 
@@ -1729,7 +1761,7 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
         return whyRoom ? KIT_SLOT : KIT_BUSY;
     }
     if (UNLIKELY(sKartKitCheck)) {
-        kit_check(p, s, vtx, broken);
+        kit_check(p, s, vtx, broken, inst, stamp);
     }
     if (UNLIKELY(sKartPageCheck) && pageOn && !broken) {
         kit_page_check(p, s, ids);
@@ -2165,8 +2197,10 @@ static COLD void kit_log(void) {
         }
     }
     if (sKartKitCheck) {
-        plat_log("kart kit check: %u karts compared, %u wrong%s", (unsigned) sKitStats[KIT_CHECKS],
-                 (unsigned) sKitStats[KIT_WRONG], sKartKitCheck == 2 ? " (broken on purpose)" : "");
+        plat_log("kart kit check: %u karts compared, %u wrong%s; %u left out (the game wrote their vertices during the "
+                 "compare)%s", (unsigned) sKitStats[KIT_CHECKS], (unsigned) sKitStats[KIT_WRONG],
+                 sKartKitCheck == 2 ? " (broken on purpose)" : "", (unsigned) sKitStats[KIT_LATE],
+                 sKartKitCheck == 4 ? " (a write acted out on purpose)" : "");
     }
     __builtin_memset(sKitStats, 0, sizeof(sKitStats));
 }

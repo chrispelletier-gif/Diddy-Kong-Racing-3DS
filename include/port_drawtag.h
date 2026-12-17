@@ -379,6 +379,13 @@ int port_kart_kit_describe(const void *model, int startIndex, int count, int ove
 void port_kit_shade_begin(const struct Object *obj, const struct ModelInstance *inst, int racer, int animated,
                           int shadeRuns);
 int port_kit_shade_end(void);
+/* DKR_KART_KIT_CHECK's game side (test builds, DKR_KIT_CHECK_LATE): the racer instance whose buffer an update is
+ * shading in place right now (from port_kit_shade_begin until its stamp is bumped or the update wrote nothing), else
+ * NULL. The renderer's check asks after a compare that differed; see kit_check. */
+const void *port_kit_writing(void);
+/* DKR_KART_KIT_CHECK 4 (rule K6), the renderer's thread: a game write of the buffer acted out. on: vertex's red
+ * changed and the buffer's stamp bumped, as an update's shade would; off: the red put back (the stamp stays). */
+void port_kit_write_act(const void *instance, const void *vtx, int vertex, int on);
 /* DKR_NATIVE_LEFTOVERS (needs native draws): the menus' and HUD's sprite frames and the pulsing-light track batches are
  * draw records instead of display lists. */
 int port_native_leftovers(void);

@@ -289,9 +289,52 @@ static unsigned int kart_stamp_bits_of(u32 count) {
     return (count % ((1u << PORT_KART_STAMP_BITS) - 1) + 1) << PORT_KART_STAMP_SHIFT;
 }
 
+/*
+ * DKR_KART_KIT_CHECK's game side (test builds; DKR_KIT_CHECK_LATE in gfx_kart_kit.inc). A racer's shade writes the
+ * buffer in place when the update isn't animated, and the renderer may still be walking the frame before, which draws
+ * from that buffer (a slow walk: a race's first frames). The kit's check reads the buffer a second time after the
+ * slot's copy, so a shade between the two reads as a slot that differs (CI: "2 wrong" once in some runs, 2026-12-17).
+ * The instance being shaded is kept here from port_kit_shade_begin until its stamp is bumped (or the update wrote
+ * nothing), so the check can tell such a kart from a slot that is wrong. Stored only with the check on.
+ */
+static const void *sKitWriting;
+
+const void *port_kit_writing(void) {
+    return __atomic_load_n(&sKitWriting, __ATOMIC_SEQ_CST);
+}
+
+static inline void kit_writing_set(const void *inst) {
+    if (PLAT_DEBUG_TOOLS && __builtin_expect(sKartKitCheck != 0, 0)) {
+        __atomic_store_n(&sKitWriting, inst, __ATOMIC_SEQ_CST);
+    }
+}
+
+void port_kit_write_act(const void *instance, const void *vtx, int vertex, int on) {
+    ModelInstance *inst = (ModelInstance *) instance;
+    Vertex *v = &((Vertex *) vtx)[vertex];
+    static u8 sActRed;
+    if (!PLAT_DEBUG_TOOLS || inst == NULL) {
+        return;
+    }
+    if (!on) {
+        if (v->r == (u8) (sActRed ^ 0x80)) {
+            v->r = sActRed; // (unless the game has shaded it since)
+        }
+        return;
+    }
+    __atomic_store_n(&sKitWriting, inst, __ATOMIC_SEQ_CST);
+    sActRed = v->r;
+    v->r = (u8) (sActRed ^ 0x80);
+    if (vtx == inst->vertices[0] || vtx == inst->vertices[1]) {
+        inst->portVertStamp[vtx == inst->vertices[1]]++;
+    }
+    __atomic_store_n(&sKitWriting, NULL, __ATOMIC_SEQ_CST);
+}
+
 void port_kart_stamp_bump(ModelInstance *inst, int racer) {
     u32 t = (u32) inst->animationTaskNum & 1;
     inst->portVertStamp[t]++;
+    kit_writing_set(NULL); // (the write the check may have read across is stamped now)
     if (PLAT_DEBUG_TOOLS && __builtin_expect(sKartStampCheckGame != 0, 0) && racer &&
         inst->modelType != MODELTYPE_BASIC) {
         const Vertex *start = inst->vertices[t];
@@ -428,6 +471,9 @@ void port_kit_shade_begin(const Object *obj, const ModelInstance *inst, int race
     sK5.animated = animated != 0;
     sK5.shadeRuns = shadeRuns != 0;
     sK5.hooked = sK5.skipped = sK5.verify = sK5.broken = FALSE;
+    if (racer) {
+        kit_writing_set(inst); // (until port_kart_stamp_bump, or port_kit_shade_end when nothing is stamped)
+    }
 }
 
 static ShadeMemo *shade_memo(const Object *obj, s32 make) {
@@ -535,6 +581,9 @@ int port_kit_shade_end(void) {
                      (unsigned) sK5Stats[2], (unsigned) sK5Stats[3]);
         }
         sK5.on = FALSE; // (the routines are called elsewhere too: only this update's are hooked)
+        if (!bump) {
+            kit_writing_set(NULL); // (a skip the check made anyway wrote the bytes the buffer held)
+        }
         return bump;
     }
 }
