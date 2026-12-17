@@ -15,6 +15,7 @@
 #include "replay.h"
 
 volatile unsigned int gPlatCounters[PLAT_COUNTER_COUNT];
+volatile int gPortTexLateRun; // port_autorun.c (the replay sets DKR_TEX_LATE_CHECK itself)
 const char *volatile gPlatGfxStage;
 volatile int gPlatSnapshotRequested;
 volatile int gPlatSnapshotSaved;

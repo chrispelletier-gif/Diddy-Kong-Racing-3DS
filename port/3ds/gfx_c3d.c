@@ -415,6 +415,18 @@ static void fe_store(const void *data, u32 size) {
 #define PROMOTE_PER_FRAME 16
 static void forget_gpu_state(void);
 static void defer_delete(C3DTexture *t);
+#if PLAT_DEBUG_TOOLS
+/* DKR_TEX_LATE_CHECK (gpu_late_check.inc) */
+static void late_forget(const GfxTexture *tex);
+static void late_note_upload(GfxTexture *tex, C3DTexture *t);
+static void late_frame_start(void);
+static void late_slot_drawn(int slot);
+#else
+#define late_forget(tex) ((void) 0)
+#define late_note_upload(tex, t) ((void) 0)
+#define late_frame_start() ((void) 0)
+#define late_slot_drawn(slot) ((void) 0)
+#endif
 
 static int in_vram(const void *data) {
     return (u32) data >= OS_VRAM_VADDR && (u32) data < OS_VRAM_VADDR + OS_VRAM_SIZE;
@@ -4255,6 +4267,7 @@ static void process_pending_frees(FrameSlot *slot) {
     }
     slot->numMeshFrees = 0;
     kit_frame_drawn(slot);
+    late_slot_drawn((int) (slot - sSlots));
 }
 
 static int overlap_setting(void) {
@@ -5867,6 +5880,7 @@ void gfxb_start_frame(void) {
     set_frame_band();
     fpart(GFXB_FPART_SETUP);
     promote_textures();
+    late_frame_start(); // DKR_TEX_LATE_CHECK: its reads go in the GPU queue beside promote_textures' copies
     fpart(GFXB_FPART_PROMOTE);
     forget_gpu_state();
     // The switch bench sets these itself (BENCH_*), so the player's settings don't change what it measures.
@@ -6800,6 +6814,7 @@ void gfxb_texture_upload(GfxTexture *tex) {
         t->toVram = 1; // Copied over by promote_textures.
         sToVram++;
     }
+    late_note_upload(tex, t);
     forget_gpu_state();
 }
 
@@ -6852,8 +6867,11 @@ void gfxb_texture_free(GfxTexture *tex) {
         return;
     }
     tex->backendData = NULL;
+    late_forget(tex);
     defer_delete(t);
 }
+
+#include "gpu_late_check.inc" // DKR_TEX_LATE_CHECK
 
 /* The GPU may still be drawing with the texture, and this frame may have used it: deletes it once the GPU has drawn
  * this frame (process_pending_frees). */

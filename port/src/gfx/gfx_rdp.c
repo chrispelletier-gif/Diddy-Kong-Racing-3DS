@@ -1291,6 +1291,14 @@ static NOINLINE COLD void texpack_replace(TexCacheEntry *e, const TmemLoad *load
     e->hdBytes = bytes;
 }
 
+#if PLAT_DEBUG_TOOLS
+static void decode_late_note(const TexCacheEntry *e, const TmemLoad *load, const Tile *tile, const u8 *tlut);
+static void decode_late_frame(void); // DKR_TEX_LATE_CHECK, the walk's half (below find_texture)
+#else
+#define decode_late_note(e, load, tile, tlut) ((void) 0)
+#define decode_late_frame() ((void) 0)
+#endif
+
 /*
  * Decodes a tile's texture into a cache entry (freeing what it held) and uploads it, or returns NULL when there is no
  * memory for it. Out of line, and with the backend's upload inlined into it rather than into find_texture: a lookup
@@ -1377,8 +1385,125 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
         // Only the decodes that interrupt a frame: these are the hitches.
         prof_count(PROF_TEXTURE_UPLOADS, 1);
     }
+    decode_late_note(e, load, tile, tlut);
     return e;
 }
+
+#if PLAT_DEBUG_TOOLS
+/*
+ * DKR_TEX_LATE_CHECK, the walk's half (the backend's is 3ds/gpu_late_check.inc; 2026-12-17, the FINAL LAP and "1st"
+ * text): a cache entry decoded is decoded again from the game's texels 2 and 30 frames later, after the frame's frees
+ * (prewarm_textures), and compared with the pixels the entry holds. A difference read twice in a row while the entry is
+ * still the same texture (used, its generation and hash unchanged: a free the game made would have retired it) is
+ * "texture late decode" wrong: the cache draws pixels the game's memory no longer holds. DKR_TEX_LATE_CHECK=2 (K6)
+ * changes a texel of the first entry noted, which the check must report. One decode in DKR_TEX_LATE_EVERY is noted.
+ */
+#define DLATE_MAX 32
+typedef struct DecodeLate {
+    TmemLoad load;
+    Tile tile;
+    const u8 *tlut;
+    u32 hash;
+    int due, upFrame;
+    u16 entry, width, height;
+    u8 gen, reads, suspect, broken;
+} DecodeLate;
+static DecodeLate sDLate[DLATE_MAX];
+static s32 sDLateCount, sDLateMode, sDLateBroke;
+static u32 sDLateNoted, sDLateChecked, sDLateWrong, sDLateLogged, sDLateLogFrame;
+extern volatile int gPortTexLateRun;
+
+static void decode_late_note(const TexCacheEntry *e, const TmemLoad *load, const Tile *tile, const u8 *tlut) {
+    DecodeLate *d;
+    s32 every;
+    if (sDLateMode == 0 || sDLateCount == DLATE_MAX || sTexPackOn || sGxTexOn) {
+        return;
+    }
+    every = plat_switch("DKR_TEX_LATE_EVERY", gPortTexLateRun ? 8 : 1);
+    if (every > 1 && (sDLateNoted++ % (u32) every) != 0) {
+        return;
+    }
+    d = &sDLate[sDLateCount++];
+    d->load = *load;
+    d->tile = *tile;
+    d->tlut = tlut;
+    d->hash = e->hash;
+    d->entry = (u16) (e - sTexCache);
+    d->gen = e->gen;
+    d->width = e->width;
+    d->height = e->height;
+    d->upFrame = sFrameCount;
+    d->due = sFrameCount + 2;
+    d->reads = d->suspect = 0;
+    d->broken = sDLateMode == 2 && !sDLateBroke;
+    sDLateBroke |= d->broken;
+}
+
+/* Frame set-up, after the frees (prewarm_textures). */
+static COLD NOINLINE void decode_late_frame(void) {
+    s32 i, compared = 0, wrong = 0;
+    sDLateMode = plat_switch("DKR_TEX_LATE_CHECK", gPortTexLateRun ? 1 : 0);
+    if (sDLateMode == 0) {
+        sDLateCount = 0;
+        sDLateBroke = 0;
+        return;
+    }
+    for (i = sDLateCount - 1; i >= 0; i--) {
+        DecodeLate *d = &sDLate[i];
+        const TexCacheEntry *e = &sTexCache[d->entry];
+        u32 *pixels;
+        s32 differ;
+        if (sFrameCount < d->due) {
+            continue;
+        }
+        if (!e->used || e->gen != d->gen || e->hash != d->hash || e->tex.pixels == NULL) {
+            sDLate[i] = sDLate[--sDLateCount]; // Freed, retired or replaced: nothing to compare
+            continue;
+        }
+        pixels = plat_malloc((u32) d->width * d->height * 4);
+        if (pixels == NULL) {
+            continue;
+        }
+        decode_texture(pixels, &d->load, &d->tile, d->width, d->height, d->tlut);
+        if (d->broken) {
+            pixels[0] ^= 0x00FF00FFu; // K6
+        }
+        differ = __builtin_memcmp(pixels, e->tex.pixels, (u32) d->width * d->height * 4) != 0;
+        plat_free(pixels);
+        if (differ && !d->suspect) {
+            d->suspect = 1; // Read again next frame: a free on its way would retire the entry by then
+            d->due = sFrameCount + 1;
+            continue;
+        }
+        compared++;
+        sDLateChecked++;
+        if (differ) {
+            wrong++;
+            sDLateWrong++;
+            if (sDLateLogged++ < 16) {
+                plat_log("texture late decode%s: entry %d (%ux%u at %p) %d frames after its decode no longer matches "
+                         "the game's texels",
+                         d->broken ? " (broken on purpose)" : "", (int) d->entry, (unsigned) d->width,
+                         (unsigned) d->height, (const void *) d->load.addr, (int) (sFrameCount - d->upFrame));
+            }
+        }
+        d->suspect = 0;
+        if (++d->reads >= 2 || differ) {
+            sDLate[i] = sDLate[--sDLateCount];
+        } else {
+            d->due = d->upFrame + 30;
+        }
+    }
+    if (compared > 0) {
+        plat_check_report("texture late decode", wrong);
+    }
+    if (sDLateChecked != 0 && sFrameCount - (s32) sDLateLogFrame >= 600) {
+        sDLateLogFrame = (u32) sFrameCount;
+        plat_log("texture late decode check%s: %u entries compared, %u wrong",
+                 sDLateMode == 2 ? " (broken on purpose)" : "", (unsigned) sDLateChecked, (unsigned) sDLateWrong);
+    }
+}
+#endif
 
 /* Returns the texture for the given tile, decoding it if it isn't in the cache. memo, when not NULL, takes what it
  * resolved to. Out of line, so that lookup_texture's memo path doesn't carry its code. */
@@ -14115,6 +14240,7 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     dying_reclaim(FALSE);
     STALL_MARK("frame set-up: textures", 0, 0);
     prewarm_textures();
+    decode_late_frame(); // DKR_TEX_LATE_CHECK, after the frees
     STALL_MARK("frame set-up: loads forgotten", 0, 0);
     forget_all_loads();
     sLightOn = FALSE;

@@ -258,6 +258,9 @@ enum BenchBatch {
                        // (sSwitchesSqueeze)
     BATCH_3D_ALL,      // 2026-12-16, 3D: every track (P91): each of the 20 race tracks once in 3D on the Old 3DS's
                        // defaults, lean, no 2D race beside it (batch_skips); its own row list (sSwitches3dAll)
+    BATCH_TEXT_CHECK,  // 2026-12-17, Bench 38: the FINAL LAP and "1st" text the owner saw corrupted (build 15, Old 3DS):
+                       // the late texture check (DKR_TEX_LATE_CHECK) on the defaults and with each suspect off, and its
+                       // K6 row, three laps of Whale Bay each, lean; its own row list (sSwitchesTextCheck)
     BATCH_FREEZE_LADDER, // 2026-12-10, GPU freeze ladder 2: the fixed full program switch (DKR_PROG_SWITCH 4 and 3),
                          // then each shelved shader on top of it, one lap each, safest first; its own row list
                          // (sSwitchesFreezeLadder). The last batch: its last row may lock the console
@@ -291,6 +294,7 @@ static const struct {
     { "Bench 36: shaders", 1 }, // (the wave, slim track and sprite table shaders, each with the full switch)
     { "Bench 37: sound check", 1 }, // (karts are drawn with the two-matrix shader, as the usual races)
     { "3D: every track", 1 }, // (the same)
+    { "Bench 38: text check", 1 }, // (karts are drawn with the two-matrix shader, as the usual races)
     { "GPU freeze ladder 2", 1 }, // (every row is a shader that locked the console before, or its fix)
     { "3D bench", 0 }, // New 3DS
     { "Texture pack test", 0 }, // New 3DS (needs a pack in sdmc:/3ds/dkr/textures/)
@@ -963,6 +967,32 @@ static const BenchSwitch sSwitchesSqueeze[] = {
     { NULL, { NULL }, 0, 0, 0, 0, 0 },
 };
 /*
+ * Bench 38 (2026-12-17): the owner saw the FINAL LAP text corrupted at times (one word or the other) and once the "1st"
+ * at the finish, on an Old 3DS. Both are large sprites loaded in the middle of a race. Nothing on the PC shows it (host
+ * runs with every frame saved, its checks, and the backend replay), so the console checks itself: DKR_TEX_LATE_CHECK
+ * reads textures back from GPU memory 2 and 30 frames after their upload ("texture late GPU copy") and decodes cache
+ * entries again from the game's texels ("texture late decode"), every upload in these rows. The first row is the
+ * Old 3DS defaults; each next row turns one suspect off: the move of new textures to VRAM by a later GPU copy
+ * (DKR_TEX_VRAM), sprites as native materials (DKR_NATIVE_LEFTOVERS), textures by handle (DKR_NATIVE_TEXHANDLE), the
+ * kart page (DKR_KART_PAGE) and the hash checked every 8 frames (DKR_TEX_REHASH). The last row is the check's K6 break
+ * (one texture of the race read wrong on purpose: chk 1 wrong). Read chk and the log's "texture late" lines: a wrong
+ * on the defaults and none with one suspect off names it. (The sprite batch and the sprite kit are already off on an
+ * Old 3DS, so they have no row.) Three laps each: FINAL LAP shows at the third, 1st at the finish.
+ * Its own list, as Bench 32's. No row changes a default.
+ */
+#define TC_ON "DKR_TEX_LATE_CHECK=1", "DKR_TEX_LATE_EVERY=1"
+static const BenchSwitch sSwitchesTextCheck[] = {
+    { "late texture check, defaults", { TC_ON, NULL }, 0, 1, 1, 0, BATCH_TEXT_CHECK },
+    { "late check, no VRAM move", { TC_ON, "DKR_TEX_VRAM=0", NULL }, 0, 1, 1, 0, BATCH_TEXT_CHECK },
+    { "late check, sprites by the walk", { TC_ON, "DKR_NATIVE_LEFTOVERS=0", NULL }, 0, 1, 1, 0, BATCH_TEXT_CHECK },
+    { "late check, no texture handles", { TC_ON, "DKR_NATIVE_TEXHANDLE=0", NULL }, 0, 1, 1, 0, BATCH_TEXT_CHECK },
+    { "late check, kart page off", { TC_ON, "DKR_KART_PAGE=0", NULL }, 0, 1, 1, 0, BATCH_TEXT_CHECK },
+    { "late check, hash every frame", { TC_ON, "DKR_TEX_REHASH=1", NULL }, 0, 1, 1, 0, BATCH_TEXT_CHECK },
+    { "late check broken on purpose (K6)", { "DKR_TEX_LATE_CHECK=2", "DKR_TEX_LATE_EVERY=1", NULL }, 0, 1, 1, 0,
+      BATCH_TEXT_CHECK },
+    { NULL, { NULL }, 0, 0, 0, 0, 0 },
+};
+/*
  * 3D: every track (2026-12-16, P91; Test run > 3D: every track, Old 3DS, lean): run 119 held 30 fps in 3D on Windmill
  * Plains, the heaviest of the three tracks the 3D benches race. This button races each of the 20 race tracks once, a
  * full race in 3D with the Old 3DS's defaults (frames made once is pinned on: it is a saved setting, on in a new
@@ -1100,6 +1130,7 @@ static const BenchSwitch *batch_source(s32 batch) {
            : batch == BATCH_SHADERS && plat_old_3ds()   ? sSwitchesShaders
            : batch == BATCH_SQUEEZE && plat_old_3ds()   ? sSwitchesSqueeze
            : batch == BATCH_3D_ALL && plat_old_3ds()    ? sSwitches3dAll
+           : batch == BATCH_TEXT_CHECK && plat_old_3ds() ? sSwitchesTextCheck
            : batch == BATCH_FREEZE_LADDER && plat_old_3ds() ? sSwitchesFreezeLadder
                                                         : BATCH_SOURCE;
 }
@@ -1107,7 +1138,7 @@ static const BenchSwitch *batch_source(s32 batch) {
 #define BATCH_LEAN(batch)                                                                                              \
     ((batch) == BATCH_KART_DETAIL || (batch) == BATCH_CONFIRM || (batch) == BATCH_KART_PAGE ||                         \
      (batch) == BATCH_STEREO3D || (batch) == BATCH_AUDIT || (batch) == BATCH_SHADERS || (batch) == BATCH_SQUEEZE ||   \
-     (batch) == BATCH_3D_ALL)
+     (batch) == BATCH_3D_ALL || (batch) == BATCH_TEXT_CHECK)
 #define BATCH_FIRST (plat_old_3ds() ? 1 : BATCH_O3DS_END)
 #define BATCH_END (plat_old_3ds() ? BATCH_O3DS_END : BATCH_COUNT)
 /* The switch bench's list, and its races a track: the usual settings, then each switch flipped. */
@@ -1185,6 +1216,7 @@ static const s8 sAuditTracks[] = { 8, ASSET_LEVEL_WINDMILLPLAINS, 8 };
 static const s8 sStereo3dTracks[] = { 8, 29, ASSET_LEVEL_WINDMILLPLAINS };
 static const s8 sStereo3dWpTracks[] = { ASSET_LEVEL_WINDMILLPLAINS }; // Bench 35 since build 12
 static const s8 sSqueezeTracks[] = { ASSET_LEVEL_WINDMILLPLAINS }; // Bench 37 (its checks, one lap)
+static const s8 sTextCheckTracks[] = { ASSET_LEVEL_WHALEBAY }; // Bench 38 (three laps a row)
 /* 3D: every track: the 20 race tracks, world by world (no boss, challenge arena or hub). */
 static const s8 s3dAllTracks[] = {
     ASSET_LEVEL_ANCIENTLAKE,    ASSET_LEVEL_FOSSILCANYON,     ASSET_LEVEL_JUNGLEFALLS,    ASSET_LEVEL_HOTTOPVOLCANO,
@@ -1209,6 +1241,7 @@ static const s8 *batch_tracks(s32 batch) {
            : batch == BATCH_SHADERS                          ? sStereo3dTracks
            : batch == BATCH_SQUEEZE                          ? sSqueezeTracks
            : batch == BATCH_3D_ALL                           ? s3dAllTracks
+           : batch == BATCH_TEXT_CHECK                       ? sTextCheckTracks
            : batch == BATCH_DRAW_COST                        ? sDrawCostTracks
                                                              : sBatchTracks;
 }
@@ -1231,6 +1264,7 @@ static s32 batch_track_count(s32 batch) {
                             : batch == BATCH_SHADERS                          ? (s32) ARRAY_COUNT(sStereo3dTracks)
                             : batch == BATCH_SQUEEZE                          ? (s32) ARRAY_COUNT(sSqueezeTracks)
                             : batch == BATCH_3D_ALL                           ? (s32) ARRAY_COUNT(s3dAllTracks)
+                            : batch == BATCH_TEXT_CHECK                       ? (s32) ARRAY_COUNT(sTextCheckTracks)
                             : batch == BATCH_DRAW_COST                        ? (s32) ARRAY_COUNT(sDrawCostTracks)
                                                                               : (s32) ARRAY_COUNT(sBatchTracks))
                          : 1;
@@ -1238,8 +1272,8 @@ static s32 batch_track_count(s32 batch) {
 
 /* Whether a bench batch leaves out config (a race's settings) on its track t: its 1-lap checks race the first only. */
 static s32 batch_skips(s32 t, s32 config) {
-    if (BENCH_BATCH && sBatch == BATCH_3D_ALL && config == 0) {
-        return TRUE; // 3D: every track has no race at the usual settings: one race a track
+    if (BENCH_BATCH && (sBatch == BATCH_3D_ALL || sBatch == BATCH_TEXT_CHECK) && config == 0) {
+        return TRUE; // 3D: every track and Bench 38 have no race at the usual settings (Bench 38's first row is it)
     }
     return BENCH_BATCH && t > 0 && config >= 1 && config < SWITCH_CONFIGS &&
            (sSwitches[config - 1].check ||
@@ -1289,7 +1323,7 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
                         : 0;
         }
     }
-    full -= batch == BATCH_3D_ALL ? tracks : 0;                // (no usual races: batch_skips)
+    full -= batch == BATCH_3D_ALL || batch == BATCH_TEXT_CHECK ? tracks : 0; // (no usual races: batch_skips)
     ones = checks + (rows > checks ? 0 : 1);                  // Checks (and an all-check batch's usual race)
     *races = full + ones;
     *minutes = (full * 25 + ones * 12 + 9) / 10;
@@ -1655,6 +1689,8 @@ static const char *config_name(s32 config) {
 }
 
 static s32 sEnabled = -1;
+/* gpu_late_check.inc (DKR_TEX_LATE_CHECK): a test run racing on an Old 3DS reads back one texture upload in 8. */
+volatile int gPortTexLateRun;
 static s32 sShort;          // The whole game run's short variant, or the switch bench's shelved switches
 /* v34 (user 2026-11-07: a separate option from the normal switch bench): the lean switch bench and quick test profile
  * only what the results need, as close to a player's build as can be (port_profile.c DKR_PROF_LEAN). */
@@ -5036,7 +5072,7 @@ static const char *page_race_problem(const char *outcome) {
         // 3DS's usual since Bench 33 run 113)
         (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM &&
          sBatch != BATCH_KART_PAGE && sBatch != BATCH_STEREO3D && sBatch != BATCH_AUDIT && sBatch != BATCH_SHADERS &&
-         sBatch != BATCH_SQUEEZE && sBatch != BATCH_3D_ALL) ||
+         sBatch != BATCH_SQUEEZE && sBatch != BATCH_3D_ALL && sBatch != BATCH_TEXT_CHECK) ||
         (plat_switch("DKR_KART_PAGE", PLAT_KART_PAGE_DEFAULT()) == 0 &&
          (!PLAT_DEBUG_TOOLS || plat_switch("DKR_KART_PAGE_CHECK", 0) == 0)) ||
         plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
@@ -5057,7 +5093,7 @@ static const char *kit_race_problem(const char *outcome) {
     if (!str_equal(outcome, "finished") || sMode != MODE_SWITCH ||
         (sBatch != BATCH_KART_KIT && sBatch != BATCH_KART_DETAIL && sBatch != BATCH_CONFIRM &&
          sBatch != BATCH_KART_PAGE && sBatch != BATCH_STEREO3D && sBatch != BATCH_AUDIT && sBatch != BATCH_SHADERS &&
-         sBatch != BATCH_SQUEEZE && sBatch != BATCH_3D_ALL) ||
+         sBatch != BATCH_SQUEEZE && sBatch != BATCH_3D_ALL && sBatch != BATCH_TEXT_CHECK) ||
         plat_switch("DKR_KART_KIT", PLAT_KART_KIT_DEFAULT()) == 0 ||
         gPlatCounters[PLAT_COUNTER_KIT_KARTS] != sKitKartsStart) {
         return outcome;
@@ -5379,6 +5415,7 @@ void port_autorun_frame(s32 updateRate) {
     }
     obj = (get_game_mode() == GAMEMODE_INGAME) ? get_racer_object_by_port(PLAYER_ONE) : NULL;
     racer = (obj != NULL) ? obj->racer : NULL;
+    gPortTexLateRun = PLAT_DEBUG_TOOLS && plat_old_3ds() && port_autorun_active();
     if (!port_autorun_active()) {
         return;
     }
