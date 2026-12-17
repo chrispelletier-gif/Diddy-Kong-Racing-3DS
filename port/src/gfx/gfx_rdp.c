@@ -1395,8 +1395,12 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
  * text): a cache entry decoded is decoded again from the game's texels 2 and 30 frames later, after the frame's frees
  * (prewarm_textures), and compared with the pixels the entry holds. A difference read twice in a row while the entry is
  * still the same texture (used, its generation and hash unchanged: a free the game made would have retired it) is
- * "texture late decode" wrong: the cache draws pixels the game's memory no longer holds. DKR_TEX_LATE_CHECK=2 (K6)
- * changes a texel of the first entry noted, which the check must report. One decode in DKR_TEX_LATE_EVERY is noted.
+ * stale; it is "texture late decode" wrong only if the entry is then drawn (within 60 frames) and still differs: the
+ * cache draws pixels the game's memory no longer holds. On the PC the only stale entries were textures drawn for a
+ * frame or two (one at the race start, one in a menu) whose memory then went back to the game while the walk was a
+ * frame behind: the entry was never drawn again, so nothing on the screen was wrong ("stale, not drawn" in the log
+ * line). DKR_TEX_LATE_CHECK=2 (K6) changes a texel of the first entry noted, which the check must report. One decode in
+ * DKR_TEX_LATE_EVERY is noted.
  */
 #define DLATE_MAX 32
 typedef struct DecodeLate {
@@ -1405,12 +1409,13 @@ typedef struct DecodeLate {
     const u8 *tlut;
     u32 hash;
     int due, upFrame;
+    int staleAt; // The frame a difference was confirmed (0: none): wrong only if the entry is drawn after it
     u16 entry, width, height;
     u8 gen, reads, suspect, broken;
 } DecodeLate;
 static DecodeLate sDLate[DLATE_MAX];
 static s32 sDLateCount, sDLateMode, sDLateBroke;
-static u32 sDLateNoted, sDLateChecked, sDLateWrong, sDLateLogged, sDLateLogFrame;
+static u32 sDLateNoted, sDLateChecked, sDLateWrong, sDLateLogged, sDLateLogFrame, sDLateUndrawn;
 extern volatile int gPortTexLateRun;
 
 static void decode_late_note(const TexCacheEntry *e, const TmemLoad *load, const Tile *tile, const u8 *tlut) {
@@ -1435,6 +1440,7 @@ static void decode_late_note(const TexCacheEntry *e, const TmemLoad *load, const
     d->upFrame = sFrameCount;
     d->due = sFrameCount + 2;
     d->reads = d->suspect = 0;
+    d->staleAt = 0;
     d->broken = sDLateMode == 2 && !sDLateBroke;
     sDLateBroke |= d->broken;
 }
@@ -1475,6 +1481,24 @@ static COLD NOINLINE void decode_late_frame(void) {
             d->due = sFrameCount + 1;
             continue;
         }
+        if (differ && d->staleAt == 0 && !d->broken) {
+            d->staleAt = sFrameCount; // Stale: wrong only if it is drawn from now on
+            d->due = sFrameCount + 1;
+            continue;
+        }
+        if (d->staleAt != 0) {
+            if (!differ) {
+                d->staleAt = 0; // The game's texels came back to what the entry holds
+            } else if ((s32) e->lastFrame < d->staleAt) {
+                if (sFrameCount - d->staleAt < 60) {
+                    d->due = sFrameCount + 1;
+                    continue;
+                }
+                sDLateUndrawn++; // Never drawn again: nothing on the screen was wrong
+                sDLate[i] = sDLate[--sDLateCount];
+                continue;
+            }
+        }
         compared++;
         sDLateChecked++;
         if (differ) {
@@ -1488,6 +1512,7 @@ static COLD NOINLINE void decode_late_frame(void) {
             }
         }
         d->suspect = 0;
+        d->staleAt = 0;
         if (++d->reads >= 2 || differ) {
             sDLate[i] = sDLate[--sDLateCount];
         } else {
@@ -1499,8 +1524,9 @@ static COLD NOINLINE void decode_late_frame(void) {
     }
     if (sDLateChecked != 0 && sFrameCount - (s32) sDLateLogFrame >= 600) {
         sDLateLogFrame = (u32) sFrameCount;
-        plat_log("texture late decode check%s: %u entries compared, %u wrong",
-                 sDLateMode == 2 ? " (broken on purpose)" : "", (unsigned) sDLateChecked, (unsigned) sDLateWrong);
+        plat_log("texture late decode check%s: %u entries compared, %u wrong (%u stale, not drawn)",
+                 sDLateMode == 2 ? " (broken on purpose)" : "", (unsigned) sDLateChecked, (unsigned) sDLateWrong,
+                 (unsigned) sDLateUndrawn);
     }
 }
 #endif
