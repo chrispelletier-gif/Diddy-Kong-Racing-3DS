@@ -2204,9 +2204,9 @@ static void gbuttons(const char (*buttons)[40], int count);
 
 /* Scratch: a page with fewer rows than the menu holds shows its tip in a card filling the space under them.
  * sTipCardSide keeps that much of the card clear on each side of the tip (the strip looks' page number). */
-static int sTipCardSide;
+static int sTipCardSide, sTipCardLastY; /* (sTipCardLastY: where the card's last line of text was drawn) */
 static int tip_card(const BsMenu *m, int x0, int x1, int top, int bottom, const char *tip) {
-    int lines, pitch = line_pitch(), y;
+    int lines, pitch = line_pitch(), y, cardX0 = x0, cardX1 = x1;
     if (!sTipCard || m->rowCount >= BS_MENU_ROWS) {
         return 0;
     }
@@ -2214,13 +2214,10 @@ static int tip_card(const BsMenu *m, int x0, int x1, int top, int bottom, const 
     x0 += sTipCardSide;
     x1 -= sTipCardSide;
     {
-        // (tight: a line within a pixel or two of the room loses its last letter to the clip, which the narrower
-        // room beside a page number met with "Bottom screen at its lowest brightness"; such a line now breaks.)
         int clipEnd = sClipEnd, mid = (x0 + x1) / 2, half = (x1 - x0 - 12) / 2, k, best;
-        int tight = sTipCardSide != 0 ? 2 : 0;
         sClipEnd = -1;
-        lines = wrapped_centred(mid - half + tight, mid + half - tight, 0, tip, HINT) / pitch;
-        best = lines > 1 ? half - tight : half;
+        lines = wrapped_centred(mid - half, mid + half, 0, tip, HINT) / pitch;
+        best = half;
         if (lines > 1) { /* balance the lines: narrow the text while it still takes the same number of lines */
             for (k = half - 3; k > 40; k -= 3) {
                 if (wrapped_centred(mid - k, mid + k, 0, tip, HINT) / pitch > lines) {
@@ -2237,6 +2234,28 @@ static int tip_card(const BsMenu *m, int x0, int x1, int top, int bottom, const 
         lines = 1;
     }
     y = top + (bottom - top - lines * pitch) / 2 + 1;
+    sTipCardLastY = y + (lines - 1) * pitch;
+    if (lines == 1 && m->pages[0] != '\0' && plat_switch("DKR_BS_CARD_PAGES", 1) != 0) {
+        // One line on a short page of several: centred by its ink in the whole card (the font's own centring left
+        // a long line two or three pixels right), and clipped at the card's edge, not the text's room, where a
+        // line a pixel or two short of the room lost its last letter.
+        const char *line = port_text(tip);
+        int dry = sDryInk, clipTop = sClipTop, clipEnd = sClipEnd, x = x0 + 6;
+        sDryInk = 1;
+        sClipTop = 0;
+        sClipEnd = BS_HEIGHT;
+        sInkX0 = 9999;
+        sInkX1 = -1;
+        text_clipped_as_is(FONT_SMALL, x, y, line, HINT, 1, BS_WIDTH);
+        sDryInk = dry;
+        sClipTop = clipTop;
+        sClipEnd = clipEnd;
+        if (sInkX1 >= 0) {
+            x += (cardX0 + cardX1 - 1 - sInkX0 - sInkX1) / 2;
+        }
+        text_clipped_as_is(FONT_SMALL, x, y, line, HINT, 1, cardX1 - 2);
+        return 1;
+    }
     wrapped_centred(x0 + 6, x1 - 6, y, tip, HINT);
     return 1;
 }
@@ -2458,7 +2477,7 @@ static void draw_menu_strip(const State *s) {
             fill(10, STRIP_TIP_Y - 1, BS_WIDTH - 10, STRIP_TIP_Y, (Colour){ 255, 255, 255, 40 });
             text_fit(FONT_SMALL, 14, pagesWidth != 0 ? BS_WIDTH - 50 : BS_WIDTH - 12, STRIP_TIP_Y + 9, tip, HINT, 1);
         } else if (clear) {
-            pagesY = top + (bottom - top - line_pitch()) / 2 + 1;
+            pagesY = sTipCardLastY; // on the tip's line, its last when it has two
         }
         if (pagesWidth != 0) {
             text(FONT_SMALL, BS_WIDTH - 10 - pagesWidth, pagesY, m->pages, HINT, 1);
