@@ -2136,6 +2136,7 @@ static int draw_on_off(const char *value, int x, int y) {
         return 1;
     }
     picture_part(label, 0, 0, label->width, label->height, x, y, on ? WHITE : (Colour){ 150, 150, 160, 255 });
+    log_rec('B', x, y, x + label->width, y + label->height, 0, on ? "ON" : "OFF");
     return 1;
 }
 
@@ -2201,18 +2202,25 @@ static void draw_menu_strip(const State *s);
 static void gmenu(const State *s);
 static void gbuttons(const char (*buttons)[40], int count);
 
-/* Scratch: a page with fewer rows than the menu holds shows its tip in a card filling the space under them. */
+/* Scratch: a page with fewer rows than the menu holds shows its tip in a card filling the space under them.
+ * sTipCardSide keeps that much of the card clear on each side of the tip (the strip looks' page number). */
+static int sTipCardSide;
 static int tip_card(const BsMenu *m, int x0, int x1, int top, int bottom, const char *tip) {
     int lines, pitch = line_pitch(), y;
     if (!sTipCard || m->rowCount >= BS_MENU_ROWS) {
         return 0;
     }
     box(x0, top, x1, bottom, (Colour){ 0, 0, 20, 70 }, (Colour){ 140, 180, 255, 90 });
+    x0 += sTipCardSide;
+    x1 -= sTipCardSide;
     {
+        // (tight: a line within a pixel or two of the room loses its last letter to the clip, which the narrower
+        // room beside a page number met with "Bottom screen at its lowest brightness"; such a line now breaks.)
         int clipEnd = sClipEnd, mid = (x0 + x1) / 2, half = (x1 - x0 - 12) / 2, k, best;
+        int tight = sTipCardSide != 0 ? 2 : 0;
         sClipEnd = -1;
-        lines = wrapped_centred(mid - half, mid + half, 0, tip, HINT) / pitch;
-        best = half;
+        lines = wrapped_centred(mid - half + tight, mid + half - tight, 0, tip, HINT) / pitch;
+        best = lines > 1 ? half - tight : half;
         if (lines > 1) { /* balance the lines: narrow the text while it still takes the same number of lines */
             for (k = half - 3; k > 40; k -= 3) {
                 if (wrapped_centred(mid - k, mid + k, 0, tip, HINT) / pitch > lines) {
@@ -2436,12 +2444,25 @@ static void draw_menu_strip(const State *s) {
         }
         text_fit(FONT_SMALL, 18, labelEnd, y + 5, row->label, ink, sStyle != 2 || !hot);
     }
-    if (!tip_card(m, L, R, STRIP_ROW_Y0 + m->rowCount * STRIP_ROW_H + 2, BS_BUTTONS_Y - 4, tip)) {
-        fill(10, STRIP_TIP_Y - 1, BS_WIDTH - 10, STRIP_TIP_Y, (Colour){ 255, 255, 255, 40 });
-        text_fit(FONT_SMALL, 14, m->pages[0] != '\0' ? BS_WIDTH - 50 : BS_WIDTH - 12, STRIP_TIP_Y + 9, tip, HINT, 1);
-    }
-    if (m->pages[0] != '\0') {
-        text(FONT_SMALL, BS_WIDTH - 10 - text_width(FONT_SMALL, m->pages), STRIP_TIP_Y + 9, m->pages, HINT, 1);
+    {
+        // A short page of several (the 0.4 Picture page): the card's tip stays centred but keeps clear of the page
+        // number on both sides, and the number sits half way up the card, not where a full page's tip line has it,
+        // which was 5 pixels from a long tip and on a line of its own. DKR_BS_CARD_PAGES 0 is the old places.
+        int top = STRIP_ROW_Y0 + m->rowCount * STRIP_ROW_H + 2, bottom = BS_BUTTONS_Y - 4, pagesY = STRIP_TIP_Y + 9;
+        int pagesWidth = m->pages[0] != '\0' ? text_width(FONT_SMALL, m->pages) : 0, carded;
+        int clear = pagesWidth != 0 && plat_switch("DKR_BS_CARD_PAGES", 1) != 0;
+        sTipCardSide = clear ? R - (BS_WIDTH - 10 - pagesWidth - 8) : 0; // (the number's width and 8 clear of it)
+        carded = tip_card(m, L, R, top, bottom, tip);
+        sTipCardSide = 0;
+        if (!carded) {
+            fill(10, STRIP_TIP_Y - 1, BS_WIDTH - 10, STRIP_TIP_Y, (Colour){ 255, 255, 255, 40 });
+            text_fit(FONT_SMALL, 14, pagesWidth != 0 ? BS_WIDTH - 50 : BS_WIDTH - 12, STRIP_TIP_Y + 9, tip, HINT, 1);
+        } else if (clear) {
+            pagesY = top + (bottom - top - line_pitch()) / 2 + 1;
+        }
+        if (pagesWidth != 0) {
+            text(FONT_SMALL, BS_WIDTH - 10 - pagesWidth, pagesY, m->pages, HINT, 1);
+        }
     }
 }
 

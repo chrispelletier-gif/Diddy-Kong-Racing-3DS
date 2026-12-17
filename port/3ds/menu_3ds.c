@@ -358,14 +358,26 @@ static int picture_page_own(void) {
 }
 
 static int picture_page_count(void) {
-    return picture_page_own() + gx_option_count();
+    return gx_page_count(picture_page_own(), ROWS_PER_PAGE);
+}
+
+/* The list's row at the page's position i (gx_page_row: the 0.4 list is dealt evenly over its pages), or one past
+ * the list for a slot that stays empty. */
+static int picture_page_row(int i) {
+    int row = gx_page_row(i, picture_page_own(), ROWS_PER_PAGE);
+    return row >= 0 ? row : picture_page_own() + gx_option_count();
 }
 
 static const char *picture_page_label(int i) {
+    i = picture_page_row(i);
+    if (i >= picture_page_own() + gx_option_count()) {
+        return NULL;
+    }
     return i < picture_count() ? picture_label(i) : i < picture_page_own() ? NULL : gx_option_label(i - picture_page_own());
 }
 
 static void picture_page_value(int i, char *out, int size) {
+    i = picture_page_row(i);
     if (i < picture_count()) {
         picture_value(i, out, size);
     } else if (i >= picture_page_own()) {
@@ -376,10 +388,12 @@ static void picture_page_value(int i, char *out, int size) {
 }
 
 static const char *picture_page_hint(int i) {
+    i = picture_page_row(i);
     return i < picture_count() ? picture_hint(i) : i < picture_page_own() ? NULL : gx_option_hint(i - picture_page_own());
 }
 
 static void picture_page_change(int i, int step) {
+    i = picture_page_row(i);
     if (i < picture_count()) {
         picture_change(i, step);
     } else if (i >= picture_page_own()) {

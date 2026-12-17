@@ -48,6 +48,11 @@ const char *gx_option_label(int i);
 void gx_option_value(int i, char *out, int size);
 void gx_option_change(int i, int step);
 const char *gx_option_hint(int i);
+/* The Picture page: its `own` rows, then the upgrades, `rows` to a page. gx_page_count is how many positions the
+ * page has and gx_page_row the list's row (own rows first) at position i, or -1 for a slot left empty: the 0.4 list
+ * is dealt evenly over its pages (gx_settings.c). */
+int gx_page_count(int own, int rows);
+int gx_page_row(int i, int own, int rows);
 /* The switch that sets upgrade i in a test run ("GX_BLOOM"...), and how many values it has. */
 const char *gx_switch_name(int i);
 int gx_value_count(int i);

@@ -185,6 +185,37 @@ const char *gx_option_hint(int i) {
     return i >= 0 ? sRows[i].hint : NULL;
 }
 
+/* With only three upgrades after the page's own rows, a page of five would leave the second page three rows and an
+ * empty panel, so the trimmed list is dealt evenly: every page gets the same number of rows (the last what is left)
+ * and its other slots stay empty, which the menu already does for a row with no name. */
+static int page_split(int own, int rows, int *per) {
+    int total = own + gx_option_count(), pages;
+    if (!trimmed() || gx_option_count() == 0 || rows <= 0 || total <= rows) {
+        *per = rows;
+        return total;
+    }
+    pages = (total + rows - 1) / rows;
+    *per = (total + pages - 1) / pages;
+    return (pages - 1) * rows + total - (pages - 1) * *per;
+}
+
+int gx_page_count(int own, int rows) {
+    int per;
+    return page_split(own, rows, &per);
+}
+
+int gx_page_row(int i, int own, int rows) {
+    int per, count = page_split(own, rows, &per), row;
+    if (i < 0 || i >= count || rows <= 0) {
+        return -1;
+    }
+    if (i % rows >= per) {
+        return -1;
+    }
+    row = i / rows * per + i % rows;
+    return row < own + gx_option_count() ? row : -1;
+}
+
 const char *gx_switch_name(int i) {
     return (i >= 0 && i < GX_COUNT) ? sRows[i].bench : NULL;
 }

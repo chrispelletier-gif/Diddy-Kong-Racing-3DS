@@ -546,15 +546,20 @@ void host_bottom_preview(const char *dir) {
         static const char *const sFirst[3] = { "Close", "-Prev", "Next" };
         static const char *const sLast[3] = { "Close", "Prev", "-Next" };
         static const char *const sMiddle[3] = { "Close", "Prev", "Next" };
-        int rows = bs_menu_rows(), own = 5, first, total = own + gx_option_count(), pages = (total + rows - 1) / rows, i;
+        int rows = bs_menu_rows(), own = 5, first, total = gx_page_count(own, rows), pages = (total + rows - 1) / rows, at;
         for (first = 0; first < total; first += rows) {
             char value[40], name[32];
             memset(&menu, 0, sizeof(menu));
             tabs(&menu, 0, 8);
             snprintf(menu.title, sizeof(menu.title), "Picture");
             snprintf(menu.pages, sizeof(menu.pages), "%d/%d", first / rows + 1, pages);
-            for (i = first; i < first + rows && i < total; i++) {
-                const char *hint = i < own ? sOwn[i][2] : gx_option_hint(i - own);
+            for (at = first; at < first + rows && at < total; at++) {
+                int i = gx_page_row(at, own, rows); // (as menu_3ds.c's Picture page: an empty slot ends the page)
+                const char *hint;
+                if (i < 0) {
+                    break;
+                }
+                hint = i < own ? sOwn[i][2] : gx_option_hint(i - own);
                 if (i < own) {
                     snprintf(value, sizeof(value), "%s", sOwn[i][1]);
                 } else {
