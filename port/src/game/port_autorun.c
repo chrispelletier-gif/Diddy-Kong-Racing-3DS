@@ -658,6 +658,14 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     // Falls 1.6 = 1.6, 0 start hitches; now the Old 3DS default (owner OK 2026-12-16), and the settled rows (control,
     // BATCH 0, ST, ST check) removed. Left: the copy check and its K6 break with the defaults (staged), 1 lap, every
     // track; the usual races time the load (ld cells) and the start (start_worst / start_excess).
+    // 2026-12-17: ST as the default lost textures in build 14 (#742: its 256 KB buffers, all kept to the load's end, took
+    // the linear memory). Fixed (buffers sized to fit, at most 2 kept, none under a 1.5 MB reserve); its row is the
+    // batch's first race (build_short_list), loaded cold after the title as a lean run's first race is. Read its ld
+    // cells: load_linear_low_kb (the least linear memory free during the copies), load_stage_peak_kb (<= 512),
+    // load_stage_refused; and the log for "allocation failed". Aims: no texture allocation failure, load_ms as run 117's
+    // ST (Whale Bay ~1.2 s).
+    { "ST staged copies, fixed (LOAD_VRAM_STAGE; first race cold)", { "DKR_LOAD_VRAM_STAGE=1", NULL }, -1, 1, 1, 0,
+      BATCH_RACE_START },
     { "C copy check (1 lap, chk: 0 wrong)", { "DKR_LOAD_VRAM_CHECK", NULL }, 0, 1, 1, 1, BATCH_RACE_START },
     { "C copy check broken on purpose (K6, 1 lap, chk: 1+ wrong)", { "DKR_LOAD_VRAM_CHECK", NULL }, 0, 2, 1, 1,
       BATCH_RACE_START },
@@ -2115,6 +2123,23 @@ static void build_short_list(void) {
             sNumRaces++;
         }
     }
+    if (batch && sBatch == BATCH_RACE_START) {
+        // 2026-12-17 (#742): the fixed ST row's first race goes first, so it loads cold after the title as a lean run's
+        // first race does (the build 14 failure was in that load).
+        s32 i;
+        for (i = 1; i < sNumRaces; i++) {
+            s32 config = sRaces[i].config;
+            if (config >= 1 && config < SWITCH_CONFIGS && sSwitches[config - 1].name[0] == 'S' &&
+                sSwitches[config - 1].name[1] == 'T' && sSwitches[config - 1].name[2] == ' ') {
+                Race first = sRaces[i];
+                for (; i > 0; i--) {
+                    sRaces[i] = sRaces[i - 1];
+                }
+                sRaces[0] = first;
+                break;
+            }
+        }
+    }
 }
 
 /* Adds a stop to the whole game run, if DKR_AUTORUN_WHOLE_PARTS and _LEVELS let it. */
@@ -2877,7 +2902,7 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
                   "umap_mark,frame_ms,core0_busy_ms,core0_idle_ms,core1_busy_ms,core1_idle_ms,core1_record_wait_ms,"
                   "gpu_busy_ms,gpu_idle_ms,gov_mark,remote_share_pct,sound_bias8,cb_core1_idle,cb_core0_idle,"
                   "cb_busy_core1,cb_busy_core0,ld_mark,load_ms,load_textures_ms,load_vram_ms,load_vram_copies,"
-                  "load_vram_early,load_vram_jobs,load_sd_wait_ms\n",
+                  "load_vram_early,load_vram_jobs,load_sd_wait_ms,load_linear_low_kb,load_stage_peak_kb,load_stage_refused\n",
                   sModes[sMode].extraColumn ? "," : "", sModes[sMode].extraColumn ? sModes[sMode].extraColumn : "");
     if (stats == NULL) {
         bzero(&empty, sizeof(empty));
@@ -3020,6 +3045,8 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
         gfx_load_vram_cells(line + length, (s32) sizeof(line) - length);
         length = strlen(line);
         plat_snprintf(line + length, sizeof(line) - length, ",%u", (unsigned) sSdWaitMs);
+        length = strlen(line);
+        gfx_load_linear_cells(line + length, (s32) sizeof(line) - length); // (#742: linear memory at the load)
     }
     length = strlen(line);
     plat_snprintf(line + length, sizeof(line) - length, "\n");

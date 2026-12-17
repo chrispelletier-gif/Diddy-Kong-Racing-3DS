@@ -59,6 +59,7 @@ extern void gfxb_kart_chunk_log(void) __attribute__((weak));
  * started early, compared by the check, differing. Weak, as above (gfxb_textures_to_vram_now is older: round 3). */
 extern void gfxb_textures_to_vram_early(void) __attribute__((weak));
 extern void gfxb_load_vram_stats(unsigned int out[5]) __attribute__((weak));
+extern unsigned int gfxb_load_stage_peak(void) __attribute__((weak));
 static int sWalk; // REPLAY_WALK=1 and the backend has the walk's side
 
 /*
@@ -862,6 +863,9 @@ done:
         unsigned int v[5];
         gfxb_load_vram_stats(v);
         printf("lv_copies %u lv_jobs %u lv_early %u lv_checked %u lv_wrong %u ", v[0], v[1], v[2], v[3], v[4]);
+        if (gfxb_load_stage_peak != NULL) {
+            printf("lv_stage_peak_kb %u ", gfxb_load_stage_peak() / 1024);
+        }
     }
     if (sKindWords) {
         for (i = 0; i < 16; i++) {

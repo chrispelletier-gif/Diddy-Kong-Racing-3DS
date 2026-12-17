@@ -1079,6 +1079,7 @@ def has_raw_once(port_dir):
         return "DKR_RAW_ONCE" in f.read()
 
 
+STAGE_PEAK_BUDGET_KB = 512  # DKR_LOAD_VRAM_STAGE: 2 buffers of at most 256 KB (#742: 7-11 of 256 KB lost textures)
 VRAM_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_RECORD_TO_VRAM": "1", "DKR_LOAD_VRAM_EARLY": "1"}
 
 
@@ -1097,6 +1098,8 @@ def check_vram(head, rec, out_dir):
             "staged": dict(base_env, DKR_LOAD_VRAM_STAGE="1"),
             "staged check": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="1"),
             "staged broken": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="2"),
+            # 2026-12-17 (#742): the staging buffers' peak must stay within STAGE_PEAK_BUDGET_KB; K6: held without a cap
+            "staged uncapped": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_STAGE_HELD="8"),
             "cpu": dict(base_env, DKR_LOAD_VRAM_CPU="1"),
             "cpu check": dict(base_env, DKR_LOAD_VRAM_CPU="1", DKR_LOAD_VRAM_CHECK="1"),
             "cpu broken": dict(base_env, DKR_LOAD_VRAM_CPU="1", DKR_LOAD_VRAM_CHECK="2")}
@@ -1117,6 +1120,9 @@ def check_vram(head, rec, out_dir):
     sbwrong = int(res["staged broken"].get("lv_wrong", 0))
     ok = copies > 0 and checked > 0 and wrong == 0 and bwrong > 0 and int(res["batched at the end"].get("lv_copies", 0)) > 0
     ok = ok and schecked > 0 and swrong == 0 and sbwrong > 0
+    speak = int(res["staged"].get("lv_stage_peak_kb", -1))
+    upeak = int(res["staged uncapped"].get("lv_stage_peak_kb", -1))
+    ok = ok and 0 < speak <= STAGE_PEAK_BUDGET_KB and upeak > STAGE_PEAK_BUDGET_KB
     cchecked, cwrong = int(res["cpu check"].get("lv_checked", 0)), int(res["cpu check"].get("lv_wrong", 0))
     cbwrong = int(res["cpu broken"].get("lv_wrong", 0))
     cjobs = int(res["cpu"].get("lv_jobs", 0))
@@ -1135,6 +1141,15 @@ def check_vram(head, rec, out_dir):
         lines.append("**The copy check compared %d textures, %d differ.**" % (checked, wrong))
     if bwrong == 0:
         lines.append("**The check broken on purpose (first copy job's VRAM filled with a pattern) reported nothing: the check is blind.**")
+    if not 0 < speak <= STAGE_PEAK_BUDGET_KB:
+        lines.append("**Staging buffers held at once peaked at %d KB (budget %d KB): linear memory at a load (#742).**"
+                     % (speak, STAGE_PEAK_BUDGET_KB))
+    if upeak <= STAGE_PEAK_BUDGET_KB:
+        lines.append("**Broken on purpose (no cap on held staging buffers) the peak was %d KB, within the budget: the "
+                     "peak check is blind.**" % upeak)
+    else:
+        lines.append("Staging peak %d KB a load (budget %d KB); with no cap on held buffers (K6) %d KB, reported."
+                     % (speak, STAGE_PEAK_BUDGET_KB, upeak))
     if schecked == 0 or swrong or sbwrong == 0:
         lines.append("**Staged copies (DKR_LOAD_VRAM_STAGE): compared %d, %d differ; broken on purpose %d.**"
                      % (schecked, swrong, sbwrong))

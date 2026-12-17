@@ -7926,17 +7926,32 @@ static int sVcCount, sVcCap;
 static int sVcFreed;           // sVc[0 .. sVcFreed) done and their linear memory freed
 static int sVcOpen;            // The GPU was found idle and citro3d's queue started: copies can be added to it
 static u32 sVcRunSrc, sVcRunDst, sVcRunSize; // The job being gathered (textures next to each other)
+static int sVcRunFirst;  // Its first texture's index in sVc (its sources are kept until it is sent)
+static int sVcRunContig; // Its textures are next to each other in linear memory too: one job straight from them
 /* DKR_LOAD_VRAM_STAGE (default 0 again since build 14, #742: textures failed to allocate, linear memory exhausted; was
  * the Old 3DS default from Bench 31 run 117, #735, build 13, owner OK 2026-12-16: Whale Bay
  * load 1.6 -> 1.2 s, hub 1.6 -> 1.3, Jungle Falls 1.6 = 1.6, 0 start hitches, check 0 wrong, K6 reported; run 98: ~2 ms a GPU job however queued, 286 jobs for 298 textures, as their linear
  * copies are never next to each other): textures whose VRAM is next to each other are first copied by the CPU into
  * one staging buffer in linear memory, sent as one job. The buffers are freed after the wait. */
+/* Fixed 2026-12-17 (build 16; #742's cause, 3ds/patches/stage-revert-b15/cause.md): every buffer was a full 256 KB
+ * and all of them were kept until the load's end (the queue of 64 never filled), 1.75-2.75 MB of linear memory, about
+ * all there was. Now a buffer is made when its job is sent, sized to its textures (4 KB steps); at most
+ * DKR_LOAD_VRAM_STAGE_HELD (2) are kept: the next one waits for the queued copies first (and frees the sources copied);
+ * none is made with less than VC_STAGE_RESERVE linear memory free (that run's textures then go one job each). The
+ * load's peak of staging bytes is kept for the results (ld cells) and the backend replay's check (budget 512 KB). */
 #define VC_STAGE_BYTES (256 * 1024)
-#define VC_STAGES_MAX 32
+#define VC_STAGES_MAX 8
+#define VC_STAGE_RESERVE (1536 * 1024)
 static u8 *sVcStage[VC_STAGES_MAX];
+static u32 sVcStageSize[VC_STAGES_MAX];
 static int sVcStages;
-static u8 *sVcStageNow;   // The staging buffer being filled (sVcRunSize bytes so far), or NULL
 static int sVcStageOn = -1;
+static int sVcStageHeld = 2;         // DKR_LOAD_VRAM_STAGE_HELD (K6 of the replay's peak check: a high cap must fail it)
+static u32 sVcStageBytes;            // Staging bytes held now
+static u32 sVcStagePeak;             // This load's peak of them
+static u32 sVcStagePeakAll;          // Since start-up (the backend replay's check)
+static unsigned int sVcStageRefused; // Runs sent one job a texture for want of linear memory
+static u32 sVcLinearLow = 0xFFFFFFFFu; // The least linear memory free seen during this load's copies
 /* DKR_LOAD_VRAM_CPU (0.4 loading, 2026-12-10; REFUSED on the 3DS since crash #730, the CPU can't write VRAM there,
  * so it only runs in the PC's backend replay): no GPU job at all: the CPU copies each texture into its VRAM (mapped
  * for the application at 0x1F000000) and flushes it out of its data cache. Run 98's ~2 ms a job was fixed cost (the
@@ -7949,6 +7964,11 @@ GfxLoadVram gGfxLoadVram;
 static unsigned int sVcTotals[5]; // Since start-up: copied, jobs, early, compared by the check, differing
 
 /* The backend replay's "vram" check (port/host/c3d_replay/replay.c). */
+/* DKR_LOAD_VRAM_STAGE: the highest staging peak of any load since start-up, bytes (the backend replay's check). */
+unsigned int gfxb_load_stage_peak(void) {
+    return sVcStagePeakAll;
+}
+
 void gfxb_load_vram_stats(unsigned int out[5]) {
     int i;
     for (i = 0; i < 5; i++) {
@@ -7978,40 +7998,92 @@ PLAT_COLD static void vc_wait(void) {
     gxCmdQueueClear(queue);
     sVcWaits++;
     while (sVcStages > 0) {
-        linearFree(sVcStage[--sVcStages]); // Their copies are done
+        sVcStages--;
+        linearFree(sVcStage[sVcStages]); // Their copies are done
+        sVcStageBytes -= sVcStageSize[sVcStages];
     }
     if (sVcCheck > 0) {
         return; // The check compares them with their sources first (vc_check)
     }
-    for (i = sVcFreed; i < sVcCount; i++) {
-        linearFree(sVc[i].linear);
+    {
+        // A job being sent (vc_issue_run) keeps its textures' sources: not copied yet
+        int upto = sVcRunSize != 0 ? sVcRunFirst : sVcCount;
+        for (i = sVcFreed; i < upto; i++) {
+            linearFree(sVc[i].linear);
+        }
+        if (upto > sVcFreed) {
+            sVcFreed = upto;
+        }
     }
-    sVcFreed = sVcCount;
 }
 
-/* Hands the gathered job to the GPU queue (waiting for room first when it is full). */
+static void vc_linear_mark(void) {
+    u32 free = linearSpaceFree();
+    if (free < sVcLinearLow) {
+        sVcLinearLow = free;
+    }
+}
+
+/* One GPU copy job (waiting for room in the queue first). */
+PLAT_COLD static void vc_job(u32 src, u32 dst, u32 size) {
+    if (__C3D_Context.gxQueue.numEntries >= __C3D_Context.gxQueue.maxEntries) {
+        vc_wait();
+    }
+    GX_TextureCopy((u32 *) src, 0, (u32 *) dst, 0, size, GX_TRANSFER_RAW_COPY(1));
+    sVcJobs++;
+}
+
+/* Hands the gathered job to the GPU queue (waiting for room first when it is full). A run whose textures are next to
+ * each other in VRAM only (DKR_LOAD_VRAM_STAGE) is first copied into a staging buffer of its size. */
 PLAT_COLD static void vc_issue_run(void) {
     gxCmdQueue_s *queue = &__C3D_Context.gxQueue;
     if (sVcRunSize == 0) {
         return;
     }
-    if (queue->numEntries >= queue->maxEntries) {
-        vc_wait(); // (A staging buffer being sent is not in sVcStage yet: not freed here)
-    }
-    if (sVcStageNow != NULL) {
-        gpu_flush(sVcStageNow, sVcRunSize); // The CPU's copies in memory before the GPU reads them
-        sVcStage[sVcStages++] = sVcStageNow;
-        sVcStageNow = NULL;
-    }
+    vc_linear_mark();
     if (sVcCheck == 2 && sVcJobs == 0) {
         // K6: the load's first job is not copied, its VRAM filled with a pattern instead (run 98: left out, the VRAM
         // still held the same texture from the race before, so the check found nothing).
+        if (queue->numEntries >= queue->maxEntries) {
+            vc_wait();
+        }
         GX_MemoryFill((u32 *) sVcRunDst, 0xDEADBEEF, (u32 *) (sVcRunDst + sVcRunSize), GX_FILL_TRIGGER | GX_FILL_32BIT_DEPTH,
                       NULL, 0, NULL, 0);
+        sVcJobs++;
+    } else if (sVcRunContig) {
+        vc_job(sVcRunSrc, sVcRunDst, sVcRunSize);
     } else {
-        GX_TextureCopy((u32 *) sVcRunSrc, 0, (u32 *) sVcRunDst, 0, sVcRunSize, GX_TRANSFER_RAW_COPY(1));
+        u32 size = (sVcRunSize + 0xFFFu) & ~0xFFFu;
+        u8 *buf = NULL;
+        int i;
+        if (sVcStages >= sVcStageHeld || sVcStages >= VC_STAGES_MAX) {
+            vc_wait(); // The held buffers' copies done and freed (and the sources before this run)
+        }
+        if (sVcStages < VC_STAGES_MAX && linearSpaceFree() >= size + VC_STAGE_RESERVE) {
+            buf = linearAlloc(size);
+        }
+        if (buf != NULL) {
+            u32 at = 0;
+            for (i = sVcRunFirst; i < sVcCount; i++) {
+                memcpy(buf + at, sVc[i].linear, sVc[i].total);
+                at += sVc[i].total;
+            }
+            gpu_flush(buf, sVcRunSize); // The CPU's copies in memory before the GPU reads them
+            vc_job((u32) buf, sVcRunDst, sVcRunSize);
+            sVcStage[sVcStages] = buf; // (After the job: a wait for room above must not free it)
+            sVcStageSize[sVcStages++] = size;
+            sVcStageBytes += size;
+            if (sVcStageBytes > sVcStagePeak) {
+                sVcStagePeak = sVcStageBytes;
+            }
+            vc_linear_mark();
+        } else {
+            sVcStageRefused++;
+            for (i = sVcRunFirst; i < sVcCount; i++) {
+                vc_job((u32) sVc[i].linear, (u32) sVc[i].vram, sVc[i].total);
+            }
+        }
     }
-    sVcJobs++;
     sVcRunSize = 0;
 }
 
@@ -8045,6 +8117,7 @@ PLAT_COLD static unsigned int vc_queue_all(void) {
     if (sVcCheck < 0) {
         sVcCheck = plat_switch("DKR_LOAD_VRAM_CHECK", 0);
         sVcStageOn = plat_switch("DKR_LOAD_VRAM_STAGE", 0); // Off again: build 14 #742, linear memory ran out (missing textures)
+        sVcStageHeld = plat_switch("DKR_LOAD_VRAM_STAGE_HELD", 2);
         sVcCpuOn = plat_switch("DKR_LOAD_VRAM_CPU", 0);
 #ifndef DKR_BACKEND_REPLAY
         if (sVcCpuOn > 0) {
@@ -8101,23 +8174,20 @@ PLAT_COLD static unsigned int vc_queue_all(void) {
                 memcpy(vram, linear, total); // DKR_LOAD_VRAM_CPU
             }
             gpu_flush(vram, total);
-        } else if (sVcStageNow != NULL && sVcRunDst + sVcRunSize == (u32) vram && sVcRunSize + total <= VC_STAGE_BYTES) {
-            memcpy(sVcStageNow + sVcRunSize, linear, total); // DKR_LOAD_VRAM_STAGE: next in VRAM: the same job
-            sVcRunSize += total;
-        } else if (sVcStageNow == NULL && sVcRunSize != 0 && sVcRunSrc + sVcRunSize == (u32) linear &&
-                   sVcRunDst + sVcRunSize == (u32) vram) {
-            sVcRunSize += total; // Next to the last one in both: the same job
-        } else if (sVcStageOn > 0 && total <= VC_STAGE_BYTES && sVcStages < VC_STAGES_MAX - 1 &&
-                   (vc_issue_run(), sVcStageNow = linearAlloc(VC_STAGE_BYTES)) != NULL) {
-            memcpy(sVcStageNow, linear, total); // A new staging buffer (vc_issue_run sent the last job first)
-            sVcRunSrc = (u32) sVcStageNow;
-            sVcRunDst = (u32) vram;
-            sVcRunSize = total;
         } else {
-            vc_issue_run();
-            sVcRunSrc = (u32) linear;
-            sVcRunDst = (u32) vram;
-            sVcRunSize = total;
+            int nextVram = sVcRunSize != 0 && sVcRunDst + sVcRunSize == (u32) vram;
+            int nextLinear = nextVram && sVcRunContig && sVcRunSrc + sVcRunSize == (u32) linear;
+            if (nextLinear || (nextVram && sVcStageOn > 0 && sVcRunSize + total <= VC_STAGE_BYTES)) {
+                sVcRunSize += total; // Next to the last one in VRAM (and in linear memory, or staged): the same job
+                sVcRunContig = nextLinear;
+            } else {
+                vc_issue_run();
+                sVcRunSrc = (u32) linear;
+                sVcRunDst = (u32) vram;
+                sVcRunSize = total;
+                sVcRunFirst = sVcCount;
+                sVcRunContig = 1;
+            }
         }
         sVc[sVcCount].linear = linear;
         sVc[sVcCount].vram = vram;
@@ -8185,6 +8255,7 @@ static void vram_copies_settle(void) {
     while (sVcStages > 0) {
         linearFree(sVcStage[--sVcStages]);
     }
+    sVcStageBytes = 0;
     for (i = sVcFreed; i < sVcCount; i++) {
         linearFree(sVc[i].linear);
     }
@@ -8228,6 +8299,13 @@ PLAT_COLD static void textures_to_vram_batched(unsigned long long start) {
     gGfxLoadVram.early = sVcEarly;
     gGfxLoadVram.jobs = sVcJobs;
     gGfxLoadVram.kb = sVcBytes / 1024;
+    vc_linear_mark();
+    gGfxLoadVram.linearLowKb = sVcLinearLow == 0xFFFFFFFFu ? 0 : sVcLinearLow / 1024;
+    gGfxLoadVram.stagePeakKb = sVcStagePeak / 1024;
+    gGfxLoadVram.stageRefused = sVcStageRefused;
+    if (sVcStagePeak > sVcStagePeakAll) {
+        sVcStagePeakAll = sVcStagePeak;
+    }
     sVcTotals[0] += sVcCopies;
     sVcTotals[1] += sVcJobs;
     sVcTotals[2] += sVcEarly;
@@ -8235,6 +8313,15 @@ PLAT_COLD static void textures_to_vram_batched(unsigned long long start) {
              "at its end (%u waits, %u late), %u left; %lu KB in VRAM, %lu KB free",
              sVcCopies, (unsigned long) (sVcBytes / 1024), sVcJobs, sVcEarly, (plat_time_ns() - start) / 1e6, sVcWaits,
              sVcLateWaits, left, (unsigned long) (sVramTextureBytes / 1024), (unsigned long) (vramSpaceFree() / 1024));
+    if (sVcStageOn > 0) {
+        plat_log("textures to VRAM at the load: staging peak %lu KB (held at most %d), %u runs one job a texture for want "
+                 "of linear memory; linear free at least %lu KB during the copies",
+                 (unsigned long) (sVcStagePeak / 1024), sVcStageHeld, sVcStageRefused,
+                 (unsigned long) (sVcLinearLow / 1024));
+    }
+    sVcStagePeak = 0;
+    sVcStageRefused = 0;
+    sVcLinearLow = 0xFFFFFFFFu;
     sVcFreed = sVcCount = 0;
     sVcOpen = 0;
     sVcCheck = -1;

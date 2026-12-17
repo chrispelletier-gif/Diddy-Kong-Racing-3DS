@@ -690,11 +690,15 @@ typedef struct GfxLoadVram {
     unsigned int kb;          // Their size
     volatile int checkRan;    // DKR_LOAD_VRAM_CHECK: a load's copies compared, not yet reported in a race
     int checkWrong;           // Textures whose VRAM copy differed
+    unsigned int linearLowKb; // The least linear memory free during the load's copies (the results' ld cells)
+    unsigned int stagePeakKb; // DKR_LOAD_VRAM_STAGE: the most staging buffer bytes held at once
+    unsigned int stageRefused; // Staged runs sent one job a texture for want of linear memory
 } GfxLoadVram;
 extern GfxLoadVram gGfxLoadVram;
 /* The 3DS backend's totals since start-up, for the backend replay's "vram" check: textures copied, GPU jobs, started
  * early, compared by DKR_LOAD_VRAM_CHECK, differing. Only in gfx_c3d.c. */
 void gfxb_load_vram_stats(unsigned int out[5]);
+unsigned int gfxb_load_stage_peak(void);
 
 /* A pixel (RGBA8888, R in the lowest byte) in a texture format's bits, and back the way the 3DS GPU widens them. */
 static inline unsigned int gfx_texel_encode(unsigned int c, int format) {

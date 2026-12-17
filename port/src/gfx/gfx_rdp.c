@@ -13841,6 +13841,13 @@ int gfx_load_vram_cells(char *out, int size) {
                          gGfxLoadVram.jobs);
 }
 
+/* 2026-12-17 (#742): after load_sd_wait_ms: the least linear memory free during the load's copies, the staging peak
+ * (KB) and the staged runs sent one job a texture for want of linear memory. */
+int gfx_load_linear_cells(char *out, int size) {
+    return plat_snprintf(out, size, ",%u,%u,%u", gGfxLoadVram.linearLowKb, gGfxLoadVram.stagePeakKb,
+                         gGfxLoadVram.stageRefused);
+}
+
 /* A level load begins (port_load_begin): an earlier load's copy check result is dropped, so a race's chk cells count
  * only its own load's (Bench 31 run 117: the K6 row's menu load after its race left 1 wrong for the next race). */
 void gfx_load_vram_check_clear(void) {
@@ -13874,6 +13881,7 @@ void port_gfx_textures_between_frames(int drain) {
     if (sLoadPasses == 0) {
         // P85: a new load's VRAM copy figures (the old way, LOAD_VRAM 0, leaves them 0)
         gGfxLoadVram.us = gGfxLoadVram.copies = gGfxLoadVram.early = gGfxLoadVram.jobs = gGfxLoadVram.kb = 0;
+        gGfxLoadVram.linearLowKb = gGfxLoadVram.stagePeakKb = gGfxLoadVram.stageRefused = 0;
     }
     texpack_frame(); // G8: the pack the setting names, opened before the load's textures are decoded
     if (sLoadPasses == 0) {
