@@ -94,6 +94,14 @@ static void explain_missing_dsp_firmware(void) {
     }
 }
 
+/* DKR_HOME_SAFE (plat_3ds.c): the sound's own steps to the HOME menu or sleep and back, in the step trace. */
+static dspHookCookie sDspTraceCookie;
+static void dsp_trace_hook(DSP_HookType hook) {
+    plat_3ds_home_trace(hook == DSPHOOK_ONSLEEP    ? "screens handed over; the DSP goes to sleep next (libctru's ndsp)"
+                        : hook == DSPHOOK_ONWAKEUP ? "the DSP wakes next (libctru's ndsp)"
+                                                   : "the DSP's sleep cancelled");
+}
+
 void port_audio_output_init(u32 frequency) {
     float mix[12];
     int i;
@@ -110,6 +118,8 @@ void port_audio_output_init(u32 frequency) {
         ndspExit();
         return;
     }
+    // DKR_HOME_SAFE: hooked after ndspInit, so libctru calls it before ndsp's own hook (newest first)
+    dspHook(&sDspTraceCookie, dsp_trace_hook);
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
     ndspChnReset(0);
     apply_interp();

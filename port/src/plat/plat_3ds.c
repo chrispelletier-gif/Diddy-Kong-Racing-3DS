@@ -364,12 +364,35 @@ void plat_3ds_away_point(void) {
     }
 }
 
+/*
+ * Each step goes in the log and, before going on, in sdmc:/3ds/dkr/home_trace.txt (opened, written and closed here, so
+ * the card holds it even if the console locks at the next step). The log alone was not enough: past its first
+ * LOG_BOOT_LINES lines log.txt is only written with the debug flag file, and waiting for the writer thread had no time
+ * limit (on a New 3DS it is not raised, and sits below the game's threads). The file is begun at a trip's first step
+ * and removed when the renderer goes on again (plat_3ds_home_trace_end); one left behind is the last run's freeze, and
+ * bugreport_boot moves it to last_home_trace.txt for the report. Called from the main thread and from libctru's APT
+ * thread (the DSP's sleep), never both at once (APT waits for each).
+ */
+static volatile int sHomeTraceBegun;
 void plat_3ds_home_trace(const char *what) {
+    FILE *file;
     if (!plat_3ds_home_safe()) {
         return;
     }
     plat_log("home menu: %s", what);
-    plat_log_drain();
+    file = fopen("sdmc:/3ds/dkr/home_trace.txt", sHomeTraceBegun ? "a" : "w");
+    sHomeTraceBegun = 1;
+    if (file != NULL) {
+        fprintf(file, "%llu ms: %s\n", plat_time_ns() / 1000000ULL, what);
+        fclose(file);
+    }
+}
+
+void plat_3ds_home_trace_end(void) {
+    if (sHomeTraceBegun) {
+        sHomeTraceBegun = 0;
+        remove("sdmc:/3ds/dkr/home_trace.txt");
+    }
 }
 
 /*
@@ -384,7 +407,8 @@ void plat_3ds_pause_renderer(int pause) {
     sPauseRequested = sAwayPause || sNetHold;
     if (!pause) {
         if (was && plat_3ds_home_safe()) {
-            plat_log("home menu: the renderer goes on");
+            plat_3ds_home_trace("the renderer goes on");
+            plat_3ds_home_trace_end();
         }
         return;
     }

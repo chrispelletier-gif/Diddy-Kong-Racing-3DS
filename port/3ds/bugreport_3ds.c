@@ -253,6 +253,7 @@ typedef struct Report {
     char *recSummary;  /* The flight recorder's summary (rec_format_summary), or NULL. */
     char game[512];    /* What the game was doing, in words (REPORT_BUTTON). */
     char sendTrace[400]; /* REPORT_LAST_UNENDED: the step a send froze at (last_send_trace.txt), or "". */
+    char homeTrace[1200]; /* REPORT_LAST_UNENDED: the HOME menu's steps when it froze (last_home_trace.txt), or "". */
     BugReportFile files[MAX_FILES];
     int fileCount;
     int keepPending; /* DKR_NET_RESEND_BOOT: a results send, whose lost files the next start sends (PENDING_PATH) */
@@ -466,6 +467,11 @@ static void build_body(Report *report, const char *crashText, const char *recent
     }
     if (report->sendTrace[0] != '\0') {
         ADD("**Froze while sending:** %s\n", report->sendTrace);
+    }
+    if (report->homeTrace[0] != '\0') {
+        // DKR_HOME_SAFE (plat_3ds.c): the last line is the step it never got past.
+        ADD("**Froze going to or back from the HOME menu (or sleep), after these steps:**\n```\n%s```\n",
+            report->homeTrace);
     }
     if (report->extra != NULL) {
         ADD("\n### Test run\n\n%s\n", report->extra);
@@ -823,12 +829,19 @@ static int boot_last_run(int lastUnended) {
             report.sendTrace[length > 0 ? length : 0] = '\0';
             report.sendTrace[strcspn(report.sendTrace, "\n")] = '\0';
         }
+        {
+            // The HOME menu's step trace of a trip that never ended (plat_3ds_home_trace).
+            int length =
+                plat_load_file_start(DATA_DIR "/last_home_trace.txt", report.homeTrace, sizeof(report.homeTrace) - 1);
+            report.homeTrace[length > 0 ? length : 0] = '\0';
+        }
         snprintf(report.title, sizeof(report.title), "[3DS bug report] %s",
-                 crashed                                         ? "crash"
-                 : file_exists(DATA_DIR "/last_gpu_hang.txt")    ? "GPU hang"
-                 : file_exists(DATA_DIR "/last_hang_log.txt")    ? "the game hung"
-                 : report.sendTrace[0] != '\0'                  ? "froze while sending"
-                                                                 : "the game did not exit normally");
+                 crashed                                      ? "crash"
+                 : file_exists(DATA_DIR "/last_gpu_hang.txt") ? "GPU hang"
+                 : file_exists(DATA_DIR "/last_hang_log.txt") ? "the game hung"
+                 : report.sendTrace[0] != '\0'                ? "froze while sending"
+                 : report.homeTrace[0] != '\0'                ? "froze at the HOME menu"
+                                                              : "the game did not exit normally");
         if (crashText != NULL) {
             // The first line says what crashed.
             char first[100];
@@ -849,6 +862,7 @@ static int boot_last_run(int lastUnended) {
         add_file(&report, "last_gpu_hang.txt");
         add_file(&report, "last_gpu_hang_cmd.bin");
         add_file(&report, "last_send_trace.txt");
+        add_file(&report, "last_home_trace.txt");
         add_file(&report, "send_errors.txt");
         {
             // The log file stops after the start-up lines, so its end is in the body too. After a hang, the
@@ -987,8 +1001,10 @@ int bugreport_boot(void) {
         move_file(DATA_DIR "/crash_rec.bin", DATA_DIR "/last_crash_rec.bin");
         move_file(DATA_DIR "/hang_rec.bin", DATA_DIR "/last_hang_rec.bin");
         move_file(DATA_DIR "/send_trace.txt", DATA_DIR "/last_send_trace.txt");
+        move_file(DATA_DIR "/home_trace.txt", DATA_DIR "/last_home_trace.txt");
     } else {
         remove(DATA_DIR "/last_send_trace.txt");
+        remove(DATA_DIR "/last_home_trace.txt");
         remove(DATA_DIR "/crash.txt");
         remove(DATA_DIR "/last_hang_log.txt");
         remove(DATA_DIR "/last_gpu_hang.txt");

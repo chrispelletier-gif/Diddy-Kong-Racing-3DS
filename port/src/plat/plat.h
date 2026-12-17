@@ -294,11 +294,13 @@ int plat_3ds_renderer_should_park(void);
 void plat_3ds_pause_renderer(int pause);
 /* DKR_HOME_SAFE (default 1; plat_3ds.c): the HOME menu's or sleep's pause as the renderer sees it, for the load's GPU
  * copies and a frame's very start (plat_3ds_away_point waits it out there); a line in the log, written to the SD card
- * before going on (plat_3ds_home_trace), at each step of the way to the HOME menu and back. */
+ * (its own file, home_trace.txt) before going on (plat_3ds_home_trace), at each step of the way to the HOME menu and
+ * back. */
 int plat_3ds_home_safe(void);
 int plat_3ds_away_requested(void);
 void plat_3ds_away_point(void);
 void plat_3ds_home_trace(const char *what);
+void plat_3ds_home_trace_end(void);
 /* Holds the game (as the HOME menu does) while a network transfer runs, on an Old 3DS (DKR_NET_HOLD). Counted.
  * Returns nonzero if this call holds (or still holds) the game. */
 int plat_3ds_hold_game_for_net(int hold);
