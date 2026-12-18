@@ -54,7 +54,7 @@ u32 port_native_heap_pool_size(void) {
         // MB of it (200-race Old 3DS run 9, load ends); what a smaller pool can't fit overflows to the C heap
         // (memory.c port_pool_overflow), so a too-small size costs speed, never a crash. Read once, at boot.
         // DKR_O3DS_HEAP_ROOM (plat/heap_room.h): the Old 3DS default 4096 KB, room in the heap for a long session.
-        kb = plat_switch("DKR_POOL_KB", heap_room_pool_kb(plat_old_3ds(), plat_switch("DKR_O3DS_HEAP_ROOM", 0),
+        kb = plat_switch("DKR_POOL_KB", heap_room_pool_kb(plat_old_3ds(), plat_switch("DKR_O3DS_HEAP_ROOM", 1),
                                                           PORT_MAIN_POOL_SIZE / 1024));
         kb = kb < 2048 ? 2048 : kb > (s32) (PORT_MAIN_POOL_SIZE / 1024) ? (s32) (PORT_MAIN_POOL_SIZE / 1024) : kb;
         return (u32) kb * 1024;
