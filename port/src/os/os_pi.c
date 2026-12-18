@@ -7,6 +7,7 @@
 #include "types.h"
 #include "port.h"
 #include "plat/plat.h"
+#include "plat/heap_room.h"
 #include "asset_enums.h"
 
 static u8 *sRomData;
@@ -266,7 +267,8 @@ s32 port_rom_load(const char *path) {
     for (sDataEnd = size; sDataEnd > 0 && data[sDataEnd - 1] == 0xFF; sDataEnd--) {
     }
     plat_snprintf(sRomPath, sizeof(sRomPath), "%s", path);
-    if (plat_switch("DKR_ROM_TRIM", 0) > 0) {
+    // DKR_O3DS_HEAP_ROOM 2 (plat/heap_room.h) makes trim 2 the Old 3DS default.
+    if (plat_switch("DKR_ROM_TRIM", heap_room_rom_trim(plat_old_3ds(), plat_switch("DKR_O3DS_HEAP_ROOM", 0))) > 0) {
         sTrimLocking = TRUE;
         sTrimCheck = plat_switch("DKR_ROM_TRIM_CHECK", 0);
         sRomLock = plat_sem_create(1);
@@ -711,7 +713,7 @@ void port_rom_trim(void) {
     if (sDone || !sTrimLocking) {
         return;
     }
-    level = plat_switch("DKR_ROM_TRIM", 0);
+    level = plat_switch("DKR_ROM_TRIM", heap_room_rom_trim(plat_old_3ds(), plat_switch("DKR_O3DS_HEAP_ROOM", 0)));
     force = plat_switch("DKR_ROM_TRIM_FORCE", 0); // Host tests: wave data dropped without the DSP voices
     if (level >= 2 && !port_voices_all_decoded() && !force) {
         return; // Not yet (or never: the CPU mixer reads the samples while it plays), try at the next load
