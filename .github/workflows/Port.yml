@@ -700,6 +700,13 @@ jobs:
         run: |
           gcc -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/alloc_route_test" port/tools/alloc_route_test.c port/src/plat/net_arena.c && "$RUNNER_TEMP/alloc_route_test"
           for b in ALLOC_ROUTE_BREAK_CALLOC ALLOC_ROUTE_BREAK_FREE; do gcc -Wall -Werror -std=gnu99 -D$b -Iport/src -o "$RUNNER_TEMP/alloc_route_$b" port/tools/alloc_route_test.c port/src/plat/net_arena.c && ! "$RUNNER_TEMP/alloc_route_$b" > /dev/null || { echo "::error::alloc_route_test broken on purpose ($b) passed."; exit 1; }; done
+      - name: Old 3DS heap room for long sessions
+        # DKR_O3DS_HEAP_ROOM (#745): 400 level loads in a model of the Old 3DS heap; pool 4096 KB -> no texture decode
+        # fails. Rule K6: with the switch ignored (HEAP_ROOM_BREAK) the test must fail (owner OK'd 2026-12-18)
+        run: |
+          gcc -O2 -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/heap_room_test" port/tools/heap_room_test.c port/src/plat/net_arena.c && "$RUNNER_TEMP/heap_room_test"
+          gcc -O2 -Wall -Werror -std=gnu99 -DHEAP_ROOM_BREAK -Iport/src -o "$RUNNER_TEMP/heap_room_break" port/tools/heap_room_test.c port/src/plat/net_arena.c && ! "$RUNNER_TEMP/heap_room_break" > /dev/null || { echo "::error::heap_room_test broken on purpose (HEAP_ROOM_BREAK) passed."; exit 1; }
+
       - name: Fused VFP vertex loop matches the C
         # P60 B: gfx_vertex_asm (DKR_VERTEX_ASM) against native_record's C passes on random vertices in an ARM11, with
         # the 3DS hot files' flags; then broken on purpose (rule K6: the C leaves the fog out), which must fail. Linked at
