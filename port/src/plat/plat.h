@@ -462,6 +462,10 @@ void plat_audio_checks_report(void);
  * reasons' counts (core 1 idle, core 0 idle, both busy to core 1, both busy to core 0) and the helper-off fallbacks
  * since the per-race window's start (plat_audio_callback_line with reset 1); zeros where there is none (host). */
 void plat_audio_callback_reasons(unsigned int out[5]);
+/* DKR_HOME_SOUND (audio_ndsp.c, audio/sound_home.h): holds the sound callback off the helper on core 1 (bit 1: the
+ * system core's share goes away; bit 2: the DSP sleeps) and waits until none is in flight: ms waited, -1 after maxMs. */
+int plat_audio_home_settle(int bit, int maxMs);
+void plat_audio_home_release(int bit);
 
 /*
  * P75 U3: core 0's state, for the sound callback's core (DKR_NDSP_CORE 2) and the frame governor (gfx_rdp.c). One word,

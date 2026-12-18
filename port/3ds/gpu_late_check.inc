@@ -87,8 +87,9 @@ static void late_note_upload(GfxTexture *tex, C3DTexture *t) {
 }
 
 /* Frame start, after promote_textures: queues the reads that are due, ahead of the frame's command list. */
+#define LATE_QUEUE_ROOM 24 // GPU queue entries left for the frame's own jobs (its lists, both eyes' transfers)
 static void late_frame_start(void) {
-    int i;
+    int i, perFrame, queued = 0;
     sLateMode = plat_switch("DKR_TEX_LATE_CHECK", gPortTexLateRun ? 1 : 0);
     if (sLateMode == 0) {
         for (i = sLateCount - 1; i >= 0; i--) {
@@ -101,10 +102,22 @@ static void late_frame_start(void) {
         sLateBroken = 0;
         return;
     }
+    // DKR_TEX_LATE_PER_FRAME (default 4; 0 = as build 16, no limit): Bench 38 froze an Old 3DS on build 16. Its reads
+    // went into citro3d's GPU queue with no limit (up to 64 at once, beside promote_textures' copies and the frame's own
+    // jobs), and libctru panics (svcBreak) when that queue of 64 entries is full. Now a few a frame, with room kept for
+    // the frame, and none while the 60 Hz picture's second run is queued from the GSP's thread (as promote_textures).
+    perFrame = plat_switch("DKR_TEX_LATE_PER_FRAME", 4);
+    if (perFrame > 0 && (sInterpChain == 1 || sInterpChain == 2)) {
+        return;
+    }
     for (i = 0; i < sLateCount; i++) {
         LateTex *l = &sLate[i];
         if (l->slot >= 0 || l->tex == NULL || sFrameCount < l->due || l->tex->backendData != l->t) {
             continue;
+        }
+        if (perFrame > 0 && (queued >= perFrame || __C3D_Context.gxQueue.numEntries + LATE_QUEUE_ROOM >=
+                                                        __C3D_Context.gxQueue.maxEntries)) {
+            break; // The rest next frame (each one's due frame has passed, so it is read then)
         }
         l->copy = linearAlloc(l->bytes);
         if (l->copy == NULL) {
@@ -119,6 +132,7 @@ static void late_frame_start(void) {
             GX_TextureCopy((u32 *) l->t->tex.data, 0, (u32 *) l->copy, 0, l->bytes, GX_TRANSFER_RAW_COPY(1));
         }
         l->slot = (s8) sRec;
+        queued++;
     }
 }
 

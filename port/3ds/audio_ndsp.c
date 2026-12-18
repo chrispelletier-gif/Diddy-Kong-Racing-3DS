@@ -18,6 +18,7 @@
 #include "plat/settings.h"
 #include "audio/voices.h"
 #include "audio/sound_core.h"
+#include "audio/sound_home.h"
 
 u32 port_audio_output_remaining_bytes(void);
 static u32 queued_bytes(void);
@@ -95,11 +96,56 @@ static void explain_missing_dsp_firmware(void) {
 }
 
 /* DKR_HOME_SAFE (plat_3ds.c): the sound's own steps to the HOME menu or sleep and back, in the step trace. */
-static dspHookCookie sDspTraceCookie;
+static dspHookCookie sDspTraceCookie, sDspAfterCookie;
+
+/* DKR_HOME_SOUND (audio/sound_home.h): a callback in flight on the ndsp thread, and the holds that keep the next one
+ * off the helper on core 1 (bit 1: the system core's share is going away, plat_3ds.c; bit 2: the DSP goes to sleep). */
+static volatile int sCbInFlight, sCbHold;
+static void sleep_1ms(void) {
+    svcSleepThread(1000000);
+}
+static int home_sound_on(void) {
+    return plat_switch("DKR_HOME_SOUND", 1) != 0;
+}
+
+/* plat.h: sets the hold bit and waits until no callback is in flight (ms waited, -1 if one still was after maxMs). */
+int plat_audio_home_settle(int bit, int maxMs) {
+    __sync_fetch_and_or(&sCbHold, bit);
+    return sound_home_settle(&sCbInFlight, maxMs, sleep_1ms);
+}
+void plat_audio_home_release(int bit) {
+    __sync_fetch_and_and(&sCbHold, ~bit);
+}
+
 static void dsp_trace_hook(DSP_HookType hook) {
+    if (hook == DSPHOOK_ONSLEEP && home_sound_on()) {
+        // Runs before ndsp's own hook: ndsp's sleep needs the ndsp thread to keep handing the DSP frames, so no
+        // callback may be waiting for the helper on core 1 then (audio/sound_home.h).
+        char line[128];
+        int busy = sCbInFlight;
+        int ms = plat_audio_home_settle(2, 100);
+        snprintf(line, sizeof(line), "sound callback %s (%s, %d ms); the DSP goes to sleep next (libctru's ndsp)",
+                 ms >= 0 ? "settled" : "STILL WAITING", busy ? "one was in flight" : "none in flight", ms);
+        plat_3ds_home_trace(line);
+        return;
+    }
     plat_3ds_home_trace(hook == DSPHOOK_ONSLEEP    ? "screens handed over; the DSP goes to sleep next (libctru's ndsp)"
                         : hook == DSPHOOK_ONWAKEUP ? "the DSP wakes next (libctru's ndsp)"
                                                    : "the DSP's sleep cancelled");
+}
+
+/* DKR_HOME_SOUND: hooked before ndspInit, so libctru calls it after ndsp's own hook (newest first). */
+static void dsp_after_hook(DSP_HookType hook) {
+    if (!home_sound_on()) {
+        return;
+    }
+    if (hook == DSPHOOK_ONSLEEP) {
+        plat_3ds_home_trace("the DSP is asleep (libctru's ndsp sleep returned)");
+    } else {
+        plat_audio_home_release(2);
+        plat_3ds_home_trace(hook == DSPHOOK_ONWAKEUP ? "the DSP is awake (libctru's ndsp)"
+                                                     : "the DSP's sleep cancelled (libctru's ndsp)");
+    }
 }
 
 void port_audio_output_init(u32 frequency) {
@@ -108,6 +154,7 @@ void port_audio_output_init(u32 frequency) {
 
     sFrequency = frequency;
     load_settings();
+    dspHook(&sDspAfterCookie, dsp_after_hook); // DKR_HOME_SOUND: before ndspInit, so it runs after ndsp's hook
     if (ndspInit() != 0) {
         plat_log("ndspInit failed, audio disabled");
         explain_missing_dsp_firmware();
@@ -625,12 +672,20 @@ static void voices_frame(void *arg) {
     static u16 sSeenFrameId = 0xFFFF;
     unsigned long long start, ns;
     u32 before0 = sCbOnCore[0], before1 = sCbOnCore[1];
+    int home = home_sound_on(), mayHand = 1;
     if (ndspFrameId == sSeenFrameId) {
         // (Not a new DSP frame: voices_frame_run skips it, cheaply, here as before.)
         voices_frame_timed(arg);
         return;
     }
-    if (!ndsp_cb_on_core1()) {
+    if (home) {
+        mayHand = sound_home_enter(&sCbInFlight, &sCbHold); // DKR_HOME_SOUND: marked before the share is read
+    }
+    if (!mayHand || !ndsp_cb_on_core1()) {
+        if (!mayHand) {
+            sCbReason = -1; // Held: on this core, not counted as a choice
+            sCb3dWant = -1;
+        }
         sSeenFrameId = ndspFrameId;
         voices_frame_timed(arg);
         ndsp_cb_3d_count(before0, before1);
@@ -638,6 +693,9 @@ static void voices_frame(void *arg) {
             int armed = sCbBreakArmed;
             sound_core_count(&sCbCounts, sCbReason, before0, before1, sCbOnCore[0], sCbOnCore[1], &armed);
             sCbBreakArmed = armed;
+        }
+        if (home) {
+            sound_home_leave(&sCbInFlight);
         }
         return;
     }
@@ -660,6 +718,9 @@ static void voices_frame(void *arg) {
         int armed = sCbBreakArmed;
         sound_core_count(&sCbCounts, sCbReason, before0, before1, sCbOnCore[0], sCbOnCore[1], &armed);
         sCbBreakArmed = armed;
+    }
+    if (home) {
+        sound_home_leave(&sCbInFlight);
     }
 }
 

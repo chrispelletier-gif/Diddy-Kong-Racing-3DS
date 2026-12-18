@@ -1689,7 +1689,8 @@ static const char *config_name(s32 config) {
 }
 
 static s32 sEnabled = -1;
-/* gpu_late_check.inc (DKR_TEX_LATE_CHECK): a test run racing on an Old 3DS reads back one texture upload in 8. */
+/* gpu_late_check.inc (DKR_TEX_LATE_CHECK): with DKR_TEX_LATE_RUN 1, a test run racing on an Old 3DS reads back one
+ * texture upload in 8. */
 volatile int gPortTexLateRun;
 static s32 sShort;          // The whole game run's short variant, or the switch bench's shelved switches
 /* v34 (user 2026-11-07: a separate option from the normal switch bench): the lean switch bench and quick test profile
@@ -5415,7 +5416,9 @@ void port_autorun_frame(s32 updateRate) {
     }
     obj = (get_game_mode() == GAMEMODE_INGAME) ? get_racer_object_by_port(PLAYER_ONE) : NULL;
     racer = (obj != NULL) ? obj->racer : NULL;
-    gPortTexLateRun = PLAT_DEBUG_TOOLS && plat_old_3ds() && port_autorun_active();
+    // DKR_TEX_LATE_RUN (default 0 since build 17: Bench 38 froze an Old 3DS on build 16, cause not known yet): the
+    // 1-in-8 late check in every test-run race only when asked; Bench 38 turns the check on in its own rows.
+    gPortTexLateRun = PLAT_DEBUG_TOOLS && plat_old_3ds() && port_autorun_active() && plat_switch("DKR_TEX_LATE_RUN", 0);
     if (!port_autorun_active()) {
         return;
     }
