@@ -418,9 +418,15 @@ void plat_3ds_home_trace_end(void) {
 void plat_3ds_pause_renderer(int pause) {
     unsigned long long start = plat_time_ns();
     int was = sAwayPause;
+    if (pause && !was) {
+        plat_audio_home_inline(1); // DKR_HOME_SOUND: the sound callback stays on its own thread until the DSP woke
+    }
     sAwayPause = pause;
     sPauseRequested = sAwayPause || sNetHold;
     if (!pause) {
+        if (was) {
+            plat_audio_home_inline(0); // (Its trace line before the trace file is removed)
+        }
         if (was && plat_3ds_home_safe()) {
             plat_3ds_home_trace("the renderer goes on");
             plat_3ds_home_trace_end();

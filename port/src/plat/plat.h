@@ -466,6 +466,9 @@ void plat_audio_callback_reasons(unsigned int out[5]);
  * system core's share goes away; bit 2: the DSP sleeps) and waits until none is in flight: ms waited, -1 after maxMs. */
 int plat_audio_home_settle(int bit, int maxMs);
 void plat_audio_home_release(int bit);
+/* DKR_HOME_SOUND, as 0.3: 1 at the start of the way to the HOME menu or sleep (every callback inline on the ndsp thread
+ * from then), 0 when the game is back (the helper again once the DSP is awake too). */
+void plat_audio_home_inline(int on);
 
 /*
  * P75 U3: core 0's state, for the sound callback's core (DKR_NDSP_CORE 2) and the frame governor (gfx_rdp.c). One word,

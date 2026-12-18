@@ -117,6 +117,45 @@ void plat_audio_home_release(int bit) {
     __sync_fetch_and_and(&sCbHold, ~bit);
 }
 
+/*
+ * DKR_HOME_SOUND, as 0.3 (Lead 2026-12-18): from the start of the way to the HOME menu or sleep until the DSP has woken
+ * again, every callback runs inline on the ndsp thread, with no hand-over to the helper at all (hold bit 4). The bit is
+ * set before the renderer is asked to stop and the share drops; it goes when both the game is back
+ * (plat_3ds_pause_renderer(0)) and the DSP is awake (dsp_after_hook), whichever comes last.
+ */
+static volatile int sCbHelper; // (Defined with the helper below: 0 not started, 1 running, -1 couldn't be created)
+static volatile int sDspAsleep, sAwayBack = 1;
+static void home_inline_end(int traced) {
+    if ((sCbHold & 4) == 0) {
+        return;
+    }
+    plat_audio_home_release(4);
+    if (traced) {
+        plat_3ds_home_trace("sound back on core 1");
+    } else {
+        plat_log("home menu: sound back on core 1 (after the DSP woke)");
+    }
+}
+void plat_audio_home_inline(int on) {
+    if (!home_sound_on() || sCbHelper <= 0) {
+        return; // (No helper: every callback runs inline already)
+    }
+    if (on) {
+        char line[96];
+        int busy = sCbInFlight, ms;
+        sAwayBack = 0;
+        ms = plat_audio_home_settle(4, 100);
+        snprintf(line, sizeof(line), "sound inline for HOME (%s, %d ms)", busy ? "a callback was in flight" : "none in flight",
+                 ms);
+        plat_3ds_home_trace(line);
+    } else {
+        sAwayBack = 1;
+        if (!sDspAsleep) {
+            home_inline_end(1);
+        }
+    }
+}
+
 static void dsp_trace_hook(DSP_HookType hook) {
     if (hook == DSPHOOK_ONSLEEP && home_sound_on()) {
         // Runs before ndsp's own hook: ndsp's sleep needs the ndsp thread to keep handing the DSP frames, so no
@@ -140,9 +179,14 @@ static void dsp_after_hook(DSP_HookType hook) {
         return;
     }
     if (hook == DSPHOOK_ONSLEEP) {
+        sDspAsleep = 1;
         plat_3ds_home_trace("the DSP is asleep (libctru's ndsp sleep returned)");
     } else {
+        sDspAsleep = 0;
         plat_audio_home_release(2);
+        if (sAwayBack) {
+            home_inline_end(0); // The game came back first: the helper again now
+        }
         plat_3ds_home_trace(hook == DSPHOOK_ONWAKEUP ? "the DSP is awake (libctru's ndsp)"
                                                      : "the DSP's sleep cancelled (libctru's ndsp)");
     }
