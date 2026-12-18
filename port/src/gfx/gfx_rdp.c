@@ -533,9 +533,12 @@ typedef struct TexCacheEntry {
     u32 hdBytes; // G8: what the texture pack charged for tex.hdPixels (texpack_release)
     u32 seq;   // R3: the texture queue's position when it was decoded or last loaded again (see sTexFreeLater)
     u8 gxClass, gxWanted; // Graphics upgrades (gx_tex.inc): what it is drawn as, and the copy that was wanted for it
+    u32 fullB; // DKR_TEX_REUSE: the second half of its texels' full hash (the first is sTexFull)
 } TexCacheEntry;
 
 static TexCacheEntry sTexCache[TEX_CACHE_SIZE];
+/* DKR_TEX_REUSE (tex_reuse_take): each entry's full hash of its texels and palette, first half (0: none), packed. */
+static u32 sTexFull[TEX_CACHE_SIZE];
 /* P61 W2 (DKR_NMAT_ONCE): moves whenever a cache entry stops being usable (free_entry, free_entry_later: used cleared,
  * gen moved), so a material whose textures were found usable earlier in this frame, at this epoch, still has them. */
 static u32 sTexFreeEpoch;
@@ -936,6 +939,7 @@ static void free_entry(TexCacheEntry *e) {
         tex_memo_forget(); // The 8-bit generation wrapped: a memo entry from 256 frees ago must not match it again
     }
     sTexCacheAddr[e - sTexCache] = NULL;
+    sTexFull[e - sTexCache] = 0;
 }
 
 /* free_entry through the backend's queue: the walk doesn't wait for the backend to catch up. */
@@ -973,6 +977,7 @@ static void free_entry_later(TexCacheEntry *e) {
         tex_memo_forget();
     }
     sTexCacheAddr[e - sTexCache] = NULL;
+    sTexFull[e - sTexCache] = 0;
 }
 
 /*
@@ -1298,6 +1303,180 @@ static void decode_late_frame(void); // DKR_TEX_LATE_CHECK, the walk's half (bel
 #define decode_late_note(e, load, tile, tlut) ((void) 0)
 #define decode_late_frame() ((void) 0)
 #endif
+
+/*
+ * 0.4 loading (DKR_TEX_REUSE, default 0; 2026-12-18, lean run 10 #745: a race's load decodes ~430 textures in ~405 ms
+ * on an Old 3DS, frees the old level's in ~83 ms, and copies the new ones to VRAM one GPU job each): a level load
+ * frees the old level's textures and loads the new level's, and many are the same pictures (the karts, characters,
+ * HUD, common objects) at other addresses. During a load the old level's entries are still alive (DKR_LOAD_FREES keeps
+ * the frees to the load's end), so a texture the load is about to decode whose texels and palette hash the same (64
+ * bits over every byte, with the same size, format, wraps and palette type) as an entry whose memory the game freed
+ * is not decoded: that entry moves into the slot the lookup chose, with its pixels and its GPU copy (often in VRAM
+ * already), and takes the new address. No decode, no upload, no VRAM copy, no free. Only between frames (the load's
+ * texture passes), never for a texture pack's or the graphics upgrades' pictures or an atlas page's. The load's line
+ * "textures reused at the load" counts them. DKR_TEX_REUSE_CHECK=1 decodes each reused texture anyway and compares
+ * it with the pixels the entry holds (the next race's chk cells, gfx_tex_reuse_check_take); =2 (K6) changes a texel
+ * of each load's first compare, which the check must report.
+ */
+static s32 sTexReuse;                         // DKR_TEX_REUSE, read at each load's first pass
+static s32 sTexReuseCheck;                    // DKR_TEX_REUSE_CHECK
+static s32 sTexReuseDrained;                  // The backend caught up in this pass (its uploads have their handles)
+static u32 sTexReuseDrainSeq;                 // The texture queue's place then
+static u32 sTexReused, sTexReusedKb;          // This load's
+static u32 sTexReuseChecked, sTexReuseWrong;  // Since the last race took them
+static s32 sTexReuseCheckRan, sTexReuseBroke;
+// This load's hashing and searching (not its drain or check), and the hashing in frames since the last load
+static unsigned long long sTexReuseNs, sTexReuseFrameNs;
+static s32 tex_pending_free(s32 index);       // Below sTexFreeLater
+
+typedef u32 __attribute__((may_alias, aligned(1))) TexWord;
+
+/* The full hash of n bytes at p, into (*a, *b). */
+static NOINLINE void tex_full_hash(const u8 *p, u32 n, u32 *a, u32 *b) {
+    u32 h1 = *a, h2 = *b;
+    const TexWord *w = (const TexWord *) p;
+    u32 k;
+    for (k = n >> 2; k > 0; k--) {
+        u32 x = *w++;
+        h1 = (h1 ^ x) * 0x01000193u;
+        h2 = (h2 + x) * 0x9E3779B1u;
+        h2 ^= h2 >> 15;
+    }
+    p = (const u8 *) w;
+    for (k = n & 3; k > 0; k--) {
+        u32 x = *p++;
+        h1 = (h1 ^ x) * 0x01000193u;
+        h2 = (h2 + x) * 0x9E3779B1u;
+        h2 ^= h2 >> 15;
+    }
+    *a = h1;
+    *b = h2;
+}
+
+static void tex_full_key(const TmemLoad *load, const Tile *tile, u32 width, u32 height, u32 size, const u8 *tlut,
+                         u32 tlutBytes, u32 *a, u32 *b) {
+    *a = 2166136261u ^ size;
+    *b = width | height << 16 | (u32) tile->fmt << 12 | (u32) tile->siz << 28 | (u32) load->lineSwapped << 31;
+    tex_full_hash(load->addr, size, a, b);
+    if (tlut != NULL) {
+        tex_full_hash(tlut, tlutBytes, a, b);
+    }
+    *a |= 1; // (0 marks an entry with none)
+}
+
+/* DKR_TEX_REUSE_CHECK: the reused entry against a decode of the new texels. */
+static COLD NOINLINE void tex_reuse_check(const TexCacheEntry *e, const TmemLoad *load, const Tile *tile,
+                                          const u8 *tlut) {
+    u32 bytes = (u32) e->width * e->height * 4;
+    u32 *pixels = plat_malloc(bytes);
+    s32 differ;
+    if (pixels == NULL || e->tex.pixels == NULL) {
+        plat_free(pixels);
+        return;
+    }
+    decode_texture(pixels, load, tile, e->width, e->height, tlut);
+    if (sTexReuseCheck == 2 && !sTexReuseBroke) {
+        pixels[0] ^= 0x00FF00FFu; // K6
+        sTexReuseBroke = 1;
+    }
+    differ = __builtin_memcmp(pixels, e->tex.pixels, bytes) != 0;
+    plat_free(pixels);
+    sTexReuseChecked++;
+    sTexReuseCheckRan = 1;
+    if (differ) {
+        sTexReuseWrong++;
+        if (sTexReuseWrong <= 8) {
+            plat_log("texture reuse check: a %ux%u texture at %p reused at the load differs from its decode",
+                     (unsigned) e->width, (unsigned) e->height, (const void *) load->addr);
+        }
+    }
+}
+
+/* A texture about to be decoded during a load: an entry the game freed with the same texels taken over instead, into
+ * the lookup's chosen slot v. NULL: none (decode it). */
+static NOINLINE TexCacheEntry *tex_reuse_take(TexCacheEntry *v, const TmemLoad *load, const Tile *tile, u32 width,
+                                              u32 height, const u8 *tlut, u32 tlutBytes, u32 size, u32 hash,
+                                              u8 wrapS, u8 wrapT, u8 tlutType, u32 *fullA, u32 *fullB) {
+    s32 i, vi = (s32) (v - sTexCache);
+    TexCacheEntry *c = NULL;
+    u8 gen;
+    unsigned long long start = plat_time_ns();
+    tex_full_key(load, tile, width, height, size, tlut, tlutBytes, fullA, fullB);
+    for (i = 0; i < TEX_CACHE_SIZE; i++) {
+        TexCacheEntry *t;
+        if (sTexFull[i] != *fullA) {
+            continue;
+        }
+        t = &sTexCache[i];
+        if (t->used && t->fullB == *fullB && t->width == width && t->height == height && t->fmt == tile->fmt &&
+            t->siz == tile->siz && t->lineSwapped == load->lineSwapped && t->wrapS == wrapS && t->wrapT == wrapT &&
+            t->tlutType == tlutType && t->dying == 0 && t->atlasState[0] == 0 && t->atlasState[1] == 0 &&
+            t->tex.hdPixels == NULL && !t->tex.packed && t->gxClass == 0 && t->tex.pixels != NULL &&
+            tex_pending_free(i) && !texture_in_use(t, NULL)) {
+            c = t;
+            break;
+        }
+    }
+    sTexReuseNs += plat_time_ns() - start;
+    if (c == NULL) {
+        return NULL;
+    }
+    if (!sTexReuseDrained) {
+        gfx_split_drain(); // The backend has run every upload queued, so each entry has its GPU copy's handle
+        sTexReuseDrained = 1;
+        sTexReuseDrainSeq = sTexSeqNow;
+    }
+    if ((s32) (c->seq - sTexReuseDrainSeq) >= 0) {
+        return NULL; // (loaded since the drain: its upload may still be queued)
+    }
+    if (c != v) {
+        if (v->used) {
+            if (sFrameCount - (s32) v->lastFrame < 60) {
+                sRecentEvictions++;
+            }
+            free_entry(v);
+        }
+        gen = (u8) (v->gen + 1);
+        *v = *c; // Its pixels and GPU copy, now this slot's
+        v->gen = gen;
+        // The old slot: empty, nothing freed (its pixels and GPU copy are v's now)
+        c->tex.backendData = NULL;
+        c->otherFilter.backendData = NULL;
+        c->hasOtherFilter = FALSE;
+        c->tex.pixels = NULL;
+        c->tex.hdPixels = NULL;
+        c->used = FALSE;
+        c->dying = 0;
+        c->gen++;
+        if (c->gen == 0) {
+            tex_memo_forget();
+        }
+        sTexCacheAddr[c - sTexCache] = NULL;
+        sTexFull[c - sTexCache] = 0;
+    } else {
+        v->gen++; // Its lookups by the old address (memo, handles) end
+    }
+    if (v->gen == 0) {
+        tex_memo_forget();
+    }
+    v->addr = load->addr;
+    sTexCacheAddr[vi] = load->addr;
+    sTexFull[vi] = *fullA;
+    v->fullB = *fullB;
+    v->tlut = tlut;
+    v->hash = hash;
+    v->hashSize = size;
+    v->tlutBytes = (u16) tlutBytes;
+    v->lastFrame = sFrameCount;
+    v->seq = sTexSeqNow; // Loaded now: the old memory's free, before this, spares it
+    sTexFreeEpoch++;
+    sTexReused++;
+    sTexReusedKb += (u32) width * height * 4 / 1024;
+    if (UNLIKELY(sTexReuseCheck)) {
+        tex_reuse_check(v, load, tile, tlut);
+    }
+    return v;
+}
 
 /*
  * Decodes a tile's texture into a cache entry (freeing what it held) and uploads it, or returns NULL when there is no
@@ -1650,6 +1829,35 @@ __attribute__((noinline)) static GfxTexture *find_texture(s32 tileIndex, const G
         return NULL; // Can't happen: at most three of the eight entries are in use.
     }
 
+    if (UNLIKELY(sTexReuse) && !sTexPackOn && !sGxTexOn) {
+        // DKR_TEX_REUSE: every texture decoded (during a frame too) gets its full hash, so a later load can take it
+        // over; only a load's texture passes take one over
+        u32 fullA, fullB, tlutBytes = 0;
+        const u8 *paletteAddr;
+        if (tlut != NULL && !tile_palette(tile, &paletteAddr, &tlutBytes)) {
+            tlutBytes = 0;
+        }
+        if (sBetweenFrames) {
+            e = tex_reuse_take(&sTexCache[oldest], load, tile, width, height, tlut, tlutBytes, size, hash, wrapS,
+                               wrapT, tlutType, &fullA, &fullB);
+            if (e != NULL) {
+                tex_memo_note(memo, e, height);
+                return texture_with_filter(e, filter);
+            }
+        } else {
+            unsigned long long start = plat_time_ns();
+            tex_full_key(load, tile, width, height, size, tlut, tlutBytes, &fullA, &fullB);
+            sTexReuseFrameNs += plat_time_ns() - start;
+        }
+        e = decode_into_cache(&sTexCache[oldest], load, tile, width, height, tlut, hash);
+        if (e == NULL) {
+            return NULL;
+        }
+        sTexFull[e - sTexCache] = fullA; // Its texels' full hash: a later load can take it over
+        e->fullB = fullB;
+        tex_memo_note(memo, e, height);
+        return &e->tex;
+    }
     e = decode_into_cache(&sTexCache[oldest], load, tile, width, height, tlut, hash);
     if (e == NULL) {
         return NULL;
@@ -3480,6 +3688,7 @@ static s32 sKartPage;          // DKR_KART_PAGE (P86): a kit kart's textures in 
 static s32 sKartPageCheck;     // DKR_KART_PAGE_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
 static s32 sKartPageMips = 1;  // DKR_KART_PAGE_MIPS: the page has its first smaller level
 u32 gPortKitPageLoad[2];       // The page failure counters at the last switch read (port_autorun.c's problem text)
+static s32 sKitPageAsync;      // DKR_KIT_PAGE_ASYNC: a page's memory taken and given back on the backend's thread
 static s32 sKartPageKeep;      // DKR_KART_PAGE_KEEP: a page's texels are kept after its upload (the PC's renderer
                                // reads them)
 static void kit_drop_all(void);
@@ -3728,6 +3937,10 @@ static COLD void read_switches_now(void) {
     sKartPage = plat_switch("DKR_KART_PAGE", PLAT_KART_PAGE_DEFAULT());
     sKartPage = sKartPage < 0 ? 0 : sKartPage > 2 ? 2 : sKartPage;
     sKartPageMips = plat_switch("DKR_KART_PAGE_MIPS", 1) != 0;
+    // 2026-12-18 (lean run 10, #745): a page's linear memory asked of the backend's thread, not taken here after a
+    // drain (a wait for the backend's whole queue, 40-70 ms in each of the race's first frames, "STALL in frame
+    // start"); its texels given back the same way. 0 = as before.
+    sKitPageAsync = plat_switch("DKR_KIT_PAGE_ASYNC", 0) != 0;
     // (__arm__, the compiler's own: this file is built with the game's flags, which never define __3DS__, so build
     // 10's "#ifdef __3DS__" here kept every page's texels on the console too. The PC build is x86.)
 #ifdef __arm__
@@ -13699,6 +13912,20 @@ static struct {
     u32 seq;
 } sTexFreeLater[TEX_FREES_LATER];
 static s32 sTexFreeLaterCount;
+
+/* DKR_TEX_REUSE: the entry's memory was freed by the game, the free kept for later (DKR_LOAD_FREES): it goes at the
+ * load's end unless a load takes it over. */
+static s32 tex_pending_free(s32 index) {
+    const u8 *addr = sTexCacheAddr[index];
+    s32 i;
+    for (i = 0; i < sTexFreeLaterCount; i++) {
+        if (addr >= sTexFreeLater[i].start && addr < sTexFreeLater[i].end &&
+            (s32) (sTexCache[index].seq - sTexFreeLater[i].seq) <= 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
 static u32 sFrameHeads[2]; // The queue's head as the frame before and the frame being walked were handed over
 static s32 sFrameHeadsKnown;
 
@@ -14006,6 +14233,20 @@ int gfx_load_linear_cells(char *out, int size) {
  * only its own load's (Bench 31 run 117: the K6 row's menu load after its race left 1 wrong for the next race). */
 void gfx_load_vram_check_clear(void) {
     gGfxLoadVram.checkRan = 0;
+    sTexReuseCheckRan = 0; // DKR_TEX_REUSE_CHECK: likewise
+    sTexReuseChecked = sTexReuseWrong = 0;
+}
+
+/* DKR_TEX_REUSE_CHECK: the reused textures compared since the last race took them, and how many differed. */
+int gfx_tex_reuse_check_take(int *checked, int *wrong) {
+    if (!sTexReuseCheckRan) {
+        return FALSE;
+    }
+    sTexReuseCheckRan = 0;
+    *checked = (int) sTexReuseChecked;
+    *wrong = (int) sTexReuseWrong;
+    sTexReuseChecked = sTexReuseWrong = 0;
+    return TRUE;
 }
 
 int gfx_load_vram_check_take(int *wrong) {
@@ -14036,7 +14277,12 @@ void port_gfx_textures_between_frames(int drain) {
         // P85: a new load's VRAM copy figures (the old way, LOAD_VRAM 0, leaves them 0)
         gGfxLoadVram.us = gGfxLoadVram.copies = gGfxLoadVram.early = gGfxLoadVram.jobs = gGfxLoadVram.kb = 0;
         gGfxLoadVram.linearLowKb = gGfxLoadVram.stagePeakKb = gGfxLoadVram.stageRefused = 0;
+        sTexReuse = plat_switch("DKR_TEX_REUSE", 0) != 0 && loadFrees; // Its candidates are the load's kept frees
+        sTexReuseCheck = plat_switch("DKR_TEX_REUSE_CHECK", 0);
+        sTexReused = sTexReusedKb = 0;
+        sTexReuseBroke = 0; // (K6: once a load, so a race's own load is broken; port_load_begin drops the others')
     }
+    sTexReuseDrained = 0;
     texpack_frame(); // G8: the pack the setting names, opened before the load's textures are decoded
     if (sLoadPasses == 0) {
         texpack_load_begin();
@@ -14081,6 +14327,13 @@ void port_gfx_textures_between_frames(int drain) {
                      (int) sLoadDecoded, (int) sLoadFreed, (int) swept, (sLoadPrewarmNs + sweepNs) / 1e6,
                      (int) sLoadPasses, sLoadDecodeNs / 1e6, sLoadFreeNs / 1e6, sweepNs / 1e6,
                      sLoadUploadWaitNs / 1e6, (int) sFrameCount, (unsigned) sTexQueueDropped, (int) laterFrees);
+        }
+        if (sTexReuse) {
+            plat_log("textures reused at the load: %u (%u KB), not decoded, uploaded, copied or freed; hashing and "
+                     "search %.1f ms (frames since the last load %.1f); check: %u compared, %u differ",
+                     (unsigned) sTexReused, (unsigned) sTexReusedKb, sTexReuseNs / 1e6, sTexReuseFrameNs / 1e6,
+                     (unsigned) sTexReuseChecked, (unsigned) sTexReuseWrong);
+            sTexReuseNs = sTexReuseFrameNs = 0;
         }
         texpack_load_end(); // G8: the pack's cache file reaches the card; its line in the log
         sLoadDecoded = sLoadFreed = sLoadPasses = 0;

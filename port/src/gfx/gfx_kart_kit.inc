@@ -180,6 +180,7 @@ static void *kit_alloc(u32 bytes) {
 }
 
 static void kit_page_free(struct KitPage *pg);
+static void kit_async_drop(s32 i);
 
 static void kit_inst_free(KitInst *e) {
     s32 k;
@@ -204,6 +205,7 @@ static COLD void kit_drop_all(void) {
             if (sKitPlans[i].page != NULL) {
                 kit_page_free(sKitPlans[i].page);
             }
+            kit_async_drop(i);
         }
         __builtin_memset(sKitPlans, 0, sizeof(KitPlan) * KIT_PLANS);
     }
@@ -1003,15 +1005,113 @@ static void kit_page_sig(const NMat *mat, GfxDrawState *sig) {
     __builtin_memset(sig->scissor, 0, sizeof(sig->scissor));
 }
 
+/*
+ * DKR_KIT_PAGE_ASYNC: linear memory isn't thread-safe (libctru's linearAlloc has no lock), so a page's texels were
+ * taken and given back here only after a drain, a wait for the backend's whole queue: 40-70 ms in each of a race's
+ * first frames on an Old 3DS (lean run 10, "STALL in frame start"), one a kart. With the switch on the backend's
+ * thread does both, in its queue's order: a plan's page asks at its first look and is made at a later one, when the
+ * memory has come (KitAsync); a give-back is a call queued after the page's upload.
+ */
+typedef struct KitAsync {
+    unsigned int *ptr;
+    u32 bytes;
+    s32 state; // 0 none, 1 asked, 2 come (ptr NULL: none free)
+} KitAsync;
+static KitAsync sKitAsync[KIT_PLANS];
+static u32 sKitAsyncAsked, sKitAsyncWaits;
+
+typedef struct KitAsyncCall {
+    KitAsync *slot;
+    void *free;
+    u32 bytes;
+} KitAsyncCall;
+
+static void kit_async_call(void *payload) { // (the backend's thread)
+    KitAsyncCall c;
+    __builtin_memcpy(&c, payload, sizeof(c));
+    if (c.free != NULL) {
+        gfxb_scratch_free(c.free);
+    }
+    if (c.slot != NULL) {
+        c.slot->ptr = (unsigned int *) gfxb_scratch_alloc(c.bytes);
+        __atomic_store_n(&c.slot->state, 2, __ATOMIC_RELEASE);
+    }
+}
+
+/* Page texels given back: on the backend's thread after what is queued (the page's upload), or here after a drain. */
+static void kit_scratch_give_back(void *memory) {
+    if (sKitPageAsync) {
+        KitAsyncCall *c = (KitAsyncCall *) gfx_split_call_reserve(kit_async_call, sizeof(KitAsyncCall));
+        if (c != NULL) {
+            c->slot = NULL;
+            c->free = memory;
+            c->bytes = 0;
+            gfx_split_call_commit(c);
+            return;
+        }
+    }
+    gfx_split_drain(); // (gfxb_scratch_free: the backend idle)
+    gfxb_scratch_free(memory);
+}
+
+/* A plan's memory asked or come and not used: given back (a new level, a setting changed). */
+static COLD NOINLINE void kit_async_drop(s32 i) {
+    KitAsync *a = &sKitAsync[i];
+    if (__atomic_load_n(&a->state, __ATOMIC_ACQUIRE) == 1) {
+        gfx_split_drain(); // (its call has run after this)
+        sKitAsyncWaits++;
+    }
+    if (a->ptr != NULL) {
+        kit_scratch_give_back(a->ptr);
+    }
+    a->ptr = NULL;
+    a->state = 0;
+}
+
+/* DKR_KIT_PAGE_ASYNC: pages whose GPU copy's free is queued, freed once the backend has done it. */
+#define KIT_GRAVE (KIT_PLANS * 2)
+static struct {
+    KitPage *pg;
+    unsigned int ticket;
+} sKitGrave[KIT_GRAVE];
+static s32 sKitGraveCount;
+
+static void kit_grave_reap(s32 all) {
+    s32 i, n = 0;
+    if (all && sKitGraveCount > 0) {
+        gfx_split_drain();
+    }
+    for (i = 0; i < sKitGraveCount; i++) {
+        if (all || gfx_split_free_done(sKitGrave[i].ticket)) {
+            plat_free(sKitGrave[i].pg);
+        } else {
+            sKitGrave[n++] = sKitGrave[i];
+        }
+    }
+    sKitGraveCount = n;
+}
+
 static void kit_page_free(KitPage *pg) {
+    unsigned int ticket = 0;
     if (pg->tex.backendData != NULL || pg->uploadFrame != 0) {
-        gfx_split_texture_free(&pg->tex); // (in order: after the draws that use it)
+        if (sKitPageAsync) {
+            ticket = gfx_split_texture_free_later(&pg->tex); // (in the queue's order: after the draws that use it)
+        } else {
+            gfx_split_texture_free(&pg->tex); // (the walk waits for the backend's whole queue first)
+        }
     }
     if (pg->pixels != NULL) {
-        gfx_split_drain(); // (gfxb_scratch_free: the backend idle)
-        gfxb_scratch_free(pg->pixels);
+        kit_scratch_give_back(pg->pixels);
     }
     sKitPageBytes -= pg->tex.width * pg->tex.height * 2u * (sKartPageMips ? 5u : 4u) / 4u;
+    if (ticket != 0) {
+        if (sKitGraveCount == KIT_GRAVE) {
+            kit_grave_reap(TRUE);
+        }
+        sKitGrave[sKitGraveCount].pg = pg;
+        sKitGrave[sKitGraveCount++].ticket = ticket;
+        return;
+    }
     plat_free(pg);
 }
 
@@ -1140,7 +1240,7 @@ static s32 kit_page_pack(KitRect *rects, const u8 *order, s32 count, s32 pw, s32
 
 /* The plan's page, made from what its batches want now. NULL: no memory, or nothing to put in one. */
 static COLD NOINLINE KitPage *kit_page_make(KitPlan *p, KitWant *want, s32 n, const GfxDrawState *sig,
-                                            const u8 kind[4]) {
+                                            const u8 kind[4], s32 *pending) {
     static const u16 sizes[][2] = { { 128, 128 }, { 256, 128 }, { 128, 256 }, { 256, 256 } };
     KitPage *pg = (KitPage *) plat_malloc(sizeof(KitPage));
     u8 order[KIT_PAGE_RECTS];
@@ -1230,8 +1330,45 @@ static COLD NOINLINE KitPage *kit_page_make(KitPlan *p, KitWant *want, s32 n, co
     }
     pg->numRects = (u16) count;
     // Not from the heap: an Old 3DS's has no free block this size in a race (Bench 33 run 108: every page failed here)
-    gfx_split_drain();
-    pg->pixels = (unsigned int *) gfxb_scratch_alloc((u32) pw * (u32) ph * 4u);
+    if (sKitPageAsync && gfx_split_active()) {
+        KitAsync *a = &sKitAsync[p - sKitPlans];
+        u32 bytes = (u32) pw * (u32) ph * 4u;
+        s32 state = __atomic_load_n(&a->state, __ATOMIC_ACQUIRE);
+        if (state == 2 && a->ptr != NULL && a->bytes < bytes) {
+            kit_async_drop((s32) (p - sKitPlans)); // (the kart wants a bigger page now: asked again)
+            state = 0;
+        }
+        if (state == 0) {
+            KitAsyncCall *c = (KitAsyncCall *) gfx_split_call_reserve(kit_async_call, sizeof(KitAsyncCall));
+            if (c != NULL) {
+                a->ptr = NULL;
+                a->bytes = bytes;
+                a->state = 1;
+                c->slot = a;
+                c->free = NULL;
+                c->bytes = bytes;
+                gfx_split_call_commit(c);
+                sKitAsyncAsked++;
+                state = 1;
+            }
+        }
+        if (state == 1) {
+            plat_free(pg);
+            *pending = TRUE; // (made at a later look, once the memory has come)
+            return NULL;
+        }
+        if (state == 2) {
+            pg->pixels = a->ptr; // (NULL: none free, as below)
+            a->ptr = NULL;
+            a->state = 0;
+        } else {
+            gfx_split_drain(); // (the call couldn't be queued)
+            pg->pixels = (unsigned int *) gfxb_scratch_alloc((u32) pw * (u32) ph * 4u);
+        }
+    } else {
+        gfx_split_drain();
+        pg->pixels = (unsigned int *) gfxb_scratch_alloc((u32) pw * (u32) ph * 4u);
+    }
     if (pg->pixels == NULL) {
         plat_free(pg);
         gPlatCounters[PLAT_COUNTER_KIT_PAGE_NOMEM]++;
@@ -1422,9 +1559,13 @@ static COLD NOINLINE s32 kit_page_pass(KitPlan *p, const u16 *ids, u32 n) {
         if (sKitPageMadeFrame == sKitFrame) {
             return 0; // (another kart's page was made in this frame: this one's at its next draw)
         }
+        s32 pending = FALSE;
+        pg = kit_page_make(p, want, (s32) n, &sig, kind, &pending);
+        if (pending) {
+            return 0; // DKR_KIT_PAGE_ASYNC: its memory is asked for; drawn without a page until it comes
+        }
         sKitPageMadeFrame = sKitFrame;
         p->pageTried = TRUE;
-        pg = kit_page_make(p, want, (s32) n, &sig, kind);
         if (pg == NULL) {
             p->pageDead = TRUE;
             return 0;
@@ -1646,14 +1787,16 @@ static COLD void kit_page_retry(void) {
 /* Once a walk frame: uploaded pages' texels given back where the backend keeps its own copy. */
 static void kit_page_frame(void) {
     s32 i;
+    if (sKitGraveCount > 0) {
+        kit_grave_reap(FALSE);
+    }
     if (sKartPageKeep || sKitPlans == NULL) {
         return;
     }
     for (i = 0; i < KIT_PLANS; i++) {
         KitPage *pg = sKitPlans[i].page;
         if (pg != NULL && pg->pixels != NULL && (s32) (gfxb_kit_done() - pg->uploadFrame) > 0) {
-            gfx_split_drain();
-            gfxb_scratch_free(pg->pixels);
+            kit_scratch_give_back(pg->pixels);
             pg->pixels = NULL;
             pg->tex.pixels = NULL;
         }

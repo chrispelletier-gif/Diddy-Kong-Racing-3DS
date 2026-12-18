@@ -649,6 +649,23 @@ static const BenchSwitch sSwitchesOld3ds[] = {
     { "C copy check (1 lap, chk: 0 wrong)", { "DKR_LOAD_VRAM_CHECK", NULL }, 0, 1, 1, 1, BATCH_RACE_START },
     { "C copy check broken on purpose (K6, 1 lap, chk: 1+ wrong)", { "DKR_LOAD_VRAM_CHECK", NULL }, 0, 2, 1, 1,
       BATCH_RACE_START },
+    // 2026-12-18 (lean run 10, #745, build 15: loads 1.3-1.7 s against 0.3's 0.6-0.7; 2-3 race-start frames of 50-100
+    // ms, "STALL in frame start"). R (DKR_TEX_REUSE): a texture the load would decode whose texels a freed texture of
+    // the last level already holds takes that one over (no decode, upload, VRAM copy or free; PC: 77-151 of ~440 a
+    // race load). K (DKR_KIT_PAGE_ASYNC): a kart page's linear memory taken and given back on the backend's thread,
+    // not after a drain (the race start's stalls, one a kart; PC: all gone). Read load_ms / load_textures_ms (R, from
+    // the second race on: the first load after the title has nothing to take over), the log's "textures reused at the
+    // load" line, start_worst / start_excess and the hitch lines (K: no "STALL in frame start"). Aims: R -200 ms
+    // load_ms on Whale Bay against the usual, K start_worst < 50 ms; both: no texture allocation failure, checks 0
+    // wrong.
+    { "R texture reuse (TEX_REUSE)", { "DKR_TEX_REUSE=1", NULL }, -1, 1, 1, 0, BATCH_RACE_START },
+    { "K kart pages off the walk (KIT_PAGE_ASYNC)", { "DKR_KIT_PAGE_ASYNC=1", NULL }, -1, 1, 1, 0, BATCH_RACE_START },
+    { "R + K + ST staged copies", { "DKR_TEX_REUSE=1", "DKR_KIT_PAGE_ASYNC=1", "DKR_LOAD_VRAM_STAGE=1", NULL }, -1, 1,
+      1, 0, BATCH_RACE_START },
+    { "R reuse check (1 lap, chk: 0 wrong)", { "DKR_TEX_REUSE_CHECK", "DKR_TEX_REUSE=1", NULL }, 0, 1, 1, 1,
+      BATCH_RACE_START },
+    { "R reuse check broken on purpose (K6, 1 lap, chk: 1+ wrong)", { "DKR_TEX_REUSE_CHECK", "DKR_TEX_REUSE=1", NULL },
+      0, 2, 1, 1, BATCH_RACE_START },
     // 0.4 loading (2026-12-10, brief F): the three DKR_LOAD_VRAM_CPU rows (the CPU writing textures into VRAM) were
     // removed 2026-12-14: run 115 (build 11) crashed at the first one (#730, a write permission fault in memcpy to
     // 0x1F0C6F00): the CPU can't write VRAM on a 3DS, and the switch is now refused there (gfx_c3d.c).
@@ -5476,6 +5493,13 @@ void port_autorun_frame(s32 updateRate) {
                     if (gfx_load_vram_check_take(&vramWrong)) {
                         // P85: the load's VRAM copy check ran before the race's checks start; counted in its race
                         plat_check_report("load VRAM copies", vramWrong != 0);
+                    }
+                    {
+                        // DKR_TEX_REUSE_CHECK: the load's reused textures against their decodes, counted in its race
+                        int reuseChecked, reuseWrong;
+                        if (gfx_tex_reuse_check_take(&reuseChecked, &reuseWrong)) {
+                            plat_check_report("texture reuse", reuseWrong != 0);
+                        }
                     }
                     {
                         // G8: the texture pack's cache check ran at the load's end, before the race's checks start

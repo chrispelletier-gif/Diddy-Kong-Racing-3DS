@@ -112,6 +112,8 @@ int gfx_load_vram_cells(char *out, int size);
 int gfx_load_vram_check_take(int *wrong);
 int gfx_load_linear_cells(char *out, int size);
 void gfx_load_vram_check_clear(void);
+/* DKR_TEX_REUSE_CHECK: TRUE once after a load's reused textures were checked, with how many and how many differed. */
+int gfx_tex_reuse_check_take(int *checked, int *wrong);
 void gfx_split_take_times(unsigned long long *walkWaitNs, unsigned long long *backendBusyNs,
                           unsigned int *backendFrames, unsigned int *backendWakes);
 
