@@ -745,8 +745,10 @@ static int post_part_retried(const BugReportConfig *config, const char *comments
  */
 #define YIELD_EVERY 65536
 static int sYield;
+static unsigned int sLastPacked; /* stream_file: the compressed size its last count found (DKR_NET_TAIL) */
 
-static int packer_open(Packer *p, const BugReportFile *file) {
+/* Reads file->size bytes of file->path from byte from (DKR_NET_TAIL: a tail's start; 0 otherwise). */
+static int packer_open(Packer *p, const BugReportFile *file, unsigned int from) {
     memset(&p->z, 0, sizeof(p->z));
     if (sUseFixed) {
         sFixed->zUsed = 0;
@@ -759,6 +761,11 @@ static int packer_open(Packer *p, const BugReportFile *file) {
     p->done = 0;
     p->file = fopen(file->path, "rb");
     if (p->file == NULL) {
+        return -1;
+    }
+    if (from > 0 && fseek(p->file, (long) from, SEEK_SET) != 0) {
+        fclose(p->file);
+        p->file = NULL;
         return -1;
     }
     if (deflateInit2(&p->z, 6, Z_DEFLATED, 13 + 16, 6, Z_DEFAULT_STRATEGY) != Z_OK) {
@@ -810,9 +817,10 @@ static int packer_read(Packer *p, unsigned char *out, unsigned int outSize, unsi
     return 0;
 }
 
-/* Returns as post_file does. */
-static int post_file_streamed(const BugReportConfig *config, const char *commentsPath, const BugReportFile *file,
-                              unsigned int *budget, BugReportProgress progress, char *result, size_t resultSize) {
+/* Returns as post_file does. Sends file->size bytes from byte from of the file. */
+static int stream_file(const BugReportConfig *config, const char *commentsPath, const BugReportFile *file,
+                       unsigned int from, unsigned int *budget, BugReportProgress progress, char *result,
+                       size_t resultSize) {
     Packer *packer;
     unsigned char *packed;
     unsigned int packedSize = 0, got = 0, sent = 0;
@@ -835,7 +843,7 @@ static int post_file_streamed(const BugReportConfig *config, const char *comment
     // First pass: the compressed size, for the budget and the number of parts.
     trace_step("compressing (counting parts)", file->name, 0, 0);
     trace_write(config);
-    if (packer_open(packer, file) != 0) {
+    if (packer_open(packer, file, from) != 0) {
         outcome = 1;
         goto out;
     }
@@ -848,6 +856,7 @@ static int post_file_streamed(const BugReportConfig *config, const char *comment
         packedSize += got;
     } while (got == sPartPacked);
     packer_close(packer);
+    sLastPacked = packedSize;
     if (packedSize > *budget) {
         outcome = 1;
         goto out;
@@ -858,7 +867,7 @@ static int post_file_streamed(const BugReportConfig *config, const char *comment
         parts = 1;
     }
     // Second pass: each comment's share, compressed again and sent.
-    if (packer_open(packer, file) != 0) {
+    if (packer_open(packer, file, from) != 0) {
         snprintf(result, resultSize, "could not open %s again", file->name);
         outcome = -1;
         goto out;
@@ -906,7 +915,54 @@ out:
     return outcome;
 }
 
-/* Posts one file as comments. Returns 0 on success, 1 if it was too big, -1 if posting failed (result says why). */
+/*
+ * DKR_NET_TAIL (default 1, 2026-12-18): a file by its path too big for what is left of the report's budget sends its
+ * last bytes instead of nothing, as "<name>.tail" (its own name, so bugreport_fetch.py writes it beside the others).
+ * #745: autorun_cores.txt (3,806,957 bytes after a 10.5 h lean run) was over the 900 KB cap and stayed on the SD card;
+ * its end (the last races) is the part a long run's report is read for. The tail's size is the budget scaled by the
+ * whole file's compression, less an eighth, halved (up to 3 times) while it still does not fit; under TAIL_MIN it is
+ * not worth a comment. The tail starts mid-line. sTailSent: the tail's bytes, for the "too big" list.
+ * Rule K6: -DBUGREPORT_BREAK_TAIL (no tail) fails port/tools/bugreport_tail_test.c.
+ */
+#define TAIL_MIN 16384
+static int sTail;
+static unsigned int sTailSent;
+
+/* As post_file, and 2 when only the file's tail was sent (sTailSent bytes). */
+static int post_file_streamed(const BugReportConfig *config, const char *commentsPath, const BugReportFile *file,
+                              unsigned int *budget, BugReportProgress progress, char *result, size_t resultSize) {
+    unsigned int startBudget = *budget;
+    int outcome = stream_file(config, commentsPath, file, 0, budget, progress, result, resultSize), tries;
+    unsigned long long tail;
+    char tailName[80];
+    BugReportFile tailFile;
+#ifdef BUGREPORT_BREAK_TAIL
+    return outcome;
+#endif
+    if (outcome != 1 || !sTail || sLastPacked == 0 || startBudget == 0) {
+        return outcome;
+    }
+    tail = (unsigned long long) startBudget * file->size / sLastPacked;
+    tail -= tail / 8;
+    snprintf(tailName, sizeof(tailName), "%s.tail", file->name);
+    tailFile = *file;
+    tailFile.name = tailName;
+    for (tries = 0; tries < 4 && tail >= TAIL_MIN && tail < file->size; tries++, tail /= 2) {
+        tailFile.size = (unsigned int) tail;
+        *budget = startBudget;
+        outcome = stream_file(config, commentsPath, &tailFile, file->size - tailFile.size, budget, progress, result,
+                              resultSize);
+        if (outcome != 1) {
+            sTailSent = outcome == 0 ? tailFile.size : 0;
+            return outcome == 0 ? 2 : outcome;
+        }
+    }
+    *budget = startBudget;
+    return 1;
+}
+
+/* Posts one file as comments. Returns 0 on success, 1 if it was too big, 2 if only its tail was sent (DKR_NET_TAIL),
+   -1 if posting failed (result says why). */
 static int post_file(const BugReportConfig *config, const char *commentsPath, const BugReportFile *file,
                      unsigned int *budget, BugReportProgress progress, char *result, size_t resultSize) {
     unsigned int packedSize = 0;
@@ -1181,14 +1237,24 @@ attach:
         }
         failedInRow = 0;
         if (outcome > 0) {
-            char line[160];
-            snprintf(line, sizeof(line), "- %s (%u bytes)\n", files[i].name, files[i].size);
+            char line[256];
+            if (outcome == 2) {
+                snprintf(line, sizeof(line), "- %s (%u bytes): its last %u bytes are attached as %s.tail\n",
+                         files[i].name, files[i].size, sTailSent, files[i].name);
+            } else {
+                snprintf(line, sizeof(line), "- %s (%u bytes)\n", files[i].name, files[i].size);
+            }
             sb_add(&skipped, line);
         }
     }
     if (skipped.length > 0) {
         StrBuf text = { 0 };
-        sb_add(&text, "These files were too big to attach and are still on the SD card in `sdmc:/3ds/dkr/`:\n\n");
+        char cap[200];
+        snprintf(cap, sizeof(cap),
+                 "These files were too big to attach (a report's attachments may take %u KB compressed) and are "
+                 "still on the SD card in `sdmc:/3ds/dkr/`:\n\n",
+                 maxAttachmentBytes / 1024);
+        sb_add(&text, cap);
         sb_add(&text, skipped.data);
         trace_step("list of files too big", NULL, 0, 0);
         if (!text.failed) {
@@ -1229,6 +1295,7 @@ int bugreport_send_to(const BugReportConfig *config, const char *issue, const ch
     int status, fixed;
     sReuse = plat_switch("DKR_NET_REUSE", 1) != 0;
     sYield = plat_switch("DKR_NET_YIELD", 1) != 0;
+    sTail = plat_switch("DKR_NET_TAIL", 1) != 0;
     sLimit = plat_switch("DKR_NET_LIMIT", 1) != 0;
     sRetries = plat_switch("DKR_NET_RETRY", 3);
     sRetries = sRetries < 0 ? 0 : sRetries > 5 ? 5 : sRetries;
