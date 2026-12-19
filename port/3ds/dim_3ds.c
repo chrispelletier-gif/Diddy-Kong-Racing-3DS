@@ -9,7 +9,7 @@
  * it is applied again on the way back. GetBrightness is a stub on an Old 3DS, so there the levels can't be put back
  * and the row offers Off and No bottom only (powering a backlight off and on needs no level).
  * Called from the menu thread (the row), the input thread (taps), the game thread (races) and the main thread (APT
- * hooks, the wake timer): one lock.
+ * hooks, the wake timer): one lock. gsp::Lcd is open only during a change (DKR_DIM_SESSION, below).
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -23,7 +23,30 @@ enum { DIM_OFF, DIM_BOTTOM, DIM_BOTH, DIM_NO_BOTTOM, DIM_MODES };
 #define DIM_LEVEL 1 /* the HOME menu's lowest brightness level */
 
 static LightLock sLock = 1;
-static int sReady;         /* gsp::Lcd open */
+static int sReady;         /* gsp::Lcd can be opened */
+static int sKeepOpen;      /* DKR_DIM_SESSION 0: the session held from start-up to exit, as builds 11-17 */
+static int sOpen;          /* gsp::Lcd open now */
+
+/*
+ * DKR_DIM_SESSION (default 1, both consoles; 0 = builds 11-17): gsp::Lcd is opened for each change and closed straight
+ * after, never held. Builds 11-17 kept the session open from start-up, and the HOME menu froze both consoles from then
+ * on (#740, #747, #753: every step of ours on the way had returned). The system uses gsp::Lcd itself on the way to
+ * the HOME menu (and to dim the screens after a while without input); with an application holding a session it
+ * blocks, and the whole console hangs with no input, HOME included (the same hang, and the same fix, in 3DSync 0.9.1:
+ * github.com/vllni/3DSync/pull/81). 0.3 never opened gsp::Lcd. Lock held for both.
+ */
+static int lcd_open(void) {
+    if (!sOpen) {
+        sOpen = R_SUCCEEDED(gspLcdInit());
+    }
+    return sOpen;
+}
+static void lcd_close(void) {
+    if (sOpen && !sKeepOpen) {
+        gspLcdExit();
+        sOpen = 0;
+    }
+}
 static int sCanRestore;    /* the player's levels are known */
 static u32 sSaved[2];      /* their raw brightness: top, bottom */
 static int sMode;
@@ -49,6 +72,13 @@ static void apply(void) {
     topDim = !sAway && sMode == DIM_BOTH;
     bottomDim = !sAway && (sMode == DIM_BOTTOM || sMode == DIM_BOTH);
     bottomOff = !sAway && sMode == DIM_NO_BOTTOM && sRacing && now_ms() >= sWakeUntilMs;
+    if ((topDim == sTopDim || !sCanRestore) && (bottomDim == sBottomDim || !sCanRestore) && bottomOff == sBottomOff) {
+        return; // Nothing to change: gsp::Lcd isn't opened
+    }
+    if (!lcd_open()) {
+        plat_log("dim: gsp::Lcd could not be opened");
+        return;
+    }
     if (topDim != sTopDim && sCanRestore) {
         Result r = topDim ? GSPLCD_SetBrightness(GSPLCD_SCREEN_TOP, DIM_LEVEL)
                           : GSPLCD_SetBrightnessRaw(GSPLCD_SCREEN_TOP, sSaved[0]);
@@ -67,6 +97,7 @@ static void apply(void) {
         sBottomOff = bottomOff;
         plat_log("dim: bottom backlight %s (0x%08lX)", bottomOff ? "off" : "on", (unsigned long) r);
     }
+    lcd_close();
 }
 
 void dim_3ds_init(void) {
@@ -75,22 +106,29 @@ void dim_3ds_init(void) {
         return; /* DKR_DIM 0: no row, and the backlights are never touched (sReady stays 0) */
     }
     LightLock_Lock(&sLock);
-    sReady = R_SUCCEEDED(gspLcdInit());
+    sKeepOpen = plat_switch("DKR_DIM_SESSION", 1) == 0;
+    sReady = lcd_open();
     if (sReady && R_SUCCEEDED(GSPLCD_GetBrightness(GSPLCD_SCREEN_TOP, &top)) &&
         R_SUCCEEDED(GSPLCD_GetBrightness(GSPLCD_SCREEN_BOTTOM, &bottom)) && top >= 0x10 && bottom >= 0x10) {
         sSaved[0] = top;
         sSaved[1] = bottom;
         sCanRestore = 1;
     }
+    lcd_close();
     sTopDim = sBottomDim = sBottomOff = 0;
     sMode = settings_get("dim", DIM_OFF);
     if (sMode < 0 || sMode >= DIM_MODES || !available(sMode)) {
         sMode = DIM_OFF;
     }
-    plat_log("dim: lcd %s, brightness %s (top 0x%02lX bottom 0x%02lX), mode %d", sReady ? "ok" : "failed",
-             sCanRestore ? "read" : "not readable", (unsigned long) top, (unsigned long) bottom, sMode);
+    plat_log("dim: lcd %s, brightness %s (top 0x%02lX bottom 0x%02lX), mode %d, session %s", sReady ? "ok" : "failed",
+             sCanRestore ? "read" : "not readable", (unsigned long) top, (unsigned long) bottom, sMode,
+             sKeepOpen ? "held (DKR_DIM_SESSION 0)" : "opened per change");
     apply();
     LightLock_Unlock(&sLock);
+}
+
+int dim_3ds_session_open(void) {
+    return sOpen;
 }
 
 int dim_3ds_mode(void) {

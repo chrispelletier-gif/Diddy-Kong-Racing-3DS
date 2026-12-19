@@ -11,5 +11,7 @@ void dim_3ds_race(int racing);
 void dim_3ds_touch(void);
 void dim_3ds_tick(void);
 void dim_3ds_away(int away);
+/* DKR_DIM_SESSION: nonzero while dim mode holds a gsp::Lcd session (only with DKR_DIM_SESSION 0). */
+int dim_3ds_session_open(void);
 
 #endif

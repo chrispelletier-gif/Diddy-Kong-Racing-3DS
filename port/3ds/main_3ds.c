@@ -81,6 +81,9 @@ static void apt_hook(APT_HookType hook, void *param) {
             plat_request_game_pause();
             plat_3ds_pause_renderer(1);
             dim_3ds_away(1); // the player's brightness back while away
+            // DKR_DIM_SESSION (dim_3ds.c): the system needs gsp::Lcd on the way; none of ours may be open now.
+            plat_3ds_home_trace(dim_3ds_session_open() ? "gsp::Lcd STILL HELD by dim mode (DKR_DIM_SESSION 0)"
+                                                       : "gsp::Lcd not held (dim mode)");
             break;
         case APTHOOK_ONRESTORE:
         case APTHOOK_ONWAKEUP:

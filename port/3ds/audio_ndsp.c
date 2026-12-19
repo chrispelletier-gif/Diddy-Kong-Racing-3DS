@@ -180,7 +180,8 @@ static void dsp_after_hook(DSP_HookType hook) {
     }
     if (hook == DSPHOOK_ONSLEEP) {
         sDspAsleep = 1;
-        plat_3ds_home_trace("the DSP is asleep (libctru's ndsp sleep returned)");
+        plat_3ds_home_trace("the DSP is asleep (libctru's ndsp sleep returned); libctru releases the GPU and jumps to "
+                            "the HOME menu next (the next line is the way back)");
     } else {
         sDspAsleep = 0;
         plat_audio_home_release(2);
