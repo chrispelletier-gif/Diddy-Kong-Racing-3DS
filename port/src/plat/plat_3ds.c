@@ -2256,6 +2256,42 @@ static void check_for_hang(int framesDrawn, int *stalledSeconds, int *written, u
     }
 }
 
+/*
+ * DKR_HOME_WATCH (default 1, both consoles; 0 = none): insurance lines in the HOME trace from the watchdog's thread,
+ * past every hook of ours (proposals/3ds-code-review-0.4.md): when the GPU right goes (libctru's GSPGPU_ReleaseRight,
+ * after the DSP's sleep), when the application is no longer active (APT_JumpToHomeMenu), then every 5 s "still
+ * alive while away". A report that ends after "the DSP is asleep" then says how far libctru got, and whether the
+ * application's threads still ran. Only while the game is away for the HOME menu or sleep (the trace file means that).
+ */
+static void home_watch(void) {
+    static int sWasRight = 1, sWasActive = 1, sAwaySeconds, sOn = -1;
+    int right, active;
+    if (sOn < 0) {
+        sOn = plat_switch("DKR_HOME_WATCH", 1) != 0;
+    }
+    if (!sOn || !sAwayPause) {
+        sWasRight = sWasActive = 1;
+        sAwaySeconds = 0;
+        return;
+    }
+    right = gspHasGpuRight();
+    active = aptIsActive();
+    if (sWasRight && !right) {
+        plat_3ds_home_trace("watchdog: the GPU right is gone (libctru released it for the HOME menu)");
+    }
+    if (sWasActive && !active) {
+        plat_3ds_home_trace("watchdog: the application is no longer active (the HOME menu has it)");
+    }
+    sWasRight = right;
+    sWasActive = active;
+    if (++sAwaySeconds % 5 == 0) {
+        char line[96];
+        snprintf(line, sizeof(line), "watchdog: still alive while away (%d s, GPU right %s, %s)", sAwaySeconds,
+                 right ? "held" : "gone", active ? "active" : "not active");
+        plat_3ds_home_trace(line);
+    }
+}
+
 static void watchdog(void *arg) {
     unsigned int last[PLAT_COUNTER_COUNT];
     int seconds = 0, stalledSeconds = 0, hangWritten = 0;
@@ -2270,6 +2306,7 @@ static void watchdog(void *arg) {
 
         svcSleepThread(1000000000LL);
         seconds++;
+        home_watch();
         for (i = 0; i < PLAT_COUNTER_COUNT; i++) {
             now[i] = gPlatCounters[i];
         }
