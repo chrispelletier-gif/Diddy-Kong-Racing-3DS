@@ -707,6 +707,16 @@ jobs:
           gcc -O2 -Wall -Werror -std=gnu99 -Iport/src -o "$RUNNER_TEMP/heap_room_test" port/tools/heap_room_test.c port/src/plat/net_arena.c && "$RUNNER_TEMP/heap_room_test"
           gcc -O2 -Wall -Werror -std=gnu99 -DHEAP_ROOM_BREAK -Iport/src -o "$RUNNER_TEMP/heap_room_break" port/tools/heap_room_test.c port/src/plat/net_arena.c && ! "$RUNNER_TEMP/heap_room_break" > /dev/null || { echo "::error::heap_room_test broken on purpose (HEAP_ROOM_BREAK) passed."; exit 1; }
 
+      - name: HOME press with sound running never freezes
+        # DKR_HOME_SOUND (#747): a host model of the ndsp thread, the sound helper and the HOME hook; 300 presses, 0 freezes.
+        # Rule K6: build 16's blind sleep (--break) and holding without waiting (--break-inline) must report freezes
+        # (owner OK'd 2026-12-19 03:05Z)
+        run: |
+          gcc -Wall -Werror -std=gnu99 -pthread -Iport/src -o "$RUNNER_TEMP/sound_home_test" port/tools/sound_home_test.c
+          "$RUNNER_TEMP/sound_home_test"
+          "$RUNNER_TEMP/sound_home_test" --break | grep -Eq "the break reported [1-9][0-9]* freeze" || { echo "::error::sound_home_test broken on purpose (--break) reported no freeze."; exit 1; }
+          "$RUNNER_TEMP/sound_home_test" --break-inline | grep -Eq "the break reported [1-9][0-9]* freeze" || { echo "::error::sound_home_test broken on purpose (--break-inline) reported no freeze."; exit 1; }
+
       - name: Fused VFP vertex loop matches the C
         # P60 B: gfx_vertex_asm (DKR_VERTEX_ASM) against native_record's C passes on random vertices in an ARM11, with
         # the 3DS hot files' flags; then broken on purpose (rule K6: the C leaves the fog out), which must fail. Linked at
