@@ -60,6 +60,7 @@ static u32 sSampleBytes;
 static u32 sFiniteLoops;
 
 static s32 sEnabled = -1;
+static s32 sPrewarmed, sDecodeFailed; // P88: bank files decoded at start-up, samples that could not be
 static s32 sActive;
 /* Set once the synth makes its first frame. alInit sets alGlobals before it has built the reverb, and the DSP
  * callback starts before alInit is called. */
@@ -141,28 +142,46 @@ static Sample *sample_decode(ALWaveTable *w) {
     }
     if (sSampleCount >= SAMPLE_SLOTS / 2) {
         plat_log("voices: too many samples");
+        sDecodeFailed++;
         return NULL;
     }
     if (w->type == AL_ADPCM_WAVE) {
         const ALADPCMBook *book = w->waveInfo.adpcmWave.book;
         u32 frames = (u32) w->len / 9;
         const u8 *raw;
+        u8 *rawCopy;
         s16 block[2 + 16];
         if (book == NULL || book->order != 2 || book->npredictors < 1 || book->npredictors > 8) {
             plat_log("voices: unsupported ADPCM book (order %d, %d predictors)", book ? (int) book->order : 0,
                      book ? (int) book->npredictors : 0);
+            sDecodeFailed++;
             return NULL;
         }
         romOffset &= 0x0FFFFFFF;
         if (romOffset + frames * 9 > port_rom_size()) {
             plat_log("voices: sample outside the ROM");
+            sDecodeFailed++;
             return NULL;
         }
-        raw = port_rom_data() + romOffset;
         count = frames * 16;
         pcm = pv_backend_alloc(count * 2 + 2);
         if (pcm == NULL) {
+            sDecodeFailed++;
             return NULL;
+        }
+        // P88: straight from the ROM's copy, or (wave data dropped by DKR_ROM_TRIM) a copy read from the SD card.
+        port_rom_lock();
+        raw = port_rom_ptr(romOffset, frames * 9);
+        rawCopy = NULL;
+        if (raw == NULL) {
+            port_rom_unlock();
+            rawCopy = (u8 *) plat_malloc(frames * 9 + 1);
+            if (rawCopy == NULL) {
+                sDecodeFailed++;
+                return NULL;
+            }
+            port_rom_read(romOffset, rawCopy, frames * 9);
+            raw = rawCopy;
         }
         // The decoder's history starts as zeros, then is the previous frame's last two samples.
         block[0] = 0;
@@ -173,6 +192,11 @@ static Sample *sample_decode(ALWaveTable *w) {
             block[0] = block[16];
             block[1] = block[17];
         }
+        if (rawCopy != NULL) {
+            plat_free(rawCopy);
+        } else {
+            port_rom_unlock();
+        }
         if (w->waveInfo.adpcmWave.loop != NULL) {
             loopStart = w->waveInfo.adpcmWave.loop->start;
             loopEnd = w->waveInfo.adpcmWave.loop->end;
@@ -182,6 +206,7 @@ static Sample *sample_decode(ALWaveTable *w) {
         count = (u32) w->len / 2;
         pcm = pv_backend_alloc(count * 2 + 2);
         if (pcm == NULL) {
+            sDecodeFailed++;
             return NULL;
         }
         port_rom_read(romOffset, pcm, count * 2);
@@ -193,6 +218,7 @@ static Sample *sample_decode(ALWaveTable *w) {
         }
     } else {
         plat_log("voices: unknown wavetable type %d", w->type);
+        sDecodeFailed++;
         return NULL;
     }
     if (loopCount != 0 && loopEnd > loopStart && loopStart < count) {
@@ -232,6 +258,12 @@ static Sample *sample_decode(ALWaveTable *w) {
     return s;
 }
 
+/* P88: whether both bank files were decoded whole at start-up, so the ROM's wave data is never read again (the ROM
+ * trim, os_pi.c, may then drop it). Any sample that failed, or a CPU mixer, says no. */
+s32 port_voices_all_decoded(void) {
+    return pv_enabled() && sPrewarmed >= 2 && sDecodeFailed == 0;
+}
+
 /* Decodes every sample of a bank file when it is loaded (src/audio.c), so no voice waits for its first note. */
 void port_voices_prewarm(void *bankFile) {
     ALBankFile *file = bankFile;
@@ -260,6 +292,7 @@ void port_voices_prewarm(void *bankFile) {
             }
         }
     }
+    sPrewarmed++;
     plat_log("voices: %u samples decoded, %u KB, %llu ms (%u with finite loop counts)", (unsigned) sSampleCount,
              (unsigned) (sSampleBytes / 1024), (plat_time_ns() - start) / 1000000ULL, (unsigned) sFiniteLoops);
 }
@@ -1064,9 +1097,10 @@ static void fx_check(ALFx *r, int bus, int *in, int *out, int count, s32 broken)
 void pv_aux_frame(int bus, int *in, int *out, int count) {
     s32 check;
     ALFx *r;
-    // U2: the reverb arithmetic rewritten, same results (DKR_FX_FAST_CHECK proves it on the console). Off by default
-    // until its bench (Test run > Bench 21: reverb).
-    sFxFastNow = plat_switch("DKR_FX_FAST", 0) == 1;
+    // U2: the reverb arithmetic rewritten, same results (DKR_FX_FAST_CHECK proves it on the console). The Old 3DS
+    // default since Bench 21 (run 83, issue #664, 7ce7ebd): sound callback -1.9 ms a frame on core 0, -2.4 on core 1,
+    // self-check 203 compares 0 differ, its K6 break 180 WRONG.
+    sFxFastNow = plat_switch("DKR_FX_FAST", plat_old_3ds() ? 1 : 0) == 1;
     if (bus < 0 || bus > 1 || count > PV_FRAME_SAMPLES) {
         aux_run_old(bus, in, out, count);
         return;

@@ -111,6 +111,7 @@ typedef struct Window {
     unsigned long long startIdleNs;
     unsigned long long startRenderIdleNs;
     unsigned long long startBackendNs;
+    unsigned long long startSound1Ns; // the sound callback's time on core 1 (gPortSoundCore1Ns)
     // Game thread statistics, kept per window directly.
     u32 rateFrames[PROF_RATE_BUCKETS];
     u32 worstFrameUs;
@@ -129,6 +130,18 @@ typedef struct Window {
 } Window;
 
 static Window sWindows[PROF_WINDOW_COUNT];
+/* P73 (DKR_NDSP_CORE, audio_ndsp.c): the sound callback's own time on core 1 (defined with the core window, below). */
+extern volatile unsigned long long gPortSoundCore1Ns;
+/* The host's core 1 check (prof_core1_test, DKR_PROF_CORE1_TEST): stands in for the two-core renderer's backend, which
+ * a PC doesn't run, so the PROFILER page's core 1 and the core window's are fed the same made-up race. */
+static s32 sCore1Test;
+static unsigned long long sCore1TestBackendNs;
+static unsigned long long core1_backend_ns(void) {
+    return sCore1Test ? sCore1TestBackendNs : gfx_split_backend_busy_ns();
+}
+static s32 core1_split(void) {
+    return sCore1Test || gfx_split_active();
+}
 static char sStatus[320]; /* a test run's lines (port_autorun.c show_status): room for the longest bench row's name */
 static s32 sOverlayShown; // The readout is on the bottom screen.
 static s32 sLogCounter;
@@ -311,7 +324,8 @@ void prof_window_start(int window) {
     w->startNs = plat_time_ns();
     w->startIdleNs = plat_idle_ns();
     w->startRenderIdleNs = plat_render_idle_ns();
-    w->startBackendNs = gfx_split_backend_busy_ns();
+    w->startBackendNs = core1_backend_ns();
+    w->startSound1Ns = gPortSoundCore1Ns;
     w->worstFrameUs = 0;
     w->worstBuildUs = 0;
     w->hitches = 0;
@@ -431,7 +445,8 @@ void prof_window_read(int window, ProfStats *out) {
     out->elapsedNs = plat_time_ns() - w->startNs;
     out->idleNs = plat_idle_ns() - w->startIdleNs;
     out->renderIdleNs = plat_render_idle_ns() - w->startRenderIdleNs;
-    out->backendBusyNs = gfx_split_backend_busy_ns() - w->startBackendNs;
+    out->backendBusyNs = core1_backend_ns() - w->startBackendNs;
+    out->sound1Ns = gPortSoundCore1Ns - w->startSound1Ns;
     out->worstFrameUs = w->worstFrameUs;
     out->worstBuildUs = w->worstBuildUs;
     out->hitches = w->hitches;
@@ -458,8 +473,21 @@ static double per_frame_ms(const ProfStats *s, s32 stage, u32 frames) {
 /* P54 step 0: the renderer core's busy ms a game frame, as the uncapped table counts it (core_frame): the two-core
  * renderer's backend when it runs (an Old 3DS's system core), else a New 3DS's renderer whole (an Old 3DS without the
  * split has its renderer on the game's core, counted there). */
+static int port_prof_core_page(void);
+
+/* DKR_PROF_CORE_PAGE: core 1's busy ms a game frame on an Old 3DS with the two-core renderer: the backend and the sound
+ * callback when it runs there (DKR_NDSP_CORE 1), as the core window counts it (core_frame's sCore1SumUs). The host's
+ * check broken on purpose (DKR_PROF_CORE1_TEST=2, rule K6) leaves the sound out, and must then report a mismatch. */
+static double core1_ms(const ProfStats *s) {
+    unsigned long long ns = s->backendBusyNs + (sCore1Test == 2 ? 0 : s->sound1Ns);
+    return s->gameFrames ? ns / 1e6 / s->gameFrames : 0.0;
+}
+
 static double renderer_core_ms(const ProfStats *s) {
-    if (gfx_split_active()) {
+    if (core1_split()) {
+        if (port_prof_core_page()) {
+            return core1_ms(s); // (with the sound callback: the spare line and the limit agree with the core window)
+        }
         return s->gameFrames ? s->backendBusyNs / 1e6 / s->gameFrames : 0.0;
     }
     return plat_old_3ds() ? 0.0
@@ -987,6 +1015,21 @@ int port_prof_cores(void) {
     return on;
 }
 
+/* DKR_PROF_CORE_PAGE (owner 2026-12-02: game core "over 100%" with the renderer "60-80% idle" in an uncapped
+ * run; default 1 on an Old 3DS, 0 elsewhere): the PROFILER page's per cents are of the real frame time (the window's
+ * mean frame period), not of the cap's budget (16.7 ms uncapped); with the two-core renderer its "render" line (the
+ * walk, which runs on core 0 and is already the game line's "+ renderer on this core") becomes core 1's: the backend
+ * and the sound callback there; and its idle line gives core 0's meter and core 1's idle worked out from core 1's busy
+ * time (core 1 has no meter). 0 = the page before. Display only. */
+static int port_prof_core_page(void) {
+    static int epoch = -1, on;
+    if (epoch != gPlatSwitchEpoch) {
+        epoch = gPlatSwitchEpoch;
+        on = plat_switch("DKR_PROF_CORE_PAGE", plat_old_3ds() ? 1 : 0) != 0;
+    }
+    return on;
+}
+
 int port_shadows_first(void) {
     static int epoch = -1, on;
     if (epoch != gPlatSwitchEpoch) {
@@ -1297,7 +1340,7 @@ static s32 mon_kinds_shown(const ProfDrawMix *m, u8 *shown, s32 rows) {
  * (bottom_grid.inc gterm_lines), 47 columns by 14 lines, so the five pages fold into three: the whole summary with the
  * graph's key, every draw kind with its wasted triangles, and 12 objects.
  */
-enum { TERM_SUMMARY, TERM_KINDS, TERM_OBJECTS, TERM_PAGES };
+enum { TERM_SUMMARY, TERM_KINDS, TERM_OBJECTS, TERM_PAGES, TERM_VERDICT = TERM_PAGES };
 #define TERM_LINES 14
 #define TERM_COLS 47
 /* The tables' rows (shared with prof_term_check, which formats their widest numbers) */
@@ -1326,6 +1369,10 @@ typedef struct {
     int stallGame, stallRender;
     double soundCb;
     unsigned clockReads;
+    /* DKR_PROF_CORE_PAGE (0: the page before): the window's mean frame period (ms, the per cents' base), and with the
+     * two-core renderer core 1's busy ms a frame and its parts (core1 -1: no core 1 line) and its idle per cent */
+    int corePage, idleCore1;
+    double period, core1, core1Backend, core1Sound;
 } TermNumbers;
 static TermNumbers sTermNumbers;
 
@@ -1347,46 +1394,86 @@ static double term_spare(double budget, double ms) {
 }
 
 static int term_summary_text(char *out, int size, const TermNumbers *n) {
-    char logic[8], scene[8], sound[8], tex[8], game[64], render[64], spare[64], a[8], b[8], c[8];
+    char logic[8], scene[8], sound[8], tex[8], game[64], render[64], spare[64], wait[64], a[8], b[8], c[8];
     s32 whole;
     int at;
+    /* DKR_PROF_CORE_PAGE: the per cents of the real frame (an uncapped run's 16.7 ms budget made a 20 ms game core read
+     * 120%), and on an Old 3DS with the two-core renderer core 1's line in place of the walk's (on core 0) */
+    double base = n->corePage && n->period > 0.05 ? n->period : n->budget;
+    s32 core1 = n->corePage && n->core1 >= 0.0;
     /* the game's and the renderer's lines: with decimals if they fit, else the parts of 10 ms or more whole */
     for (whole = 0; whole < 2; whole++) {
         plat_snprintf(game, sizeof(game), "game  %5.1f%4d%% logic %s scene %s sound %s", n->game,
-                      (int) (n->game * 100.0 / n->budget + 0.5), term_ms(logic, n->logic, whole),
+                      (int) (n->game * 100.0 / base + 0.5), term_ms(logic, n->logic, whole),
                       term_ms(scene, n->scene, whole), term_ms(sound, n->sound, whole));
         if (strlen(game) <= TERM_COLS) {
             break;
         }
     }
     for (whole = 0; whole < 2; whole++) {
-        plat_snprintf(render, sizeof(render), "render%5.1f%4d%% textures %s, %u loads", n->render,
-                      (int) (n->render * 100.0 / n->budget + 0.5), term_ms(tex, n->tex, whole), n->loads);
+        if (core1) {
+            plat_snprintf(render, sizeof(render), "core 1%5.1f%4d%% backend %s sound %s", n->core1,
+                          (int) (n->core1 * 100.0 / base + 0.5), term_ms(tex, n->core1Backend, whole),
+                          term_ms(a, n->core1Sound, whole));
+        } else {
+            plat_snprintf(render, sizeof(render), "render%5.1f%4d%% textures %s, %u loads", n->render,
+                          (int) (n->render * 100.0 / base + 0.5), term_ms(tex, n->tex, whole), n->loads);
+        }
         if (strlen(render) <= TERM_COLS) {
             break;
         }
     }
-    at = plat_snprintf(out, size,
-                       "%.1f/%d fps held back by %s\n"
-                       "on time %d%%, 1 vsync late %d%%, 2+ late %d%%\n"
-                       "worst %u ms, steady %.1f ms, hitches %u\n"
-                       "time a frame, budget %.1f ms:\n"
-                       "%s\n",
-                       n->fps, n->cap, n->limit, n->onTime, n->late, n->later, n->worst, n->steady, n->hitches,
-                       n->budget, game);
+    for (whole = 0; whole < 2; whole++) {
+        if (core1) {
+            /* core 0's idle meter, and core 1's worked out from its busy time (it has no meter) */
+            plat_snprintf(wait, sizeof(wait), "wait: game %s GPU %s, idle core 0/1 %d%%/%d%%",
+                          term_ms(a, n->waitGame, whole), term_ms(b, n->waitRender, whole), n->idleGame,
+                          n->idleCore1);
+        } else {
+            plat_snprintf(wait, sizeof(wait), "waiting: game %.1f render %.1f, idle %d%% %d%%", n->waitGame,
+                          n->waitRender, n->idleGame, n->idleRender);
+        }
+        if (strlen(wait) <= TERM_COLS) {
+            break;
+        }
+    }
+    if (n->corePage) {
+        at = plat_snprintf(out, size,
+                           "%.1f/%d fps held back by %s\n"
+                           "on time %d%%, 1 vsync late %d%%, 2+ late %d%%\n"
+                           "worst %u ms, steady %.1f ms, hitches %u\n"
+                           "time a frame %.1f ms (%d fps budget %.1f):\n"
+                           "%s\n",
+                           n->fps, n->cap, n->limit, n->onTime, n->late, n->later, n->worst, n->steady, n->hitches,
+                           base, n->cap, n->budget, game);
+    } else {
+        at = plat_snprintf(out, size,
+                           "%.1f/%d fps held back by %s\n"
+                           "on time %d%%, 1 vsync late %d%%, 2+ late %d%%\n"
+                           "worst %u ms, steady %.1f ms, hitches %u\n"
+                           "time a frame, budget %.1f ms:\n"
+                           "%s\n",
+                           n->fps, n->cap, n->limit, n->onTime, n->late, n->later, n->worst, n->steady, n->hitches,
+                           n->budget, game);
+    }
     if (n->shared > 0.05) {
-        at += plat_snprintf(out + at, size - at, "      + renderer on this core %.1f\n", n->shared);
+        if (core1) { /* (the walk's texture loads, which the render line gave) */
+            at += plat_snprintf(out + at, size - at, "      + renderer on this core %.1f, %u loads\n", n->shared,
+                                n->loads);
+        } else {
+            at += plat_snprintf(out + at, size - at, "      + renderer on this core %.1f\n", n->shared);
+        }
     }
     at += plat_snprintf(out + at, size - at,
                         "%s\n"
                         "GPU   %5.1f%4d%% for %u tris in %u draws\n"
-                        "waiting: game %.1f render %.1f, idle %d%% %d%%\n",
-                        render, n->gpu, (int) (n->gpu * 100.0 / n->budget + 0.5), n->tris, n->draws, n->waitGame,
-                        n->waitRender, n->idleGame, n->idleRender);
+                        "%s\n",
+                        render, n->gpu, (int) (n->gpu * 100.0 / base + 0.5), n->tris, n->draws, wait);
     if (n->cores) {
         /* P54: what each core has left of the budget (the busiest core is the limit); the first line to give way */
         for (whole = 0; whole < 2; whole++) {
-            plat_snprintf(spare, sizeof(spare), "spare ms: game core %s renderer %s GPU %s",
+            plat_snprintf(spare, sizeof(spare), core1 ? "spare ms: game core %s core 1 %s GPU %s"
+                                                      : "spare ms: game core %s renderer %s GPU %s",
                           term_ms(a, term_spare(n->budget, n->coreGame), whole),
                           term_ms(b, term_spare(n->budget, n->coreRender), whole),
                           term_ms(c, term_spare(n->budget, n->gpu), whole));
@@ -1416,19 +1503,279 @@ static int term_summary_text(char *out, int size, const TermNumbers *n) {
 }
 
 /*
+ * DKR_PROF_VERDICT (default 1; owner 2026-12-02, proposals/3ds-profiler-display-rework.md): a first page that answers
+ * how fast against the target, what holds it back and by how much, and what to cut first; today's PROFILER page follows
+ * as CORES, then DRAW KINDS and OBJECTS. 0: today's three pages. Display only.
+ */
+static int port_prof_verdict(void) {
+    static int epoch = -1, on;
+    if (epoch != gPlatSwitchEpoch) {
+        epoch = gPlatSwitchEpoch;
+        on = plat_switch("DKR_PROF_VERDICT", 1) != 0;
+    }
+    return on;
+}
+
+/* DKR_PROF_SORT_LIMIT (default 1): DRAW KINDS and OBJECTS sorted by the limit's column, its head in the accent colour,
+ * and a footnote row that says so. 0: today's order. */
+static int port_prof_sort_limit(void) {
+    static int epoch = -1, on;
+    if (epoch != gPlatSwitchEpoch) {
+        epoch = gPlatSwitchEpoch;
+        on = plat_switch("DKR_PROF_SORT_LIMIT", 1) != 0;
+    }
+    return on;
+}
+
+/* The draw kinds' short names (DRAW KINDS, and page 1's core 1 / core 2 parts) */
+static const char *const sShort[PORT_DRAW_KINDS] = { "menus", "track", "racers", "objects", "sky",
+                                                      "see-thru", "effects", "shadows", "HUD" };
+
+/* Page 1's bars, in order: the game core, the renderer's core (core 1 on an Old 3DS, core 2 on a New 3DS), the GPU */
+enum { VP_GAME, VP_CORE, VP_GPU, VP_PARTS };
+#define VERDICT_ITEMS 12
+typedef struct {
+    const char *name;
+    double ms;
+} VerdictItem;
+typedef struct {
+    double fps, budget;
+    int target, onTime, worst, frames;
+    int slowestPct[VP_PARTS];
+    double busy[VP_PARTS];          /* ms a frame; busy[VP_CORE] < 0: no such core (an Old 3DS without the split) */
+    const char *partName[VP_PARTS]; /* "game core", "core 1" / "core 2", "GPU" */
+    VerdictItem items[VP_PARTS][VERDICT_ITEMS]; /* each part's parts, any order (verdict_rows picks the 3 biggest) */
+    int itemCount[VP_PARTS];
+    unsigned hitches, loads, checksWrong;
+    const char *firstWrong;
+    int usual;                      /* a switch bench row with the usual race's numbers for this track */
+    double usualDelta[VP_PARTS];    /* this race so far minus the usual race (ms, negative = faster) */
+} VerdictNumbers;
+static VerdictNumbers sVerdict;
+/* Rule K6 for the host's verdict test: pick the limit by the smallest busy time (must then be reported) */
+static s32 sVerdictBroken;
+/* Rule K6 for prof_term_check (DKR_PROF_TERM_CHECK=2): page 1's verdict one column too long (must then fail) */
+static s32 sTermBreak;
+
+/* Page 1's rows, each with its line type (bottom_screen.h BS_LINE_*, or term_fit's droppable marks, or 0) */
+enum { VR_VERDICT, VR_SLOWEST, VR_KEY, VR_BAR, VR_BAR_LAST = VR_BAR + VP_PARTS - 1, VR_CUT, VR_CUT2, VR_TOP,
+       VR_TOP_LAST = VR_TOP + VP_PARTS - 1, VR_USUAL, VR_CHECKS, VR_ROWS };
+typedef struct {
+    char row[VR_ROWS][64];
+    char type[VR_ROWS];
+    int limit, next; /* the parts in busy order: L the limit (or the busiest), N the next */
+} VerdictRows;
+
+/* A part's name in the cut, top and vs usual rows ("game core" is "game" there) */
+static const char *verdict_short(const VerdictNumbers *v, int part) {
+    return part == VP_GAME ? "game" : v->partName[part];
+}
+
+static int verdict_has(const VerdictNumbers *v, int part) {
+    return v->busy[part] >= 0.0;
+}
+
+/* The parts that exist, busiest first (ties to the lower index); returns how many. */
+static int verdict_order(const VerdictNumbers *v, int *order) {
+    int n = 0, i, j;
+    for (i = 0; i < VP_PARTS; i++) {
+        if (verdict_has(v, i)) {
+            order[n++] = i;
+        }
+    }
+    for (i = 1; i < n; i++) {
+        for (j = i; j > 0; j--) {
+            double a = v->busy[order[j - 1]], b = v->busy[order[j]];
+            if (sVerdictBroken ? b < a : b > a) {
+                int t = order[j];
+                order[j] = order[j - 1];
+                order[j - 1] = t;
+            }
+        }
+    }
+    return n;
+}
+
+/* A row from fixed pieces, kept within the terminal's 47 columns: the pieces after the first are added while they fit. */
+static void verdict_add(char *row, const char *piece) {
+    size_t at = strlen(row);
+    if (at + strlen(piece) <= TERM_COLS) {
+        plat_snprintf(row + at, 64 - at, "%s", piece);
+    }
+}
+
+/* A part's "top" row: its three biggest parts (0.05 ms or more), biggest first, values from column 12; "" if none. */
+static void verdict_top(const VerdictNumbers *v, int part, char *row) {
+    char label[16], piece[40];
+    int used[VERDICT_ITEMS] = { 0 }, k, shown = 0;
+    row[0] = '\0';
+    for (shown = 0; shown < 3; shown++) {
+        int best = -1;
+        for (k = 0; k < v->itemCount[part]; k++) {
+            if (!used[k] && v->items[part][k].ms >= 0.05 &&
+                (best < 0 || v->items[part][k].ms > v->items[part][best].ms)) {
+                best = k;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        used[best] = 1;
+        if (shown == 0) {
+            plat_snprintf(label, sizeof(label), "%s top:", verdict_short(v, part));
+            plat_snprintf(row, 64, "%-11s %s %.1f", label, v->items[part][best].name, v->items[part][best].ms);
+        } else {
+            plat_snprintf(piece, sizeof(piece), ", %s %.1f", v->items[part][best].name, v->items[part][best].ms);
+            verdict_add(row, piece);
+        }
+    }
+}
+
+/* A signed difference: "-1.2", "+0.3", and "0.0" (not "+0.0") when it rounds to nothing; within the row's columns. */
+static const char *verdict_signed(char *out, double ms) {
+    ms = ms > 99.9 ? 99.9 : ms < -99.9 ? -99.9 : ms;
+    plat_snprintf(out, 8, ms > -0.05 && ms < 0.05 ? "0.0" : "%+.1f", ms);
+    return out;
+}
+
+/* Page 1's rows (verdict_text joins them; the host's test reads them one by one). The rules, in order:
+ * a check went wrong; under 10 frames timed in the second (a load; not 30: an Old 3DS at 29 fps times 29 a second);
+ * a part over the budget; no part over but under 98% of the
+ * target (spikes); else the target held. */
+static void verdict_rows(const VerdictNumbers *v, VerdictRows *r) {
+    int order[VP_PARTS], n = verdict_order(v, order), L = order[0], N = n > 1 ? order[1] : -1, i, over = 0;
+    double budget = v->budget > 0.05 ? v->budget : 1000.0 / 60.0;
+    char piece[48], a[8];
+    const char *lname = v->partName[L];
+    bzero(r, sizeof(*r));
+    r->limit = L;
+    r->next = N;
+    for (i = 0; i < n; i++) {
+        over += v->busy[order[i]] > budget;
+    }
+    /* row 2, the verdict ("<fps> of <T> fps" when within 10% of the target, "<fps> fps, aim <T>" further off) */
+    r->type[VR_VERDICT] = BS_LINE_ACCENT;
+    if (v->checksWrong > 0) {
+        plat_snprintf(r->row[VR_VERDICT], 64, "CHECK FAILED: %.33s", v->firstWrong != NULL ? v->firstWrong : "?");
+        plat_snprintf(r->row[VR_CUT], 64, "numbers not trusted until it is fixed");
+    } else if (v->frames < 10) {
+        plat_snprintf(r->row[VR_VERDICT], 64, "measuring...");
+        return;
+    } else if (over > 0) {
+        plat_snprintf(r->row[VR_VERDICT], 64, v->fps >= 0.9 * v->target ? "%.1f of %d fps: held back by %s%s"
+                                                                          : "%.1f fps, aim %d: held back by %s%s",
+                      v->fps, v->target, L == VP_GPU ? "the " : "", lname);
+        plat_snprintf(r->row[VR_CUT], 64, "to reach %d: cut %s %.1f ms", v->target, verdict_short(v, L),
+                      v->busy[L] - budget);
+        for (i = 1; i < n && v->busy[order[i]] > budget; i++) {
+            plat_snprintf(piece, sizeof(piece), ", %s %.1f ms", verdict_short(v, order[i]), v->busy[order[i]] - budget);
+            verdict_add(r->row[VR_CUT], piece);
+        }
+    } else {
+        if (v->fps < 0.98 * v->target) {
+            int late = 100 - v->onTime;
+            plat_snprintf(r->row[VR_VERDICT], 64, "%.1f of %d fps: late frames are spikes", v->fps, v->target);
+            plat_snprintf(r->row[VR_CUT2], 64, v->loads ? "late %d%%, worst %d ms: %u texture loads"
+                                                        : "late %d%%, worst %d ms, hitches %u",
+                          late < 0 ? 0 : late, v->worst > 9999 ? 9999 : v->worst,
+                          v->loads ? (v->loads > 9999 ? 9999 : v->loads) : (v->hitches > 9999 ? 9999 : v->hitches));
+        } else {
+            plat_snprintf(r->row[VR_VERDICT], 64, "%d fps held: %s has %.1f ms spare", v->target, lname,
+                          budget - v->busy[L]);
+        }
+        plat_snprintf(r->row[VR_CUT], 64, "spare at %d: %s %.1f ms", v->target, verdict_short(v, L),
+                      budget - v->busy[L]);
+        if (N >= 0) {
+            plat_snprintf(piece, sizeof(piece), ", %s %.1f ms", verdict_short(v, N), budget - v->busy[N]);
+            verdict_add(r->row[VR_CUT], piece);
+        }
+    }
+    if (sTermBreak) {
+        size_t len = strlen(r->row[VR_VERDICT]); /* (rule K6: one column more, whatever the width) */
+        plat_snprintf(r->row[VR_VERDICT] + len, 64 - len, "!");
+    }
+    /* row 3, which part was the slowest how often (in the spikes case: that no part is over on an average frame) */
+    if (v->checksWrong == 0 && over == 0 && v->fps < 0.98 * v->target) {
+        plat_snprintf(r->row[VR_SLOWEST], 64, "no part is over budget on an average frame");
+    } else if (v->slowestPct[L] >= 60 || N < 0) {
+        plat_snprintf(r->row[VR_SLOWEST], 64, "%s was the slowest on %d%% of frames", lname, v->slowestPct[L]);
+    } else {
+        plat_snprintf(r->row[VR_SLOWEST], 64, "slowest varies: %s %d%%, %s %d%%", verdict_short(v, L),
+                      v->slowestPct[L], verdict_short(v, N), v->slowestPct[N]);
+    }
+    r->type[VR_KEY] = BS_LINE_KEY;
+    plat_snprintf(r->row[VR_KEY], 64, "busy ms a frame; white line: %d fps budget", v->target);
+    /* the bars, in page order (game core, the renderer's core, GPU); the limit (a part over budget, the longest) gold */
+    for (i = 0; i < VP_PARTS; i++) {
+        double busy = v->busy[i] > 999.9 ? 999.9 : v->busy[i];
+        if (!verdict_has(v, i)) {
+            continue;
+        }
+        r->type[VR_BAR + i] = BS_LINE_BAR;
+        plat_snprintf(r->row[VR_BAR + i], 64, "%-11s%5.1f\t%.2f\t%.2f\t%d", v->partName[i], busy, busy, budget,
+                      over > 0 && i == L);
+    }
+    /* the top parts: the limit's (never dropped), the next's, the third's (they give way, the third first) */
+    for (i = 0; i < n; i++) {
+        verdict_top(v, order[i], r->row[VR_TOP + i]);
+        r->type[VR_TOP + i] = i == 0 ? 0 : TERM_DROPPABLE;
+    }
+    /* a switch bench row: against the usual race on this track, busiest first (never dropped: the bench's answer) */
+    if (v->usual) {
+        plat_snprintf(r->row[VR_USUAL], 64, "vs usual:   %s %s", verdict_short(v, L), verdict_signed(a, v->usualDelta[L]));
+        for (i = 1; i < n; i++) {
+            plat_snprintf(piece, sizeof(piece), ", %s %s", verdict_short(v, order[i]),
+                          verdict_signed(a, v->usualDelta[order[i]]));
+            verdict_add(r->row[VR_USUAL], piece);
+        }
+    }
+    /* the checks, hitches and loads: the first row to give way (the vs usual row takes its place when rows run out) */
+    r->type[VR_CHECKS] = TERM_DROPPABLE_FIRST;
+    plat_snprintf(r->row[VR_CHECKS], 64, "checks %u wrong, hitches %u, loads %u", v->checksWrong > 9999 ? 9999 : v->checksWrong,
+                  v->hitches > 9999 ? 9999 : v->hitches, v->loads > 9999 ? 9999 : v->loads);
+}
+
+/* Page 1's body (the title excluded): each row with its line type, rows left empty left out. */
+static int verdict_text(char *out, int size, const VerdictNumbers *v) {
+    static VerdictRows r;
+    int i, at = 0;
+    verdict_rows(v, &r);
+    for (i = 0; i < VR_ROWS && at < size; i++) {
+        if (r.row[i][0] == '\0') {
+            continue;
+        }
+        if (r.type[i] != 0) {
+            at += plat_snprintf(out + at, size - at, "%c%s\n", r.type[i], r.row[i]);
+        } else {
+            at += plat_snprintf(out + at, size - at, "%s\n", r.row[i]);
+        }
+    }
+    return at;
+}
+
+/*
  * A page's text fitted to the terminal: each line wrapped at a space to 47 columns (its next rows indented by 2), a
  * test run's progress bar (its colour codes) left out but its per cent put after the line before, then if the rows
  * still outnumber the panel's 14, the droppable lines left out from the last, and only then the last row cut short
  * with "..". Returns how many lines were dropped, plus 100 if a row had to be cut.
  */
+/* A fitted row's width in columns: a line type byte is not a column, a bar line is the whole row. */
+static s32 term_row_width(const char *row) {
+    if (*row == BS_LINE_BAR) {
+        return TERM_COLS;
+    }
+    return (s32) strlen(row) - (*row == BS_LINE_ACCENT || *row == BS_LINE_KEY);
+}
+
 static int term_fit(const char *in, char *out, int size) {
-    char rows[40][TERM_COLS + 1];
+    char rows[40][64];
     s8 owner[40], droppable[24];
     s32 nrows = 0, line = 0, at = 0, dropped = 0, cut = 0, i;
     const char *p = in;
     while (*p != '\0' && line < 24) {
         char buf[400];
         s32 len = 0, d = 0;
+        char type = 0;
         const char *e = p;
         while (*e != '\0' && *e != '\n') {
             e++;
@@ -1439,6 +1786,9 @@ static int term_fit(const char *in, char *out, int size) {
         } else if (*p == TERM_DROPPABLE_FIRST) {
             d = 2;
             p++;
+        }
+        if (*p == BS_LINE_ACCENT || *p == BS_LINE_BAR || *p == BS_LINE_KEY) {
+            type = *p++; /* (bottom_screen.h: kept as each of its rows' first byte) */
         }
         len = (s32) (e - p) < (s32) sizeof(buf) - 1 ? (s32) (e - p) : (s32) sizeof(buf) - 1;
         memcpy(buf, p, (size_t) len);
@@ -1455,13 +1805,23 @@ static int term_fit(const char *in, char *out, int size) {
             while (*pct == ' ') {
                 pct++;
             }
-            if (nrows > 0 && *pct != '\0' && strlen(rows[nrows - 1]) + 2 + strlen(pct) <= TERM_COLS) {
+            if (nrows > 0 && *pct != '\0' && term_row_width(rows[nrows - 1]) + 2 + (s32) strlen(pct) <= TERM_COLS &&
+                rows[nrows - 1][0] != BS_LINE_BAR) {
                 s32 r = (s32) strlen(rows[nrows - 1]);
                 plat_snprintf(rows[nrows - 1] + r, sizeof(rows[0]) - (size_t) r, "  %s", pct);
             }
             continue;
         }
         droppable[line] = (s8) d;
+        if (type == BS_LINE_BAR) {
+            /* a bar line is one whole row, never wrapped */
+            if (nrows < 40) {
+                plat_snprintf(rows[nrows], sizeof(rows[nrows]), "%c%s", type, buf);
+                owner[nrows++] = (s8) line;
+            }
+            line++;
+            continue;
+        }
         {
             /* wrap: as many words as fit, then the rest on rows indented by 2 */
             const char *w = buf;
@@ -1478,7 +1838,11 @@ static int term_fit(const char *in, char *out, int size) {
                         take = room; /* one word longer than the row: cut it */
                     }
                 }
-                plat_snprintf(rows[nrows], sizeof(rows[nrows]), "%*s%.*s", (int) indent, "", (int) take, w);
+                if (type != 0) {
+                    plat_snprintf(rows[nrows], sizeof(rows[nrows]), "%c%*s%.*s", type, (int) indent, "", (int) take, w);
+                } else {
+                    plat_snprintf(rows[nrows], sizeof(rows[nrows]), "%*s%.*s", (int) indent, "", (int) take, w);
+                }
                 owner[nrows++] = (s8) line;
                 w += take;
                 while (*w == ' ') {
@@ -1522,9 +1886,17 @@ static int term_fit(const char *in, char *out, int size) {
         }
     }
     if (nrows > TERM_LINES) {
-        s32 n = (s32) strlen(rows[TERM_LINES - 1]);
-        if (n > TERM_COLS - 2) {
-            n = TERM_COLS - 2;
+        s32 n = (s32) strlen(rows[TERM_LINES - 1]), lead = rows[TERM_LINES - 1][0] == BS_LINE_ACCENT ||
+                                                             rows[TERM_LINES - 1][0] == BS_LINE_KEY;
+        if (rows[TERM_LINES - 1][0] == BS_LINE_BAR) {
+            rows[TERM_LINES - 1][0] = ' '; /* (a bar cut short is no bar: its label only) */
+            if (strchr(rows[TERM_LINES - 1], '\t') != NULL) {
+                *strchr(rows[TERM_LINES - 1], '\t') = '\0';
+            }
+            n = (s32) strlen(rows[TERM_LINES - 1]);
+        }
+        if (n > TERM_COLS - 2 + lead) {
+            n = TERM_COLS - 2 + lead;
         }
         rows[TERM_LINES - 1][n] = '.';
         rows[TERM_LINES - 1][n + 1] = '.';
@@ -1541,19 +1913,22 @@ static int term_fit(const char *in, char *out, int size) {
 
 /*
  * The PC's check (host_main.c, DKR_PROF_TERM_CHECK=1, run by CI): each terminal page with its widest numbers and the
- * longest test run status (port_autorun_longest_status), with and without the Old 3DS's renderer-on-this-core line,
- * must fit 47 columns by 14 lines with nothing cut and no line lost but the spare line and the graph's key. Returns 0
+ * longest test run status (port_autorun_longest_status), with and without the Old 3DS's renderer-on-this-core line and
+ * with its core 1 page (DKR_PROF_CORE_PAGE), must fit 47 columns by 14 lines with nothing cut and no line lost but the
+ * spare line and the graph's key. Returns 0
  * when all fit.
  */
-int prof_term_check(char *report, int size) {
-    static char text[2048], fitted[TERM_LINES * (TERM_COLS + 1) + 1];
+int term_check_verdict(char *report, int size, int *used);
+/* term_break (rule K6, DKR_PROF_TERM_CHECK=2): page 1's verdict one column too long; the check must then fail. */
+int prof_term_check(char *report, int size, int term_break) {
+    static char text[2048], fitted[TERM_LINES * 64 + 1];
     s32 out = 0;
     char status[320];
     TermNumbers n;
     s32 failures = 0, layout, page, at, k;
     s32 which;
     for (which = 0; port_autorun_longest_status(which, 0, status, (int) sizeof(status)); which++) {
-    for (layout = 0; layout < 2; layout++) {
+    for (layout = 0; layout < 3; layout++) {
         for (page = 0; page < TERM_PAGES; page++) {
             s32 result, rows = 1, width = 0, row = 0;
             const char *c;
@@ -1579,6 +1954,11 @@ int prof_term_check(char *report, int size) {
                 n.budget = 33.3;
                 n.game = n.render = n.gpu = 99.9;
                 n.shared = layout == 0 ? 0.0 : 99.9;
+                if (layout == 2) { /* DKR_PROF_CORE_PAGE with the two-core renderer: the core 1 and idle lines */
+                    n.corePage = 1;
+                    n.period = n.core1 = n.core1Backend = n.core1Sound = 99.9;
+                    n.idleCore1 = 100;
+                }
                 n.hitches = 9999;
                 n.tris = 99999;
                 n.draws = 9999;
@@ -1614,7 +1994,9 @@ int prof_term_check(char *report, int size) {
                 }
             }
             out += plat_snprintf(report + out, size - out, "prof_term_check: status %d, page %d, %s: %d rows%s%s\n%s\n\n",
-                   (int) which, (int) page + 1, layout ? "Old 3DS (renderer on this core)" : "New 3DS", (int) rows,
+                   (int) which, (int) page + 1,
+                   layout == 2 ? "Old 3DS (core 1 page)" : layout ? "Old 3DS (renderer on this core)" : "New 3DS",
+                   (int) rows,
                    result % 100 == 3 ? ", the spare and CPU lines and the graph's key left out"
                    : result % 100 == 2 ? ", the spare and CPU lines left out"
                    : result % 100 ? ", the CPU line left out" : "", result >= 100 ? ", CUT SHORT" : "", fitted);
@@ -1653,6 +2035,13 @@ int prof_term_check(char *report, int size) {
         }
     }
     }
+    {
+        int used = (int) out;
+        sTermBreak = term_break;
+        failures += term_check_verdict(report, size, &used);
+        sTermBreak = 0;
+        out = used;
+    }
     plat_snprintf(report + out, size - out, "prof_term_check: %s\n", failures ? "FAILED" : "every page fits");
     return failures != 0;
 }
@@ -1672,6 +2061,13 @@ void prof_term_preview(int oldLayout, char *out, int size) {
     if (oldLayout) {
         n.scene = 6.0;
         n.shared = 3.8;
+        /* DKR_PROF_CORE_PAGE (the Old 3DS default): per cents of the real frame, core 1's line and idle */
+        n.corePage = 1;
+        n.period = 34.1;
+        n.core1 = 25.5;
+        n.core1Backend = 20.6;
+        n.core1Sound = 4.9;
+        n.idleCore1 = 25;
     }
     port_autorun_longest_status(0, 1, status, (int) sizeof(status));
     at = plat_snprintf(text, sizeof(text), "PROFILER 1/%d  tap: page\n", TERM_PAGES);
@@ -1684,8 +2080,9 @@ void prof_term_preview(int oldLayout, char *out, int size) {
 static s32 mon_term(void) {
     return plat_switch("DKR_PROF_TERM", 1) != 0;
 }
+static s32 term_pages(void);
 static s32 mon_pages(void) {
-    return mon_term() ? TERM_PAGES : MON_PAGES;
+    return mon_term() ? term_pages() : MON_PAGES;
 }
 
 static volatile unsigned long long sLastTapNs; /* P59 C: the last page tap or freeze, for gpu_hang.txt */
@@ -1726,96 +2123,202 @@ static void show_graph(void) {
     plat_overlay_graph(height, kind, n);
 }
 
+/* DKR_PROF_SORT_LIMIT: the tables' sort key by the limit (page 1's busiest part) */
+enum { TERM_KEY_NONE, TERM_KEY_GAME, TERM_KEY_RDP, TERM_KEY_TRIS };
+
+/* A column head's word marked as the limit's column: the space before it becomes '^' (bottom_grid.inc draws it as a
+ * space and the word in the accent colour), so no column moves. */
+static void term_mark_head(char *line, const char *word) {
+    size_t n = strlen(word);
+    char *p;
+    for (p = line + 1; *p != '\0'; p++) {
+        size_t k = 0;
+        while (k < n && p[k] == word[k]) {
+            k++;
+        }
+        if (p[-1] == ' ' && k == n && (p[n] == ' ' || p[n] == '\n' || p[n] == '\0')) {
+            p[-1] = '^';
+            return;
+        }
+    }
+}
+
+/* The footnote under a sorted table: which column, and the part that set it. */
+static int term_sorted_note(char *out, int size, const char *column, const VerdictNumbers *v, int limit) {
+    double budget = v->budget > 0.05 ? v->budget : 1000.0 / 60.0;
+    return plat_snprintf(out, size, "sorted by %s: %s%s is the %s\n", column, limit == VP_GPU ? "the " : "",
+                         v->partName[limit], v->busy[limit] > budget ? "limit" : "busiest");
+}
+
+/* The limit for the tables' sort: page 1's busiest part, and its key. */
+static int term_sort_key(const VerdictNumbers *v, int *limit) {
+    int order[VP_PARTS];
+    verdict_order(v, order);
+    *limit = order[0];
+    return order[0] == VP_GAME ? TERM_KEY_GAME : order[0] == VP_GPU ? TERM_KEY_TRIS : TERM_KEY_RDP;
+}
+
+/* DRAW KINDS: a row per kind drawn; sorted (key != NONE) by the key's column, at most 8 rows, with the footnote. */
+static int term_kinds_text(char *text, int size, const ProfDrawMix *m, const ProfSceneCounts *sc, int key,
+                           const VerdictNumbers *v, int limit) {
+    double frames = m->frames ? (double) m->frames : 1.0, timed = m->timedFrames ? (double) m->timedFrames : 1.0;
+    double gameTimed = m->gameTimedFrames ? (double) m->gameTimedFrames : 1.0;
+    static const char *const sKeyHead[4] = { "", "bld", "rdp", "tris" };
+    u8 shown[PORT_DRAW_KINDS];
+    s32 at, k, row;
+    /* (sorted: room for the footnote) */
+    mon_kinds_shown(m, shown, key != TERM_KEY_NONE ? TERM_LINES - 6 : PORT_DRAW_KINDS);
+    at = plat_snprintf(text, size, TERM_KIND_HEAD, "a frame:", "tris", "drw", "rdp", "bld", "off", "bck", "tny", "us/t");
+    if (key != TERM_KEY_NONE) {
+        term_mark_head(text, sKeyHead[key]);
+    }
+    for (row = 0; row < PORT_DRAW_KINDS && at < size; row++) {
+        const ProfKindStats *st;
+        double a;
+        s32 best = -1;
+        if (key == TERM_KEY_NONE) {
+            best = shown[row] ? row : -1;
+        } else {
+            /* the next by the key, the kinds' order for ties */
+            double bestKey = -1.0;
+            for (k = 0; k < PORT_DRAW_KINDS; k++) {
+                const ProfKindStats *c = &m->kinds[k];
+                double value = key == TERM_KEY_GAME ? (double) c->buildNs : key == TERM_KEY_RDP ? (double) c->renderNs
+                                                                                                 : (double) c->tris;
+                if (shown[k] && value > bestKey) {
+                    best = k;
+                    bestKey = value;
+                }
+            }
+        }
+        if (best < 0) {
+            continue;
+        }
+        shown[best] = 0;
+        st = &m->kinds[best];
+        a = st->audited ? (double) st->audited : 1.0;
+        at += plat_snprintf(text + at, size - at, TERM_KIND_ROW, sShort[best], st->tris / frames, st->draws / frames,
+                            st->renderNs / 1e6 / timed, st->buildNs / 1e6 / gameTimed, st->offscreen * 100.0 / a,
+                            st->backface * 100.0 / a, st->tiny * 100.0 / a,
+                            st->tris > 0 ? st->renderNs / 1e3 / timed / (st->tris / frames) : 0.0);
+    }
+    if (sc->frames > 0 && at < size) {
+        at += plat_snprintf(text + at, size - at, TERM_SCENE_ROW, (double) sc->segmentsDrawn / sc->frames,
+                            (double) sc->segments / sc->frames, (double) sc->segmentsAllowed / sc->frames,
+                            (double) sc->objectsDrawn / sc->frames, (double) sc->objects / sc->frames);
+    }
+    if (at < size) {
+        at += plat_snprintf(text + at, size - at, "off/bck/tny: %% of tris off screen, culled by\n"
+                                                  "the GPU, under a pixel; us/t: rdp us per tri\n");
+    }
+    if (key != TERM_KEY_NONE && at < size) {
+        at += term_sorted_note(text + at, size - at, sKeyHead[key], v, limit);
+    }
+    return at;
+}
+
+/* OBJECTS: the costliest object kinds (12; sorted by the key's column, 11 and the footnote). */
+static int term_objects_text(char *text, int size, const ProfObjMix *o, const char *(*name)(int), int key,
+                             const VerdictNumbers *v, int limit) {
+    static const char *const sKeyHead[4] = { "", "logic", "rdp", "tris" };
+    double of = o->frames ? (double) o->frames : 1.0, ot = o->timedFrames ? (double) o->timedFrames : 1.0;
+    double ort = o->renderTimedFrames ? (double) o->renderTimedFrames : 1.0;
+    static u8 picked[PROF_OBJ_BUCKETS];
+    s32 at, k, n, rows = key != TERM_KEY_NONE ? TERM_LINES - 3 : TERM_LINES - 2;
+    at = plat_snprintf(text, size, TERM_OBJ_HEAD, "a frame:", "upd", "vis", "tris", "logic", "bld", "rdp");
+    if (key != TERM_KEY_NONE) {
+        term_mark_head(text, sKeyHead[key]);
+    }
+    for (k = 0; k < PROF_OBJ_BUCKETS; k++) {
+        picked[k] = o->objs[k].updates == 0 && o->objs[k].drawn == 0 && o->objs[k].tris == 0;
+    }
+    for (n = 0; n < rows && at < size; n++) {
+        s32 best = -1;
+        double bestKey = -1.0, bestCost = -1.0;
+        for (k = 0; k < PROF_OBJ_BUCKETS; k++) {
+            const ProfObjStats *b = &o->objs[k];
+            /* today's order: the cost (logic, build, renderer, then triangles); sorted: the key first, the cost for ties
+             * (the game core's logic with the build as its tie-break) */
+            double cost = (b->logicNs + b->buildNs) / ot + b->renderNs / ort + b->tris * 1e-3;
+            double value = key == TERM_KEY_GAME ? b->logicNs / ot : key == TERM_KEY_RDP ? b->renderNs / ort
+                           : key == TERM_KEY_TRIS                 ? (double) b->tris
+                                                                  : 0.0;
+            if (picked[k]) {
+                continue;
+            }
+            if (best < 0 || value > bestKey || (value == bestKey && cost > bestCost)) {
+                best = k;
+                bestKey = value;
+                bestCost = cost;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        picked[best] = TRUE;
+        at += plat_snprintf(text + at, size - at, TERM_OBJ_ROW, mon_name(name(best), 12), o->objs[best].updates / of,
+                            o->objs[best].drawn / of, o->objs[best].tris / of, o->objs[best].logicNs / 1e6 / ot,
+                            o->objs[best].buildNs / 1e6 / ot, o->objs[best].renderNs / 1e6 / ort);
+    }
+    if (key != TERM_KEY_NONE && at < size) {
+        at += term_sorted_note(text + at, size - at, sKeyHead[key], v, limit);
+    }
+    return at;
+}
+
+/* The terminal's pages in tap order: with DKR_PROF_VERDICT page 1 first and today's PROFILER as CORES. */
+static s32 term_pages(void) {
+    return port_prof_verdict() ? TERM_PAGES + 1 : TERM_PAGES;
+}
+static s32 term_page_id(s32 page) {
+    return port_prof_verdict() ? (page == 0 ? TERM_VERDICT : page - 1) : page;
+}
+static const char *term_page_name(s32 id) {
+    return id == TERM_VERDICT ? "PROFILER" : id == TERM_SUMMARY ? (port_prof_verdict() ? "CORES" : "PROFILER")
+           : id == TERM_KINDS ? "DRAW KINDS" : "OBJECTS";
+}
+
+/* A page's text, its title included (the page as shown, before term_fit). */
+static int term_page_text(char *text, int size, s32 page, s32 frozen, const VerdictNumbers *v, const TermNumbers *tn,
+                          const ProfDrawMix *m, const ProfSceneCounts *sc, const ProfObjMix *o,
+                          const char *(*name)(int), const char *status) {
+    s32 id = term_page_id(page), key = TERM_KEY_NONE, at;
+    int limit = VP_GAME;
+    if (port_prof_verdict() && port_prof_sort_limit()) {
+        key = term_sort_key(v, &limit);
+    }
+    at = plat_snprintf(text, size, "%s %d/%d%s  tap: page\n", term_page_name(id), (int) page + 1, (int) term_pages(),
+                       frozen ? " FROZEN" : "");
+    switch (id) {
+        case TERM_VERDICT:
+            /* page 1, then the test run's status (only here) */
+            at += verdict_text(text + at, size - at, v);
+            at += plat_snprintf(text + at, size - at, "%s", status);
+            break;
+        case TERM_SUMMARY:
+            /* the summary, the graph's key (each cause in its bar's colour), then (without page 1) the status */
+            at += term_summary_text(text + at, size - at, tn);
+            at += plat_snprintf(text + at, size - at, "%cgraph: logic build render textures GPU retrace\n%s",
+                                TERM_DROPPABLE, port_prof_verdict() ? "" : status);
+            break;
+        case TERM_KINDS:
+            at += term_kinds_text(text + at, size - at, m, sc, key, v, limit);
+            break;
+        default:
+            at += term_objects_text(text + at, size - at, o, name, key, v, limit);
+            break;
+    }
+    return at;
+}
+
 /* The pages in the terminal font (DKR_PROF_TERM): the readout's own spacing lines up its columns. */
 static void show_term_page(void) {
     static char text[1536];
-    const ProfDrawMix *m = &sSecondMix;
-    const ProfSceneCounts *sc = &sSecondScene;
-    double frames = m->frames ? (double) m->frames : 1.0, timed = m->timedFrames ? (double) m->timedFrames : 1.0;
-    double gameTimed = m->gameTimedFrames ? (double) m->gameTimedFrames : 1.0;
-    static const char *const sNames[TERM_PAGES] = { "PROFILER", "DRAW KINDS", "OBJECTS" };
-    s32 page = sMonPage % TERM_PAGES, at, k;
-
-    at = plat_snprintf(text, sizeof(text), "%s %d/%d%s  tap: page\n", sNames[page], (int) page + 1, TERM_PAGES,
-                       sMonFrozen ? " FROZEN" : "");
-    switch (page) {
-        case TERM_SUMMARY:
-            /* the summary, the graph's key (each cause in its bar's colour), then the status if there is one */
-            at += term_summary_text(text + at, (int) sizeof(text) - at, &sTermNumbers);
-            plat_snprintf(text + at, sizeof(text) - at, "%cgraph: logic build render textures GPU retrace\n%s",
-                          TERM_DROPPABLE, sStatus);
-            break;
-        case TERM_KINDS: {
-            /* a kind's name in 9 columns, its waste as per cent of its triangles without the sign (the key says so) */
-            static const char *const sShort[PORT_DRAW_KINDS] = { "menus", "track", "racers", "objects", "sky",
-                                                                  "see-thru", "effects", "shadows", "HUD" };
-            u8 shown[PORT_DRAW_KINDS];
-            mon_kinds_shown(m, shown, PORT_DRAW_KINDS);
-            at += plat_snprintf(text + at, sizeof(text) - at, TERM_KIND_HEAD, "a frame:", "tris",
-                                "drw", "rdp", "bld", "off", "bck", "tny", "us/t");
-            for (k = 0; k < PORT_DRAW_KINDS && at < (s32) sizeof(text); k++) {
-                const ProfKindStats *st = &m->kinds[k];
-                double a = st->audited ? (double) st->audited : 1.0;
-                if (!shown[k]) {
-                    continue;
-                }
-                at += plat_snprintf(text + at, sizeof(text) - at, TERM_KIND_ROW,
-                                    sShort[k], st->tris / frames, st->draws / frames, st->renderNs / 1e6 / timed,
-                                    st->buildNs / 1e6 / gameTimed, st->offscreen * 100.0 / a, st->backface * 100.0 / a,
-                                    st->tiny * 100.0 / a,
-                                    st->tris > 0 ? st->renderNs / 1e3 / timed / (st->tris / frames) : 0.0);
-            }
-            if (sc->frames > 0 && at < (s32) sizeof(text)) {
-                at += plat_snprintf(text + at, sizeof(text) - at, TERM_SCENE_ROW,
-                                    (double) sc->segmentsDrawn / sc->frames, (double) sc->segments / sc->frames,
-                                    (double) sc->segmentsAllowed / sc->frames, (double) sc->objectsDrawn / sc->frames,
-                                    (double) sc->objects / sc->frames);
-            }
-            if (at < (s32) sizeof(text)) {
-                plat_snprintf(text + at, sizeof(text) - at, "off/bck/tny: %% of tris off screen, culled by\n"
-                                                            "the GPU, under a pixel; us/t: rdp us per tri");
-            }
-            break;
-        }
-        default: {
-            const ProfObjMix *o = &sSecondObj;
-            double of = o->frames ? (double) o->frames : 1.0, ot = o->timedFrames ? (double) o->timedFrames : 1.0;
-            double ort = o->renderTimedFrames ? (double) o->renderTimedFrames : 1.0;
-            u8 picked[PROF_OBJ_BUCKETS];
-            s32 n;
-            at += plat_snprintf(text + at, sizeof(text) - at, TERM_OBJ_HEAD, "a frame:", "upd", "vis",
-                                "tris", "logic", "bld", "rdp");
-            for (k = 0; k < PROF_OBJ_BUCKETS; k++) {
-                picked[k] = o->objs[k].updates == 0 && o->objs[k].drawn == 0 && o->objs[k].tris == 0;
-            }
-            for (n = 0; n < TERM_LINES - 2 && at < (s32) sizeof(text); n++) {
-                s32 best = -1;
-                double bestCost = -1.0;
-                for (k = 0; k < PROF_OBJ_BUCKETS; k++) {
-                    const ProfObjStats *b = &o->objs[k];
-                    double cost = (b->logicNs + b->buildNs) / ot + b->renderNs / ort + b->tris * 1e-3;
-                    if (!picked[k] && cost > bestCost) {
-                        best = k;
-                        bestCost = cost;
-                    }
-                }
-                if (best < 0) {
-                    break;
-                }
-                picked[best] = TRUE;
-                at += plat_snprintf(text + at, sizeof(text) - at, TERM_OBJ_ROW,
-                                    mon_name(prof_object_name(best), 12), o->objs[best].updates / of,
-                                    o->objs[best].drawn / of, o->objs[best].tris / of, o->objs[best].logicNs / 1e6 / ot,
-                                    o->objs[best].buildNs / 1e6 / ot, o->objs[best].renderNs / 1e6 / ort);
-            }
-            break;
-        }
-    }
-    {
-        static char fitted[TERM_LINES * (TERM_COLS + 1) + 1];
-        term_fit(text, fitted, (int) sizeof(fitted));
-        plat_overlay_show(fitted);
-    }
+    static char fitted[TERM_LINES * 64 + 1];
+    term_page_text(text, (int) sizeof(text), sMonPage % term_pages(), sMonFrozen, &sVerdict, &sTermNumbers,
+                   &sSecondMix, &sSecondScene, &sSecondObj, prof_object_name, sStatus);
+    term_fit(text, fitted, (int) sizeof(fitted));
+    plat_overlay_show(fitted);
 }
 
 static void show_monitor_page(void) {
@@ -2099,6 +2602,11 @@ static s32 prof_lean_now(void) {
     return sLean && !sEnabled && !sUserOn && page_flip_every() <= 0;
 }
 
+static void sec_core_take(ProfCoreStats *out);
+static void verdict_fill(VerdictNumbers *v, const ProfStats *s, const ProfCoreStats *sec, int breakSound);
+static int verdict_check(const ProfStats *s, const ProfCoreStats *sec, int broken);
+static int port_prof_verdict_check(void);
+
 static void show_overlay(void) {
     ProfStats s;
     u32 slow, i;
@@ -2106,7 +2614,9 @@ static void show_overlay(void) {
 
     sLean = plat_switch("DKR_PROF_LEAN", 0) != 0;
     if (prof_lean_now()) {
+        ProfCoreStats sec;
         take_draw_mix();
+        sec_core_take(&sec); /* (dropped: so a long lean stretch doesn't pile up) */
         if (sOverlayShown) {
             sOverlayShown = FALSE;
             plat_overlay_graph(NULL, NULL, 0);
@@ -2133,10 +2643,40 @@ static void show_overlay(void) {
          * (DKR_PROF_SHARED_CORE, an Old 3DS) the renderer's time on that core while the game built the frame */
         double sound = per_frame_ms(&s, PROF_AUDIO, s.gameFrames);
         double shared = per_frame_ms(&s, PROF_SHARED_CORE, s.gameFrames), game = logic + scene + shared + sound;
-        char sharedLine[48];
+        char sharedLine[48], renderLine[64], idleLine[64], budgetLine[48];
+        /* DKR_PROF_CORE_PAGE: per cents of the window's mean frame period, and with the two-core renderer core 1's
+         * line (the backend and the sound callback there) and idle (worked out: core 1 has no idle meter) */
+        double period = s.gameFrames ? s.elapsedNs / 1e6 / s.gameFrames : 0.0;
+        s32 corePage = port_prof_core_page(), core1On = corePage && core1_split();
+        double base = corePage && period > 0.05 ? period : budget;
+        double core1 = core1On ? core1_ms(&s) : -1.0;
+        double core1Backend = core1On && s.gameFrames ? s.backendBusyNs / 1e6 / s.gameFrames : 0.0;
+        s32 idle1 = 0;
+        if (core1On && period > 0.05) {
+            idle1 = (s32) (100.0 - core1 * 100.0 / period + 0.5);
+            idle1 = idle1 < 0 ? 0 : idle1 > 100 ? 100 : idle1;
+        }
         sharedLine[0] = '\0';
         if (shared > 0.05) {
             plat_snprintf(sharedLine, sizeof(sharedLine), "  + renderer on this core %.1f\n", shared);
+        }
+        if (core1On) {
+            plat_snprintf(renderLine, sizeof(renderLine), " core 1 %5.1f %3d%% backend %.1f sound %.1f\n", core1,
+                          (int) (core1 * 100.0 / base + 0.5), core1Backend, core1 - core1Backend);
+            plat_snprintf(idleLine, sizeof(idleLine), "idle: core 0 %d%% core 1 %d%%\n",
+                          percent((u32) (s.idleNs / 1000), (u32) (s.elapsedNs / 1000)), (int) idle1);
+        } else {
+            plat_snprintf(renderLine, sizeof(renderLine), " render %5.1f %3d%% textures %.1f\n", rdp + tex,
+                          (int) ((rdp + tex) * 100.0 / base + 0.5), tex);
+            plat_snprintf(idleLine, sizeof(idleLine), "idle: game core %d%% render core %d%%\n",
+                          percent((u32) (s.idleNs / 1000), (u32) (s.elapsedNs / 1000)),
+                          percent((u32) (s.renderIdleNs / 1000), (u32) (s.elapsedNs / 1000)));
+        }
+        if (corePage) {
+            plat_snprintf(budgetLine, sizeof(budgetLine), "time a frame %.1f ms (%d fps budget %.1f):\n", base,
+                          (int) (60 / target), budget);
+        } else {
+            plat_snprintf(budgetLine, sizeof(budgetLine), "time a frame, budget %.1f ms:\n", budget);
         }
         for (i = 0; i < PROF_RATE_BUCKETS; i++) {
             if ((s32) i <= target) {
@@ -2153,24 +2693,22 @@ static void show_overlay(void) {
                       "on time %d%%, 1 vsync late %d%%, 2+ late %d%%\n"
                       "worst %u ms (budget %.0f) hitches %u\n"
                       "steady: frame to frame %.1f ms\n"
-                      "time a frame, budget %.1f ms:\n"
+                      "%s"
                       " game   %5.1f %3d%% logic %.1f scene %.1f sound %.1f\n"
                       "%s"
-                      " render %5.1f %3d%% textures %.1f\n"
+                      "%s"
                       " GPU    %5.1f %3d%%\n"
                       "waiting: game %.1f render %.1f\n"
-                      "idle: game core %d%% render core %d%%\n"
+                      "%s"
                       "tris %u draws %u texture loads %u\n"
                       "%s"
                       "%s",
                       fps, (int) (60 / target), prof_limit(&s), percent(onTime, s.gameFrames), percent(late, s.gameFrames),
                       percent(later, s.gameFrames), s.worstFrameUs / 1000, budget, s.hitches, s.jitterUs / 1000.0,
-                      budget, game, (int) (game * 100.0 / budget + 0.5), logic, scene, sound, sharedLine,
-                      rdp + tex, (int) ((rdp + tex) * 100.0 / budget + 0.5), tex, gpu, (int) (gpu * 100.0 / budget + 0.5),
+                      budgetLine, game, (int) (game * 100.0 / base + 0.5), logic, scene, sound, sharedLine,
+                      renderLine, gpu, (int) (gpu * 100.0 / base + 0.5),
                       per_frame_ms(&s, PROF_FRAME_WAIT, s.gameFrames),
-                      per_frame_ms(&s, PROF_GPU_WAIT, s.renderedFrames),
-                      percent((u32) (s.idleNs / 1000), (u32) (s.elapsedNs / 1000)),
-                      percent((u32) (s.renderIdleNs / 1000), (u32) (s.elapsedNs / 1000)),
+                      per_frame_ms(&s, PROF_GPU_WAIT, s.renderedFrames), idleLine,
                       s.renderedFrames ? s.counters[PROF_TRIANGLES] / s.renderedFrames : 0,
                       s.renderedFrames ? s.counters[PROF_DRAWS] / s.renderedFrames : 0, s.counters[PROF_TEXTURE_UPLOADS],
                       cpu_line(&s), sStatus);
@@ -2212,6 +2750,26 @@ static void show_overlay(void) {
                              : s.cpu.cycles[1] ? (int) (s.cpu.fetchStall[1] * 100 / s.cpu.cycles[1]) : 0;
             n->soundCb = s.counters[PROF_SOUND_CALLBACKS] ? per_frame_ms(&s, PROF_SOUND_CALLBACK, s.gameFrames) : -1.0;
             n->clockReads = s.gameFrames ? s.cpu.clockReads / s.gameFrames : 0;
+            n->corePage = corePage;
+            n->period = period;
+            n->core1 = core1;
+            n->core1Backend = core1Backend;
+            n->core1Sound = core1On ? core1 - core1Backend : 0.0;
+            n->idleCore1 = idle1;
+            if (port_prof_verdict() && core1On && n->limit[0] == 'r' /* ("renderer core") */) {
+                n->limit = "core 1"; /* (CORES: named as its line; the results file keeps prof_limit's word) */
+            }
+        }
+        /* DKR_PROF_VERDICT: page 1's numbers, the same second */
+        {
+            ProfCoreStats sec;
+            sec_core_take(&sec);
+            verdict_fill(&sVerdict, &s, &sec, port_prof_verdict_check() == 2);
+            sVerdict.fps = fps;
+            sVerdict.onTime = percent(onTime, s.gameFrames);
+            if (port_prof_verdict_check()) {
+                verdict_check(&s, &sec, port_prof_verdict_check() == 2);
+            }
         }
     }
     if (sEnabled || sUserOn || page_flip_every() > 0) {
@@ -2283,7 +2841,7 @@ static void show_overlay(void) {
                          s.renderedFrames ? s.counters[PROF_DRAWS] / s.renderedFrames : 0);
             }
             {
-                char mix[1024];
+                char mix[2048]; // (walk steps + the waits by kind)
                 if (gfx_split_backend_mix(0, mix, sizeof(mix)) > 0) {
                     port_log("%s", mix); // P54 2b-A (DKR_BACKEND_MIX)
                 }
@@ -2292,6 +2850,9 @@ static void show_overlay(void) {
                 }
                 if (gfx_split_frame_cuts(0, mix, sizeof(mix)) > 0) {
                     port_log("%s", mix); // P57 E step 2 (DKR_FE_*): only when a cut is on
+                }
+                if (gfx_walk_by8(0, mix, sizeof(mix)) > 0) {
+                    port_log("%s", mix); // P87 (DKR_WALK_BY8)
                 }
                 if (gfx_walk_steps(0, mix, sizeof(mix)) > 0) {
                     // P61 M2 (DKR_WALK_STEPS). P65 added steps, so the line is cut after a step where it would pass the
@@ -2386,6 +2947,13 @@ int port_rec_frame_detail(char *out, int size) {
 static u32 sCoreBins[CORE_BINS];
 static unsigned long long sCoreSumUs[PROF_CORE_COUNT + 1]; /* game, renderer, GPU, and the per-frame maxima */
 static u32 sCoreFrames, sCoreLimit[PROF_CORE_COUNT];
+/* DKR_PROF_VERDICT: the same per frame for the profiler's last second (sec_core_take), counted whether or not the
+ * bench's core window is on */
+/* Its own names (review G): c34973f named its frame count sSecFrames, a second tentative definition of the log
+ * sections' count above, so both counted into one variable and each reset the other (log.txt's sections a frame came
+ * out ~60x too high, page 1's ms wrong too). */
+static u32 sVerdictFrames, sVerdictLimit[PROF_CORE_COUNT];
+static unsigned long long sVerdictSumUs[PROF_CORE_COUNT];
 static unsigned long long sCoreOtherLast, sCoreBackendLast;
 static s32 sCoreOn;
 /* P73 (DKR_NDSP_CORE, audio_ndsp.c): the sound callback's own time on core 1 (written there, by the callback), and
@@ -2437,10 +3005,11 @@ void prof_core_window_start(void) {
     sCore1SumUs = 0;
     sCore1WorstUs = sCoreBackendWorstUs = 0;
     plat_audio_callback_line(1, NULL, 0);
+    gfx_governor_line(1, NULL, 0); // P75 U3
     late_parts_window(1, NULL, 0);
     shadow_count_window(1, NULL, 0);
     sCoreOtherLast = shared_core_now(plat_time_ns());
-    sCoreBackendLast = gfx_split_backend_busy_ns();
+    sCoreBackendLast = core1_backend_ns();
     for (i = 0; i < PORT_SEC_COUNT; i++) {
         sCoreSecStart[i] = sSecRunNs[i];
         sCoreSecOtherStart[i] = sSecRunOtherNs[i];
@@ -2452,6 +3021,7 @@ void prof_core_window_start(void) {
     __builtin_memcpy(sCoreSecPmuStart, sSecPmuRun, sizeof(sCoreSecPmuStart));
     sCoreSecPmuFramesStart = sSecPmuRunFrames;
     gfx_walk_steps(1, NULL, 0); // P61 M2 (from here)
+    gfx_walk_by8(1, NULL, 0); // P87
     sCoreRenderedStart = sRenderedFrames;
     gfx_split_backend_mix(1, NULL, 0); // (from here)
     gfx_split_frame_parts(1, NULL, 0);
@@ -2470,7 +3040,7 @@ void prof_core_window_start(void) {
 /* record_frame: one game frame's core times (us). */
 static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long now, u32 periodUs, u32 buildUs,
                        u32 slotUs, u32 holdUs) {
-    unsigned long long other = shared_core_now(now), backend = gfx_split_backend_busy_ns();
+    unsigned long long other = shared_core_now(now), backend = core1_backend_ns();
     u32 otherUs = other > sCoreOtherLast ? (u32) ((other - sCoreOtherLast) / 1000) : 0;
     u32 backendUs = backend > sCoreBackendLast ? (u32) ((backend - sCoreBackendLast) / 1000) : 0;
     u32 t[PROF_CORE_COUNT], worst;
@@ -2480,11 +3050,8 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
     sCoreOtherLast = other;
     sCoreBackendLast = backend;
     sCoreSound1Last = sound1;
-    if (!sCoreOn) {
-        return;
-    }
     t[PROF_CORE_GAME] = ownUs + otherUs;
-    t[PROF_CORE_RENDER] = gfx_split_active() ? backendUs : plat_old_3ds() ? 0 : renderUs;
+    t[PROF_CORE_RENDER] = core1_split() ? backendUs : plat_old_3ds() ? 0 : renderUs;
     t[PROF_CORE_GPU] = gpuUs;
     for (i = 1; i < PROF_CORE_COUNT; i++) {
         if (t[i] > t[limit]) {
@@ -2492,6 +3059,31 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
         }
     }
     worst = t[limit];
+    if (worst != 0) {
+        /* DKR_PROF_VERDICT: the last second's set, always counting (page 1's "slowest on n% of frames"), with core 1's
+         * sound callback in core 1 as page 1 shows it; the core window's own numbers below stay as they were */
+        u32 sec[PROF_CORE_COUNT];
+        s32 secLimit = 0;
+        for (i = 0; i < PROF_CORE_COUNT; i++) {
+            sec[i] = t[i];
+        }
+        if (core1_split()) {
+            sec[PROF_CORE_RENDER] = backendUs + sound1Us;
+        }
+        for (i = 1; i < PROF_CORE_COUNT; i++) {
+            if (sec[i] > sec[secLimit]) {
+                secLimit = i;
+            }
+        }
+        for (i = 0; i < PROF_CORE_COUNT; i++) {
+            sVerdictSumUs[i] += sec[i];
+        }
+        sVerdictLimit[secLimit]++;
+        sVerdictFrames++;
+    }
+    if (!sCoreOn) {
+        return;
+    }
     if (worst == 0) {
         return; // (a frame with nothing timed: a load)
     }
@@ -2510,7 +3102,7 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
         sCoreSumUs[i] += t[i];
     }
     sCoreSumUs[PROF_CORE_COUNT] += worst;
-    if (gfx_split_active()) { // P73: core 1 = the backend, and the sound callback when it runs there
+    if (core1_split()) { // P73: core 1 = the backend, and the sound callback when it runs there
         u32 core1 = backendUs + sound1Us;
         sCore1SumUs += core1;
         sCore1WorstUs = core1 > sCore1WorstUs ? core1 : sCore1WorstUs;
@@ -2519,6 +3111,119 @@ static void core_frame(u32 ownUs, u32 renderUs, u32 gpuUs, unsigned long long no
     sCoreLimit[limit]++;
     sCoreBins[worst / CORE_BIN_US < CORE_BINS ? worst / CORE_BIN_US : CORE_BINS - 1]++;
     sCoreFrames++;
+}
+
+/* The profiler's last second of core times (each core's busy ms a frame and how often it was the slowest), started
+ * again. Core 1's includes its sound callback (P73), as page 1 shows it. */
+static void sec_core_take(ProfCoreStats *out) {
+    s32 i;
+    bzero(out, sizeof(*out));
+    out->frames = sVerdictFrames;
+    for (i = 0; i < PROF_CORE_COUNT && sVerdictFrames != 0; i++) {
+        out->ms[i] = sVerdictSumUs[i] / 1000.0 / sVerdictFrames;
+        out->limitPct[i] = (int) ((sVerdictLimit[i] * 100ULL + sVerdictFrames / 2) / sVerdictFrames);
+    }
+    bzero(sVerdictSumUs, sizeof(sVerdictSumUs));
+    bzero(sVerdictLimit, sizeof(sVerdictLimit));
+    sVerdictFrames = 0;
+}
+
+/* DKR_PROF_VERDICT_CHECK (test builds, default 0; 2 broken on purpose, rule K6: core 1's sound callback left out of
+ * page 1): once a second, page 1's busy ms against the last second's core counters (sec_core_take). */
+static int port_prof_verdict_check(void) {
+    static int epoch = -1, on;
+    if (epoch != gPlatSwitchEpoch) {
+        epoch = gPlatSwitchEpoch;
+        on = PLAT_DEBUG_TOOLS ? plat_switch("DKR_PROF_VERDICT_CHECK", 0) : 0;
+    }
+    return on;
+}
+
+/* Page 1's numbers from the profiler's last second (s) and the last second's core counters (sec). breakSound (rule K6)
+ * leaves core 1's sound callback out of its bar. The frame rate and the on time per cent are show_overlay's. */
+static void verdict_fill(VerdictNumbers *v, const ProfStats *s, const ProfCoreStats *sec, int breakSound) {
+    const ProfDrawMix *m = &sSecondMix;
+    double timed = m->timedFrames ? (double) m->timedFrames : 1.0;
+    double logic = per_frame_ms(s, PROF_LOGIC, s->gameFrames), scene = per_frame_ms(s, PROF_SCENE, s->gameFrames);
+    double shared = per_frame_ms(s, PROF_SHARED_CORE, s->gameFrames), sound = per_frame_ms(s, PROF_AUDIO, s->gameFrames);
+    s32 retraces = plat_frame_retraces() > 0 ? plat_frame_retraces() : 1, k, n;
+    unsigned run;
+    double usual[VP_PARTS];
+    bzero(v, sizeof(*v));
+    v->target = 60 / retraces; /* (an uncapped run reports 60) */
+    v->budget = 1000.0 / v->target;
+    v->worst = (int) (s->worstFrameUs / 1000);
+    v->hitches = s->hitches;
+    v->loads = s->counters[PROF_TEXTURE_UPLOADS];
+    v->frames = (int) sec->frames;
+    /* the game core: logic, the scene build, the walk (an Old 3DS's renderer on this core) and the sound mixer */
+    v->partName[VP_GAME] = "game core";
+    v->busy[VP_GAME] = logic + scene + shared + sound;
+    v->items[VP_GAME][0] = (VerdictItem){ "logic", logic };
+    v->items[VP_GAME][1] = (VerdictItem){ "walk", shared };
+    v->items[VP_GAME][2] = (VerdictItem){ "build", scene };
+    v->items[VP_GAME][3] = (VerdictItem){ "sound", sound };
+    v->itemCount[VP_GAME] = 4;
+    /* the renderer's core: an Old 3DS's core 1 (the two-core renderer's backend by record type, and the sound callback
+     * when it runs there), a New 3DS's core 2 (the renderer by draw kind); an Old 3DS without the split has none */
+    v->partName[VP_CORE] = plat_old_3ds() ? "core 1" : "core 2";
+    if (core1_split()) {
+        double parts[GFX_SPLIT_PARTS], backend = s->gameFrames ? s->backendBusyNs / 1e6 / s->gameFrames : 0.0;
+        const char *names[GFX_SPLIT_PARTS];
+        v->busy[VP_CORE] = breakSound ? backend : core1_ms(s);
+        gfx_split_backend_parts(parts, names);
+        for (n = 0, k = 0; k < GFX_SPLIT_PARTS; k++) {
+            v->items[VP_CORE][n++] = (VerdictItem){ names[k], parts[k] };
+        }
+        v->items[VP_CORE][n++] = (VerdictItem){ "sound", core1_ms(s) - backend };
+        v->itemCount[VP_CORE] = n;
+    } else if (plat_old_3ds()) {
+        v->busy[VP_CORE] = -1.0;
+    } else {
+        v->busy[VP_CORE] = renderer_core_ms(s);
+        for (n = 0, k = 0; k < PORT_DRAW_KINDS && n < VERDICT_ITEMS; k++) {
+            v->items[VP_CORE][n++] = (VerdictItem){ sShort[k], m->kinds[k].renderNs / 1e6 / timed };
+        }
+        v->itemCount[VP_CORE] = n;
+    }
+    /* the GPU: its draw time, from its timeline's fills, lists and copies (the PC has none) */
+    v->partName[VP_GPU] = "GPU";
+    v->busy[VP_GPU] = per_frame_ms(s, PROF_GPU_DRAW, s->renderedFrames);
+    v->items[VP_GPU][0] = (VerdictItem){ "fill", per_frame_ms(s, PROF_GPU_FILL, s->renderedFrames) };
+    v->items[VP_GPU][1] = (VerdictItem){ "lists", per_frame_ms(s, PROF_GPU_LISTS, s->renderedFrames) };
+    v->items[VP_GPU][2] = (VerdictItem){ "copy", per_frame_ms(s, PROF_GPU_COPY, s->renderedFrames) };
+    v->itemCount[VP_GPU] = 3;
+    v->slowestPct[VP_GAME] = sec->limitPct[PROF_CORE_GAME];
+    v->slowestPct[VP_CORE] = sec->limitPct[PROF_CORE_RENDER];
+    v->slowestPct[VP_GPU] = sec->limitPct[PROF_CORE_GPU];
+    plat_checks_peek(&run, &v->checksWrong, &v->firstWrong);
+    v->usual = port_autorun_usual_delta(usual);
+    for (k = 0; k < VP_PARTS; k++) {
+        v->usualDelta[k] = usual[k];
+    }
+}
+
+/* DKR_PROF_VERDICT_CHECK: page 1's busy ms against the last second's core counters, within 0.05 ms: the game core
+ * (counters' game core and the sound mixer), core 1 / core 2 and the GPU, on a second whose frames all counted alike
+ * (no load); reported to plat_check_report. Returns 1 when they differ (-1: not compared). */
+static int verdict_check(const ProfStats *s, const ProfCoreStats *sec, int broken) {
+    VerdictNumbers v;
+    double want[VP_PARTS];
+    int k, wrong = 0;
+    if (sec->frames < 30 || sec->frames != s->gameFrames || s->renderedFrames != s->gameFrames) {
+        return -1;
+    }
+    verdict_fill(&v, s, sec, broken);
+    want[VP_GAME] = sec->ms[PROF_CORE_GAME] + per_frame_ms(s, PROF_AUDIO, s->gameFrames);
+    want[VP_CORE] = sec->ms[PROF_CORE_RENDER];
+    want[VP_GPU] = sec->ms[PROF_CORE_GPU];
+    for (k = 0; k < VP_PARTS; k++) {
+        if (verdict_has(&v, k) && (v.busy[k] - want[k] > 0.05 || want[k] - v.busy[k] > 0.05)) {
+            wrong = 1;
+        }
+    }
+    plat_check_report("profiler verdict", wrong);
+    return wrong;
 }
 
 void prof_core_window_read(ProfCoreStats *out) {
@@ -2533,6 +3238,7 @@ void prof_core_window_read(ProfCoreStats *out) {
         out->ms[i] = sCoreSumUs[i] / 1000.0 / sCoreFrames;
         out->limitPct[i] = (int) (sCoreLimit[i] * 100ULL / sCoreFrames);
     }
+    out->core1Ms = core1_split() ? sCore1SumUs / 1000.0 / sCoreFrames : 0.0;
     out->ceilingFps = sCoreSumUs[PROF_CORE_COUNT] ? sCoreFrames * 1e6 / sCoreSumUs[PROF_CORE_COUNT] : 0.0;
     slowest = (sCoreFrames + 99) / 100;
     for (i = CORE_BINS - 1; i > 0; i--) {
@@ -2547,6 +3253,581 @@ void prof_core_window_read(ProfCoreStats *out) {
         seen += sCoreBins[i];
     }
     out->ceilingPct60 = (int) (seen * 100ULL / sCoreFrames);
+}
+
+/*
+ * The PC's core 1 check (host_main.c, DKR_PROF_CORE1_TEST=1, run by CI; DKR_PROF_CORE_PAGE): a made-up race of 600
+ * frames whose backend (18-25 ms) and sound callback on core 1 (4-6 ms) stand in for an Old 3DS's, fed both to the
+ * PROFILER page's window and to the core window (core_frame, the bench's autorun_cores.txt); the page's core 1 ms a
+ * frame must equal the core window's core 1 mean. broken (rule K6) leaves the sound out of the page's sum, which must
+ * then be reported as a mismatch. Returns 1 when the two differ.
+ */
+int prof_core1_test(int broken, char *report, int size) {
+    ProfStats s;
+    double page, window;
+    u32 f, frames = 600;
+    int wrong;
+    sCore1Test = broken ? 2 : 1;
+    prof_window_start(PROF_WINDOW_OVERLAY);
+    prof_core_window_start();
+    for (f = 0; f < frames; f++) {
+        sCore1TestBackendNs += (18000ULL + (f * 37) % 7000) * 1000;
+        gPortSoundCore1Ns += (4000ULL + (f * 13) % 2000) * 1000;
+        sGameFrames++;
+        core_frame(15000, 0, 9000, plat_time_ns(), 0, 0, 0, 0);
+    }
+    prof_window_read(PROF_WINDOW_OVERLAY, &s);
+    page = core1_ms(&s);
+    window = sCoreFrames ? sCore1SumUs / 1000.0 / sCoreFrames : 0.0;
+    wrong = s.gameFrames != frames || sCoreFrames != frames || page - window > 0.005 || window - page > 0.005;
+    plat_snprintf(report, size, "core 1 check%s: page %.3f ms a frame (backend %.3f, sound %.3f), core window %.3f, "
+                  "%u/%u frames: %s\n", broken ? " (broken on purpose)" : "", page,
+                  s.gameFrames ? s.backendBusyNs / 1e6 / s.gameFrames : 0.0,
+                  s.gameFrames ? s.sound1Ns / 1e6 / s.gameFrames : 0.0, window, (unsigned) s.gameFrames,
+                  (unsigned) sCoreFrames,
+                  wrong ? "MISMATCH" : "same");
+    sCore1Test = 0;
+    return wrong;
+}
+
+/*
+ * DKR_PROF_VERDICT's made-up numbers (the approved mockups', proposals/3ds-profiler-display-rework.md: they add up
+ * across the pages): 0 Old 3DS uncapped (switch bench row), 1 Old 3DS at 30 fps (spikes), 2 New 3DS at 60 (the GPU).
+ */
+static void verdict_sample(int which, VerdictNumbers *v) {
+    static const VerdictItem sGameOld[4] = { { "logic", 9.6 }, { "walk", 3.8 }, { "build", 3.6 }, { "sound", 2.0 } };
+    /* core 1: the backend by record type (19.0) and the sound callback (4.9) */
+    static const VerdictItem sCore1[8] = { { "pieces", 1.1 }, { "draws", 5.4 },  { "models", 8.1 }, { "textures", 2.6 },
+                                           { "frame", 0.9 },  { "close", 0.5 }, { "other", 0.4 },  { "sound", 4.9 } };
+    static const VerdictItem sGameNew[4] = { { "logic", 5.2 }, { "walk", 0.0 }, { "build", 2.9 }, { "sound", 1.0 } };
+    static const VerdictItem sCore2[9] = { { "menus", 0.0 },    { "track", 4.1 },   { "racers", 2.6 },
+                                           { "objects", 1.1 },  { "sky", 1.2 },     { "see-thru", 0.4 },
+                                           { "effects", 0.3 },  { "shadows", 0.8 }, { "HUD", 0.2 } };
+    static const VerdictItem sGpuNew[3] = { { "fill", 9.8 }, { "lists", 5.1 }, { "copy", 2.4 } };
+    int k;
+    bzero(v, sizeof(*v));
+    v->partName[VP_GAME] = "game core";
+    v->partName[VP_CORE] = which == 2 ? "core 2" : "core 1";
+    v->partName[VP_GPU] = "GPU";
+    v->frames = which == 0 ? 42 : which == 1 ? 29 : 58;
+    if (which < 2) {
+        v->fps = which == 0 ? 41.8 : 29.3;
+        v->target = which == 0 ? 60 : 30;
+        v->onTime = which == 0 ? 62 : 95;
+        v->worst = 50;
+        v->hitches = 1;
+        v->loads = 3;
+        v->busy[VP_GAME] = 19.0;
+        v->busy[VP_CORE] = 23.9;
+        v->busy[VP_GPU] = 12.1;
+        v->slowestPct[VP_CORE] = 94;
+        v->slowestPct[VP_GAME] = 6;
+        for (k = 0; k < 4; k++) {
+            v->items[VP_GAME][k] = sGameOld[k];
+        }
+        v->itemCount[VP_GAME] = 4;
+        for (k = 0; k < 8; k++) {
+            v->items[VP_CORE][k] = sCore1[k];
+        }
+        v->itemCount[VP_CORE] = 8;
+        v->itemCount[VP_GPU] = 0; /* (no GPU timeline in the sample) */
+        if (which == 0) {
+            v->usual = 1;
+            v->usualDelta[VP_GAME] = 0.3;
+            v->usualDelta[VP_CORE] = -1.2;
+            v->usualDelta[VP_GPU] = 0.0;
+        }
+    } else {
+        v->fps = 57.9;
+        v->target = 60;
+        v->onTime = 90;
+        v->worst = 34;
+        v->busy[VP_GAME] = 9.1;
+        v->busy[VP_CORE] = 12.4;
+        v->busy[VP_GPU] = 17.3;
+        v->slowestPct[VP_GPU] = 71;
+        v->slowestPct[VP_CORE] = 25;
+        v->slowestPct[VP_GAME] = 4;
+        for (k = 0; k < 4; k++) {
+            v->items[VP_GAME][k] = sGameNew[k];
+        }
+        v->itemCount[VP_GAME] = 4;
+        for (k = 0; k < 9; k++) {
+            v->items[VP_CORE][k] = sCore2[k];
+        }
+        v->itemCount[VP_CORE] = 9;
+        for (k = 0; k < 3; k++) {
+            v->items[VP_GPU][k] = sGpuNew[k];
+        }
+        v->itemCount[VP_GPU] = 3;
+    }
+    v->budget = 1000.0 / v->target;
+}
+
+/* The sample's CORES page (today's PROFILER page, 65406d1), Old 3DS uncapped: the same second as page 1's sample 0. */
+static void verdict_sample_cores(TermNumbers *n) {
+    bzero(n, sizeof(*n));
+    n->fps = 41.8;
+    n->cap = 60;
+    n->limit = "core 1";
+    n->onTime = 62;
+    n->late = 31;
+    n->later = 7;
+    n->worst = 50;
+    n->steady = 1.8;
+    n->hitches = 1;
+    n->budget = 1000.0 / 60.0;
+    n->game = 19.0;
+    n->logic = 9.6;
+    n->scene = 3.6;
+    n->sound = 2.0;
+    n->shared = 3.8;
+    n->loads = 3;
+    n->gpu = 12.1;
+    n->tris = 1058;
+    n->draws = 137;
+    n->waitGame = 4.9;
+    n->waitRender = 2.2;
+    n->idleGame = 20;
+    n->idleCore1 = 0;
+    n->cores = 1;
+    n->coreGame = 19.0;
+    n->coreRender = 23.9;
+    n->stallGame = n->stallRender = -1;
+    n->soundCb = 4.9;
+    n->clockReads = 180;
+    n->corePage = 1;
+    n->period = 23.9;
+    n->core1 = 23.9;
+    n->core1Backend = 19.0;
+    n->core1Sound = 4.9;
+}
+
+/* The sample's draw kinds (rdp: the renderer's walk per kind) and scene counts, a frame each */
+static void verdict_sample_kinds(ProfDrawMix *m, ProfSceneCounts *sc) {
+    /* tris, draws, rdp ms, bld ms, off, bck, tny (% of 100 audited) */
+    static const float sKinds[PORT_DRAW_KINDS][7] = {
+        { 0, 0, 0, 0, 0, 0, 0 },          { 458, 56, 8.10f, 1.4f, 21, 52, 10 }, { 280, 36, 5.40f, 1.0f, 12, 28, 3 },
+        { 238, 28, 2.60f, 0.5f, 58, 30, 6 }, { 38, 10, 1.10f, 0.2f, 40, 31, 0 },  { 22, 6, 0.40f, 0.1f, 18, 30, 2 },
+        { 16, 5, 0.30f, 0.1f, 25, 0, 9 },  { 44, 7, 0.90f, 0.2f, 30, 33, 2 },    { 54, 18, 0.20f, 0.1f, 0, 0, 4 },
+    };
+    int k;
+    bzero(m, sizeof(*m));
+    bzero(sc, sizeof(*sc));
+    m->frames = m->timedFrames = m->gameTimedFrames = m->auditedFrames = 1;
+    for (k = 0; k < PORT_DRAW_KINDS; k++) {
+        ProfKindStats *st = &m->kinds[k];
+        st->tris = (unsigned long) sKinds[k][0];
+        st->draws = (unsigned long) sKinds[k][1];
+        st->renderNs = (unsigned long long) (sKinds[k][2] * 1e6 + 0.5);
+        st->buildNs = (unsigned long long) (sKinds[k][3] * 1e6 + 0.5);
+        st->audited = 100;
+        st->offscreen = (unsigned long) sKinds[k][4];
+        st->backface = (unsigned long) sKinds[k][5];
+        st->tiny = (unsigned long) sKinds[k][6];
+    }
+    sc->frames = 1;
+    sc->segmentsDrawn = 11;
+    sc->segments = 24;
+    sc->segmentsAllowed = 17;
+    sc->objectsDrawn = 13;
+    sc->objects = 62;
+}
+
+static const char *const sSampleObjNames[11] = { "racer",    "scenery", "dino whale", "weapon",     "exit", "animator",
+                                                 "fish",     "door",    "banana",     "checkpoint", "audio" };
+static const char *verdict_sample_obj_name(int bucket) {
+    return bucket >= 0 && bucket < 11 ? sSampleObjNames[bucket] : "?";
+}
+
+/* The sample's objects (their racer and objects rows add up to the kinds'), a frame each */
+static void verdict_sample_objects(ProfObjMix *o) {
+    /* updates, drawn, tris, logic ms, bld ms, rdp ms */
+    static const float sObjs[11][6] = {
+        { 8, 4, 280, 5.10f, 1.00f, 5.40f }, { 22, 5, 30, 1.00f, 0.25f, 1.30f }, { 1, 1, 166, 0.80f, 0.10f, 0.60f },
+        { 3, 2, 18, 0.40f, 0.05f, 0.25f },  { 2, 1, 24, 0.30f, 0.03f, 0.20f },  { 6, 3, 40, 0.20f, 0.04f, 0.15f },
+        { 5, 5, 20, 0.10f, 0.02f, 0.08f },  { 2, 2, 16, 0.05f, 0.01f, 0.02f },  { 14, 0, 0, 0.70f, 0.00f, 0.00f },
+        { 12, 0, 0, 0.70f, 0.00f, 0.00f },  { 9, 0, 0, 0.15f, 0.00f, 0.00f },
+    };
+    int k;
+    bzero(o, sizeof(*o));
+    o->frames = o->timedFrames = o->renderTimedFrames = 1;
+    for (k = 0; k < 11; k++) {
+        ProfObjStats *b = &o->objs[k];
+        b->updates = (unsigned long) sObjs[k][0];
+        b->drawn = (unsigned long) sObjs[k][1];
+        b->tris = (unsigned long) sObjs[k][2];
+        b->logicNs = (unsigned long long) (sObjs[k][3] * 1e6 + 0.5);
+        b->buildNs = (unsigned long long) (sObjs[k][4] * 1e6 + 0.5);
+        b->renderNs = (unsigned long long) (sObjs[k][5] * 1e6 + 0.5);
+    }
+}
+
+/*
+ * The PC's preview (bottom_preview.c) of DKR_PROF_VERDICT's pages for the samples above: 0-2 page 1 (Old 3DS uncapped,
+ * Old 3DS 30 fps, New 3DS 60), 3 CORES, 4 DRAW KINDS, 5 OBJECTS (3-5: the Old 3DS uncapped second), fitted. Returns 0
+ * when which is past the last.
+ */
+int prof_verdict_preview(int which, char *out, int size) {
+    static const char *const sStatus[3] = { "SWITCH BENCH 22  race 12/42  ok 11 bad 0\nWhale Bay, full governor, uncapped (60 cap)",
+                                            "QUICK TEST  race 3/9  ok 2 bad 0\nWhale Bay, 3 laps, usual settings",
+                                            "SWITCH BENCH 1  race 4/36  ok 3 bad 0\nJungle Falls, usual settings" };
+    static char text[1536];
+    static VerdictNumbers v;
+    static TermNumbers n;
+    static ProfDrawMix m;
+    static ProfSceneCounts sc;
+    static ProfObjMix o;
+    if (which < 0 || which > 5) {
+        return 0;
+    }
+    verdict_sample(which < 3 ? which : 0, &v);
+    verdict_sample_cores(&n);
+    verdict_sample_kinds(&m, &sc);
+    verdict_sample_objects(&o);
+    term_page_text(text, (int) sizeof(text), which < 3 ? 0 : which - 2, 0, &v, &n, &m, &sc, &o,
+                   verdict_sample_obj_name, sStatus[which < 3 ? which : 0]);
+    term_fit(text, out, size);
+    return 1;
+}
+
+/* Whether two rows differ (the test's string compare) */
+static int text_differs(const char *a, const char *b) {
+    while (*a != '\0' && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a != *b;
+}
+
+/* Whether the first n characters differ */
+static int text_differs_n(const char *a, const char *b, size_t n) {
+    size_t k;
+    for (k = 0; k < n; k++) {
+        if (a[k] != b[k]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A "12.3" in a row, read back */
+static double text_ms(const char *p) {
+    double v = 0.0, scale = 0.1;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        v = v * 10 + (*p - '0');
+    }
+    if (*p == '.') {
+        for (p++; *p >= '0' && *p <= '9'; p++, scale /= 10) {
+            v += (*p - '0') * scale;
+        }
+    }
+    return v;
+}
+
+/* A row's place in VerdictRows for the host's test (the rows the cases check) */
+static const char *verdict_test_row(const VerdictRows *r, int row) {
+    return row == VR_TOP ? r->row[VR_TOP] : r->row[row];
+}
+
+/*
+ * The PC's verdict test (host_main.c, DKR_PROF_VERDICT_TEST=1, run by CI): page 1's rules against hand-worked answers
+ * (the three mockups, a check gone wrong, a load, the cores taking turns, the target held): rows 2, 3, 8 and the
+ * limit's top row; every part's top items add up to no more than its busy time; and core 1 on page 1 against the last
+ * second's core counters (DKR_PROF_VERDICT_CHECK's comparison) for a made-up second. broken (rule K6) picks the limit
+ * by the smallest busy time and leaves core 1's sound callback out of page 1: both must be reported. Returns the number
+ * of mismatches.
+ */
+int prof_verdict_test(int broken, char *report, int size) {
+    static const char *const sWant[7][4] = {
+        { "41.8 fps, aim 60: held back by core 1", "core 1 was the slowest on 94% of frames",
+          "to reach 60: cut core 1 7.2 ms, game 2.3 ms", "core 1 top: models 8.1, draws 5.4, sound 4.9" },
+        { "29.3 of 30 fps: late frames are spikes", "no part is over budget on an average frame",
+          "spare at 30: core 1 9.4 ms, game 14.3 ms", "core 1 top: models 8.1, draws 5.4, sound 4.9" },
+        { "57.9 of 60 fps: held back by the GPU", "GPU was the slowest on 71% of frames", "to reach 60: cut GPU 0.6 ms",
+          "GPU top:    fill 9.8, lists 5.1, copy 2.4" },
+        { "CHECK FAILED: rdp sound", "core 1 was the slowest on 94% of frames", "numbers not trusted until it is fixed",
+          "core 1 top: models 8.1, draws 5.4, sound 4.9" },
+        { "measuring...", "", "", "" },
+        { "48.0 fps, aim 60: held back by game core", "slowest varies: game 55%, core 1 41%",
+          "to reach 60: cut game 2.3 ms, core 1 1.8 ms", "game top:   logic 9.6, walk 3.8, build 3.6" },
+        { "60 fps held: core 2 has 4.3 ms spare", "core 2 was the slowest on 80% of frames",
+          "spare at 60: core 2 4.3 ms, GPU 6.7 ms", "core 2 top: track 4.1, racers 2.6, sky 1.2" },
+    };
+    static const int sRows[4] = { VR_VERDICT, VR_SLOWEST, VR_CUT, VR_TOP };
+    static VerdictRows r;
+    VerdictNumbers v;
+    int c, k, i, wrong = 0, out = 0, order[VP_PARTS];
+    sVerdictBroken = broken;
+    for (c = 0; c < 7; c++) {
+        verdict_sample(c == 2 || c == 6 ? 2 : c == 1 ? 1 : 0, &v);
+        if (c == 3) {
+            v.checksWrong = 1;
+            v.firstWrong = "rdp sound";
+        } else if (c == 4) {
+            v.frames = 5;
+        } else if (c == 5) {
+            v.fps = 48.0;
+            v.busy[VP_GAME] = 19.0;
+            v.busy[VP_CORE] = 18.5;
+            v.busy[VP_GPU] = 10.0;
+            v.slowestPct[VP_GAME] = 55;
+            v.slowestPct[VP_CORE] = 41;
+            v.slowestPct[VP_GPU] = 4;
+        } else if (c == 6) {
+            v.fps = 60.0;
+            v.busy[VP_GPU] = 10.0;
+            v.itemCount[VP_GPU] = 0;
+            v.slowestPct[VP_CORE] = 80;
+            v.slowestPct[VP_GPU] = 15;
+        }
+        verdict_rows(&v, &r);
+        for (k = 0; k < 4; k++) {
+            const char *got = verdict_test_row(&r, sRows[k]);
+            if (text_differs(got, sWant[c][k])) {
+                wrong++;
+                out += plat_snprintf(report + out, size - out, "verdict case %d row %d: \"%s\", want \"%s\"\n", c,
+                                     sRows[k] == VR_VERDICT ? 2 : sRows[k] == VR_SLOWEST ? 3 : sRows[k] == VR_CUT ? 8 : 9,
+                                     got, sWant[c][k]);
+            }
+        }
+        /* every part's top items add up to no more than its busy time */
+        verdict_order(&v, order);
+        for (i = 0; i < VP_PARTS; i++) {
+            double sum = 0.0;
+            const char *p = r.row[VR_TOP + i];
+            k = order[i];
+            if (*p == '\0') {
+                continue;
+            }
+            p += 11; /* (the values start on column 12, after "<part> top:") */
+            for (; *p != '\0'; p++) {
+                if (*p == ' ' && p[1] >= '0' && p[1] <= '9') {
+                    sum += text_ms(p + 1);
+                }
+            }
+            if (sum > v.busy[k] + 0.05 + 1e-9) {
+                wrong++;
+                out += plat_snprintf(report + out, size - out, "verdict case %d: %s's top items %.1f > busy %.1f\n", c,
+                                     v.partName[k], sum, v.busy[k]);
+            }
+        }
+    }
+    sVerdictBroken = 0;
+    /* core 1 on page 1 against the last second's core counters, a made-up second of an Old 3DS's split */
+    {
+        ProfStats s;
+        ProfCoreStats sec;
+        u32 f, frames = 60;
+        double page, counted;
+        sCore1Test = 1;
+        prof_window_start(PROF_WINDOW_OVERLAY);
+        sec_core_take(&sec); /* (from here) */
+        for (f = 0; f < frames; f++) {
+            sCore1TestBackendNs += (18000ULL + (f * 37) % 7000) * 1000;
+            gPortSoundCore1Ns += (4000ULL + (f * 13) % 2000) * 1000;
+            sGameFrames++;
+            core_frame(15000, 0, 9000, plat_time_ns(), 0, 0, 0, 0);
+        }
+        prof_window_read(PROF_WINDOW_OVERLAY, &s);
+        sec_core_take(&sec);
+        verdict_fill(&v, &s, &sec, broken);
+        page = v.busy[VP_CORE];
+        counted = sec.ms[PROF_CORE_RENDER];
+        if (sec.frames != frames || page - counted > 0.05 || counted - page > 0.05) {
+            wrong++;
+            out += plat_snprintf(report + out, size - out, "verdict check: page 1's core 1 %.3f ms, counters %.3f (%u "
+                                 "frames): MISMATCH\n", page, counted, (unsigned) sec.frames);
+        } else {
+            out += plat_snprintf(report + out, size - out, "verdict check: page 1's core 1 %.3f ms, counters %.3f: same\n",
+                                 page, counted);
+        }
+        sCore1Test = 0;
+    }
+    plat_snprintf(report + out, size - out, "prof_verdict_test%s: %d wrong\n", broken ? " (broken on purpose)" : "",
+                  wrong);
+    return wrong;
+}
+
+/* The widest names for the term check */
+static const char *term_check_obj_name(int bucket) {
+    (void) bucket;
+    return "a long object name";
+}
+
+/*
+ * prof_term_check's part for DKR_PROF_VERDICT (rule K6: DKR_PROF_TERM_CHECK=2 makes page 1's verdict one column too
+ * long, which must fail): page 1 in every case (over budget with every part over, spikes, held, a check gone wrong, a
+ * load, the cores taking turns), with and without the vs usual row, for an Old 3DS with core 1, a New 3DS and an Old
+ * 3DS without the split, with the widest numbers and each longest test run status, must fit 47 x 14 with nothing cut,
+ * no row wrapped, and no row lost but the checks row and the next parts' top rows; CORES (no status) and the sorted
+ * DRAW KINDS and OBJECTS with their footnote must fit with nothing lost. Returns the failures.
+ */
+int term_check_verdict(char *report, int size, int *used) {
+    static char text[2048], fitted[TERM_LINES * 64 + 1], status[320];
+    static VerdictRows r;
+    static ProfDrawMix m;
+    static ProfObjMix o;
+    ProfSceneCounts sc;
+    TermNumbers tn;
+    VerdictNumbers v;
+    int out = *used, failures = 0, which, console, c, usual, k, cases = 0, page;
+    for (which = 0; port_autorun_longest_status(which, 0, status, (int) sizeof(status)); which++) {
+        for (console = 0; console < 3; console++) {
+            for (c = 0; c < 6; c++) {
+                for (usual = 0; usual < 2; usual++) {
+                    const char *row;
+                    int rows = 0, bad = 0, at, result;
+                    bzero(&v, sizeof(v));
+                    v.partName[VP_GAME] = "game core";
+                    v.partName[VP_CORE] = console == 1 ? "core 2" : "core 1";
+                    v.partName[VP_GPU] = "GPU";
+                    v.target = c == 1 || c == 2 ? 20 : 60; /* (20 fps: the widest spare, 50.0 ms) */
+                    v.budget = 1000.0 / v.target;
+                    v.fps = c == 1 ? 19.9 : c == 2 ? 20.0 : 99.9;
+                    v.frames = c == 4 ? 0 : 60;
+                    v.worst = v.hitches = v.loads = 9999;
+                    v.onTime = 0;
+                    v.checksWrong = c == 3 ? 9999 : 0;
+                    v.firstWrong = "a check name thirty-three columns";
+                    for (k = 0; k < VP_PARTS; k++) {
+                        static const char *const sNames[VP_PARTS][3] = { { "logic", "build", "sound" },
+                                                                         { "textures", "see-thru", "shadows" },
+                                                                         { "lists", "fill", "copy" } };
+                        int i;
+                        v.busy[k] = c == 1 || c == 2 ? 0.0 : 999.9;
+                        v.slowestPct[k] = c == 5 ? (k == 0 ? 59 : 41) : 100;
+                        v.usualDelta[k] = -99.9;
+                        for (i = 0; i < 3; i++) {
+                            v.items[k][i] = (VerdictItem){ sNames[k][i], 99.9 };
+                        }
+                        v.itemCount[k] = 3;
+                    }
+                    if (console == 2) {
+                        v.busy[VP_CORE] = -1.0;
+                    }
+                    v.usual = usual;
+                    verdict_rows(&v, &r);
+                    at = plat_snprintf(text, sizeof(text), "PROFILER 1/4 FROZEN  tap: page\n");
+                    at += verdict_text(text + at, (int) sizeof(text) - at, &v);
+                    plat_snprintf(text + at, sizeof(text) - at, "%s", status);
+                    result = term_fit(text, fitted, (int) sizeof(fitted));
+                    /* every row within 47 columns, at most 14, nothing cut */
+                    for (row = fitted; *row != '\0';) {
+                        const char *e = strchr(row, '\n');
+                        char one[64];
+                        plat_snprintf(one, sizeof(one), "%.*s", e != NULL ? (int) (e - row) : (int) strlen(row), row);
+                        bad |= term_row_width(one) > TERM_COLS;
+                        rows++;
+                        row = e != NULL ? e + 1 : row + strlen(row);
+                    }
+                    bad |= rows > TERM_LINES || result >= 100;
+                    /* each of page 1's rows on one row of its own (no wrap), and every row that may not give way there */
+                    for (k = 0; k < VR_ROWS; k++) {
+                        char want[66];
+                        const char *f;
+                        int found = 0;
+                        size_t n;
+                        if (r.row[k][0] == '\0') {
+                            continue;
+                        }
+                        bad |= (int) strlen(r.row[k]) > (r.type[k] == BS_LINE_BAR ? 63 : TERM_COLS);
+                        if (r.type[k] == TERM_DROPPABLE || r.type[k] == TERM_DROPPABLE_FIRST) {
+                            continue;
+                        }
+                        if (r.type[k] != 0) {
+                            plat_snprintf(want, sizeof(want), "%c%s", r.type[k], r.row[k]);
+                        } else {
+                            plat_snprintf(want, sizeof(want), "%s", r.row[k]);
+                        }
+                        n = strlen(want);
+                        for (f = fitted; *f != '\0' && !found;) {
+                            const char *e = strchr(f, '\n');
+                            size_t len = e != NULL ? (size_t) (e - f) : strlen(f);
+                            found = len == n && !text_differs_n(f, want, n);
+                            f = e != NULL ? e + 1 : f + len;
+                        }
+                        bad |= !found;
+                    }
+                    cases++;
+                    if (bad) {
+                        failures++;
+                        out += plat_snprintf(report + out, size - out,
+                                             "prof_term_check: FAILED, page 1, status %d, %s, case %d%s:\n%s\n\n",
+                                             which, console == 0 ? "Old 3DS" : console == 1 ? "New 3DS" : "Old 3DS (no split)",
+                                             c, usual ? ", vs usual" : "", fitted);
+                    }
+                }
+            }
+        }
+    }
+    /* CORES (no status: nothing may give way), DRAW KINDS and OBJECTS sorted, with the widest numbers */
+    bzero(&tn, sizeof(tn));
+    tn.fps = 59.9;
+    tn.cap = 60;
+    tn.limit = "renderer core";
+    tn.cores = 1;
+    tn.coreGame = tn.coreRender = 999.9;
+    tn.stallGame = tn.stallRender = 100;
+    tn.soundCb = 99.9;
+    tn.clockReads = 99999;
+    tn.onTime = tn.late = tn.later = tn.idleGame = tn.idleRender = tn.idleCore1 = 100;
+    tn.worst = tn.hitches = tn.draws = tn.loads = 9999;
+    tn.tris = 99999;
+    tn.steady = tn.logic = tn.scene = tn.sound = tn.tex = tn.waitGame = tn.waitRender = 99.9;
+    tn.budget = 33.3;
+    tn.game = tn.render = tn.gpu = tn.shared = 99.9;
+    tn.corePage = 1;
+    tn.period = tn.core1 = tn.core1Backend = tn.core1Sound = 99.9;
+    bzero(&m, sizeof(m));
+    m.frames = m.timedFrames = m.gameTimedFrames = 1;
+    for (k = 0; k < PORT_DRAW_KINDS; k++) {
+        m.kinds[k] = (ProfKindStats){ 999, 9999, 0, 99990000ULL, 0, 99900000ULL, 100, 100, 100, 100, 0.0f };
+    }
+    bzero(&sc, sizeof(sc));
+    sc.frames = 1;
+    sc.segments = sc.segmentsAllowed = sc.segmentsDrawn = sc.objects = sc.objectsDrawn = 999;
+    bzero(&o, sizeof(o));
+    o.frames = o.timedFrames = o.renderTimedFrames = 1;
+    for (k = 0; k < PROF_OBJ_BUCKETS; k++) {
+        o.objs[k] = (ProfObjStats){ 999, 999, 99999, 99990000ULL, 99990000ULL, 99990000ULL };
+    }
+    for (console = 0; console < VP_PARTS; console++) {
+        bzero(&v, sizeof(v));
+        v.partName[VP_GAME] = "game core";
+        v.partName[VP_CORE] = "core 1";
+        v.partName[VP_GPU] = "GPU";
+        v.target = 60;
+        v.budget = 1000.0 / 60.0;
+        v.busy[console] = 99.9; /* (each part the limit in turn: each sort key) */
+        for (page = 1; page < 4; page++) {
+            int rows = 1, bad = 0, result;
+            const char *f;
+            term_page_text(text, (int) sizeof(text), page, 1, &v, &tn, &m, &sc, &o, term_check_obj_name, status);
+            result = term_fit(text, fitted, (int) sizeof(fitted));
+            for (f = fitted; *f != '\0'; f++) {
+                rows += *f == '\n';
+            }
+            for (f = fitted; *f != '\0';) {
+                const char *e = strchr(f, '\n');
+                char one[64];
+                plat_snprintf(one, sizeof(one), "%.*s", e != NULL ? (int) (e - f) : (int) strlen(f), f);
+                bad |= term_row_width(one) > TERM_COLS;
+                f = e != NULL ? e + 1 : f + strlen(f);
+            }
+            bad |= rows > TERM_LINES || result != 0;
+            cases++;
+            if (bad) {
+                failures++;
+                out += plat_snprintf(report + out, size - out, "prof_term_check: FAILED, page %d, limit %d:\n%s\n\n",
+                                     page + 1, console, fitted);
+            }
+        }
+    }
+    out += plat_snprintf(report + out, size - out, "prof_term_check: DKR_PROF_VERDICT, %d pages checked, %d failed%s\n",
+                         cases, failures, sTermBreak ? " (page 1's verdict one column too long on purpose)" : "");
+    *used = out;
+    return failures;
 }
 
 void prof_unison_map(char *cells, int size) {
@@ -2675,6 +3956,17 @@ int prof_core_breakdown(char *out, int size) {
         }
     }
     if (length < size - 2) {
+        /* P87: the walk by frame of 8 (DKR_WALK_BY8) */
+        s32 at = length;
+        length += plat_snprintf(out + length, size - length, "; ");
+        if (gfx_walk_by8(1, out + length, size - length) == 0) {
+            length = at;
+            out[length] = '\0';
+        } else {
+            length += (s32) strlen(out + length);
+        }
+    }
+    if (length < size - 2) {
         /* P61 M2: the walk's steps (DKR_WALK_STEPS), all kinds */
         s32 at = length;
         length += plat_snprintf(out + length, size - length, "; ");
@@ -2739,6 +4031,17 @@ int prof_core_breakdown(char *out, int size) {
         s32 at = length;
         length += plat_snprintf(out + length, size - length, "; ");
         if (plat_audio_callback_line(0, out + length, size - length) == 0) {
+            length = at;
+            out[length] = '\0';
+        } else {
+            length += (s32) strlen(out + length);
+        }
+    }
+    if (length < size - 2) {
+        /* P75 U3: the frame governor (remote share, sound bias) and the sound callback's reasons (DKR_NDSP_CORE 2) */
+        s32 at = length;
+        length += plat_snprintf(out + length, size - length, "; ");
+        if (gfx_governor_line(0, out + length, size - length) == 0) {
             length = at;
             out[length] = '\0';
         } else {

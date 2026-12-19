@@ -473,6 +473,29 @@ void bgdraw_fillcolour(s32 red, s32 green, s32 blue) {
     sBackgroundFillColour |= (sBackgroundFillColour << 16);
 }
 
+#ifdef TARGET_PORT
+/**
+ * The backing of a menu's 3D view (bgdraw_render), from its scissor x1..x2 on the N64 screen. Widescreen: the 3D drawn
+ * in this view (the post-race replay, the track preview) is plat_aspect_scale() times as wide as on the N64 about the
+ * screen's middle, while a rectangle is placed as 4:3. Spread the backing out as far, or the scene's see-through parts
+ * (water, gaps in the sky) at the view's left and right edges show the tiles behind instead of this colour.
+ * Returns 0 when nothing of it is left to draw (DKR_BACKING_EDGE, default 1; see bgdraw_render).
+ */
+static s32 bgdraw_backing_spread(s32 *x1, s32 *x2, s32 w) {
+    if (plat_aspect_scale() != 1.0f) {
+        *x1 = SCREEN_WIDTH_HALF - (s32) ((SCREEN_WIDTH_HALF - *x1) * plat_aspect_scale() + 0.999f);
+        *x2 = SCREEN_WIDTH_HALF + (s32) ((*x2 - SCREEN_WIDTH_HALF) * plat_aspect_scale() + 0.999f);
+        if (*x1 < 0) {
+            *x1 = 0;
+        }
+        if (*x2 > w - 1) {
+            *x2 = w - 1;
+        }
+    }
+    return *x2 > *x1 || !plat_switch("DKR_BACKING_EDGE", 1);
+}
+#endif
+
 /**
  * Clears the ZBuffer first, then decides how to draw the background which goes directly
  * over the colour buffer. DrawBG if set to 0 (which never happens) will completely skip
@@ -494,7 +517,19 @@ void bgdraw_render(Gfx **dList, Mtx **mtx, s32 drawBG) {
 
     gDPPipeSync((*dList)++);
     //!@bug: the scissor does not need the off by one here, despite being intended for fill mode.
+#ifdef TARGET_PORT
+    /*
+     * The bottom row (DKR_CLEAR_LAST_ROW, default 1; found with Test run > Blue box finder, 2026-12-13): a fill
+     * includes the scissor's right column but not its bottom row, so with the scissor at h - 1 neither the depth
+     * clear nor the screen fill below reaches row 239. On an N64 TV the overscan hides that row; on the 3DS it is a
+     * line along the bottom of the top screen, of whatever the row held before (the 3D fails the depth test there
+     * against an old depth), seen as a thin line of the test colour under the title screen. Clear it like the
+     * other rows. DKR_CLEAR_LAST_ROW=0 leaves it out as before.
+     */
+    gDPSetScissor((*dList)++, 0, 0, 0, w - 1, plat_switch("DKR_CLEAR_LAST_ROW", 1) ? h : h - 1);
+#else
     gDPSetScissor((*dList)++, 0, 0, 0, w - 1, h - 1);
+#endif
     gDPSetCycleType((*dList)++, G_CYC_FILL);
     gDPSetColorImage((*dList)++, G_IM_FMT_RGBA, G_IM_SIZ_16b, w, SEGMENT_ZBUFFER << 24);
     gDPSetFillColor((*dList)++, GPACK_RGBA5551(255, 255, 240, 0) << 16 | GPACK_RGBA5551(255, 255, 240, 0));
@@ -510,30 +545,46 @@ void bgdraw_render(Gfx **dList, Mtx **mtx, s32 drawBG) {
             } else if (gBGDrawFunc != NULL) {
                 gBGDrawFunc(dList, mtx);
             } else {
-                gDPSetFillColor((*dList)++, sBackgroundFillColour);
+#ifdef TARGET_PORT
+                // Blue box finder (Test run row, DKR_BLUEBOX_PROBE): this whole-screen fill drawn green.
+                if (plat_switch("DKR_BLUEBOX_PROBE", 0)) {
+                    gDPSetFillColor((*dList)++, GPACK_RGBA5551(0, 255, 0, 1) << 16 | GPACK_RGBA5551(0, 255, 0, 1));
+                } else
+#endif
+                    gDPSetFillColor((*dList)++, sBackgroundFillColour);
                 gDPFillRectangle((*dList)++, 0, 0, w - 1, h - 1);
             }
             // Used for secondary viewport backgrounds. This does not need to be 1 cycle, this could easily work with
             // fillmode.
-            if (copy_viewport_background_size_to_coords(0, &x1, &y1, &x2, &y2)) {
 #ifdef TARGET_PORT
-                // Widescreen: the 3D drawn in this view (the post-race replay, the track preview) is plat_aspect_scale()
-                // times as wide as on the N64 about the screen's middle, while a rectangle is placed as 4:3. Spread
-                // the backing out as far, or the scene's see-through parts (water, gaps in the sky) at the view's
-                // left and right edges show the tiles behind instead of this colour.
-                if (plat_aspect_scale() != 1.0f) {
-                    x1 = SCREEN_WIDTH_HALF - (s32) ((SCREEN_WIDTH_HALF - x1) * plat_aspect_scale() + 0.999f);
-                    x2 = SCREEN_WIDTH_HALF + (s32) ((x2 - SCREEN_WIDTH_HALF) * plat_aspect_scale() + 0.999f);
-                    if (x1 < 0) {
-                        x1 = 0;
-                    }
-                    if (x2 > w - 1) {
-                        x2 = w - 1;
-                    }
-                }
+            /*
+             * The blue box in the tracks menu (0.4, found with Test run > Blue box finder; DKR_BACKING_EDGE, default
+             * 1): as a track's card slides off the left edge its view narrows to nothing, and the widening above takes
+             * the right edge below 0 (x2 = -25 while x1 is held at 0). A rectangle's x is 10 bits, so -25 wraps to
+             * 1023 and the backing filled the whole 4:3 width behind the cards for a frame or two: a box of the
+             * level's sky colour (blue on most) between the cards. Nothing of the view is on the screen then, so
+             * bgdraw_backing_spread says to draw no backing. DKR_BACKING_EDGE=0 draws it as before.
+             */
+            if (copy_viewport_background_size_to_coords(0, &x1, &y1, &x2, &y2) && bgdraw_backing_spread(&x1, &x2, w)) {
+#else
+            if (copy_viewport_background_size_to_coords(0, &x1, &y1, &x2, &y2)) {
 #endif
                 gDPSetCycleType((*dList)++, G_CYC_1CYCLE);
-                gDPSetPrimColor((*dList)++, 0, 0, sBGPrimColourR, sBGPrimColourG, sBGPrimColourB, 255);
+#ifdef TARGET_PORT
+                /*
+                 * Blue box finder (0.4 TODO "blue box in track select", 2026-12-10; Test run > Blue box finder, a
+                 * setting, never env.txt): the prime suspect for the box that flashes while scrolling the tracks menu
+                 * on a 3DS is this backing, which has the loaded level's sky colour (game.c, black while one is
+                 * freed) and shows wherever the track preview and its card leave a gap, e.g. while the next track
+                 * loads. With DKR_BLUEBOX_PROBE=1 it is drawn magenta and the whole-screen fill above green, so a box
+                 * seen in those colours names its source; one still blue is something else. Never in player builds'
+                 * defaults; off it changes nothing.
+                 */
+                if (plat_switch("DKR_BLUEBOX_PROBE", 0)) {
+                    gDPSetPrimColor((*dList)++, 0, 0, 255, 0, 255, 255);
+                } else
+#endif
+                    gDPSetPrimColor((*dList)++, 0, 0, sBGPrimColourR, sBGPrimColourG, sBGPrimColourB, 255);
                 gDPSetCombineMode((*dList)++, G_CC_PRIMITIVE, G_CC_PRIMITIVE);
                 gDPSetRenderMode((*dList)++, G_RM_OPA_SURF, G_RM_OPA_SURF2);
                 gDPFillRectangle((*dList)++, x1, y1, x2, y2);

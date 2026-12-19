@@ -339,8 +339,26 @@ void camera_reset(s32 xPos, s32 yPos, s32 zPos, s32 angleZ, s32 angleX, s32 angl
  * The first 4 are reserved for the 4 player viewports, so the misc views, used in the title screen
  * and course previews instead use the next 4.
  */
+#ifdef TARGET_PORT
+// How far the view of each cutscene camera (gCameras[4..7]) is stepped off a wall this frame.
+static f32 sCamViewStep[4][3];
+#endif
+
 void write_to_object_render_stack(s32 stackPos, f32 xPos, f32 yPos, f32 zPos, s16 arg4, s16 arg5, s16 arg6) {
     stackPos += 4;
+#ifdef TARGET_PORT
+    {
+        // Only the view the frame is drawn from steps off a wall (see track_camera_off_wall). The camera itself keeps
+        // the position its path gives it, because the game's own logic reads that.
+        // gCameras[stackPos] still holds this camera's previous frame.
+        f32 x = xPos, y = yPos, z = zPos;
+        track_camera_off_wall(gCameras[stackPos].trans.x_position, gCameras[stackPos].trans.y_position,
+                              gCameras[stackPos].trans.z_position, &x, &y, &z);
+        sCamViewStep[stackPos - 4][0] = x - xPos;
+        sCamViewStep[stackPos - 4][1] = y - yPos;
+        sCamViewStep[stackPos - 4][2] = z - zPos;
+    }
+#endif
     gCameras[stackPos].pitch = 0;
     gCameras[stackPos].trans.x_position = xPos;
     gCameras[stackPos].trans.y_position = yPos;
@@ -930,6 +948,13 @@ void func_80067D3C(Gfx **dList, UNUSED Mtx **mtx) {
         gCameraTransform.y_position -= gCameras[gActiveCameraID].shakeMagnitude;
     }
     gCameraTransform.z_position = -gCameras[gActiveCameraID].trans.z_position;
+#ifdef TARGET_PORT
+    if (gActiveCameraID >= 4 && gActiveCameraID < 8) {
+        gCameraTransform.x_position -= sCamViewStep[gActiveCameraID - 4][0];
+        gCameraTransform.y_position -= sCamViewStep[gActiveCameraID - 4][1];
+        gCameraTransform.z_position -= sCamViewStep[gActiveCameraID - 4][2];
+    }
+#endif
 
     mtxf_from_inverse_transform(&gViewMatrixF, &gCameraTransform);
     mtxf_mul(&gViewMatrixF, &gPerspectiveMatrixF, &gViewProjMatrixF);
@@ -945,6 +970,13 @@ void func_80067D3C(Gfx **dList, UNUSED Mtx **mtx) {
         gCameraTransform.y_position += gCameras[gActiveCameraID].shakeMagnitude;
     }
     gCameraTransform.z_position = gCameras[gActiveCameraID].trans.z_position;
+#ifdef TARGET_PORT
+    if (gActiveCameraID >= 4 && gActiveCameraID < 8) {
+        gCameraTransform.x_position += sCamViewStep[gActiveCameraID - 4][0];
+        gCameraTransform.y_position += sCamViewStep[gActiveCameraID - 4][1];
+        gCameraTransform.z_position += sCamViewStep[gActiveCameraID - 4][2];
+    }
+#endif
 
     mtxf_from_transform(&gInverseViewMatrixF, &gCameraTransform);
     mtxf_to_mtx(&gInverseViewMatrixF, &gInverseViewMatrix);

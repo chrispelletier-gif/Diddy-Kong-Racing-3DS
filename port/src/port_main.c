@@ -6,15 +6,30 @@
 #include "main.h"
 #include <string.h>
 
+/*
+ * P88: files compiled like game code (this one) get no -D__3DS__, so the "#ifdef __3DS__" that was meant to put the
+ * pool on the 3DS's C heap never compiled, and the pool stayed an 8 MB .bss array whatever DKR_NATIVE_HEAP asked for.
+ * __arm__ is the compiler's own (the host build is x86). main_3ds.c's __system_allocateHeaps gives the C heap the 8 MB
+ * the array no longer takes, so with the pool at 8 MB the free memory is as before; DKR_POOL_KB smaller frees the rest.
+ * PORT_POOL_IN_BSS=1 (EXTRA_DEFINES) keeps the old array.
+ */
+#if defined(__arm__) && !defined(PORT_POOL_IN_BSS)
+#define POOL_ON_HEAP 1
+#else
+#define POOL_ON_HEAP 0
+#endif
+
 /* The game's whole heap. On the N64 this is the RAM between the end of BSS and the end of RDRAM. */
 u8 *gPortMainPool;
 u32 gPortMainPoolSize = PORT_MAIN_POOL_SIZE;
-#ifndef __3DS__
+_Static_assert(PORT_MAIN_POOL_SIZE == 8 * 1024 * 1024, "main_3ds.c P88_POOL_BYTES assumes 8 MB");
+#if !POOL_ON_HEAP
 /* The host build keeps the pool in the program's data (the state hash and the step diff read it there). */
 u8 gPortMainPoolArea[PORT_MAIN_POOL_SIZE] __attribute__((aligned(64)));
 #endif
 
 u32 port_native_heap_pool_size(void);
+s32 port_native_heap_on(void);
 
 /* Sets up the pool, at the start of the game thread. On a 3DS it is allocated here, at the size DKR_NATIVE_HEAP asks for,
  * so what the big switch leaves over is free for everything else; it is zeroed, as the static array was. */
@@ -23,20 +38,28 @@ void port_main_pool_init(void) {
         return;
     }
     gPortMainPoolSize = port_native_heap_pool_size();
-#ifdef __3DS__
+    {
+        extern s32 gPortPoolNoteBreak;
+        gPortPoolNoteBreak = plat_switch("DKR_POOL_HWM_CHECK", 0) == 2; // K6 break of the check (memory.c)
+    }
+#if POOL_ON_HEAP
     {
         u8 *raw = (u8 *) plat_malloc(gPortMainPoolSize + 64);
         if (raw == NULL) {
             port_fatal("no memory for the game's pool (%u KB)", (unsigned) (gPortMainPoolSize / 1024));
         }
+        plat_heap_name(raw, "game pool");
         gPortMainPool = (u8 *) (((uintptr_t) raw + 63) & ~(uintptr_t) 63);
         bzero(gPortMainPool, gPortMainPoolSize);
     }
 #else
     gPortMainPool = gPortMainPoolArea;
 #endif
-    plat_log("game pool: %u KB%s", (unsigned) (gPortMainPoolSize / 1024),
-             gPortMainPoolSize < PORT_MAIN_POOL_SIZE ? " (native heap)" : "");
+    plat_log("game pool: %u KB%s%s", (unsigned) (gPortMainPoolSize / 1024),
+             gPortMainPoolSize >= PORT_MAIN_POOL_SIZE ? ""
+             : port_native_heap_on()                  ? " (native heap)"
+                                                      : " (DKR_POOL_KB)",
+             POOL_ON_HEAP ? ", on the C heap" : "");
 }
 
 /* Microcode symbols. Only their addresses are used, to fill in OSTask structures. */

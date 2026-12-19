@@ -25,6 +25,8 @@ const unsigned char *port_rom_data(void);
 unsigned long port_rom_size(void);
 unsigned long port_assets_lut_start(void);
 unsigned long port_assets_lut_end(void);
+void port_rom_read(unsigned long romOffset, void *dst, unsigned long size); /* P88: reads that see the ROM trim */
+const unsigned char *port_rom_ptr(unsigned long romOffset, unsigned long size);
 long port_inflate(const unsigned char *in, unsigned char *out);
 
 /*
@@ -100,20 +102,42 @@ static unsigned read_be16(const unsigned char *p) {
 }
 
 /* An asset section of the ROM, or NULL. */
+/* P88: with DKR_ROM_TRIM the sections before the audio stay where they are, so the pointer stays good; a section
+ * that was copied out (the fonts) is read with section_copy instead. */
 static const unsigned char *section(int index, unsigned long *size) {
-    const unsigned char *rom = port_rom_data();
+    unsigned char words[8];
     unsigned long start, end, base;
-    if (rom == NULL) {
+    if (port_rom_data() == NULL) {
         return NULL;
     }
     base = port_assets_lut_end();
-    start = read_be32(rom + port_assets_lut_start() + 4 + index * 4);
-    end = read_be32(rom + port_assets_lut_start() + 8 + index * 4);
+    port_rom_read(port_assets_lut_start() + 4 + index * 4, words, 8);
+    start = read_be32(words);
+    end = read_be32(words + 4);
     if (end < start || base + end > port_rom_size()) {
         return NULL;
     }
     *size = end - start;
-    return rom + base + start;
+    return port_rom_ptr(base + start, end - start);
+}
+
+/* A malloc'd copy of an asset section (free it), or NULL. */
+static unsigned char *section_copy(int index, unsigned long *size) {
+    unsigned char words[8], *copy;
+    unsigned long start, end, base;
+    if (port_rom_data() == NULL) {
+        return NULL;
+    }
+    base = port_assets_lut_end();
+    port_rom_read(port_assets_lut_start() + 4 + index * 4, words, 8);
+    start = read_be32(words);
+    end = read_be32(words + 4);
+    if (end < start || base + end > port_rom_size() || (copy = malloc(end - start + 1)) == NULL) {
+        return NULL;
+    }
+    port_rom_read(base + start, copy, end - start);
+    *size = end - start;
+    return copy;
 }
 
 /* Decodes a 2D texture of the game (textures_sprites.c, load_texture) into RGBA. */
@@ -243,10 +267,12 @@ static int load_texture(int id, Picture *out) {
 /* A font of the game (font.c, load_fonts and load_font). */
 static int load_font(int index, Font *font) {
     unsigned long size;
-    const unsigned char *fonts = section(ASSET_FONTS, &size), *f;
+    unsigned char *fonts = section_copy(ASSET_FONTS, &size); // P88: the fonts are a piece that moves at the trim
+    const unsigned char *f;
     int i;
 
     if (fonts == NULL || size < 4 || index >= (int) read_be32(fonts) || 4 + (index + 1) * 0x400UL > size) {
+        free(fonts);
         return 0;
     }
     f = fonts + 4 + index * 0x400;
@@ -258,6 +284,7 @@ static int load_font(int index, Font *font) {
             break;
         }
         if (!load_texture(id, &font->textures[i])) {
+            free(fonts);
             return 0;
         }
     }
@@ -279,6 +306,7 @@ static int load_font(int index, Font *font) {
         }
     }
     font->loaded = 1;
+    free(fonts);
     return 1;
 }
 
@@ -1929,11 +1957,27 @@ static void draw_logo(void) {
     }
 }
 
+void bs_overlay_plain(const char *line, char *out, int size) {
+    int k = 0;
+    if (size <= 0) {
+        return;
+    }
+    if (*line == BS_LINE_ACCENT || *line == BS_LINE_BAR || *line == BS_LINE_KEY) {
+        line++;
+    }
+    for (; *line != '\0' && *line != '\t' && k < size - 1; line++) {
+        out[k++] = *line == '^' ? ' ' : *line;
+    }
+    out[k] = '\0';
+}
+
 static void draw_overlay(const State *s, int y0, int y1) {
     int i;
     box(2, y0, BS_WIDTH - 2, y1, (Colour){ 0, 0, 20, 170 }, BOX_EDGE);
     for (i = 0; i < s->overlayLines && y0 + 2 + i * 8 + 8 <= y1; i++) {
-        mono_text(4, y0 + 2 + i * 8, s->overlay[i], i == 0 ? YELLOW : WHITE);
+        char plain[64];
+        bs_overlay_plain(s->overlay[i], plain, (int) sizeof(plain));
+        mono_text(4, y0 + 2 + i * 8, plain, i == 0 || s->overlay[i][0] == BS_LINE_ACCENT ? YELLOW : WHITE);
     }
 }
 
@@ -2092,6 +2136,7 @@ static int draw_on_off(const char *value, int x, int y) {
         return 1;
     }
     picture_part(label, 0, 0, label->width, label->height, x, y, on ? WHITE : (Colour){ 150, 150, 160, 255 });
+    log_rec('B', x, y, x + label->width, y + label->height, 0, on ? "ON" : "OFF");
     return 1;
 }
 
@@ -2157,13 +2202,17 @@ static void draw_menu_strip(const State *s);
 static void gmenu(const State *s);
 static void gbuttons(const char (*buttons)[40], int count);
 
-/* Scratch: a page with fewer rows than the menu holds shows its tip in a card filling the space under them. */
+/* Scratch: a page with fewer rows than the menu holds shows its tip in a card filling the space under them.
+ * sTipCardSide keeps that much of the card clear on each side of the tip (the strip looks' page number). */
+static int sTipCardSide, sTipCardLastY; /* (sTipCardLastY: where the card's last line of text was drawn) */
 static int tip_card(const BsMenu *m, int x0, int x1, int top, int bottom, const char *tip) {
-    int lines, pitch = line_pitch(), y;
+    int lines, pitch = line_pitch(), y, cardX0 = x0, cardX1 = x1;
     if (!sTipCard || m->rowCount >= BS_MENU_ROWS) {
         return 0;
     }
     box(x0, top, x1, bottom, (Colour){ 0, 0, 20, 70 }, (Colour){ 140, 180, 255, 90 });
+    x0 += sTipCardSide;
+    x1 -= sTipCardSide;
     {
         int clipEnd = sClipEnd, mid = (x0 + x1) / 2, half = (x1 - x0 - 12) / 2, k, best;
         sClipEnd = -1;
@@ -2185,6 +2234,28 @@ static int tip_card(const BsMenu *m, int x0, int x1, int top, int bottom, const 
         lines = 1;
     }
     y = top + (bottom - top - lines * pitch) / 2 + 1;
+    sTipCardLastY = y + (lines - 1) * pitch;
+    if (lines == 1 && m->pages[0] != '\0' && plat_switch("DKR_BS_CARD_PAGES", 1) != 0) {
+        // One line on a short page of several: centred by its ink in the whole card (the font's own centring left
+        // a long line two or three pixels right), and clipped at the card's edge, not the text's room, where a
+        // line a pixel or two short of the room lost its last letter.
+        const char *line = port_text(tip);
+        int dry = sDryInk, clipTop = sClipTop, clipEnd = sClipEnd, x = x0 + 6;
+        sDryInk = 1;
+        sClipTop = 0;
+        sClipEnd = BS_HEIGHT;
+        sInkX0 = 9999;
+        sInkX1 = -1;
+        text_clipped_as_is(FONT_SMALL, x, y, line, HINT, 1, BS_WIDTH);
+        sDryInk = dry;
+        sClipTop = clipTop;
+        sClipEnd = clipEnd;
+        if (sInkX1 >= 0) {
+            x += (cardX0 + cardX1 - 1 - sInkX0 - sInkX1) / 2;
+        }
+        text_clipped_as_is(FONT_SMALL, x, y, line, HINT, 1, cardX1 - 2);
+        return 1;
+    }
     wrapped_centred(x0 + 6, x1 - 6, y, tip, HINT);
     return 1;
 }
@@ -2392,12 +2463,25 @@ static void draw_menu_strip(const State *s) {
         }
         text_fit(FONT_SMALL, 18, labelEnd, y + 5, row->label, ink, sStyle != 2 || !hot);
     }
-    if (!tip_card(m, L, R, STRIP_ROW_Y0 + m->rowCount * STRIP_ROW_H + 2, BS_BUTTONS_Y - 4, tip)) {
-        fill(10, STRIP_TIP_Y - 1, BS_WIDTH - 10, STRIP_TIP_Y, (Colour){ 255, 255, 255, 40 });
-        text_fit(FONT_SMALL, 14, m->pages[0] != '\0' ? BS_WIDTH - 50 : BS_WIDTH - 12, STRIP_TIP_Y + 9, tip, HINT, 1);
-    }
-    if (m->pages[0] != '\0') {
-        text(FONT_SMALL, BS_WIDTH - 10 - text_width(FONT_SMALL, m->pages), STRIP_TIP_Y + 9, m->pages, HINT, 1);
+    {
+        // A short page of several (the 0.4 Picture page): the card's tip stays centred but keeps clear of the page
+        // number on both sides, and the number sits half way up the card, not where a full page's tip line has it,
+        // which was 5 pixels from a long tip and on a line of its own. DKR_BS_CARD_PAGES 0 is the old places.
+        int top = STRIP_ROW_Y0 + m->rowCount * STRIP_ROW_H + 2, bottom = BS_BUTTONS_Y - 4, pagesY = STRIP_TIP_Y + 9;
+        int pagesWidth = m->pages[0] != '\0' ? text_width(FONT_SMALL, m->pages) : 0, carded;
+        int clear = pagesWidth != 0 && plat_switch("DKR_BS_CARD_PAGES", 1) != 0;
+        sTipCardSide = clear ? R - (BS_WIDTH - 10 - pagesWidth - 8) : 0; // (the number's width and 8 clear of it)
+        carded = tip_card(m, L, R, top, bottom, tip);
+        sTipCardSide = 0;
+        if (!carded) {
+            fill(10, STRIP_TIP_Y - 1, BS_WIDTH - 10, STRIP_TIP_Y, (Colour){ 255, 255, 255, 40 });
+            text_fit(FONT_SMALL, 14, pagesWidth != 0 ? BS_WIDTH - 50 : BS_WIDTH - 12, STRIP_TIP_Y + 9, tip, HINT, 1);
+        } else if (clear) {
+            pagesY = sTipCardLastY; // on the tip's line, its last when it has two
+        }
+        if (pagesWidth != 0) {
+            text(FONT_SMALL, BS_WIDTH - 10 - pagesWidth, pagesY, m->pages, HINT, 1);
+        }
     }
 }
 
@@ -2465,6 +2549,47 @@ static void button_span(int i, int count, int *x0, int *x1) {
     *x1 = *x0 + w;
 }
 
+/*
+ * A dry run of a draw: the rows its light ink would cover (dark outline and shadow left out), in *top..*bottom
+ * (both -1 when it drew nothing).
+ */
+#define DRY_ROWS(expr, top, bottom)                                                                                   \
+    do {                                                                                                              \
+        int dTop_ = sClipTop, dEnd_ = sClipEnd, dDry_ = sDryInk, dTrack_ = sTrack;                                    \
+        int dX0_ = sInkX0, dY0_ = sInkY0, dX1_ = sInkX1, dY1_ = sInkY1;                                               \
+        sClipTop = -100000, sClipEnd = 100000, sDryInk = 1;                                                           \
+        sInkX0 = sInkY0 = 99999, sInkX1 = sInkY1 = -99999;                                                            \
+        expr;                                                                                                         \
+        (top) = sInkY1 >= sInkY0 ? sInkY0 : -1, (bottom) = sInkY1 >= sInkY0 ? sInkY1 : -1;                           \
+        sClipTop = dTop_, sClipEnd = dEnd_, sDryInk = dDry_, sTrack = dTrack_;                                        \
+        sInkX0 = dX0_, sInkY0 = dY0_, sInkX1 = dX1_, sInkY1 = dY1_;                                                   \
+    } while (0)
+
+/*
+ * DKR_BS_BTN_MIDDLE (default on): in the classic layout, a button's label (beside its icon or alone) has its capitals'
+ * rows centred on the icon's, which sits in the button's middle: the label used to sit at a fixed row, 2-5 px above
+ * the icon in looks 1 and 2 and 1 px in look 3. Returns the y to draw the label at (y as before when off, or when the
+ * rows can't be measured). An odd difference can't be split: the label then sits half a row up, logged.
+ */
+static int button_label_y(int font, int asIs, const char *label, int y, int cy, int x0, int y0, int x1, int y1) {
+    int lt, lb, it, ib;
+    if (!plat_switch("DKR_BS_BTN_MIDDLE", 1)) {
+        return y;
+    }
+    (void) label; /* its capitals' band ("H"), so a descender (g, p) doesn't lift a word */
+    DRY_ROWS(asIs ? (void) text_clipped_as_is(font, x0, y, "H", WHITE, 0, 100000)
+                  : (void) text_clipped(font, x0, y, "H", WHITE, 0, 100000),
+             lt, lb);
+    DRY_ROWS(draw_icon("Close", 100, cy, WHITE, (Colour){ 0, 0, 0, 255 }), it, ib);
+    if (lt < 0 || it < 0) {
+        return y;
+    }
+    if (((it + ib) - (lt + lb)) & 1) {
+        log_rec('E', x0, y0, x1, y1, 0, "uneven-button-rows");
+    }
+    return y + ((it + ib) - (lt + lb)) / 2;
+}
+
 static void draw_buttons_styled(const char (*buttons)[40], int count) {
     int i;
     int y0 = BS_BUTTONS_Y + 2, y1 = BS_STATUS_Y - 3;
@@ -2480,7 +2605,9 @@ static void draw_buttons_styled(const char (*buttons)[40], int count) {
         const char *label = buttons[i];
         int grey = label[0] == '-', on = label[0] == '+', x0, x1;
         button_span(i, count, &x0, &x1);
-        const char *t = label + (grey || on);
+        /* DKR_BS_BTN_MARKS (default on): the grid's pressed (*) and focus (^) marks are taken off too (the classic
+           bar has no such states), so a marked label keeps its icon instead of reading "*SETTINGS" */
+        const char *t = label + (grey || on || ((label[0] == '*' || label[0] == '^') && plat_switch("DKR_BS_BTN_MARKS", 1)));
         char upper[40];
         Colour ink = grey ? (Colour){ 130, 135, 160, 255 } : WHITE;
         if (grey && label[1] == '\0') {
@@ -2541,7 +2668,8 @@ static void draw_buttons_styled(const char (*buttons)[40], int count) {
                     iconW = 0;
                     tx = x0 + (x1 - x0 - w2) / 2;
                 }
-                text_clipped_as_is(FONT_SMALL, tx + iconW, cy - 5, title, dockInk, 0, x1);
+                text_clipped_as_is(FONT_SMALL, tx + iconW, button_label_y(FONT_SMALL, 1, title, cy - 5, cy, x0, y0, x1, y1),
+                                   title, dockInk, 0, x1);
             } else {
                 int iconW = 0;
                 Colour hole = sStyle == 1 ? (Colour){ 40, 100, 235, 255 } : (Colour){ 245, 90, 30, 255 };
@@ -2565,9 +2693,13 @@ static void draw_buttons_styled(const char (*buttons)[40], int count) {
                 if (iconW) {
                     int tx = x0 + (x1 - x0 - w - iconW) / 2;
                     draw_icon(t, tx + 7, cy, ink, hole);
-                    text_clipped(FONT_FUN, tx + iconW, y0 + 5 + sButtonNudge[sStyle], upper, ink, !grey, x1);
+                    text_clipped(FONT_FUN, tx + iconW,
+                                 button_label_y(FONT_FUN, 0, upper, y0 + 5 + sButtonNudge[sStyle], cy, x0, y0, x1, y1),
+                                 upper, ink, !grey, x1);
                 } else {
-                    text_centred(FONT_FUN, x0, x1, y0 + 5 + sButtonNudge[sStyle], upper, ink, !grey);
+                    text_centred(FONT_FUN, x0, x1,
+                                 button_label_y(FONT_FUN, 0, upper, y0 + 5 + sButtonNudge[sStyle], cy, x0, y0, x1, y1),
+                                 upper, ink, !grey);
                 }
                 sNoGap = 0;
             }
@@ -7022,7 +7154,30 @@ int bs_setup_hit(int x, int y) {
     if (!sState.setupShown) {
         return SETUP_HIT_NONE;
     }
-    if (y >= BS_BUTTONS_Y && y < BS_STATUS_Y) {
+    if (plat_switch("DKR_SETUP_TAP", 1)) {
+        // Review B (finding 2): the buttons answer where they are drawn. The grid (default on 3DS): where gbuttons
+        // last drew them; it used the Classic geometry below, which left most of NEXT, BACK and FINISH dead. Classic:
+        // button_span's three, as draw_button_row lays them out (the 13-column cells missed their outer pixels).
+        // DKR_SETUP_TAP=0: the old geometry.
+        int y0 = sGrid ? GBTN_Y0 : BS_BUTTONS_Y, y1 = sGrid ? gbtn_y1() : BS_STATUS_Y;
+        if (y >= y0 && y < y1) {
+            if (sGrid) {
+                i = bs_grid_button_hit(x);
+            } else {
+                int x0, x1;
+                for (i = 0; i < 3; i++) {
+                    button_span(i, 3, &x0, &x1);
+                    if (x >= x0 && x <= x1) {
+                        break;
+                    }
+                }
+            }
+            if (i >= 0 && i < 3 && s->buttons[i][0] != '\0') {
+                return SETUP_HIT_BACK + i;
+            }
+            return SETUP_HIT_NONE;
+        }
+    } else if (y >= BS_BUTTONS_Y && y < BS_STATUS_Y) {
         // As draw_button_row lays out three: 13 columns of 8 pixels each, the first one a gap.
         int column = x / 8;
         i = column / 13;

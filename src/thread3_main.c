@@ -298,12 +298,19 @@ void main_game_loop(void) {
 #endif
 
     if (gScreenStatus == MESG_SKIP_BUFFER_SWAP) {
+#ifdef TARGET_PORT
+        port_nmat_frame_end(FALSE); // The list built is started again: its material captures never reach the renderer
+#endif
         gCurrDisplayList = gDisplayLists[gSPTaskNum];
         rsp_segment(&gCurrDisplayList, SEGMENT_MAIN, 0x00000000);
         rsp_segment(&gCurrDisplayList, SEGMENT_FRAMEBUFFER, (s32) gVideoCurrFramebuffer);
         rsp_segment(&gCurrDisplayList, SEGMENT_ZBUFFER, (s32) gVideoLastDepthBuffer);
         rsp_segment(&gCurrDisplayList, SEGMENT_FRAMEBUFFER_OFFSET, (s32) gVideoCurrFramebuffer - VI_OFFSET); // Unused
     }
+#ifdef TARGET_PORT
+    // DKR_NMAT_DROPPED: a list a level load holds back (gDrawFrameTimer) is thrown away, captures and all.
+    port_nmat_frame_end(gDrawFrameTimer == 0);
+#endif
     if (gDrawFrameTimer == 0) {
         gfxtask_run_xbus(gDisplayLists[gSPTaskNum], gCurrDisplayList, 0);
         gSPTaskNum += 1;
@@ -570,6 +577,7 @@ void unload_level_game(void) {
     reset_particles();
     hud_free();
     free_game_text_table();
+    PORT_NMAT_LIST_RESTART(); // DKR_NMAT_DROPPED: the material captures made so far go with the list
     gCurrDisplayList = gDisplayLists[gSPTaskNum];
     gDPFullSync(gCurrDisplayList++);
     gSPEndDisplayList(gCurrDisplayList++);
@@ -1135,6 +1143,7 @@ void mode_menu(s32 updateRate) {
     }
     if (menuLoopResult != -1 && menuLoopResult & MENU_RESULT_FLAGS_200) {
         unload_level_menu();
+        PORT_NMAT_LIST_RESTART(); // DKR_NMAT_DROPPED: the material captures made so far go with the list
         gCurrDisplayList = gDisplayLists[gSPTaskNum];
         gDPFullSync(gCurrDisplayList++);
         gSPEndDisplayList(gCurrDisplayList++);
@@ -1201,6 +1210,7 @@ void mode_menu(s32 updateRate) {
     }
     if (menuLoopResult & MENU_RESULT_FLAGS_80 && menuLoopResult != -1) {
         unload_level_menu();
+        PORT_NMAT_LIST_RESTART(); // DKR_NMAT_DROPPED: the material captures made so far go with the list
         gCurrDisplayList = gDisplayLists[gSPTaskNum];
         gDPFullSync(gCurrDisplayList++);
         gSPEndDisplayList(gCurrDisplayList++);
@@ -1222,6 +1232,7 @@ void mode_menu(s32 updateRate) {
     }
     if (menuLoopResult > 0) {
         unload_level_menu();
+        PORT_NMAT_LIST_RESTART(); // DKR_NMAT_DROPPED: the material captures made so far go with the list
         gCurrDisplayList = gDisplayLists[gSPTaskNum];
         gDPFullSync(gCurrDisplayList++);
         gSPEndDisplayList(gCurrDisplayList++);
@@ -1242,6 +1253,7 @@ void load_level_for_menu(s32 levelId, s32 numberOfPlayers, s32 cutsceneId) {
     if (!gIsLoading) {
         unload_level_menu();
         if (bgload_active() == FALSE) {
+            PORT_NMAT_LIST_RESTART(); // DKR_NMAT_DROPPED: the material captures made so far go with the list
             gCurrDisplayList = gDisplayLists[gSPTaskNum];
             gDPFullSync(gCurrDisplayList++);
             gSPEndDisplayList(gCurrDisplayList++);
@@ -1559,7 +1571,12 @@ void *port_native_heap_alloc(s32 size);
  * native block of exactly that size (the old one is already freed, so nothing has to stay at its address). */
 static void *dl_resize_alloc(s32 size, u8 *oldAddress, u32 colourTag) {
     void *native = port_native_heap_alloc(size);
-    return (native != NULL) ? native : mempool_alloc_fixed(size, oldAddress, colourTag);
+    if (native == NULL) {
+        native = mempool_alloc_fixed(size, oldAddress, colourTag);
+    }
+    // P88: an old set that had overflowed a smaller pool to the C heap (DKR_POOL_KB) has no place in the pool to take
+    // again; any place does.
+    return (native != NULL) ? native : mempool_alloc_safe(size, colourTag);
 }
 #else
 #define dl_resize_alloc mempool_alloc_fixed
@@ -1627,6 +1644,7 @@ void alloc_displaylist_heap(s32 numberOfPlayers) {
         gCurrNumHudVertsPerPlayer = gNumHudVertsPerPlayer[num];
         mempool_free_timer(2);
     }
+    PORT_NMAT_LIST_RESTART(); // DKR_NMAT_DROPPED: the material captures made so far go with the list
     gCurrDisplayList = gDisplayLists[gSPTaskNum];
     gGameCurrMatrix = gMatrixHeap[gSPTaskNum];
     gGameCurrTriList = gTriangleHeap[gSPTaskNum];

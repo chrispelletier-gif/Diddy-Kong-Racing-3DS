@@ -32,6 +32,13 @@ enum RecOp {
     REC_GPU_KIND,      /* s32 kind (gfxb_gpu_kind, or the payload of gfxb_gpu_kind_call) */
     REC_GPU_KINDS_FRAME, /* s32 frame */
     REC_GPU_TRANSFORM, /* (the frame's question; the replay asks the 3DS backend the same) */
+    REC_KART,          /* P84 s7 #2 (DKR_KART_CHUNK): GfxKartHead, then numDraws x (GfxDrawState, GfxModelParams,
+                          GfxMeshPart with mesh = id) */
+    REC_TO_VRAM,       /* P85: s32 early (1 gfxb_textures_to_vram_early, 0 gfxb_textures_to_vram_now); recorded only
+                          with DKR_RECORD_TO_VRAM=1 */
+    REC_WATER2,        /* Shader water (gfxb_draw_water2_call): GfxDrawState, the rest of the GfxWater2Draw after its
+                          state, GfxWater2Vertex[numVerts], u16[numTriangles * 3] */
+    REC_GX_BIG,        /* The two big upgrades' marker call (gfxb_gx_big_call): s32 which */
     REC_END = 0xFF
 };
 

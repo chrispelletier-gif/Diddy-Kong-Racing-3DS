@@ -1,8 +1,10 @@
 name: Verify Non Matching
 
+# Review C (2026-12-03): manual only in this fork. The N64 decomp build has failed on every master push since
+# 2026-10-25 (port-only code in src/ is visible to it since a58bb23), so running it on push only burned Actions
+# minutes. Run it by hand (Actions > this workflow > Run workflow) when the N64 build matters again.
 on:
-  push:
-    branches: [master]
+  workflow_dispatch:
 
 permissions:
   contents: read

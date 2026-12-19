@@ -53,6 +53,9 @@ static __thread void *sCurrentOsThread;
 static int sRcpCore;
 static int sAudioCore;
 static int sSyscoreShare; // The system core's share lent to the renderer (percent), when it runs there.
+/* Set while the renderer has given that share back (5%: HOME menu, sleep, a network hold such as the results send,
+ * plat_3ds_quit_point), so the sound callback's helper is not used meanwhile (plat_3ds_syscore_share reads 0). */
+static volatile int sSyscoreAway;
 static LightLock sConsoleLock;
 /* v30 (DKR_BS_COPY_LOCK, default 1; 0 = old): the screen thread copies its picture to the framebuffer under a lock
  * of its own, so the game thread's HUD and menu updates (which take sConsoleLock) never wait for a copy and cache
@@ -221,11 +224,22 @@ void plat_split_render_cores(int on) {
         if (R_SUCCEEDED(res)) {
             sRaised = 1;
             sSyscoreShare = share;
+            sSyscoreAway = 0; // F1: the sound callback's helper may run there again
+            plat_audio_home_release(1);
         } else {
             sFailedShare = share;
         }
     } else if (!on && sRaised) {
-        Result res = APT_SetAppCpuTimeLimit(sBefore >= 5 ? sBefore : 5);
+        Result res;
+        // F1 (proposals/3ds-multicore-checklist-audit.md): as in plat_3ds_quit_point, the sound callback's helper
+        // (DKR_NDSP_CORE) stops before the share drops, and a DSP frame already handed over finishes at the full share.
+        sSyscoreAway = 1;
+        if (plat_switch("DKR_HOME_SOUND", 1) != 0) {
+            plat_audio_home_settle(1, 100); // No hand-over in flight or starting (audio/sound_home.h)
+        } else if (plat_switch("DKR_NDSP_CORE", 1) != 0) {
+            svcSleepThread(10 * 1000 * 1000);
+        }
+        res = APT_SetAppCpuTimeLimit(sBefore >= 5 ? sBefore : 5);
         plat_log("system core time limit back to %lu%%: %s (0x%08lX)", (unsigned long) (sBefore >= 5 ? sBefore : 5),
                  R_SUCCEEDED(res) ? "ok" : "failed", (unsigned long) res);
         sRaised = 0;
@@ -236,7 +250,7 @@ void plat_split_render_cores(int on) {
 /* P73 (DKR_NDSP_CORE, audio_ndsp.c): the system core's share the application has now (percent; 0 when none was
  * asked for), which the sound callback's helper there needs. */
 int plat_3ds_syscore_share(void) {
-    return sSyscoreShare;
+    return sSyscoreAway ? 0 : sSyscoreShare;
 }
 
 /* The Sound page's results label (audio_ndsp.c). */
@@ -278,7 +292,24 @@ void plat_3ds_quit_point(int parkedState) {
         // holds even while the renderer waits, and slowed the HOME menu, whose services run there.
         int lent = sSyscoreShare > 0; // The renderer's, or the two-core renderer's second half's
         if (lent) {
-            Result res = APT_SetAppCpuTimeLimit(5);
+            Result res;
+            // The sound callback's helper there (DKR_NDSP_CORE 1/2, audio_ndsp.c) stops first: at 5% it starved, and
+            // the DSP looped its last frames while the results send froze (722cc89, 2026-12-01). One DSP frame (4.9 ms)
+            // or two lets a callback already handed over finish at the full share.
+            sSyscoreAway = 1;
+            if (plat_switch("DKR_HOME_SOUND", 1) != 0) {
+                // DKR_HOME_SOUND (audio/sound_home.h): waits until no hand-over is in flight, and none can start.
+                char line[96];
+                int ms = plat_audio_home_settle(1, 100);
+                snprintf(line, sizeof(line), "sound callback %s before the system core's share drops (%d ms)",
+                         ms >= 0 ? "settled" : "STILL WAITING", ms);
+                if (sAwayPause) { // (Not for a network hold: the trace file means "on the way to HOME")
+                    plat_3ds_home_trace(line);
+                }
+            } else {
+                svcSleepThread(10 * 1000 * 1000);
+            }
+            res = APT_SetAppCpuTimeLimit(5);
             plat_log("system core time limit 5%% while away: %s (0x%08lX)", R_SUCCEEDED(res) ? "ok" : "failed",
                      (unsigned long) res);
         }
@@ -291,6 +322,10 @@ void plat_3ds_quit_point(int parkedState) {
             Result res = APT_SetAppCpuTimeLimit(sSyscoreShare);
             plat_log("system core time limit %d%% again: %s (0x%08lX)", sSyscoreShare, R_SUCCEEDED(res) ? "ok" : "failed",
                      (unsigned long) res);
+            if (R_SUCCEEDED(res)) {
+                sSyscoreAway = 0; // The share is back: the sound callback may go there again
+                plat_audio_home_release(1);
+            }
         }
     }
     if (!sQuitting) {
@@ -307,19 +342,105 @@ int plat_3ds_renderer_should_park(void) {
 }
 
 /*
+ * DKR_HOME_SAFE (default 1 on both consoles; 0 = as build 14). The HOME menu froze the console from the title screen
+ * (build 13, both consoles, #740). Three holes in the way there and back, closed here, in main_3ds.c and in
+ * gfx_c3d.c:
+ *  - Back from the HOME menu, libctru calls the application's hooks newest first: ours (added last, in main) released
+ *    the renderer before citro3d's own hook had marked its GPU state to be sent again. The HOME menu leaves its own
+ *    shaders and registers in the GPU; a frame drawn in that moment (the renderer, above the main thread, woke within
+ *    the millisecond) bound the same program as before, which citro3d then does not send again, and ran on the HOME
+ *    menu's shader code. Now the renderer is released by the main loop, once aptMainLoop has returned: every hook has
+ *    run, citro3d's included, and the DSP is back.
+ *  - A load's GPU copies (the title screen's scenes load textures at every camera cut) went on while the HOME hook
+ *    waited, and the hook gave up after 2 s: they now stop between two copies, with the GPU idle
+ *    (plat_3ds_away_requested, gfx_c3d.c vc_issue_run and the one-by-one copies).
+ *  - A frame's start drew a pending capture or changed the screen mode (GPU work) before its HOME check: the renderer
+ *    now stops first thing in a frame (plat_3ds_away_point).
+ * Each step logs a line and waits for it to reach the SD card (plat_3ds_home_trace), so a freeze's report says where.
+ */
+int plat_3ds_home_safe(void) {
+    static int sEpoch = -1, sOn;
+    if (sEpoch != gPlatSwitchEpoch) {
+        sEpoch = gPlatSwitchEpoch;
+        sOn = plat_switch("DKR_HOME_SAFE", 1) != 0;
+    }
+    return sOn;
+}
+
+int plat_3ds_away_requested(void) {
+    return sAwayPause && !sQuitting && plat_3ds_home_safe();
+}
+
+/* With the GPU idle or finishing work already handed to it (citro3d's own HOME hook waits for that): the HOME menu or
+ * sleep waited out here. Not for a network hold, which keeps stopping at the frame start as before. */
+void plat_3ds_away_point(void) {
+    if (plat_3ds_away_requested()) {
+        plat_3ds_quit_point(PLAT_3DS_PARKED_GPU_IDLE);
+    }
+}
+
+/*
+ * Each step goes in the log and, before going on, in sdmc:/3ds/dkr/home_trace.txt (opened, written and closed here, so
+ * the card holds it even if the console locks at the next step). The log alone was not enough: past its first
+ * LOG_BOOT_LINES lines log.txt is only written with the debug flag file, and waiting for the writer thread had no time
+ * limit (on a New 3DS it is not raised, and sits below the game's threads). The file is begun at a trip's first step
+ * and removed when the renderer goes on again (plat_3ds_home_trace_end); one left behind is the last run's freeze, and
+ * bugreport_boot moves it to last_home_trace.txt for the report. Called from the main thread and from libctru's APT
+ * thread (the DSP's sleep), never both at once (APT waits for each).
+ */
+static volatile int sHomeTraceBegun;
+void plat_3ds_home_trace(const char *what) {
+    FILE *file;
+    if (!plat_3ds_home_safe()) {
+        return;
+    }
+    plat_log("home menu: %s", what);
+    file = fopen("sdmc:/3ds/dkr/home_trace.txt", sHomeTraceBegun ? "a" : "w");
+    sHomeTraceBegun = 1;
+    if (file != NULL) {
+        fprintf(file, "%llu ms: %s\n", plat_time_ns() / 1000000ULL, what);
+        fclose(file);
+    }
+}
+
+void plat_3ds_home_trace_end(void) {
+    if (sHomeTraceBegun) {
+        sHomeTraceBegun = 0;
+        remove("sdmc:/3ds/dkr/home_trace.txt");
+    }
+}
+
+/*
  * The HOME menu takes the GPU away while the application is suspended. The renderer kept drawing frames meanwhile,
  * and the GPU hung when the game was resumed. So it waits at the start of a frame, with the GPU idle, until the
  * application is restored.
  */
 void plat_3ds_pause_renderer(int pause) {
     unsigned long long start = plat_time_ns();
+    int was = sAwayPause;
+    if (pause && !was) {
+        plat_audio_home_inline(1); // DKR_HOME_SOUND: the sound callback stays on its own thread until the DSP woke
+    }
     sAwayPause = pause;
     sPauseRequested = sAwayPause || sNetHold;
     if (!pause) {
+        if (was) {
+            plat_audio_home_inline(0); // (Its trace line before the trace file is removed)
+        }
+        if (was && plat_3ds_home_safe()) {
+            plat_3ds_home_trace("the renderer goes on");
+            plat_3ds_home_trace_end();
+        }
         return;
     }
     while (!sRendererPaused && plat_time_ns() - start < 2000000000ULL) {
         svcSleepThread(1000000);
+    }
+    if (!was && plat_3ds_home_safe()) {
+        char line[128];
+        snprintf(line, sizeof(line), "renderer %s after %u ms (%s)", sRendererPaused ? "stopped" : "NOT stopped",
+                 (unsigned) ((plat_time_ns() - start) / 1000000ULL), gPlatGfxStage != NULL ? gPlatGfxStage : "-");
+        plat_3ds_home_trace(line);
     }
 }
 
@@ -1315,12 +1436,161 @@ void plat_log_copy_to(const char *path) {
     }
 }
 
+unsigned int plat_heap_free_kb(void) {
+    struct mallinfo info = mallinfo();
+    return (unsigned int) ((info.fordblks + (__ctru_heap_size - info.arena)) / 1024);
+}
+
 void plat_log_memory(const char *when) {
     struct mallinfo info = mallinfo();
+    plat_heap_census(when);
     plat_log("memory %s: gpu free %lu KB, heap free %lu KB (in use %lu KB), texture failures %u", when,
              (unsigned long) (linearSpaceFree() / 1024),
              (unsigned long) ((info.fordblks + (__ctru_heap_size - info.arena)) / 1024),
              (unsigned long) (info.uordblks / 1024), gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED]);
+}
+
+/*
+ * P88 heap census (plat.h). newlib's malloc is dlmalloc: its chunks run without gaps from the first one (at
+ * __malloc_sbrk_base) to the "top" chunk (__malloc_av_[2]); heap_walk.h walks them, holding malloc's lock so no
+ * thread changes them meanwhile. The text is built under the lock in a static buffer (nothing allocated), then logged.
+ */
+#include "heap_walk.h"
+extern void *__malloc_av_[];
+extern char *__malloc_sbrk_base;
+extern void __malloc_lock(struct _reent *);
+extern void __malloc_unlock(struct _reent *);
+
+#define HEAP_NAMES 16
+static const void *sHeapNameBlock[HEAP_NAMES];
+static const char *sHeapNameText[HEAP_NAMES];
+
+void plat_heap_name(const void *block, const char *name) {
+    int i, empty = -1;
+    for (i = 0; i < HEAP_NAMES; i++) {
+        if (sHeapNameBlock[i] == block || (block == NULL && sHeapNameText[i] == name)) {
+            sHeapNameBlock[i] = block;
+            sHeapNameText[i] = block != NULL ? name : NULL;
+            return;
+        }
+        if (sHeapNameBlock[i] == NULL && empty < 0) {
+            empty = i;
+        }
+    }
+    if (block != NULL && empty >= 0) {
+        sHeapNameBlock[empty] = block;
+        sHeapNameText[empty] = name;
+    }
+}
+
+static const char *heap_block_name(uintptr_t data) {
+    int i;
+    for (i = 0; i < HEAP_NAMES; i++) {
+        if (sHeapNameBlock[i] != NULL && (uintptr_t) sHeapNameBlock[i] >= data &&
+            (uintptr_t) sHeapNameBlock[i] < data + 64) { /* memalign's block starts a little before what it gives */
+            return sHeapNameText[i];
+        }
+    }
+    return NULL;
+}
+
+typedef struct HeapCensus {
+    HeapWalk walk;
+    struct mallinfo info;
+    unsigned long untouchedKb; /* Heap memory malloc has not asked sbrk for yet */
+    int checked, wrong;
+} HeapCensus;
+
+static int heap_census_take(HeapCensus *c) {
+    uintptr_t base, top;
+    int check = plat_switch("DKR_HEAP_CENSUS_CHECK", 1);
+    __malloc_lock(_REENT);
+    c->info = mallinfo(); /* Takes the same (recursive) lock */
+    base = (uintptr_t) __malloc_sbrk_base;
+    top = (uintptr_t) __malloc_av_[2];
+    if (base == (uintptr_t) -1 || base == 0 || top < base) {
+        __malloc_unlock(_REENT);
+        return 0;
+    }
+    base = (base + 7) & ~(uintptr_t) 7;
+    heap_walk(base, top, check == 2, &c->walk);
+    __malloc_unlock(_REENT);
+    c->untouchedKb = (unsigned long) ((__ctru_heap_size - c->info.arena) / 1024);
+    c->checked = check != 0;
+    /* malloc's totals: arena = every byte taken from sbrk, fordblks = free (bins + top). */
+    c->wrong = c->checked && (!c->walk.ok || c->walk.freeBytes != (uint32_t) c->info.fordblks ||
+                              c->walk.usedBytes + c->walk.freeBytes != (uint32_t) c->info.arena);
+    return 1;
+}
+
+static void heap_census_biggest(const HeapCensus *c, char *out, size_t size) {
+    size_t used = 0;
+    int i;
+    out[0] = '\0';
+    for (i = 0; i < HEAP_WALK_BIG && c->walk.bigSize[i] != 0 && used + 1 < size; i++) {
+        const char *name = heap_block_name(c->walk.bigAddr[i]);
+        int n = snprintf(out + used, size - used, "%s%s %lu KB", i > 0 ? ", " : "", name != NULL ? name : "?",
+                         (unsigned long) (c->walk.bigSize[i] / 1024));
+        if (n < 0) {
+            break;
+        }
+        used += (size_t) n;
+    }
+}
+
+int plat_heap_census_text(char *out, unsigned int size) {
+    HeapCensus c;
+    char big[160];
+    if (size > 0) {
+        out[0] = '\0';
+    }
+    if (size == 0 || !plat_switch("DKR_HEAP_CENSUS", 1) || !heap_census_take(&c)) {
+        return 0;
+    }
+    heap_census_biggest(&c, big, sizeof(big));
+    snprintf(out, size, "heap walk: %lu KB in use in %lu blocks, %lu KB free in %lu pieces, largest free %lu KB, "
+                        "top %lu KB + %lu KB untouched; biggest %s%s",
+             (unsigned long) (c.walk.usedBytes / 1024), (unsigned long) c.walk.usedCount,
+             (unsigned long) (c.walk.freeBytes / 1024), (unsigned long) c.walk.freeCount,
+             (unsigned long) (c.walk.largestFree / 1024), (unsigned long) (c.walk.topBytes / 1024), c.untouchedKb, big,
+             c.wrong ? " (walk check WRONG)" : "");
+    return 1;
+}
+
+void plat_heap_census(const char *when) {
+    static const char *const sClass[HEAP_WALK_CLASSES] = { "<1K", "<16K", "<64K", "<256K", "<1M", "1M+" };
+    HeapCensus c;
+    char big[200], classes[200];
+    size_t used = 0;
+    int i;
+    if (!plat_switch("DKR_HEAP_CENSUS", 1)) {
+        return;
+    }
+    if (!heap_census_take(&c)) {
+        plat_log("heap census %s: malloc has not started", when);
+        return;
+    }
+    heap_census_biggest(&c, big, sizeof(big));
+    classes[0] = '\0';
+    for (i = 0; i < HEAP_WALK_CLASSES && used + 1 < sizeof(classes); i++) {
+        int n = snprintf(classes + used, sizeof(classes) - used, "%s%s %lu x %lu KB", i > 0 ? ", " : "", sClass[i],
+                         (unsigned long) c.walk.classCount[i], (unsigned long) (c.walk.classBytes[i] / 1024));
+        if (n < 0) {
+            break;
+        }
+        used += (size_t) n;
+    }
+    plat_log("heap census %s: %lu KB in use in %lu blocks, %lu KB free in %lu pieces, largest free %lu KB, top %lu KB "
+             "+ %lu KB untouched (could give %lu KB in one block); check: %s",
+             when, (unsigned long) (c.walk.usedBytes / 1024), (unsigned long) c.walk.usedCount,
+             (unsigned long) (c.walk.freeBytes / 1024), (unsigned long) c.walk.freeCount,
+             (unsigned long) (c.walk.largestFree / 1024), (unsigned long) (c.walk.topBytes / 1024), c.untouchedKb,
+             (unsigned long) ((c.walk.largestFree > c.walk.topBytes ? c.walk.largestFree / 1024
+                                                                    : c.walk.topBytes / 1024 + c.untouchedKb)),
+             !c.checked ? "off" : !c.wrong ? "0 wrong (walk matches malloc's totals)"
+                          : !c.walk.ok    ? "WRONG (the walk met a broken block)"
+                                          : "WRONG (the walk does not match malloc's totals)");
+    plat_log("heap census %s: in use by size %s; biggest %s", when, classes, big);
 }
 
 void plat_log(const char *fmt, ...) {

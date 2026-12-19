@@ -408,6 +408,34 @@ def check_mtx2(sim, transform_i, mtx2_i, count, break_it=False):
     return differ
 
 
+def check_water(sim, water_i, count, break_it=False):
+    """water.v.pica (DKR_GX_WATER2, shader water): every output against what the backend means it to be: the position
+    moved across by eye.x * w + eye.y (stereo 3D, as shader.v.pica), the two texture pairs, the strength as the colour,
+    the fixed normal quaternion (the normal map's tangent space onto the world's water) and the view vector, each
+    output written whole (run raises otherwise). break_it (rule K6): the eye offset left out of the wanted position."""
+    rng = random.Random(1357)
+    quat = (-0.70710678, 0.0, 0.0, 0.70710678)
+    differ = 0
+    for n in range(count):
+        pos = [rng.uniform(-300, 300) for _ in range(3)] + [rng.uniform(0.1, 3000)]
+        tc = [rng.uniform(-40, 40) for _ in range(4)]
+        view = [rng.uniform(-2000, 2000) for _ in range(3)] + [rng.uniform(0, 1)]
+        eye = (rng.uniform(-0.05, 0.05), rng.uniform(-2, 2), 0.0, 0.0)
+        out = sim.run(water_i, {0: pos, 1: tc, 2: view}, {"eye": eye})
+        p = [f24(x) for x in pos]
+        shift = 0.0 if break_it else f24(f24(eye[1]) + f24(f24(eye[0]) * p[3]))
+        want = {0: [p[0], f24(p[1] + shift), p[2], p[3]], 3: [f24(x) for x in tc],
+                5: [f24(tc[2]), f24(tc[3]), f24(tc[2]), f24(tc[3])], 2: [f24(view[3])] * 4,
+                1: [f24(x) for x in quat], 8: [f24(x) for x in view]}
+        bad = [k for k in want if k not in out or any(abs(out[k][i] - want[k][i]) > 1e-4 * (1 + abs(want[k][i]))
+                                                     for i in range(4))]
+        if bad:
+            differ += 1
+            if differ <= 3 and not break_it:
+                print("  vertex %d differs in outputs %s: %s" % (n, bad, {k: out.get(k) for k in bad}))
+    return differ
+
+
 def main(argv):
     if len(argv) < 3 or argv[1] != "check":
         print(__doc__)
@@ -455,6 +483,16 @@ def main(argv):
         failed |= differ != 0
         broken = check_mtx2(sim, transform_i, mtx2_i, 200, break_it=True)
         print("  broken on purpose (K6: each vertex picks the other matrix): %d of 200 differ" % broken)
+        failed |= broken < 100
+    # Shader water (DKR_GX_WATER2): the program whose only uniform is eye and which writes a normal quaternion
+    water_i = next((i for i, d in enumerate(sim.dvles) if not d.geo and set(d.uniforms) == {"eye"} and
+                    any(t == 1 for t, _ in d.outputs.values())), None)
+    if water_i is not None:
+        differ = check_water(sim, water_i, 2000)
+        print("water shader (DVLE %d) against the backend's corners: 2000 vertices, %d differ" % (water_i, differ))
+        failed |= differ != 0
+        broken = check_water(sim, water_i, 200, break_it=True)
+        print("  broken on purpose (K6: no eye offset): %d of 200 differ" % broken)
         failed |= broken < 100
     try:
         import pica_wave_check

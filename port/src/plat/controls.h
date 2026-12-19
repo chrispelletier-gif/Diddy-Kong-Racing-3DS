@@ -73,6 +73,15 @@ void controls_map_stick(int rawX, int rawY, int fullRange, signed char *outX, si
 int controls_tilt_enabled(void);
 void controls_apply_tilt(float roll, signed char *outX);
 
+/*
+ * D-Pad steering (roadmap GP2): with the setting on, in a race (menu 0) the D-Pad keys in heldKeys (CTRL_KEY_D*) steer
+ * the stick, and controls_map_buttons sends no N64 D-Pad. Smooth ramps to full lock in about 0.15 s and back in about
+ * 0.06 s by the clock (nowUs, microseconds), Sharp goes at once. Per axis the larger of this and the stick already in
+ * outX/outY wins, so the circle pad still works. Does nothing, and rests, with the setting off or in a menu.
+ */
+void controls_apply_dpad(unsigned int heldKeys, int menu, unsigned long long nowUs, signed char *outX,
+                         signed char *outY);
+
 /* The last stick position mapped, raw and converted, for a live readout in the settings menu. */
 void controls_last_stick(int *rawX, int *rawY, int *outX, int *outY);
 

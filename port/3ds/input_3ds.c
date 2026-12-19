@@ -10,6 +10,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "dim_3ds.h"
 #include "plat/controls.h"
 #include "plat/plat.h"
 
@@ -108,6 +109,7 @@ void port_input_poll(PortControllerState *state, s32 maxControllers) {
     if ((hidKeysDown() & KEY_TOUCH) && !(PLAT_DEBUG_TOOLS && (held & KEY_SELECT))) {
         touchPosition touch;
         hidTouchRead(&touch);
+        dim_3ds_touch(); // Dim mode's No bottom: a tap lights the screen
         update_3ds_touch(touch.px, touch.py);
     }
     hidCircleRead(&pad);
@@ -131,6 +133,12 @@ void port_input_poll(PortControllerState *state, s32 maxControllers) {
         }
     }
     controls_map_stick(pad.dx, pad.dy, CIRCLE_PAD_RANGE, &state[0].stickX, &state[0].stickY);
+    {
+        // D-Pad steering (nothing with it off); in menus (and while paused) the D-Pad moves as usual.
+        PlatGameNote note = { 0 };
+        int menu = plat_get_game_note(&note) ? note.menu != 0 : 1;
+        controls_apply_dpad(remapped, menu, plat_time_ns() / 1000ULL, &state[0].stickX, &state[0].stickY);
+    }
     controls_apply_tilt(tilt_roll(), &state[0].stickX); // Nothing with tilt steering off.
 
     // A test script (DKR_INPUT in env.txt) replaces the real controls.

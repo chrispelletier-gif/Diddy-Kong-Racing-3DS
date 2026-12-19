@@ -93,11 +93,19 @@ static inline void *ram(u32 addr) {
 static void load_resample_lut(void) {
     // The table starts with these four taps in every version of the microcode.
     static const u8 sSignature[8] = { 0x0C, 0x39, 0x66, 0xAD, 0x0D, 0x46, 0xFF, 0xDF };
-    const u8 *rom = port_rom_data();
-    u32 size = port_rom_size();
+    const u8 *rom;
+    u32 size;
     u32 i, j;
 
     sResampleLutLoaded = TRUE;
+    // P88: the start of the ROM that is in memory in one piece (all of it unless DKR_ROM_TRIM dropped some); the
+    // table sits in the game's code, near the start. The lock keeps the trim from shrinking it meanwhile.
+    port_rom_lock();
+    size = port_rom_prefix();
+    rom = port_rom_ptr(0, size);
+    if (rom == NULL) {
+        size = 0;
+    }
     for (i = 0; i + sizeof(sResampleLut) <= size; i += 2) {
         if (rom[i] == sSignature[0] && rom[i + 1] == sSignature[1]) {
             for (j = 2; j < sizeof(sSignature) && rom[i + j] == sSignature[j]; j++) {}
@@ -105,10 +113,12 @@ static void load_resample_lut(void) {
                 for (j = 0; j < 64 * 4; j++) {
                     sResampleLut[j] = (s16) port_read_be16(rom + i + j * 2);
                 }
+                port_rom_unlock();
                 return;
             }
         }
     }
+    port_rom_unlock();
     port_log("audio: resampler table not found in the ROM, using linear interpolation");
     for (i = 0; i < 64; i++) {
         sResampleLut[i * 4 + 0] = 0;

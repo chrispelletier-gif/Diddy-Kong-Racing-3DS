@@ -128,6 +128,9 @@ s32 get_collision_normal(f32 *outX, f32 *outY, f32 *outZ);
 s32 func_8002B9BC(Object *obj, f32 *arg1, Vec3f *arg2, s32 arg3);
 void func_8002C71C(LevelModelSegment *segment);
 LevelModel *get_current_level_model(void);
+#ifdef TARGET_PORT
+void track_camera_off_wall(f32 prevX, f32 prevY, f32 prevZ, f32 *x, f32 *y, f32 *z);
+#endif
 void get_fog_settings(s32 playerID, s16 *near, s16 *far, u8 *r, u8 *g, u8 *b);
 void reset_fog(s32 playerID);
 void update_fog(s32 viewportCount, s32 updateRate);

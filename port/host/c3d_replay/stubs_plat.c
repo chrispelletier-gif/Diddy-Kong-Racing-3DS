@@ -15,6 +15,7 @@
 #include "replay.h"
 
 volatile unsigned int gPlatCounters[PLAT_COUNTER_COUNT];
+volatile int gPortTexLateRun; // port_autorun.c (the replay sets DKR_TEX_LATE_CHECK itself)
 const char *volatile gPlatGfxStage;
 volatile int gPlatSnapshotRequested;
 volatile int gPlatSnapshotSaved;
@@ -45,9 +46,23 @@ const char *plat_getenv(const char *name) {
     return getenv(name);
 }
 
+/* REPLAY_SWITCH_LIST=file: every switch the backend reads, as "name fallback value" (the host build's
+ * DKR_SWITCH_LIST; port/tools/release_switch_check.py compares a debug backend's list with a player's build's). */
 int plat_switch(const char *name, int fallback) {
+    static FILE *sList;
+    static int sListState;
     const char *v = getenv(name);
-    return v != NULL && v[0] != '\0' ? atoi(v) : fallback;
+    int value = v != NULL && v[0] != '\0' ? atoi(v) : fallback;
+    if (sListState == 0) {
+        const char *path = getenv("REPLAY_SWITCH_LIST");
+        sList = path != NULL && path[0] != '\0' ? fopen(path, "a") : NULL;
+        sListState = 1;
+    }
+    if (sList != NULL) {
+        fprintf(sList, "%s %d %d\n", name, fallback, value);
+        fflush(sList);
+    }
+    return value;
 }
 
 int settings_get(const char *key, int fallback) {
@@ -184,8 +199,70 @@ int plat_stereo_once_setting(void) {
 void plat_3ds_quit_point(int parkedState) {
     (void) parkedState;
 }
+
+/*
+ * The replay's "home" check (backend_replay.py home; DKR_HOME_SAFE, plat_3ds.c): REPLAY_AWAY_AT_COPY=n asks for the
+ * HOME menu's pause right after the load's n-th GPU copy, as libctru's hook would while a load copies textures to
+ * VRAM. From then on no copy may be handed to the GPU until the renderer stops for it (plat_3ds_away_point, which
+ * here counts as the HOME menu closing at once); the frame being drawn may end. replay_away_line prints what
+ * happened; "home_wrong 1" if a copy went through first or the renderer never stopped.
+ */
+static int sAwayAt = -2;
+static int sAwayOn, sAwayStopped;
+static unsigned int sAwayCopies, sAwayJobsBefore;
+
+static void away_read(void) {
+    if (sAwayAt == -2) {
+        const char *env = getenv("REPLAY_AWAY_AT_COPY");
+        sAwayAt = env != NULL ? atoi(env) : -1;
+    }
+}
+
+static int sFrameCopies;
+
+/* gfx_c3d.c promote_textures: copies queued in the frame being drawn (which may end before the renderer stops). */
+void replay_frame_copies(int on) {
+    sFrameCopies = on;
+}
+
+/* From the GX job stubs (stubs_ctru.c): copy nonzero for a texture copy. */
+void replay_away_job(int copy) {
+    away_read();
+    if (sAwayOn && copy && !sFrameCopies) {
+        sAwayJobsBefore++; // A load's copy handed to the GPU after the HOME menu asked (the frame being drawn ends)
+    }
+    if (copy && sAwayAt > 0 && ++sAwayCopies == (unsigned int) sAwayAt && !sAwayStopped) {
+        sAwayOn = 1;
+    }
+}
+
 int plat_3ds_renderer_should_park(void) {
-    return 0;
+    return sAwayOn;
+}
+int plat_3ds_home_safe(void) {
+    return plat_switch("DKR_HOME_SAFE", 1) != 0;
+}
+int plat_3ds_away_requested(void) {
+    return sAwayOn && plat_3ds_home_safe();
+}
+void plat_3ds_away_point(void) {
+    if (plat_3ds_away_requested()) {
+        sAwayOn = 0; // Back from the HOME menu at once
+        sAwayStopped = 1;
+    }
+}
+void plat_3ds_home_trace(const char *what) {
+    (void) what;
+}
+
+void replay_away_line(void) {
+    away_read();
+    if (sAwayAt <= 0) {
+        return;
+    }
+    printf("home_asked_after_copy %d home_copies %u home_stopped %d home_jobs_before_stop %u home_wrong %d ", sAwayAt,
+           sAwayCopies, sAwayStopped, sAwayJobsBefore,
+           sAwayCopies >= (unsigned int) sAwayAt && (!sAwayStopped || sAwayJobsBefore > 0));
 }
 
 /* The two-core renderer: on the 3DS the backend runs on its own core (DKR_SPLIT_RENDER, on by default). */
@@ -260,11 +337,29 @@ void plat_screen_hang_info(char *out, int size) {
 
 /* P59 E: the self-checks' totals are the test run's; the replay only reports them */
 void plat_check_report(const char *name, int wrong) {
-    (void) name;
-    (void) wrong;
+    static int sSaid;
+    if (wrong && sSaid < 4) {
+        sSaid++;
+        plat_log("check reported wrong: %s", name); // (build 11: the first few, so a host test can see a report)
+    }
 }
 
 /* P60 A2: the VFP mode is the 3DS's only. */
 void plat_vfp_frame(const char *thread) {
     (void) thread;
+}
+
+/* P53 round 3: the backend's timeline events (race-start VRAM copies) go nowhere in the replay. */
+void rec_event(const char *fmt, ...) {
+    (void) fmt;
+}
+
+/* Graphics upgrades (gfx_backend.h): the walk's sharpness bias and the last finished picture (src/gfx/gx_screen.c),
+ * neither of which a replay has: no bias, and the picture never wanted. */
+float gGfxSharpBias;
+volatile int gGfxScreenWant, gGfxScreenReady;
+unsigned int *gfx_screen_begin(void) {
+    return NULL;
+}
+void gfx_screen_end(void) {
 }

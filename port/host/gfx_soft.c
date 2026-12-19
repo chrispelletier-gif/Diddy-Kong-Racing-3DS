@@ -10,6 +10,7 @@
 
 #include "gfx/gfx_backend.h"
 #include "gfx/gfx_waves.h"
+#include "gfx/gx_water2.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
 #ifdef PORT_OBJ_VIEW_COUNT
@@ -147,6 +148,10 @@ void gfxb_start_frame(void) {
     ip_frame_start(); // DKR_INTERP60
 }
 
+unsigned int gfxb_texture_room_kb(void) { // Graphics upgrades: a PC has room (DKR_GX_ROOM_KB pretends otherwise)
+    return (unsigned int) plat_switch("DKR_GX_ROOM_KB", 1 << 20);
+}
+
 /* The level and the active camera, for the sweep's lines (port_autorun.c). */
 extern void port_sweep_camera(int *level, float pos[3], int *segment);
 
@@ -205,10 +210,36 @@ static void sweep_frame(void) {
     sTagMaxArea = 0.0f;
 }
 
+/* Graphics upgrades: this frame's picture, at GFX_SCREEN_W x GFX_SCREEN_H, for the next frame's effects. */
+static void screen_sample(void) {
+    unsigned int *out = gfx_screen_begin();
+    int x, y, i, j, k;
+    if (out == NULL) {
+        return;
+    }
+    for (y = 0; y < GFX_SCREEN_H; y++) {
+        for (x = 0; x < GFX_SCREEN_W; x++) {
+            int sx = x * W / GFX_SCREEN_W, sy = y * H / GFX_SCREEN_H;
+            unsigned int sum[3] = { 0, 0, 0 };
+            for (j = 0; j < 2; j++) {
+                for (i = 0; i < 2; i++) {
+                    const uint8_t *p = &sColor[((sy + j < H ? sy + j : H - 1) * W + (sx + i < W ? sx + i : W - 1)) * 4];
+                    for (k = 0; k < 3; k++) {
+                        sum[k] += p[k];
+                    }
+                }
+            }
+            out[y * GFX_SCREEN_TEX_W + x] = (sum[0] / 4) | ((sum[1] / 4) << 8) | ((sum[2] / 4) << 16) | 0xFF000000u;
+        }
+    }
+    gfx_screen_end();
+}
+
 void gfxb_end_frame(void) {
     sFramesRendered++;
     ip_frame_end(); // DKR_INTERP60: the in-between picture
     frag_frame_end();
+    screen_sample();
     if (sSweep != NULL) {
         sweep_frame();
     }
@@ -279,8 +310,9 @@ void gfxb_texture_upload(GfxTexture *tex) {
     static int count, sMismatches;
     const char *dir = getenv("DKR_DUMP_TEXTURES");
     unsigned int i, n = tex->width * tex->height;
-    // The 3DS renderer stores the texture in tex->format: check that it holds every pixel exactly.
-    for (i = 0; i < n; i++) {
+    // The 3DS renderer stores the texture in tex->format: check that it holds every pixel exactly. (Not a texture
+    // pack's picture, G8: that is stored as near as the format gets.)
+    for (i = 0; i < n && tex->hdPixels == NULL; i++) {
         unsigned int c = tex->pixels[i];
         if (gfx_texel_decode(gfx_texel_encode(c, tex->format), tex->format) != c) {
             if (sMismatches++ < 20) {
@@ -345,7 +377,8 @@ static void free_mips(GfxTexture *tex) {
 /* Like the 3DS (gfx_wants_mipmaps), halved down to 8 on the short side while the size stays even. */
 static void build_mips(GfxTexture *tex) {
     SoftMips *m;
-    unsigned int w = tex->width, h = tex->height;
+    unsigned int w, h;
+    const unsigned int *image = gfx_tex_image(tex, &w, &h); // (G8: a texture pack's picture, when it has one)
     read_upgrade_settings();
     free_mips(tex);
     if (!sMipmaps || !gfx_wants_mipmaps(tex)) {
@@ -354,7 +387,7 @@ static void build_mips(GfxTexture *tex) {
     m = calloc(1, sizeof(SoftMips));
     m->w[0] = w;
     m->h[0] = h;
-    m->pixels[0] = (unsigned int *) tex->pixels;
+    m->pixels[0] = (unsigned int *) image;
     while (m->levels < MAX_MIP_LEVELS && w % 2 == 0 && h % 2 == 0 && w >= 16 && h >= 16) {
         unsigned int *next = malloc((w / 2) * (h / 2) * sizeof(unsigned int));
         gfx_mip_downsample(m->pixels[m->levels], w, h, next);
@@ -376,6 +409,15 @@ void gfxb_texture_share(GfxTexture *dst, const GfxTexture *src) {
     (void) src;
     build_mips(dst);
 }
+
+/* DKR_LOAD_VRAM: no VRAM here. */
+void gfxb_textures_to_vram_now(void) {
+}
+
+void gfxb_textures_to_vram_early(void) {
+}
+
+GfxLoadVram gGfxLoadVram; // P85: stays zero here (no VRAM)
 
 /******************************** Texturing ********************************/
 
@@ -438,11 +480,13 @@ static void sample(const GfxTexture *tex, float u, float v, float dudx, float dv
     int level, k;
 
     if (m == NULL) {
-        sample_level(tex, tex->pixels, tex->width, tex->height, u, v, out);
+        unsigned int w, h;
+        const unsigned int *image = gfx_tex_image(tex, &w, &h); // (G8)
+        sample_level(tex, image, w, h, u, v, out);
         return;
     }
-    x = sqrtf(dudx * dudx * tex->width * tex->width + dvdx * dvdx * tex->height * tex->height);
-    y = sqrtf(dudy * dudy * tex->width * tex->width + dvdy * dvdy * tex->height * tex->height);
+    x = sqrtf(dudx * dudx * m->w[0] * m->w[0] + dvdx * dvdx * m->h[0] * m->h[0]);
+    y = sqrtf(dudy * dudy * m->w[0] * m->w[0] + dvdy * dvdy * m->h[0] * m->h[0]);
     rho = x > y ? x : y;
     lod = (rho > 0.0f ? log2f(rho) : 0.0f) + gfx_mip_lod_bias(tex, sSignBias) + sAaBias;
     if (lod < 0.0f) {
@@ -707,7 +751,7 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
                 sFragTrackMask[y * W + x] |= sFragKind == 1; // PORT_DRAW_TRACK (occl_count.c's check)
 #endif
                 sDrawRaster++;
-                sFragBlend[sFragKind] += st->blend == GFX_BLEND_ALPHA || st->blend == GFX_BLEND_ADD;
+                sFragBlend[sFragKind] += st->blend == GFX_BLEND_ALPHA || st->blend == GFX_BLEND_ADD || st->blend >= GFX_BLEND_GAIN;
                 sFragNoDepth[sFragKind] += !st->depthTest;
                 if (sFragKind == PORT_DRAW_SKY_KIND && sFragSky[y * W + x] < 255) {
                     sFragSky[y * W + x]++;
@@ -825,6 +869,46 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
                         out[k] = d > 1.0f ? 1.0f : d;
                     }
                     break;
+                case GFX_BLEND_GAIN:
+                    for (k = 0; k < 3; k++) {
+                        float d = dst[k] / 255.0f * (1.0f + out[k]);
+                        out[k] = d > 1.0f ? 1.0f : d;
+                    }
+                    break;
+                case GFX_BLEND_SUB:
+                    for (k = 0; k < 3; k++) {
+                        float d = dst[k] / 255.0f - out[k] * out[3];
+                        out[k] = d < 0.0f ? 0.0f : d;
+                    }
+                    break;
+                case GFX_BLEND_DSTA_ZERO:
+                case GFX_BLEND_DSTA_SET:
+                case GFX_BLEND_KEEP:
+                case GFX_BLEND_DSTA_MIX: {
+                    // Mirror water: the 3DS's picture has an alpha channel; here it is kept beside the picture
+                    // (the picture's own alpha byte is what the dumps and tests read as opaque).
+                    static uint8_t *sDstA;
+                    static int sDstAN;
+                    uint8_t *da;
+                    float a;
+                    if (sDstAN != W * H) {
+                        free(sDstA);
+                        sDstA = calloc((size_t) W * H, 1);
+                        sDstAN = W * H;
+                    }
+                    da = &sDstA[y * W + x];
+                    if (st->blend == GFX_BLEND_DSTA_ZERO) {
+                        *da = 0;
+                    } else if (st->blend == GFX_BLEND_DSTA_SET) {
+                        float v = out[3] < 0.0f ? 0.0f : (out[3] > 1.0f ? 1.0f : out[3]);
+                        *da = (uint8_t) (v * 255.0f + 0.5f);
+                    }
+                    a = st->blend == GFX_BLEND_DSTA_MIX ? *da / 255.0f : 0.0f;
+                    for (k = 0; k < 3; k++) {
+                        out[k] = out[k] * a + dst[k] / 255.0f * (1.0f - a);
+                    }
+                    break;
+                }
                 default:
                     break;
             }
@@ -835,7 +919,7 @@ static void raster_triangle(const GfxDrawState *st, const ScreenVert *v0, const 
             if (sFragStats > 0) {
                 uint8_t *last = &sFragLast[y * W + x];
                 sFragPass[sFragKind]++;
-                if (st->blend != GFX_BLEND_ALPHA && st->blend != GFX_BLEND_ADD && *last != 0) {
+                if (st->blend != GFX_BLEND_ALPHA && st->blend != GFX_BLEND_ADD && st->blend < GFX_BLEND_GAIN && *last != 0) {
                     sFragHidden[*last - 1]++;
                 }
                 *last = (uint8_t) (sFragKind + 1);
@@ -900,6 +984,267 @@ void gfxb_draw_indexed(const GfxDrawState *state, const GfxVertex *verts, int nu
         sList[i] = verts[indices[i]];
     }
     gfxb_draw_triangles(state, sList, numTriangles);
+}
+
+/******************************** Shader water ********************************/
+
+/*
+ * Shader water (gx_water2.h, DKR_GX_WATER2): the PICA200's fragment lighting worked out pixel by pixel as the 3DS GPU
+ * does it with the light environment gfx_c3d.c sets up (water2_light_env): bump mapping (the normal map's x and y,
+ * its z made again from them, turned to world space by the quaternion), one directional light with only a specular
+ * part (D0 table of |N.H|, and none where N.L <= 0: citro3d's clamp highlights), the material's emission the sky
+ * colour with the fresnel table of |N.V| in the primary colour's alpha. Tables as citro3d's LightLut_FromFunc makes
+ * them (256 entries, 12-bit values, 11-bit deltas, linear between). Then the two combiner stages:
+ * (secondary * mask) + primary * primary alpha, times the vertex's strength, added to the picture.
+ */
+typedef struct W2Lut {
+    float value[256], delta[256];
+} W2Lut;
+static W2Lut sW2D0, sW2Fr;
+static int sW2LutsMade;
+
+static void w2_lut_make(W2Lut *lut, float (*fn)(float)) {
+    int i;
+    for (i = 0; i < 256; i++) {
+        float v = fn(i / 256.0f), d = fn((i + 1) / 256.0f) - v, q = v * 4096.0f, qd = fabsf(d) * 2048.0f;
+        lut->value[i] = (v > 0.0f ? (q < 4095.0f ? (float) (unsigned) q : 4095.0f) : 0.0f) / 4096.0f;
+        lut->delta[i] = (qd < 2047.0f ? (float) (unsigned) qd : 2047.0f) / 2048.0f * (d < 0.0f ? -1.0f : 1.0f);
+    }
+}
+
+static float w2_lut(const W2Lut *lut, float x) {
+    float f = fabsf(x) * 256.0f, frac;
+    int i = (int) f;
+    if (i > 255) {
+        i = 255;
+    }
+    frac = f - i;
+    if (frac > 1.0f) {
+        frac = 1.0f;
+    }
+    f = lut->value[i] + lut->delta[i] * frac;
+    return f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+}
+
+typedef struct W2Screen {
+    float x, y, z, zd, invW;
+    float attr[8]; /* u0 v0 u1 v1 vx vy vz a, each times 1/w */
+} W2Screen;
+
+static void w2_pixel(const GfxWater2Draw *d, const float rot[3][3], const float sun[3], const float sky[3],
+                     const float sunc[3], const W2Screen *v0, const W2Screen *v1, const W2Screen *v2, float w0,
+                     float w1, float w2, const float dw[2][3], uint8_t *dst) {
+    float persp = 1.0f / (w0 * v0->invW + w1 * v1->invW + w2 * v2->invW), a[8], du[2], dv[2], bump[4], mask[4];
+    float n[3], nt[3], v[3], h[3], len, nh, nv, nl, spec, fres, out[3];
+    int k, axis;
+    for (k = 0; k < 8; k++) {
+        a[k] = (w0 * v0->attr[k] + w1 * v1->attr[k] + w2 * v2->attr[k]) * persp;
+    }
+    // Texture coordinate steps a pixel right and down, for the mipmap level (as sample_at).
+    for (axis = 0; axis < 2; axis++) {
+        float s0 = w0 + dw[axis][0], s1 = w1 + dw[axis][1], s2 = w2 + dw[axis][2];
+        float p = 1.0f / (s0 * v0->invW + s1 * v1->invW + s2 * v2->invW);
+        du[axis] = (s0 * v0->attr[0] + s1 * v1->attr[0] + s2 * v2->attr[0]) * p - a[0];
+        dv[axis] = (s0 * v0->attr[1] + s1 * v1->attr[1] + s2 * v2->attr[1]) * p - a[1];
+    }
+    sample(d->state.textures[0], a[0], a[1], du[0], dv[0], du[1], dv[1], bump);
+    for (axis = 0; axis < 2; axis++) {
+        float s0 = w0 + dw[axis][0], s1 = w1 + dw[axis][1], s2 = w2 + dw[axis][2];
+        float p = 1.0f / (s0 * v0->invW + s1 * v1->invW + s2 * v2->invW);
+        du[axis] = (s0 * v0->attr[2] + s1 * v1->attr[2] + s2 * v2->attr[2]) * p - a[2];
+        dv[axis] = (s0 * v0->attr[3] + s1 * v1->attr[3] + s2 * v2->attr[3]) * p - a[3];
+    }
+    sample(d->state.textures[1], a[2], a[3], du[0], dv[0], du[1], dv[1], mask);
+    // The bump normal: x and y from the texture, z made again (the PICA's default, LIGHTING_CONFIG0 bit 30 clear).
+    nt[0] = bump[0] * 2.0f - 1.0f;
+    nt[1] = bump[1] * 2.0f - 1.0f;
+    len = 1.0f - nt[0] * nt[0] - nt[1] * nt[1];
+    nt[2] = len > 0.0f ? sqrtf(len) : 0.0f;
+    for (k = 0; k < 3; k++) {
+        n[k] = rot[k][0] * nt[0] + rot[k][1] * nt[1] + rot[k][2] * nt[2];
+    }
+    len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    len = len > 0.0f ? 1.0f / len : 0.0f;
+    v[0] = a[4];
+    v[1] = a[5];
+    v[2] = a[6];
+    {
+        float vl = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        vl = vl > 0.0f ? 1.0f / vl : 0.0f;
+        for (k = 0; k < 3; k++) {
+            n[k] *= len;
+            v[k] *= vl;
+            h[k] = sun[k] + v[k];
+        }
+    }
+    len = sqrtf(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+    len = len > 0.0f ? 1.0f / len : 0.0f;
+    nh = (n[0] * h[0] + n[1] * h[1] + n[2] * h[2]) * len;
+    nv = n[0] * v[0] + n[1] * v[1] + n[2] * v[2];
+    nl = n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2];
+    spec = nl > 0.0f ? w2_lut(&sW2D0, nh) : 0.0f;
+    fres = w2_lut(&sW2Fr, nv);
+    for (k = 0; k < 3; k++) {
+        float s = sunc[k] * spec, c0, c1;
+        s = s > 1.0f ? 1.0f : s;
+        c0 = s * mask[k];                       // Stage 0: secondary (specular) times the mask
+        c1 = sky[k] * fres + c0;                // Stage 1: primary (emission) times its alpha (fresnel), plus stage 0
+        c1 = c1 > 1.0f ? 1.0f : c1;
+        out[k] = dst[k] / 255.0f + c1 * a[7];   // Blend: added, times the vertex's strength
+        dst[k] = (uint8_t) ((out[k] > 1.0f ? 1.0f : out[k]) * 255.0f + 0.5f);
+    }
+}
+
+static void w2_triangle(const GfxWater2Draw *d, const GfxDrawState *st, const float rot[3][3], const float sun[3],
+                        const float sky[3], const float sunc[3], const W2Screen *v0, const W2Screen *v1,
+                        const W2Screen *v2) {
+    float area = (v1->x - v0->x) * (v2->y - v0->y) - (v2->x - v0->x) * (v1->y - v0->y), dw[2][3];
+    int minX, maxX, minY, maxY, x, y;
+    if (area == 0.0f || (st->cullMode == 1 && area > 0.0f) || (st->cullMode == 2 && area < 0.0f)) {
+        return;
+    }
+    minX = (int) floorf(fminf(v0->x, fminf(v1->x, v2->x)));
+    maxX = (int) ceilf(fmaxf(v0->x, fmaxf(v1->x, v2->x)));
+    minY = (int) floorf(fminf(v0->y, fminf(v1->y, v2->y)));
+    maxY = (int) ceilf(fmaxf(v0->y, fmaxf(v1->y, v2->y)));
+    minX = minX < st->scissor[0] ? st->scissor[0] : minX;
+    minY = minY < st->scissor[1] ? st->scissor[1] : minY;
+    maxX = maxX > st->scissor[2] ? st->scissor[2] : maxX;
+    maxY = maxY > st->scissor[3] ? st->scissor[3] : maxY;
+    minX = minX < 0 ? 0 : minX;
+    minY = minY < 0 ? 0 : minY;
+    maxX = maxX > W ? W : maxX;
+    maxY = maxY > H ? H : maxY;
+    dw[0][0] = (v1->y - v2->y) / area;
+    dw[0][1] = (v2->y - v0->y) / area;
+    dw[0][2] = -dw[0][0] - dw[0][1];
+    dw[1][0] = (v2->x - v1->x) / area;
+    dw[1][1] = (v0->x - v2->x) / area;
+    dw[1][2] = -dw[1][0] - dw[1][1];
+    for (y = minY; y < maxY; y++) {
+        for (x = minX; x < maxX; x++) {
+            float px = x + 0.5f, py = y + 0.5f;
+            float w0 = ((v1->x - px) * (v2->y - py) - (v2->x - px) * (v1->y - py)) / area;
+            float w1 = ((v2->x - px) * (v0->y - py) - (v0->x - px) * (v2->y - py)) / area;
+            float w2 = 1.0f - w0 - w1;
+            if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) {
+                continue;
+            }
+            // The depth test as raster_triangle's for a decal that writes no depth.
+            if (st->depthTest) {
+                if (sDepthBits) {
+                    float dd = w0 * v0->zd + w1 * v1->zd + w2 * v2->zd;
+                    if (st->decal == 1) {
+                        dd += 0.0002f * plat_camera_near() / 10.0f;
+                    }
+                    dd = dd < 0.0f ? 0.0f : (dd > 1.0f ? 1.0f : dd);
+                    if (-floorf(dd * sDepthScale) > sDepth[y * W + x]) {
+                        continue;
+                    }
+                } else {
+                    float z = w0 * v0->z + w1 * v1->z + w2 * v2->z;
+                    if (st->decal == 1) {
+                        z -= 0.0005f;
+                    }
+                    if (z > sDepth[y * W + x]) {
+                        continue;
+                    }
+                }
+            }
+            w2_pixel(d, rot, sun, sky, sunc, v0, v1, v2, w0, w1, w2, dw, &sColor[(y * W + x) * 4]);
+        }
+    }
+}
+
+int gfxb_gx_big_ok(int which) {
+    (void) which;
+    return 1;
+}
+
+void gfxb_gx_big_call(void *payload) {
+    (void) payload;
+}
+
+int gfxb_water2_ok(void) {
+    return 1;
+}
+
+void gfxb_draw_water2_call(void *payload) {
+    const GfxWater2Draw *d = (const GfxWater2Draw *) payload;
+    const GfxWater2Vertex *verts = (const GfxWater2Vertex *) (d + 1);
+    const unsigned short *idx = (const unsigned short *) (verts + d->numVerts);
+    const float *q = d->quat;
+    float rot[3][3], sun[3], sky[3], sunc[3];
+    GfxDrawState st = d->state;
+    int t, i, k, n;
+    if (getenv("DKR_NULL_RENDER") != NULL || d->state.textures[0] == NULL || d->state.textures[1] == NULL) {
+        return;
+    }
+    if (!sW2LutsMade) {
+        w2_lut_make(&sW2D0, gx_water2_d0);
+        w2_lut_make(&sW2Fr, gx_water2_fresnel);
+        sW2LutsMade = 1;
+    }
+    // The quaternion as a rotation matrix (x, y, z the vector part, w the real part).
+    rot[0][0] = 1 - 2 * (q[1] * q[1] + q[2] * q[2]);
+    rot[0][1] = 2 * (q[0] * q[1] - q[2] * q[3]);
+    rot[0][2] = 2 * (q[0] * q[2] + q[1] * q[3]);
+    rot[1][0] = 2 * (q[0] * q[1] + q[2] * q[3]);
+    rot[1][1] = 1 - 2 * (q[0] * q[0] + q[2] * q[2]);
+    rot[1][2] = 2 * (q[1] * q[2] - q[0] * q[3]);
+    rot[2][0] = 2 * (q[0] * q[2] - q[1] * q[3]);
+    rot[2][1] = 2 * (q[1] * q[2] + q[0] * q[3]);
+    rot[2][2] = 1 - 2 * (q[0] * q[0] + q[1] * q[1]);
+    for (k = 0; k < 3; k++) {
+        sun[k] = d->sun[k];
+        sunc[k] = ((d->sunRgb >> (8 * k)) & 0xFF) / 255.0f;
+        sky[k] = ((d->skyRgb >> (8 * k)) & 0xFF) / 255.0f;
+    }
+    if (sWide) {
+        st.scissor[0] = frame_x(d->state.scissor[0], 0);
+        st.scissor[2] = d->state.scissor[2] >= GFX_SCREEN_WIDTH - 1 ? W : frame_x(d->state.scissor[2], 0);
+    }
+    for (t = 0; t < d->numTriangles; t++) {
+        GfxWater2Vertex in[3], clipped[8];
+        W2Screen s[8];
+        n = 0;
+        for (i = 0; i < 3; i++) {
+            in[i] = verts[idx[t * 3 + i]];
+        }
+        // Cut at the near plane (z >= -w), every field linear in clip space.
+        for (i = 0; i < 3; i++) {
+            const GfxWater2Vertex *pa = &in[i], *pb = &in[(i + 1) % 3];
+            float da = pa->z + pa->w, db = pb->z + pb->w;
+            if (da >= 0.0f) {
+                clipped[n++] = *pa;
+            }
+            if ((da >= 0.0f) != (db >= 0.0f)) {
+                const float *fa = (const float *) pa, *fb = (const float *) pb;
+                float *fo = (float *) &clipped[n++], s0 = da / (da - db);
+                for (k = 0; k < (int) (sizeof(GfxWater2Vertex) / sizeof(float)); k++) {
+                    fo[k] = fa[k] + (fb[k] - fa[k]) * s0;
+                }
+            }
+        }
+        if (n < 3) {
+            continue;
+        }
+        for (i = 0; i < n; i++) {
+            const float *f = &clipped[i].u0;
+            float w = clipped[i].w < 1e-6f ? 1e-6f : clipped[i].w, invW = 1.0f / w;
+            s[i].x = (clipped[i].x * invW + 1.0f) * (W / 2.0f);
+            s[i].y = (1.0f - clipped[i].y * invW) * (H / 2.0f);
+            s[i].z = clipped[i].z * invW * 0.5f + 0.5f;
+            s[i].zd = s[i].z > 1.0f ? 0.0f : 1.0f - s[i].z;
+            s[i].invW = invW;
+            for (k = 0; k < 8; k++) {
+                s[i].attr[k] = f[k] * invW;
+            }
+        }
+        for (i = 1; i + 1 < n; i++) {
+            w2_triangle(d, &st, rot, sun, sky, sunc, &s[0], &s[i], &s[i + 1]);
+        }
+    }
 }
 
 /* DKR_WALK_VERTS is the 3DS backend's (gfx_c3d.c): here every draw is queued as before. */
@@ -1136,9 +1481,71 @@ void gfxb_model_mtx2_call(void *payload) {
     gfxb_model_mtx2((const float(*)[4]) payload);
 }
 
-int gfxb_model_mtx2_ok(void) {
-    return 1;
+/* DKR_HOST_MTX2_OFF=1 (host only): the two-matrix program as if a hang marker had left it off, so that the bench's
+ * "kit drew no karts" problem can be seen on the PC. */
+static int host_mtx2_off(void) {
+    static int off = -1;
+    if (off < 0) {
+        off = plat_switch("DKR_HOST_MTX2_OFF", 0) != 0;
+    }
+    return off;
 }
+
+int gfxb_model_mtx2_ok(void) {
+    return !host_mtx2_off();
+}
+
+const char *gfxb_mtx2_left_off(void) {
+    return host_mtx2_off() ? "kart_mtx2.txt (DKR_HOST_MTX2_OFF)" : NULL;
+}
+
+/* GPU freeze ladder 2: the shaders are the 3DS backend's; here only the two-matrix stand-in can be left off. */
+const char *gfxb_shader_left_off(int which) {
+    return which == GFX_SHADER_MTX2 ? gfxb_mtx2_left_off() : NULL;
+}
+
+/* P84 s7 #2: a kit kart's draws in one call (the 3DS backend keeps their command words); here, drawn one by one. */
+void gfxb_draw_kart(const GfxKartHead *head) {
+    const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+    int i;
+    if (head->hasMtx2) {
+        gfxb_model_mtx2(head->mtx2);
+    }
+    for (i = 0; i < head->numDraws; i++) {
+        gfxb_draw_meshes(&d[i].state, &d[i].params, &d[i].part, 1);
+    }
+}
+
+void gfxb_draw_kart_call(void *payload) {
+    gfxb_draw_kart((const GfxKartHead *) payload);
+}
+
+#ifndef GFX_SOFT_HEAP_BUFFERS
+/*
+ * GPU freeze ladder 2 on the PC (port_autorun.c ladder_race_problem): the 3DS backend counts its switches to each model
+ * program; this renderer has no programs, so it counts the draws the walk tagged for one, and a full switch with each
+ * while DKR_PROG_SWITCH is 3 or 4. That lets the ladder's proof be run on the host: the model programs' rows pass, and
+ * the rows whose shaders only the 3DS has (the sprite table's and the sprite geometry shader's) are reported as not
+ * tested.
+ * Host only: the 3DS's copy of this file (gfx_ref.c) draws the profiler's audited frames, which must not count as the
+ * shaders' own draws.
+ */
+static void host_ladder_count(int tag) {
+    static int sEpoch = -1, sSlim, sFull;
+    if (sEpoch != gPlatSwitchEpoch) {
+        sEpoch = gPlatSwitchEpoch;
+        sSlim = plat_switch("DKR_TRACK_SLIM", 0) != 0;
+        sFull = plat_switch("DKR_PROG_SWITCH", 1) >= 3;
+    }
+    if (tag == GFX_MODEL_PROG_TRACK && !sSlim) {
+        return;
+    }
+    gPlatCounters[tag == GFX_MODEL_PROG_TRACK   ? PLAT_COUNTER_PROG_SLIM
+                  : tag == GFX_MODEL_PROG_WAVES ? PLAT_COUNTER_PROG_WAVES
+                                                : PLAT_COUNTER_PROG_MTX2]++;
+    gPlatCounters[PLAT_COUNTER_PROG_FULL] += sFull;
+}
+#endif
 
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
                      const unsigned short *indices, int numTriangles) {
@@ -1148,6 +1555,11 @@ void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, co
     if (numVerts > GFX_MAX_BATCH_VERTICES) {
         numVerts = GFX_MAX_BATCH_VERTICES;
     }
+#ifndef GFX_SOFT_HEAP_BUFFERS
+    if (params->pad[1] != GFX_MODEL_PROG_ANY) {
+        host_ladder_count(params->pad[1]);
+    }
+#endif
     if (params->pad[1] == GFX_MODEL_PROG_MTX2) {
         second = *params;
         memcpy(second.mtx, sMtx2, sizeof(sMtx2));
@@ -1166,7 +1578,7 @@ void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, co
 typedef struct SoftMesh {
     GfxModelVertex *verts;
     unsigned short *indices;
-    int numVerts;
+    int numVerts, numIndices;
 } SoftMesh;
 
 void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices, int numIndices) {
@@ -1185,7 +1597,64 @@ void *gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned
     memcpy(m->verts, verts, numVerts * sizeof(GfxModelVertex));
     memcpy(m->indices, indices, numIndices * sizeof(unsigned short));
     m->numVerts = numVerts;
+    m->numIndices = numIndices;
     return m;
+}
+
+/* P77 kart kit (gfx_backend.h): the walk rewrites a mesh's vertices in place. Draws here are made when their record
+ * runs, so a frame's fence is done as soon as it is run. */
+static volatile unsigned int sKitDone;
+
+GfxModelVertex *gfxb_mesh_vertices(void *mesh) {
+    return ((SoftMesh *) mesh)->verts;
+}
+
+void gfxb_mesh_written(void *mesh, int first, int count) {
+    (void) mesh;
+    (void) first;
+    (void) count;
+}
+
+void gfxb_kit_fence_call(void *payload) {
+    unsigned int w;
+    memcpy(&w, payload, sizeof(w));
+    __sync_synchronize(); // (the draws before it, made on this thread)
+    if (w > sKitDone) {
+        sKitDone = w;
+    }
+}
+
+void gfxb_kit_flush(void) {
+}
+
+/* P86: a kart page's texels. DKR_HOST_PAGE_NOMEM=1 (host only): none to be had, as on the Old 3DS in Bench 33 run
+ * 108, so that the bench's "kart page drew no karts" problem can be seen on the PC. */
+void *gfxb_scratch_alloc(unsigned int bytes) {
+    static int none = -1;
+    if (none < 0) {
+        none = plat_switch("DKR_HOST_PAGE_NOMEM", 0) != 0;
+    }
+    return none ? NULL : malloc(bytes);
+}
+
+void gfxb_scratch_free(void *memory) {
+    free(memory);
+}
+
+unsigned int gfxb_kit_done(void) {
+    unsigned int done = sKitDone;
+    __sync_synchronize();
+    return done;
+}
+
+/* The backend recorder's view of a mesh (backend_record.c, which re-records a mesh rewritten in place). */
+void gfx_soft_mesh_data(void *mesh, const GfxModelVertex **verts, int *numVerts, const unsigned short **indices,
+                        int *numIndices) {
+    const SoftMesh *m = mesh;
+    *verts = m->verts;
+    *numVerts = m->numVerts;
+    *indices = m->indices;
+    *numIndices = m->numIndices;
 }
 
 void gfxb_mesh_free(void *mesh) {
