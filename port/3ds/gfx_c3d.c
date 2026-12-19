@@ -5789,7 +5789,7 @@ unsigned int gfxb_texture_room_kb(void) {
 
 void gfxb_start_frame(void) {
     FrameSlot *slot;
-    int rawEarly;
+    int rawEarly, awayStop;
     mtx2_memo_frame(); // P84 B
     sTextureRoomKb = (unsigned int) (linearSpaceFree() / 1024);
     sFpOn = gGfxbFramePartsOn && plat_switch("DKR_FRAME_PARTS", 1) != 0;
@@ -5807,6 +5807,12 @@ void gfxb_start_frame(void) {
     plat_vfp_frame("renderer backend"); // P60 A2: logs the VFP mode once; DKR_VFP_RUNFAST
     // DKR_HOME_SAFE (plat_3ds.c): the HOME menu or sleep waited out before anything here touches the GPU (a pending
     // capture, a screen mode change). Work already handed to the GPU is finished by citro3d's own HOME hook.
+    // DKR_HOME_QUEUE (A3, proposals/3ds-code-review-0.4.md; default 1 both consoles, 0 = builds 16-18): that hook also
+    // stops citro3d's GPU queue, and nothing starts it before this frame's end. An overlapped frame then queued
+    // promote_textures' copies (up to 16) that never ran: C3D_FrameBegin at the frame's end cleared them, and the
+    // textures' old memory was freed (wrong texels until reloaded). So the frame after a stop is not overlapped: it
+    // begins (and its copies wait for C3D_FrameEnd's start of the queue) as every frame used to.
+    awayStop = plat_3ds_away_requested();
     plat_3ds_away_point();
     // No vblank throttling here: the emulated VI already paces the game.
     capture_pending_frame(); // Outside a frame, so the copy waits for the GPU to finish the previous one.
@@ -5817,7 +5823,8 @@ void gfxb_start_frame(void) {
     // has drawn it, before the next is built: those wait for the GPU first, as every frame used to.
     // A suspend or exit asked for while the renderer was idle (the HOME hook stops waiting after 2 s) is taken here,
     // before anything is handed to the GPU: an overlapped frame would otherwise only park after drawing.
-    sOverlap = overlap_setting() && sFrameStarted < 0 && !sSnapshotPending && !plat_3ds_renderer_should_park();
+    sOverlap = overlap_setting() && sFrameStarted < 0 && !sSnapshotPending && !plat_3ds_renderer_should_park() &&
+               !(awayStop && plat_switch("DKR_HOME_QUEUE", 1) != 0);
     if (!sOverlap) {
         wait_for_gpu(1);
         // The application is closing or suspended: stop here, with the GPU idle and no frame being built.

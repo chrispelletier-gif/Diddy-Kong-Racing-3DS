@@ -1211,7 +1211,14 @@ def check_home(head, rec, out_dir):
             "staged, HOME after copy 20": dict(base, DKR_LOAD_VRAM_STAGE="1", REPLAY_AWAY_AT_COPY="20"),
             "one by one, HOME after copy 5": {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "0",
                                               "DKR_LOAD_VRAM_EARLY": "0", "REPLAY_AWAY_AT_COPY": "5"},
-            "broken (DKR_HOME_SAFE=0), HOME after copy 40": dict(base, REPLAY_AWAY_AT_COPY="40", DKR_HOME_SAFE="0")}
+            "broken (DKR_HOME_SAFE=0), HOME after copy 40": dict(base, REPLAY_AWAY_AT_COPY="40", DKR_HOME_SAFE="0"),
+            # A3 (DKR_HOME_QUEUE): HOME while textures still move to VRAM frame by frame (promote_textures): the frame
+            # after the stop must not queue copies the stopped GPU queue then drops.
+            "moves, HOME at a frame's top": {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "0",
+                                             "DKR_LOAD_VRAM_EARLY": "0", "REPLAY_AWAY_AT_PROMOTE": "3"},
+            "broken (DKR_HOME_QUEUE=0), moves, HOME at a frame's top": {
+                "REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "0", "DKR_LOAD_VRAM_EARLY": "0",
+                "REPLAY_AWAY_AT_PROMOTE": "3", "DKR_HOME_QUEUE": "0"}}
     res = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         jobs = {name: pool.submit(replay, head, rec, env) for name, env in runs.items()}
@@ -1221,9 +1228,9 @@ def check_home(head, rec, out_dir):
             except RuntimeError as e:
                 lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
                 return False, lines
-    lines.append("| run | GPU copies | renderer stopped | copies let through before it stopped | textures copied | "
-                 "compared | differ | verdict |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append("| run | GPU copies | renderer stopped | copies let through before it stopped | copies the GPU queue "
+                 "dropped | textures copied | compared | differ | verdict |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
     ok = True
     plain = int(res["batched, no HOME"].get("lv_copies", 0))
     for name in runs:
@@ -1231,20 +1238,28 @@ def check_home(head, rec, out_dir):
         asked = "home_wrong" in r
         wrong = int(r.get("home_wrong", 0))
         broken = name.startswith("broken")
+        dropped = int(r.get("home_dropped", 0))
         if not asked:
             verdict = "no HOME asked"
+        elif "DKR_HOME_QUEUE" in name:
+            verdict = "reported (as it must)" if dropped else "**NOT reported: the check is blind**"
+            ok = ok and dropped > 0
+        elif "frame's top" in name:
+            verdict = "right" if not dropped and r.get("home_stopped", 0) else "**WRONG**"
+            ok = ok and dropped == 0 and int(r.get("home_stopped", 0)) == 1
         elif broken:
             verdict = "reported (as it must)" if wrong else "**NOT reported: the check is blind**"
             ok = ok and wrong == 1
         else:
-            verdict = "right" if not wrong else "**WRONG**"
-            ok = ok and wrong == 0 and int(r.get("home_copies", 0)) >= int(r.get("home_asked_after_copy", 1))
+            verdict = "right" if not wrong and not dropped else "**WRONG**"
+            ok = ok and wrong == 0 and dropped == 0 and \
+                int(r.get("home_copies", 0)) >= int(r.get("home_asked_after_copy", 1))
         if asked and not broken and name.startswith(("batched", "staged")):
             ok = ok and int(r.get("lv_copies", 0)) == plain and int(r.get("lv_wrong", 0)) == 0
-        lines.append("| %s | %d | %s | %d | %d | %d | %d | %s |" % (
+        lines.append("| %s | %d | %s | %d | %d | %d | %d | %d | %s |" % (
             name, r.get("home_copies", 0), ("yes" if r.get("home_stopped", 0) else "no") if asked else "-",
-            r.get("home_jobs_before_stop", 0), r.get("lv_copies", 0), r.get("lv_checked", 0), r.get("lv_wrong", 0),
-            verdict))
+            r.get("home_jobs_before_stop", 0), r.get("home_dropped", 0), r.get("lv_copies", 0),
+            r.get("lv_checked", 0), r.get("lv_wrong", 0), verdict))
     lines.append("")
     if plain == 0:
         lines.append("**No texture was copied to VRAM in a batch: the record has no loads to ask the HOME menu in.**")
@@ -1252,7 +1267,9 @@ def check_home(head, rec, out_dir):
     if ok:
         lines.append("Asked in the middle of a load's copies, the renderer stopped before handing the GPU another copy "
                      "every time, and the load then copied the same %d textures (compared after a stop: 0 differ). "
-                     "Broken on purpose (DKR_HOME_SAFE=0) reported the copies let through." % plain)
+                     "Broken on purpose (DKR_HOME_SAFE=0) reported the copies let through. Asked at a frame's top while "
+                     "textures still moved to VRAM, the GPU queue dropped no copy; broken on purpose "
+                     "(DKR_HOME_QUEUE=0) reported the copies it dropped." % plain)
     return ok, lines
 
 

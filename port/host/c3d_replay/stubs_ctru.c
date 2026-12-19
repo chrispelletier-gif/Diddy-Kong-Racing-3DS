@@ -214,8 +214,27 @@ Result GX_DisplayTransfer(u32 *inadr, u32 indim, u32 *outadr, u32 outdim, u32 fl
     replay_gx_job("transfer", osConvertVirtToPhys(inadr), indim, osConvertVirtToPhys(outadr), outdim, flags, 0, 0, 0);
     return 0;
 }
+/*
+ * The GPU queue's state, as libctru's gxqueue.c keeps it (A3, DKR_HOME_QUEUE): a job added while the queue is stopped
+ * (gxCmdQueueStop: citro3d's C3D_FrameBegin, and its HOME hook) waits for the next gxCmdQueueRun (C3D_FrameEnd); a
+ * gxCmdQueueClear before that drops it. The replay still makes each copy at once (later frames read the same texels);
+ * the texture copies dropped are counted (replay_queue_dropped, the "home" check).
+ */
+static int sQueueActive;
+static unsigned int sQueueWaitingCopies, sQueueDroppedCopies;
+unsigned int replay_queue_dropped(void) {
+    return sQueueDroppedCopies;
+}
+void replay_queue_suspend(void) { // citro3d's HOME hook: C3Di_WaitAndClearQueue(-1)
+    gxCmdQueueStop(NULL);
+    gxCmdQueueClear(NULL);
+}
+
 Result GX_TextureCopy(u32 *inadr, u32 indim, u32 *outadr, u32 outdim, u32 size, u32 flags) {
     replay_away_job(1);
+    if (!sQueueActive) {
+        sQueueWaitingCopies++;
+    }
     // Textures moved to VRAM (promote_textures): the copy is made, so later frames read the same texels.
     void *out = outadr;
     if (inadr != NULL && out != NULL && size > 0) {
@@ -229,11 +248,16 @@ void GX_BindQueue(gxCmdQueue_s *queue) {
 }
 void gxCmdQueueRun(gxCmdQueue_s *queue) {
     (void) queue;
+    sQueueActive = 1;
+    sQueueWaitingCopies = 0; // Started: they run
 }
 void gxCmdQueueStop(gxCmdQueue_s *queue) {
     (void) queue;
+    sQueueActive = 0;
 }
 void gxCmdQueueClear(gxCmdQueue_s *queue) {
+    sQueueDroppedCopies += sQueueWaitingCopies;
+    sQueueWaitingCopies = 0;
     if (queue != NULL) {
         queue->numEntries = 0;
         queue->curEntry = 0;

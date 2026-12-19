@@ -222,6 +222,21 @@ static int sFrameCopies;
 
 /* gfx_c3d.c promote_textures: copies queued in the frame being drawn (which may end before the renderer stops). */
 void replay_frame_copies(int on) {
+    // REPLAY_AWAY_AT_PROMOTE=n (A3, DKR_HOME_QUEUE): the HOME menu asked during the n-th frame that moves textures to
+    // VRAM (promote_textures), so the renderer stops at a frame's top with more moves to come.
+    static int sAt = -2, sPromotes;
+    if (sAt == -2) {
+        const char *env = getenv("REPLAY_AWAY_AT_PROMOTE");
+        sAt = env != NULL ? atoi(env) : -1;
+    }
+    away_read();
+    if (on && sAt > 0 && ++sPromotes == sAt && !sAwayStopped) {
+        sAwayOn = 1;
+        if (sAwayAt <= 0) {
+            sAwayAt = 1; // (The report line is printed)
+            sAwayCopies = 1;
+        }
+    }
     sFrameCopies = on;
 }
 
@@ -245,8 +260,11 @@ int plat_3ds_home_safe(void) {
 int plat_3ds_away_requested(void) {
     return sAwayOn && plat_3ds_home_safe();
 }
+void replay_queue_suspend(void);
+unsigned int replay_queue_dropped(void);
 void plat_3ds_away_point(void) {
     if (plat_3ds_away_requested()) {
+        replay_queue_suspend(); // citro3d's HOME hook stops the GPU queue (and clears what never started)
         sAwayOn = 0; // Back from the HOME menu at once
         sAwayStopped = 1;
     }
@@ -260,6 +278,7 @@ void replay_away_line(void) {
     if (sAwayAt <= 0) {
         return;
     }
+    printf("home_dropped %u ", replay_queue_dropped());
     printf("home_asked_after_copy %d home_copies %u home_stopped %d home_jobs_before_stop %u home_wrong %d ", sAwayAt,
            sAwayCopies, sAwayStopped, sAwayJobsBefore,
            sAwayCopies >= (unsigned int) sAwayAt && (!sAwayStopped || sAwayJobsBefore > 0));
