@@ -1,6 +1,7 @@
 /* Host stand-in for libctru, just what dim_3ds.c uses (port/tools/dim_session_test.c counts gsp::Lcd sessions). */
 #ifndef DIM_SESSION_STUB_3DS_H
 #define DIM_SESSION_STUB_3DS_H
+#include <stdbool.h>
 #include <stdint.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -13,6 +14,7 @@ enum { GSPLCD_SCREEN_TOP = 1, GSPLCD_SCREEN_BOTTOM = 2 };
 void LightLock_Lock(LightLock *lock);
 void LightLock_Unlock(LightLock *lock);
 u64 svcGetSystemTick(void);
+void srvSetBlockingPolicy(bool nonBlocking);
 Result gspLcdInit(void);
 void gspLcdExit(void);
 Result GSPLCD_GetBrightness(u32 screen, u32 *brightness);

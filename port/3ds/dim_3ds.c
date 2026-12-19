@@ -24,25 +24,60 @@ enum { DIM_OFF, DIM_BOTTOM, DIM_BOTH, DIM_NO_BOTTOM, DIM_MODES };
 
 static LightLock sLock = 1;
 static int sReady;         /* gsp::Lcd can be opened */
-static int sKeepOpen;      /* DKR_DIM_SESSION 0: the session held from start-up to exit, as builds 11-17 */
 static int sOpen;          /* gsp::Lcd open now */
 
 /*
- * DKR_DIM_SESSION (default 1, both consoles; 0 = builds 11-17): gsp::Lcd is opened for each change and closed straight
- * after, never held. Builds 11-17 kept the session open from start-up, and the HOME menu froze both consoles from then
- * on (#740, #747, #753: every step of ours on the way had returned). The system uses gsp::Lcd itself on the way to
- * the HOME menu (and to dim the screens after a while without input); with an application holding a session it
- * blocks, and the whole console hangs with no input, HOME included (the same hang, and the same fix, in 3DSync 0.9.1:
- * github.com/vllni/3DSync/pull/81). 0.3 never opened gsp::Lcd. Lock held for both.
+ * DKR_DIM_SESSION (default 2, both consoles; 0 = builds 11-17, 1 = 750100a1): gsp::Lcd is opened for each change and
+ * closed straight after, never held. Builds 11-17 kept the session open from start-up, and the HOME menu froze both
+ * consoles from then on (#740, #747, #753: every step of ours on the way had returned). The system uses gsp::Lcd itself
+ * on the way to the HOME menu; while its port is busy, srvGetServiceHandle waits for room in it by default (libctru
+ * srv.c, the blocking policy; Rosalina's own threads take the same care, MyThread.c). 0.3 never opened gsp::Lcd.
+ * 2 also: after start-up the open is non-blocking (srvSetBlockingPolicy around gspLcdInit), a failed open is tried
+ * again later with a growing wait (logged once a streak), and it is never opened inside an APT hook (the change waits
+ * for the main loop's next tick). proposals/3ds-code-review-0.4.md H1. Lock held for all of these.
  */
-static int lcd_open(void) {
-    if (!sOpen) {
-        sOpen = R_SUCCEEDED(gspLcdInit());
+static int sSessionMode = 2;
+static int sInHook;            /* dim_3ds_away from an APT hook: no open there */
+static int sPending;           /* a change waits for an open */
+static u64 sRetryAtMs, sRetryWaitMs;
+static int sFailLogged;
+static u64 dim_now_ms(void) {
+    return svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000);
+}
+static int lcd_open(int startUp) {
+    Result r;
+    if (sOpen) {
+        return 1;
+    }
+    if (sSessionMode >= 2 && !startUp) {
+        if (sInHook || dim_now_ms() < sRetryAtMs) {
+            sPending = 1;
+            return 0;
+        }
+        srvSetBlockingPolicy(true);
+        r = gspLcdInit();
+        srvSetBlockingPolicy(false);
+    } else {
+        r = gspLcdInit();
+    }
+    sOpen = R_SUCCEEDED(r);
+    if (sOpen) {
+        sPending = 0;
+        sRetryWaitMs = 0;
+        sFailLogged = 0;
+    } else if (!startUp) {
+        sPending = 1;
+        sRetryWaitMs = sRetryWaitMs == 0 ? 100 : (sRetryWaitMs * 2 > 5000 ? 5000 : sRetryWaitMs * 2);
+        sRetryAtMs = dim_now_ms() + sRetryWaitMs;
+        if (!sFailLogged) {
+            sFailLogged = 1;
+            plat_log("dim: gsp::Lcd busy (0x%08lX): tried again later", (unsigned long) r);
+        }
     }
     return sOpen;
 }
 static void lcd_close(void) {
-    if (sOpen && !sKeepOpen) {
+    if (sOpen && sSessionMode != 0) {
         gspLcdExit();
         sOpen = 0;
     }
@@ -73,11 +108,11 @@ static void apply(void) {
     bottomDim = !sAway && (sMode == DIM_BOTTOM || sMode == DIM_BOTH);
     bottomOff = !sAway && sMode == DIM_NO_BOTTOM && sRacing && now_ms() >= sWakeUntilMs;
     if ((topDim == sTopDim || !sCanRestore) && (bottomDim == sBottomDim || !sCanRestore) && bottomOff == sBottomOff) {
+        sPending = 0;
         return; // Nothing to change: gsp::Lcd isn't opened
     }
-    if (!lcd_open()) {
-        plat_log("dim: gsp::Lcd could not be opened");
-        return;
+    if (!lcd_open(0)) {
+        return; // (Tried again by the main loop's tick: sPending)
     }
     if (topDim != sTopDim && sCanRestore) {
         Result r = topDim ? GSPLCD_SetBrightness(GSPLCD_SCREEN_TOP, DIM_LEVEL)
@@ -106,8 +141,8 @@ void dim_3ds_init(void) {
         return; /* DKR_DIM 0: no row, and the backlights are never touched (sReady stays 0) */
     }
     LightLock_Lock(&sLock);
-    sKeepOpen = plat_switch("DKR_DIM_SESSION", 1) == 0;
-    sReady = lcd_open();
+    sSessionMode = plat_switch("DKR_DIM_SESSION", 2);
+    sReady = lcd_open(1);
     if (sReady && R_SUCCEEDED(GSPLCD_GetBrightness(GSPLCD_SCREEN_TOP, &top)) &&
         R_SUCCEEDED(GSPLCD_GetBrightness(GSPLCD_SCREEN_BOTTOM, &bottom)) && top >= 0x10 && bottom >= 0x10) {
         sSaved[0] = top;
@@ -122,7 +157,8 @@ void dim_3ds_init(void) {
     }
     plat_log("dim: lcd %s, brightness %s (top 0x%02lX bottom 0x%02lX), mode %d, session %s", sReady ? "ok" : "failed",
              sCanRestore ? "read" : "not readable", (unsigned long) top, (unsigned long) bottom, sMode,
-             sKeepOpen ? "held (DKR_DIM_SESSION 0)" : "opened per change");
+             sSessionMode == 0 ? "held (DKR_DIM_SESSION 0)" : sSessionMode == 1 ? "opened per change"
+                                                                   : "opened per change, without blocking");
     apply();
     LightLock_Unlock(&sLock);
 }
@@ -185,6 +221,12 @@ void dim_3ds_touch(void) {
 
 /* The main loop, every 16 ms: the light goes off again once the tap's time is up. */
 void dim_3ds_tick(void) {
+    if (sPending && dim_now_ms() >= sRetryAtMs) { // DKR_DIM_SESSION 2: a change that couldn't open gsp::Lcd
+        LightLock_Lock(&sLock);
+        apply();
+        LightLock_Unlock(&sLock);
+        return;
+    }
     if (sMode != DIM_NO_BOTTOM || !sRacing || sBottomOff || sWakeUntilMs == 0 || now_ms() < sWakeUntilMs) {
         return;
     }
@@ -196,11 +238,13 @@ void dim_3ds_tick(void) {
 /* away 1: the HOME menu, sleep or exit (the player's brightness back, the light on); 0: back in the game. */
 void dim_3ds_away(int away) {
     LightLock_Lock(&sLock);
+    sInHook = 1; // (Called from the APT hooks only)
     sAway = away;
     if (!away) {
         // Waking up turns the backlights on at the system's levels whatever we had set.
         sTopDim = sBottomDim = sBottomOff = 0;
     }
     apply();
+    sInHook = 0;
     LightLock_Unlock(&sLock);
 }
