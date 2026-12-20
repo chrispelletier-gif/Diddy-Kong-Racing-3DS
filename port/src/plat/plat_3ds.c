@@ -389,12 +389,34 @@ void plat_3ds_away_point(void) {
  * thread (the DSP's sleep), never both at once (APT waits for each).
  */
 static volatile int sHomeTraceBegun;
+/*
+ * DKR_HOME_TRACE_BACK (default 1, both consoles; 0 = build 18): each trace line is an open, append and close on the SD
+ * card, 80-170 ms apart on an Old 3DS (#747, #753), and the way back ran four of them inside libctru's resume (the DSP's
+ * wake and the restore hooks) before the game got its screens again. With 1, the lines of the way back go to log.txt
+ * only; the file still ends with the way there, whose last line says the way back had begun, so a freeze there still
+ * says where. The way there, where every freeze so far happened, is unchanged.
+ */
+static volatile int sHomeTraceBack;
+void plat_3ds_home_trace_back(void) {
+    sHomeTraceBack = 1;
+}
+
 void plat_3ds_home_trace(const char *what) {
     FILE *file;
+    static int sBackOn = -1;
     if (!plat_3ds_home_safe()) {
         return;
     }
     plat_log("home menu: %s", what);
+    if (!sHomeTraceBegun) {
+        sHomeTraceBack = 0; // A new way to the HOME menu or sleep
+    }
+    if (sBackOn < 0) {
+        sBackOn = plat_switch("DKR_HOME_TRACE_BACK", 1) != 0;
+    }
+    if (sHomeTraceBack && sBackOn && sHomeTraceBegun) {
+        return;
+    }
     file = fopen("sdmc:/3ds/dkr/home_trace.txt", sHomeTraceBegun ? "a" : "w");
     sHomeTraceBegun = 1;
     if (file != NULL) {

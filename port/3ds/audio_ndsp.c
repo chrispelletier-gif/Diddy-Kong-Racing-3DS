@@ -168,6 +168,9 @@ static void dsp_trace_hook(DSP_HookType hook) {
         plat_3ds_home_trace(line);
         return;
     }
+    if (hook != DSPHOOK_ONSLEEP) {
+        plat_3ds_home_trace_back(); // The DSP's wake (or cancelled sleep) is the first step of the way back
+    }
     plat_3ds_home_trace(hook == DSPHOOK_ONSLEEP    ? "screens handed over; the DSP goes to sleep next (libctru's ndsp)"
                         : hook == DSPHOOK_ONWAKEUP ? "the DSP wakes next (libctru's ndsp)"
                                                    : "the DSP's sleep cancelled");
@@ -184,6 +187,7 @@ static void dsp_after_hook(DSP_HookType hook) {
                             "the HOME menu next (the next line is the way back)");
     } else {
         sDspAsleep = 0;
+        plat_3ds_home_trace_back();
         plat_audio_home_release(2);
         if (sAwayBack) {
             home_inline_end(0); // The game came back first: the helper again now

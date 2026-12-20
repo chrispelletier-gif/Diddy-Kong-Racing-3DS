@@ -93,6 +93,7 @@ static void apt_hook(APT_HookType hook, void *param) {
                 plat_3ds_pause_renderer(0);
             }
             dim_3ds_away(0);
+            plat_3ds_home_trace_back();
             plat_3ds_home_trace(hook == APTHOOK_ONWAKEUP ? "(sleep) back, citro3d's restore next"
                                                          : "back, citro3d's restore next");
             break;
@@ -119,6 +120,7 @@ static void apt_hook_last(APT_HookType hook, void *param) {
             plat_3ds_home_trace("citro3d's GPU queue is idle: the GPU and screens go to the HOME menu");
             break;
         case APTHOOK_ONRESTORE:
+            plat_3ds_home_trace_back();
             plat_3ds_home_trace("citro3d's state restored; sound next, then the renderer");
             break;
         default:
