@@ -1642,6 +1642,9 @@ static COLD NOINLINE void decode_late_frame(void) {
             continue;
         }
         if (!e->used || e->gen != d->gen || e->hash != d->hash || e->tex.pixels == NULL) {
+            if (d->broken) {
+                sDLateBroke = 0; // K6: the break was never compared: the next noted entry breaks
+            }
             sDLate[i] = sDLate[--sDLateCount]; // Freed, retired or replaced: nothing to compare
             continue;
         }

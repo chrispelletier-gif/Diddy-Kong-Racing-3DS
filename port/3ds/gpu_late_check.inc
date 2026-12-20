@@ -35,6 +35,7 @@ typedef struct LateTex {
     int due;     // The frame whose start queues the next read
     s8 slot;     // The frame slot the queued read waits for, or -1
     u8 reads;    // Reads compared so far
+    u8 broken;   // DKR_TEX_LATE_CHECK=2: this read is the K6 break
 } LateTex;
 
 static LateTex sLate[LATE_MAX];
@@ -46,6 +47,9 @@ static u32 sLateUploads, sLateChecked, sLateWrong, sLateLogged, sLateBroken, sLa
 extern volatile int gPortTexLateRun;
 
 static void late_remove(int i) {
+    if (sLate[i].broken) {
+        sLateBroken = 0; // K6: the break was never compared (its texture freed or uploaded again): the next read breaks
+    }
     linearFree(sLate[i].copy);
     sLate[i] = sLate[--sLateCount];
 }
@@ -82,6 +86,7 @@ static void late_note_upload(GfxTexture *tex, C3DTexture *t) {
     sLate[sLateCount].upFrame = sFrameCount;
     sLate[sLateCount].due = sFrameCount + LATE_FIRST;
     sLate[sLateCount].slot = -1;
+    sLate[sLateCount].broken = 0;
     sLate[sLateCount].reads = 0;
     sLateCount++;
 }
@@ -125,7 +130,8 @@ static void late_frame_start(void) {
         }
         gpu_flush(l->copy, l->bytes); // No dirty line written back over the copy later
         if (sLateMode == 2 && !sLateBroken) {
-            sLateBroken = 1; // K6: this read never copied, its buffer a pattern
+            sLateBroken = 1; // K6: this read never copied, its buffer a pattern (re-armed if it is never compared)
+            l->broken = 1;
             memset(l->copy, 0xEF, l->bytes);
             gpu_flush(l->copy, l->bytes);
         } else {
@@ -185,6 +191,7 @@ static void late_slot_drawn(int slot) {
         linearFree(l->copy);
         l->copy = NULL;
         l->slot = -1;
+        l->broken = 0; // (Compared: its second read is a real one)
         if (++l->reads >= 2) {
             sLate[i] = sLate[--sLateCount];
         } else {
