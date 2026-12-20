@@ -1120,6 +1120,69 @@ int plat_log_recent(char *out, int size) {
     return strlen(out);
 }
 
+#if PLAT_DEBUG_TOOLS
+#include "log_tail.h"
+extern volatile unsigned int gPortRaceFrames;
+static LogTailGate sTailGate;
+static int sTailBusy;
+
+/*
+ * DKR_LOG_TAIL (debug builds; default 1, 0 = none): the last LOG_TAIL_LINES log lines in log_tail.txt, for the next
+ * start's "did not exit normally" report. log.txt stops after the start-up lines, and a freeze the watchdog can't see
+ * leaves no hang log (#756 had neither). Written only when lines were logged since the last write, and never in a race
+ * on a timer: from the watchdog once a second only while no race frame ran (menus, loads, results, pause, the HOME
+ * menu; log_tail.h), on a stall, and on the way to the HOME menu or sleep. Each write's time is logged on the first
+ * write and on each new worst. A second caller while one writes leaves it to that one.
+ */
+void plat_3ds_log_tail_write(const char *why) {
+    static char sTail[16 * 1024];
+    static int sOn = -1;
+    static unsigned int sWorstUs;
+    unsigned int total, us;
+    int length, start;
+    u64 began;
+    FILE *file;
+    if (sOn < 0) {
+        sOn = plat_switch("DKR_LOG_TAIL", 1) != 0;
+    }
+    if (!sOn || __atomic_exchange_n(&sTailBusy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    total = plat_log_total();
+    if (log_tail_changed(&sTailGate, total)) {
+        began = svcGetSystemTick();
+        length = plat_log_recent(sTail, sizeof(sTail));
+        start = log_tail_start(sTail, length, LOG_TAIL_LINES);
+        file = fopen("sdmc:/3ds/dkr/log_tail.txt", "w");
+        if (file != NULL) {
+            fwrite(sTail + start, 1, length - start, file);
+            fclose(file);
+        }
+        us = (unsigned int) ((svcGetSystemTick() - began) / (SYSCLOCK_ARM11 / 1000000));
+        sTailGate.written = total;
+        if (us > sWorstUs) {
+            sWorstUs = us;
+            plat_log("log tail: %d lines written in %u us (%s%s)", LOG_TAIL_LINES, us, why,
+                     file != NULL ? "" : ", could not open the file");
+            // That line is not a change worth another write on its own.
+            sTailGate.written = plat_log_total();
+        }
+    }
+    __atomic_store_n(&sTailBusy, 0, __ATOMIC_RELEASE);
+}
+
+/* The watchdog's once-a-second look (log_tail.h: only while no race frame ran since the last look). */
+static void log_tail_tick(void) {
+    if (log_tail_idle_due(&sTailGate, plat_log_total(), gPortRaceFrames)) {
+        plat_3ds_log_tail_write("menu or load");
+    }
+}
+#else
+void plat_3ds_log_tail_write(const char *why) {
+    (void) why;
+}
+#endif
+
 
 /*
  * Log lines past the start-up ones (a snapshot's file with a line for every draw, or log.txt once "debug" exists)
@@ -2262,6 +2325,7 @@ static void check_for_hang(int framesDrawn, int *stalledSeconds, int *written, u
     if (++*stalledSeconds == 3) {
         log_stall_state(*stalledSeconds, idlePct, renderIdlePct);
         save_recording();
+        plat_3ds_log_tail_write("stall");
     }
     if (*stalledSeconds == 20) {
         snprintf(text, sizeof(text), "renderer stuck while %s (gfx %u/%u, vi %u)\n",
@@ -2275,6 +2339,7 @@ static void check_for_hang(int framesDrawn, int *stalledSeconds, int *written, u
         }
         plat_save_file(logPath, sRecent, plat_log_recent(sRecent, sizeof(sRecent)));
         save_recording();
+        plat_3ds_log_tail_write("stall");
     }
 }
 
@@ -2330,6 +2395,9 @@ static void watchdog(void *arg) {
         svcSleepThread(1000000000LL);
         seconds++;
         home_watch();
+#if PLAT_DEBUG_TOOLS
+        log_tail_tick();
+#endif
         for (i = 0; i < PLAT_COUNTER_COUNT; i++) {
             now[i] = gPlatCounters[i];
         }

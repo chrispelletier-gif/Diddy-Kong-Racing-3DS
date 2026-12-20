@@ -863,12 +863,17 @@ static int boot_last_run(int lastUnended) {
         add_file(&report, "last_gpu_hang_cmd.bin");
         add_file(&report, "last_send_trace.txt");
         add_file(&report, "last_home_trace.txt");
+        add_file(&report, "last_log_tail.txt");
         add_file(&report, "send_errors.txt");
         {
             // The log file stops after the start-up lines, so its end is in the body too. After a hang, the
             // watchdog saved the latest lines, which are the ones that matter.
             unsigned int logSize;
             char *log = plat_load_file(DATA_DIR "/last_hang_log.txt", &logSize);
+            if (log == NULL) {
+                // DKR_LOG_TAIL (debug builds): the last lines before it stopped, when log.txt stopped long before.
+                log = plat_load_file(DATA_DIR "/last_log_tail.txt", &logSize);
+            }
             if (log == NULL) {
                 log = plat_load_file(DATA_DIR "/last_log.txt", &logSize);
             }
@@ -1002,7 +1007,9 @@ int bugreport_boot(void) {
         move_file(DATA_DIR "/hang_rec.bin", DATA_DIR "/last_hang_rec.bin");
         move_file(DATA_DIR "/send_trace.txt", DATA_DIR "/last_send_trace.txt");
         move_file(DATA_DIR "/home_trace.txt", DATA_DIR "/last_home_trace.txt");
+        move_file(DATA_DIR "/log_tail.txt", DATA_DIR "/last_log_tail.txt");
     } else {
+        remove(DATA_DIR "/last_log_tail.txt");
         remove(DATA_DIR "/last_send_trace.txt");
         remove(DATA_DIR "/last_home_trace.txt");
         remove(DATA_DIR "/crash.txt");

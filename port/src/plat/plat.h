@@ -301,6 +301,8 @@ int plat_3ds_away_requested(void);
 void plat_3ds_away_point(void);
 void plat_3ds_home_trace(const char *what);
 void plat_3ds_home_trace_back(void); /* DKR_HOME_TRACE_BACK: the way back from HOME has begun */
+/* DKR_LOG_TAIL: the last log lines to log_tail.txt, if any were logged since the last write (debug builds). */
+void plat_3ds_log_tail_write(const char *why);
 void plat_3ds_home_trace_end(void);
 /* Holds the game (as the HOME menu does) while a network transfer runs, on an Old 3DS (DKR_NET_HOLD). Counted.
  * Returns nonzero if this call holds (or still holds) the game. */

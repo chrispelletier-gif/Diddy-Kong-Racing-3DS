@@ -885,6 +885,10 @@ static s32 menu_companion(RaceHud *hud) {
     return FALSE;
 }
 
+/* Game frames in which one player drives (a race, a challenge, the hub), not paused or finished. DKR_LOG_TAIL
+ * (plat_3ds.c) writes nothing on a timer while it moves. */
+volatile unsigned int gPortRaceFrames;
+
 /* Once a game frame (src/thread3_main.c), with the number of retraces it took. */
 void port_race_hud_frame(s32 updateRate) {
     static const RaceHud sEmpty;
@@ -897,6 +901,9 @@ void port_race_hud_frame(s32 updateRate) {
     s32 count, i, j, checkpoints, mode = hud_mode(player);
     s32 order[RACE_HUD_RACERS];
 
+    if (mode >= 0 && !is_game_paused() && !player->racer->raceFinished) {
+        gPortRaceFrames++;
+    }
     if (mode < 0 && port_race_hud_setting() != RACE_HUD_TOP && menu_companion(&hud)) {
         sActive = FALSE;
         sMenuShown = TRUE;
