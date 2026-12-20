@@ -176,6 +176,8 @@ ifeq ($(TARGET),3ds)
   # P57 E step 2 (DKR_FE_QUEUE_HELPER, gfx_c3d.c DKR_FE_QUEUE_WRAPS): the GPU queue's wait, stop and clear first wait
   # for a queue start handed to the game core's helper.
   LDFLAGS   += -Wl,--wrap=gxCmdQueueWait -Wl,--wrap=gxCmdQueueStop -Wl,--wrap=gxCmdQueueClear
+  # DKR_PANIC_REPORT (review A1, bugreport_3ds.c): libctru's panics written up in user mode before svcBreak.
+  LDFLAGS   += -Wl,--wrap=svcBreak
   # One link-time partition, so that the renderer's per-draw functions (plat.h PLAT_HOT) come out in one .text.hot
   # section: with several, each partition's .text.hot lands among the others' cold code (roadmap O9).
   LDFLAGS   += $(if $(filter 1,$(LTO)),-flto-partition=one)

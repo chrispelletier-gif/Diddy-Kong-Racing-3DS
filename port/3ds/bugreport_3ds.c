@@ -154,6 +154,27 @@ static void crash_write_file(const char *path, const char *text, u32 length) {
 
 void plat_audio_crash_silence(void);
 
+/* The end of a crash's report: the recent log after the text so far, both files written, the sound stopped, then back
+ * to the Homebrew Launcher; the next start offers to send the report. */
+static void crash_finish(int length) {
+    if (length < (int) sizeof(sCrashText) - 1) {
+        length += snprintf(sCrashText + length, sizeof(sCrashText) - length, "\nrecent log:\n");
+    }
+    if (length < (int) sizeof(sCrashText) - 1) {
+        length += plat_log_recent(sCrashText + length, sizeof(sCrashText) - length);
+    }
+    if (length > (int) sizeof(sCrashText) - 1) {
+        length = sizeof(sCrashText) - 1;
+    }
+    crash_write_file("/3ds/dkr/crash.txt", sCrashText, length);
+#if PLAT_DEBUG_TOOLS
+    // The flight recorder as it is, for the next start's report to turn into a timeline.
+    crash_write_file("/3ds/dkr/crash_rec.bin", (const char *) rec_state(), sizeof(RecState));
+#endif
+    plat_audio_crash_silence(); // The DSP's voices (audio_ndsp.c)
+    svcExitProcess();
+}
+
 static void crash_handler(ERRF_ExceptionInfo *info, CpuRegisters *regs) {
     static const char *const sTypes[] = { "prefetch abort", "data abort", "undefined instruction", "VFP exception" };
     int length = 0, i;
@@ -181,23 +202,37 @@ static void crash_handler(ERRF_ExceptionInfo *info, CpuRegisters *regs) {
             ADD("%08lx%s", sp[i], (i % 8 == 7) ? "\n" : " ");
         }
     }
-    ADD("\nrecent log:\n");
-    if (length < (int) sizeof(sCrashText) - 1) {
-        length += plat_log_recent(sCrashText + length, sizeof(sCrashText) - length);
-    }
 #undef ADD
-    if (length > (int) sizeof(sCrashText) - 1) {
-        length = sizeof(sCrashText) - 1;
+    crash_finish(length);
+}
+
+/*
+ * DKR_PANIC_REPORT (review A1, default 1). libctru stops on a "can't happen" (a full GPU queue in gxCmdQueueAdd, a
+ * queue cleared while it runs, ndsp/DSP errors) with svcBreak(USERBREAK_PANIC). Under Luma3DS that break comes back as
+ * an exception whose handler (crash_handler) wrote a 0-byte crash.txt and froze the console in its first file call
+ * (#748-#751, likely). Linked with --wrap=svcBreak (Makefile): a panic is written up here first, in user mode, from the
+ * thread that hit it, and the application closes as after any crash. 0: straight to svcBreak, as before.
+ */
+void __real_svcBreak(UserBreakType breakReason);
+__attribute__((used)) void __wrap_svcBreak(UserBreakType breakReason) {
+    u32 caller = (u32) __builtin_return_address(0);
+    int length = 0;
+    if (breakReason != USERBREAK_PANIC || plat_switch("DKR_PANIC_REPORT", 1) == 0) {
+        __real_svcBreak(breakReason);
+        return;
     }
-    crash_write_file("/3ds/dkr/crash.txt", sCrashText, length);
-#if PLAT_DEBUG_TOOLS
-    // The flight recorder as it is, for the next start's report to turn into a timeline.
-    crash_write_file("/3ds/dkr/crash_rec.bin", (const char *) rec_state(), sizeof(RecState));
-#endif
-    // Silence the DSP's voices (audio_ndsp.c), then back to the Homebrew Launcher; the next start offers to send
-    // the report.
-    plat_audio_crash_silence();
-    svcExitProcess();
+    if (__atomic_exchange_n(&sCrashing, 1, __ATOMIC_ACQUIRE)) {
+        for (;;) {
+            svcSleepThread(1000000000LL);
+        }
+    }
+#define ADD(...) length += snprintf(sCrashText + length, sizeof(sCrashText) - length, __VA_ARGS__)
+    ADD("libctru panic (svcBreak) in thread %s\n", sThreadName != NULL ? sThreadName : "main");
+    ADD("pc %08lx lr %08lx far 00000000 fsr 00000000\n", caller, caller); // the call to svcBreak (dkr.map names it)
+    ADD("build %s\n", PORT_BUILD_VERSION);
+    ADD("renderer: %s, frame %d\n", gPlatGfxStage != NULL ? gPlatGfxStage : "-", port_gfx_frame_count());
+#undef ADD
+    crash_finish(length);
 }
 
 /* P59 C: the watched threads, for gpu_hang.txt (bugreport_thread_list) */
