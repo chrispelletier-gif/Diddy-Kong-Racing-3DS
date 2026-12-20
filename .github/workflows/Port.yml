@@ -326,7 +326,8 @@ jobs:
   # pre-releases it never moves; pushing the same tag again only replaces a draft, never a published release.
   release-3ds:
     name: Release the 3DS build
-    needs: build-3ds
+    # Only once the PC build has played its scenarios too (review C4: a red host job made a draft release anyway).
+    needs: [build-3ds, host]
     # Tag.yml starts this workflow on a tag it made (workflow_dispatch), since its push doesn't.
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_type == 'tag' &&
       startsWith(github.ref_name, 'v')
