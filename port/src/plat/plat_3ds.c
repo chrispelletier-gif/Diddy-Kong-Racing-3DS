@@ -2286,9 +2286,10 @@ static void check_for_hang(int framesDrawn, int *stalledSeconds, int *written, u
  * application's threads still ran. Only while the game is away for the HOME menu or sleep (the trace file means that).
  */
 static void home_watch(void) {
-    static int sWasRight = 1, sWasActive = 1, sAwaySeconds, sOn = -1;
+    static int sWasRight = 1, sWasActive = 1, sAwaySeconds, sOn = -1, sEpoch;
     int right, active;
-    if (sOn < 0) {
+    if (sOn < 0 || sEpoch != gPlatSwitchEpoch) { // (read again when a bench row changes it: Bench 39)
+        sEpoch = gPlatSwitchEpoch;
         sOn = plat_switch("DKR_HOME_WATCH", 1) != 0;
     }
     if (!sOn || !sAwayPause) {

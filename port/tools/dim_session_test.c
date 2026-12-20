@@ -16,6 +16,7 @@
 #include <string.h>
 #include "../3ds/dim_3ds.c"
 
+volatile int gPlatSwitchEpoch; // (dim_3ds_tick reads DKR_DIM_SESSION again when it changes: Bench 39)
 static int sSessions, sCallsClosed, sChanges, sKeep, sReadable;
 static int sMode2 = 2, sNonBlocking, sBusy, sWouldBlock, sHookNow, sHookOpens;
 static u64 sTick;

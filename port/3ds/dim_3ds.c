@@ -219,8 +219,37 @@ void dim_3ds_touch(void) {
     LightLock_Unlock(&sLock);
 }
 
+/* Bench 39 (core 1 check): a bench row's DKR_DIM_SESSION, read again when the overrides change (never while away).
+ * 0 holds gsp::Lcd as builds 11-17 did; leaving 0 closes it. A HOME press in such a row closes it on the way (the
+ * builds 11-17 freeze) and opens per change for the rest of the row. */
+static int sBenchHeld;
+static void session_reread(void) {
+    static int sEpoch = -1;
+    int mode;
+    if (sEpoch == gPlatSwitchEpoch || !sReady) {
+        return;
+    }
+    LightLock_Lock(&sLock);
+    if (!sAway && !sInHook) {
+        sEpoch = gPlatSwitchEpoch;
+        mode = plat_switch("DKR_DIM_SESSION", 2);
+        if (mode != sSessionMode) {
+            sSessionMode = mode;
+            sBenchHeld = mode == 0;
+            if (mode == 0) {
+                lcd_open(1);
+            } else {
+                lcd_close();
+            }
+            plat_log("dim: session %s (bench row)", mode == 0 ? "held (DKR_DIM_SESSION 0)" : "opened per change");
+        }
+    }
+    LightLock_Unlock(&sLock);
+}
+
 /* The main loop, every 16 ms: the light goes off again once the tap's time is up. */
 void dim_3ds_tick(void) {
+    session_reread();
     if (sPending && dim_now_ms() >= sRetryAtMs) { // DKR_DIM_SESSION 2: a change that couldn't open gsp::Lcd
         LightLock_Lock(&sLock);
         apply();
@@ -240,6 +269,11 @@ void dim_3ds_away(int away) {
     LightLock_Lock(&sLock);
     sInHook = 1; // (Called from the APT hooks only)
     sAway = away;
+    if (away && sBenchHeld) { // (session_reread: never held across the HOME menu)
+        sBenchHeld = 0;
+        sSessionMode = 2;
+        lcd_close();
+    }
     if (!away) {
         // Waking up turns the backlights on at the system's levels whatever we had set.
         sTopDim = sBottomDim = sBottomOff = 0;
