@@ -7,6 +7,8 @@
  *   DKR_FRAMES      exit after rendering this many frames (default: run forever)
  *   DKR_DUMP_EVERY  write every Nth frame to DKR_DUMP_DIR/frame_XXXXX.ppm (default: 0 = never)
  *   DKR_INPUT       scripted input, see host_input.c
+ *   DKR_AUTORUN_REQUEST  press a Test run button once 60 frames are drawn (port_autorun_request's number, 11: lean full
+ *                   test), for port/tools/lean_resume_test.py
  *   DKR_PROF_TERM_CHECK  check that every profiler page fits the terminal font's 47 columns and 14 lines, then exit
  *   DKR_NATIVE_HEAP_TEST  two threads allocating native heap blocks at once (2: without the lock, must fail), then exit
  *   DKR_BENCH_OVERRIDE_CHECK  check that every switch bench race's switches reach the game (port_autorun.c), then exit
@@ -147,6 +149,15 @@ int plat_main_loop_iteration(void) {
     if (maxFrames == -1) {
         const char *env = getenv("DKR_FRAMES");
         maxFrames = env != NULL ? atoi(env) : 0;
+    }
+    {
+        void port_autorun_request(long start);
+        static int sAsked;
+        const char *button = getenv("DKR_AUTORUN_REQUEST");
+        if (button != NULL && !sAsked && host_frames_rendered() >= 60) {
+            sAsked = 1;
+            port_autorun_request(atoi(button));
+        }
     }
     usleep(10000);
     if (sQuitRequested || (maxFrames > 0 && host_frames_rendered() >= maxFrames)) {

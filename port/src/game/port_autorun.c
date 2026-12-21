@@ -3162,6 +3162,11 @@ s32 port_autorun_enabled(void) {
         if (!sEnabled && length > 0) {
             text[length] = '\0';
             sEnabled = state_value(text, "active", 0) != 0;
+            // DKR_AUTORUN_LEAN_RESUME (default 1; 0 = as before): a lean full run goes on lean after a restart. Only the
+            // loop above read it back, so #758's races after its restart ran with the full profiler.
+            if (sEnabled && plat_switch("DKR_AUTORUN_LEAN_RESUME", 1)) {
+                sLeanRun = state_value(text, "lean", 0);
+            }
         }
     }
     return sEnabled;
@@ -4066,7 +4071,10 @@ s32 port_autorun_title(void) {
     if (race->config >= 0) {
         apply_config(race->config); // The renderer switches while the race loads.
     } else {
-        lean_apply(); // The lean quick test's (v34)
+        lean_apply(); // The lean quick test's and full test's (v34)
+    }
+    if (plat_switch("DKR_PROF_LEAN", 0)) {
+        port_log("autorun: race %d is lean", (int) sNext + 1); // (port/tools/lean_resume_test.py reads this)
     }
     sQuiet = plat_switch("DKR_AUTORUN_QUIET", 1) != 0; // After the row's switches: its old-way row turns it off
     sSdWaitMs = 0;
