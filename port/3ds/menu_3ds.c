@@ -702,20 +702,20 @@ static const char *test_hint_row(int i) {
         "All 10 boss races once, ~30 minutes", "3 heavy tracks x 5 GPU settings, ~30 min",
         NULL, "Every part of the game, ~5 hours",
         "Every part, 1 lap each, ~1 hour", NULL,
-        "Switch bench, profiler off as in a player's build",
-        "Quick test, profiler off as in a player's build",
-        "Full test, profiler off as in a player's build",
-        "Restarts the game; ~1 min, may need power-offs",
+        "Switch bench without the profiler",
+        "Quick test without the profiler",
+        "Full test without the profiler",
+        "Restarts; ~1 min, may need power-offs",
         "Old 3DS: 60 fps in 2D, AA off; 3D stays 30",
-        "Test: other karts' models swap sooner at 60",
-        "Old 3DS at 30 fps, 3D off: a picture every retrace",
-        "Native track's shader; split = freeze diagnosis",
+        "Other karts' models swap sooner at 60",
+        "Old 3DS in 2D at 30: 60 pictures a second",
+        "Native track shader; split finds freezes",
         "Sends the last results 6 times, ~10-20 min",
         "200-race-size results sent 3x, ~10 min",
-        "Restarts with less memory held; quick test, ~20 min",
+        "Restarts with less memory, ~20 min",
         "Test picture in the HOME banner; again: off",
-        "Tracks menu: box magenta or green = its source",
-        "Heap cut up as after a bench: 3 sends + control",
+        "Tracks menu: magenta or green = source",
+        "Heap cut up: 3 sends and a control",
         "Closes the game; restart for the result" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
@@ -735,7 +735,7 @@ static const char *test_hint_row(int i) {
     }
     if (i == TEST_SHELVED && plat_old_3ds()) {
         long sets = port_autorun_shelved_count() + 1;
-        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("60 fps mode, 3 heavy tracks x %ld sets, ~%ld min"), sets,
+        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("60 fps, 3 heavy tracks x %ld sets, ~%ld min"), sets,
                  (sets * 13 + 1) / 2);
         return sSwitchHint;
     }
@@ -744,7 +744,7 @@ static const char *test_hint_row(int i) {
         if (sets < 2) {
             return "Shelved switches: a New 3DS bench";
         }
-        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("3 heavy tracks x %ld shelved switch sets, ~%ld min"),
+        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("3 heavy tracks x %ld shelved sets, ~%ld min"),
                  sets, (sets * 13 + 1) / 2);
         return sSwitchHint;
     }

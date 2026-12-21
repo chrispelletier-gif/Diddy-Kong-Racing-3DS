@@ -788,6 +788,7 @@ static int send_and_show(const ReportConfig *config, Report *report) {
 /* The start of the program: the previous run's files, and the offer to report it. */
 
 void plat_3ds_console_line(const char *text);
+void plat_3ds_panel_text(const char *text);
 
 /*
  * An unattended run is going (port_autorun.c: the test run, GPU bench, quick test, boss fights or switch bench, each
@@ -1103,7 +1104,7 @@ static int boot_panic_check(void) {
     if (wrong == NULL) {
         plat_3ds_console_line("Only a pass if the game closed by itself.");
     }
-    plat_3ds_console_line("Press A to start the game.");
+    plat_3ds_panel_text("Press A to start the game."); // In the bar under the messages, empty otherwise
     while (aptMainLoop()) {
         hidScanInput();
         if (hidKeysDown() & (KEY_A | KEY_START)) {
@@ -1113,6 +1114,7 @@ static int boot_panic_check(void) {
         gfxSwapBuffers();
         gspWaitForVBlank();
     }
+    plat_3ds_panel_text("");
     return 1;
 }
 #endif
