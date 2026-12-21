@@ -7159,7 +7159,11 @@ int bs_setup_hit(int x, int y) {
         // last drew them; it used the Classic geometry below, which left most of NEXT, BACK and FINISH dead. Classic:
         // button_span's three, as draw_button_row lays them out (the 13-column cells missed their outer pixels).
         // DKR_SETUP_TAP=0: the old geometry.
-        int y0 = sGrid ? GBTN_Y0 : BS_BUTTONS_Y, y1 = sGrid ? gbtn_y1() : BS_STATUS_Y;
+        // The bar's bottom as gbuttons last drew it, too: a tap is on another thread than the drawing, and measuring
+        // it here (gbtn_y1) swaps the clip and ink state the drawing uses. A tap in the middle of a draw could leave it
+        // measuring for good, and the screen blank until a restart. DKR_SETUP_TAP_SAFE=0: measured, as before.
+        int y0 = sGrid ? GBTN_Y0 : BS_BUTTONS_Y,
+            y1 = !sGrid ? BS_STATUS_Y : plat_switch("DKR_SETUP_TAP_SAFE", 1) ? sGBtnY1 : gbtn_y1();
         if (y >= y0 && y < y1) {
             if (sGrid) {
                 i = bs_grid_button_hit(x);
