@@ -212,12 +212,15 @@ static void crash_handler(ERRF_ExceptionInfo *info, CpuRegisters *regs) {
  * an exception whose handler (crash_handler) wrote a 0-byte crash.txt and froze the console in its first file call
  * (#748-#751, likely). Linked with --wrap=svcBreak (Makefile): a panic is written up here first, in user mode, from the
  * thread that hit it, and the application closes as after any crash. 0: straight to svcBreak, as before.
+ * Read once at start-up (bugreport_boot): the panics before main (__system_allocateHeaps, main_3ds.c, and libctru's own
+ * start) come before the heap, the thread's variables and the SD card, so they go straight to svcBreak too.
  */
+static volatile int sPanicReport;
 void __real_svcBreak(UserBreakType breakReason);
 __attribute__((used)) void __wrap_svcBreak(UserBreakType breakReason) {
     u32 caller = (u32) __builtin_return_address(0);
     int length = 0;
-    if (breakReason != USERBREAK_PANIC || plat_switch("DKR_PANIC_REPORT", 1) == 0) {
+    if (breakReason != USERBREAK_PANIC || !sPanicReport) {
         __real_svcBreak(breakReason);
         return;
     }
@@ -1064,6 +1067,7 @@ int bugreport_boot(void) {
     if (marker != NULL) {
         fclose(marker);
     }
+    sPanicReport = plat_switch("DKR_PANIC_REPORT", 1) != 0; // From here a libctru panic writes crash.txt
 #if !PLAT_DEBUG_TOOLS
     // A player's build keeps the last run's files, but has no bug reports to send them with.
     return 0;
