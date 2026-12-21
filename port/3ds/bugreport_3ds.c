@@ -1093,13 +1093,16 @@ static int boot_panic_check(void) {
     snprintf(line, sizeof(line), "Crash report check: %s", wrong == NULL ? "PASS" : "FAIL");
     plat_3ds_console_line(line);
     if (wrong != NULL) {
-        plat_3ds_console_line(wrong);
+        snprintf(line, sizeof(line), "Reason: %s", wrong);
+        plat_3ds_console_line(line);
     }
     if (frame >= 0) {
         snprintf(line, sizeof(line), "Caller %08lx, %s, frame %d", caller, stage, frame);
         plat_3ds_console_line(line);
     }
-    plat_3ds_console_line("Only a pass if the game closed by itself.");
+    if (wrong == NULL) {
+        plat_3ds_console_line("Only a pass if the game closed by itself.");
+    }
     plat_3ds_console_line("Press A to start the game.");
     while (aptMainLoop()) {
         hidScanInput();

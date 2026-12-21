@@ -716,7 +716,7 @@ static const char *test_hint_row(int i) {
         "Test picture in the HOME banner; again: off",
         "Tracks menu: box magenta or green = its source",
         "Heap cut up as after a bench: 3 sends + control",
-        "Closes the game; start it again for the result" };
+        "Closes the game; restart for the result" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
         return "The results so far go out as a report";
