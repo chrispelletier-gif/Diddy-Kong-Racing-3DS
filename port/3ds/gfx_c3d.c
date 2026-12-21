@@ -5787,6 +5787,30 @@ unsigned int gfxb_texture_room_kb(void) {
     return sTextureRoomKb;
 }
 
+#if PLAT_DEBUG_TOOLS
+/* Test run > Crash report check (panic_check.h): one command more than the GPU queue holds, as Bench 38 once queued by
+ * mistake, from the same place in the frame. The commands are copies between two halves of a small buffer. */
+static volatile int sPanicCheck;
+PLAT_COLD void gfxb_panic_check(void) {
+    sPanicCheck = 1;
+}
+
+PLAT_COLD static void panic_check_overfill(void) {
+    u8 *buffer = linearAlloc(256);
+    int i, n = __C3D_Context.gxQueue.maxEntries + 1;
+    sPanicCheck = 0;
+    if (buffer == NULL) {
+        plat_status("Crash report check: no memory, not run");
+        return;
+    }
+    plat_log("crash report check: overfilling the GPU queue (%d entries) on purpose", n - 1);
+    for (i = 0; i < n; i++) {
+        GX_TextureCopy((u32 *) buffer, 0, (u32 *) (buffer + 128), 0, 128, GX_TRANSFER_RAW_COPY(1));
+    }
+    plat_status("Crash report check: FAIL, libctru did not stop"); // The buffer is left to the GPU
+}
+#endif
+
 void gfxb_start_frame(void) {
     FrameSlot *slot;
     int rawEarly, awayStop;
@@ -5888,6 +5912,11 @@ void gfxb_start_frame(void) {
     fpart(GFXB_FPART_SETUP);
     promote_textures();
     late_frame_start(); // DKR_TEX_LATE_CHECK: its reads go in the GPU queue beside promote_textures' copies
+#if PLAT_DEBUG_TOOLS
+    if (__builtin_expect(sPanicCheck, 0)) {
+        panic_check_overfill();
+    }
+#endif
     fpart(GFXB_FPART_PROMOTE);
     forget_gpu_state();
     // The switch bench sets these itself (BENCH_*), so the player's settings don't change what it measures.

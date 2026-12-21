@@ -544,7 +544,7 @@ static const MenuPage sScreenPage = {
  * S8 / P39, gpu_interp.inc), a setting tried in play (left / right), never an env.txt line. The slim track shader row
  * (DKR_TRACK_SLIM with DKR_PROG_SWITCH, the race 19 freeze fix) is one too: off, with the light program switch, or
  * with the command list split before each switch (the freeze diagnosis); each way has its own hang marker. */
-#define TEST_ROWS 22
+#define TEST_ROWS 23
 #define TEST_SHELVED 7
 #define TEST_GS_LADDER 11
 #define TEST_60_MODE 12
@@ -561,6 +561,8 @@ void memtest_arm(void);
 #define TEST_BLUEBOX 20 // Blue box finder (rcp_dkr.c bgdraw_render, DKR_BLUEBOX_PROBE): a setting, Off / On
 #define TEST_SEND_BROKEN 21 // Broken heap send test (bugreport_3ds.c): the long send with the heap cut up as after a bench
 void bugreport_send_broken_heap_test(void);
+#define TEST_PANIC 22 // Crash report check (panic_check.h): libctru made to panic; the next start says PASS or FAIL
+void bugreport_panic_check(void);
 /* On an Old 3DS the bench batches come first (Bench 20, then Bench 1 to 12, 16 to 19 and 21, port_autorun.c enum
  * BenchBatch: the switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a
  * row's number among those, or -1 - the batch's index for a batch. */
@@ -636,7 +638,7 @@ static const char *test_label_row(int i) {
                                                    "60 Hz picture", "Slim track shader", "Send test 6x",
                                                    "Long send test", "Memory saver test",
                                                    "HOME banner test", "Blue box finder",
-                                                   "Broken heap send test" };
+                                                   "Broken heap send test", "Crash report check" };
     if (port_autorun_enabled()) {
         return "Stop the test run";
     }
@@ -713,7 +715,8 @@ static const char *test_hint_row(int i) {
         "Restarts with less memory held; quick test, ~20 min",
         "Test picture in the HOME banner; again: off",
         "Tracks menu: box magenta or green = its source",
-        "Heap cut up as after a bench: 3 sends + control" };
+        "Heap cut up as after a bench: 3 sends + control",
+        "Closes the game; start it again for the result" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
         return "The results so far go out as a report";
@@ -784,6 +787,9 @@ static void test_change_row(int i, int step) {
     }
     if (port_autorun_enabled()) {
         port_autorun_request(0);
+    } else if (i == TEST_PANIC) {
+        // Not a test run: written down on the SD card, then the renderer overfills the GPU queue at its next frame.
+        bugreport_panic_check();
     } else if (i == TEST_SEND_BROKEN) {
         // Not a test run: the long send test's files, sent 3 times (and a control) with the heap cut into 40 KB pieces.
         bugreport_send_broken_heap_test();

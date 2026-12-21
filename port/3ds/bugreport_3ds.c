@@ -27,6 +27,7 @@
 #if PLAT_DEBUG_TOOLS
 #include "plat/bugreport.h"
 #include "net_3ds.h"
+#include "panic_check.h"
 #endif
 
 #ifndef PORT_BUILD_VERSION
@@ -1028,10 +1029,101 @@ static int boot_resend_pending(void) {
 }
 #endif
 
+#if PLAT_DEBUG_TOOLS
+/*
+ * Test run > Crash report check (panic_check.h). The button writes panic_check.txt (this build, the frame), then has the
+ * renderer overfill the GPU queue. The next start judges crash.txt, keeps it as panic_check_crash.txt (its log as
+ * panic_check_log.txt) and shows the verdict. It is not a crash to report: the start then goes on as after a normal
+ * exit, so nothing is offered or sent and an earlier crash's last_crash.txt stays as it was.
+ */
+#define PANIC_CHECK_PATH DATA_DIR "/panic_check.txt"
+#define PANIC_CHECK_CRASH DATA_DIR "/panic_check_crash.txt"
+
+void gfxb_panic_check(void);
+void bugreport_panic_check(void) {
+    FILE *file;
+    int ok;
+    remove(DATA_DIR "/crash.txt"); // Only the check's own may be judged
+    remove(DATA_DIR "/crash_rec.bin");
+    if ((file = fopen(PANIC_CHECK_PATH, "w")) == NULL) {
+        plat_status("Crash report check: cannot write to the SD card");
+        return;
+    }
+    ok = fprintf(file, "%d %s\n", port_gfx_frame_count(), PORT_BUILD_VERSION) > 0;
+    if (fclose(file) != 0 || !ok) {
+        remove(PANIC_CHECK_PATH);
+        plat_status("Crash report check: cannot write to the SD card");
+        return;
+    }
+    gfxb_panic_check();
+}
+
+/* Returns nonzero if the last run was the check: judged and shown. */
+static int boot_panic_check(void) {
+    PanicCheck check;
+    char armed[160], stage[40], line[100];
+    const char *wrong;
+    char *text;
+    unsigned int size;
+    unsigned long caller;
+    int frame, length = plat_load_file_start(PANIC_CHECK_PATH, armed, sizeof(armed) - 1);
+    struct stat rec;
+    if (length < 0) {
+        return 0;
+    }
+    remove(PANIC_CHECK_PATH); // Once
+    armed[length] = '\0';
+    armed[strcspn(armed, "\n")] = '\0';
+    check.armedFrame = atoi(armed);
+    check.armedBuild = strchr(armed, ' ') != NULL ? strchr(armed, ' ') + 1 : "";
+    check.build = PORT_BUILD_VERSION;
+    check.addLo = (unsigned long) &gxCmdQueueAdd;
+    check.addHi = check.addLo + 0x100;
+    check.recSize = stat(DATA_DIR "/crash_rec.bin", &rec) == 0 ? (long) rec.st_size : -1;
+    check.recWanted = sizeof(RecState);
+    text = plat_load_file(DATA_DIR "/crash.txt", &size);
+    if (text == NULL && file_exists(DATA_DIR "/crash.txt")) {
+        text = calloc(1, 1); // There, but empty: the fault the check is for
+    }
+    wrong = panic_check_judge(&check, text, &caller, stage, &frame);
+    free(text);
+    move_file(DATA_DIR "/crash.txt", PANIC_CHECK_CRASH);
+    move_file(DATA_DIR "/log.txt", DATA_DIR "/panic_check_log.txt");
+
+    snprintf(line, sizeof(line), "Crash report check: %s", wrong == NULL ? "PASS" : "FAIL");
+    plat_3ds_console_line(line);
+    if (wrong != NULL) {
+        plat_3ds_console_line(wrong);
+    }
+    if (frame >= 0) {
+        snprintf(line, sizeof(line), "Caller %08lx, %s, frame %d", caller, stage, frame);
+        plat_3ds_console_line(line);
+    }
+    plat_3ds_console_line("Only a pass if the game closed by itself.");
+    plat_3ds_console_line("Press A to start the game.");
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & (KEY_A | KEY_START)) {
+            break;
+        }
+        gfxFlushBuffers();
+        gfxSwapBuffers();
+        gspWaitForVBlank();
+    }
+    return 1;
+}
+#endif
+
 /* Returns nonzero if anything was shown on the bottom screen. */
 int bugreport_boot(void) {
     int lastUnended = file_exists(RUNNING_PATH);
     FILE *marker;
+#if PLAT_DEBUG_TOOLS
+    int checked = boot_panic_check();
+    if (checked) {
+        lastUnended = 0; // Meant to stop: no report
+    }
+#endif
 
     // Nothing has been logged yet, so log.txt is still the last run's.
     // So are the files a hang leaves (gfx_c3d.c and the watchdog in plat_3ds.c).
@@ -1074,7 +1166,7 @@ int bugreport_boot(void) {
 #else
     {
         int shown = boot_last_run(lastUnended);
-        return boot_resend_pending() | shown;
+        return boot_resend_pending() | shown | checked;
     }
 #endif
 }
