@@ -550,7 +550,7 @@ static const MenuPage sScreenPage = {
 #define TEST_BLUEBOX 14 // Blue box finder (rcp_dkr.c bgdraw_render, DKR_BLUEBOX_PROBE): a setting, Off / On
 #define TEST_PANIC 15 // Crash report check (panic_check.h): libctru made to panic; the next start says PASS or FAIL
 void bugreport_panic_check(void);
-/* On an Old 3DS the bench batches come first (Bench 31, the Confirm bench, 3D: every track, Bench 38 and 39, port_autorun.c
+/* On an Old 3DS the bench batches come first (Bench 31, the Confirm bench, 3D: every track and Bench 38, port_autorun.c
  * enum BenchBatch: the switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a
  * row's number among those, or -1 - the batch's index for a batch. */
 #ifndef PORT_AUTORUN_BATCH_REQUEST
@@ -560,12 +560,42 @@ static int test_batches(void) {
     return (int) port_autorun_batch_count();
 }
 
+/* Rows with nothing to do on this console (2026-12-22): the Switch bench and Lean switch bench race only rows the batch
+ * buttons have on an Old 3DS; the 60 fps mode and
+ * 60 Hz picture rows are Old 3DS settings; the far karts row is hidden everywhere (its switch stays). */
+static int test_row_hidden(int r) {
+    if (r == TEST_60_LOD) {
+        return 1; /* far karts simpler: the owner never wants low-detail racers (60 fps thread, 2026-12-22) */
+    }
+    if (plat_old_3ds()) {
+        return r == 4 || r == 8; /* Switch bench and Lean switch bench: the Old 3DS list is Bench 31's rows again */
+    }
+    return r == TEST_60_MODE || r == TEST_INTERP60;
+}
+
+static int test_rows_shown(void) {
+    int r, n = 0;
+    for (r = 0; r < TEST_ROWS; r++) {
+        n += !test_row_hidden(r);
+    }
+    return n;
+}
+
 static int test_row(int i) {
-    return i < test_batches() ? -1 - i : i - test_batches();
+    int r, k = i - test_batches();
+    if (i < test_batches()) {
+        return -1 - i;
+    }
+    for (r = 0; r < TEST_ROWS; r++) {
+        if (!test_row_hidden(r) && k-- == 0) {
+            return r;
+        }
+    }
+    return 0;
 }
 
 static int test_count(void) {
-    return port_autorun_enabled() ? 1 : test_batches() + TEST_ROWS;
+    return port_autorun_enabled() ? 1 : test_batches() + test_rows_shown();
 }
 
 static const char *test_label_row(int i);
