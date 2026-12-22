@@ -536,29 +536,38 @@ static const BenchSwitch sSwitchesShelved[] = {
  * row here. Performance rows race full laps, checks one.
  */
 static const BenchSwitch sSwitches60[] = {
+    // P93 (2026-12-22, proposals/3ds-60fps-05-plan.md step A; the rows of P55's gates went: far karts simpler is ruled
+    // out by the owner, sprite table lost Bench 36, REWRITE / state cache / depth fill were read in runs 95-97, and the
+    // 60 Hz picture is not 60 fps). Each row is the 60 fps mode plus what it names; read the frames shown at 60 / 30 /
+    // slower, each core's ms, and the idle map's screen wait and GPU wait in autorun_cores.txt.
     // The same build at the Old 3DS's 30 fps, mode defaults kept: what 60 costs, frame for frame.
     { "30 fps cap, same defaults", { "DKR_FPS_PIN", NULL }, -1, 30, 1, 0 },
-    // What anti-aliasing (the bench's 2x) costs at 60: gate 0 needs the GPU with it off at 8 ms or less.
-    { "anti-aliasing 2x kept at 60", { "DKR_O3DS_60_AA", NULL }, 0, 1, 1, 0 },
-    // The other karts at 4-player model distances in the 60 mode (brings back the swap #548 fixed: owner's call).
-    { "far karts simpler (owner's OK)", { "DKR_O3DS_60_LOD", NULL }, 0, 1, 1, 0 },
-    // Where each core's time goes at 60 (the parts' timing costs fps, so one lap and left out of nothing else).
-    { "walk/draw parts timed (1 lap)", { "DKR_WALK_PARTS", "DKR_DRAW_PARTS", NULL }, -1, 1, 1, 1 },
-    // Rows dropped as "the renderer core is not the limit", which holds at 30 only
-    // (proposals/3ds-perf-audit-2026-11-23.md).
-    { "settings written once (REWRITE 0)", { "DKR_REWRITE", NULL }, -1, 0, 1, 0 },
-    { "state cache 2", { "DKR_STATE_CACHE", NULL }, -1, 2, 1, 0 },
-    { "depth clear as a memory fill", { "DKR_DEPTH_FILL", NULL }, -1, 1, 1, 0 },
-    // Mega build (2026-11-23): the sprite table shader (P65 rank 1) has not run on hardware yet, so it is a row here
-    // and not in the 60 mode's defaults (plat_common.c s60Defaults) until the Old 3DS bench passes its self-check.
-    { "sprite table 1 at 60 (P65 rank 1)", { "DKR_SPRITE_TABLE", NULL }, -1, 1, 1, 0 },
-    // S8 / P39 (proposals/3ds-interp60-plan.md): the 60 Hz picture by interpolation, the route plan's fallback if the
-    // mode can't hold 60: the game at the 30 cap, each frame's GPU commands run twice (a picture every retrace). It
-    // only works at the 30 cap, so the row pins it. Read the GPU ms (about twice), both cores (should not move) and the
-    // log's "60 Hz picture" lines. A row, not a mode default, until the Old 3DS has run it.
-    { "60 Hz picture at the 30 cap (S8 / P39)", { "DKR_FPS_PIN", "DKR_INTERP60=1", NULL }, -1, 30, 1, 0 },
-    // The 3D slider up drops the mode to 30 (DKR_STEREO3D=2: 3D whatever the slider says). Check: 30 fps, clean 3D.
-    { "3D forced on: must run at 30 (1 lap)", { "DKR_STEREO3D", NULL }, 0, 2, 1, 1 },
+    // Item 1: the wait for the screen (5.4-5.8 ms a frame on core 1 in run 97) against a third screen buffer, and
+    // against a second queued frame on top (a frame more lag at 60 is the lag 30 fps has now).
+    { "third screen buffer", { "DKR_O3DS_60_TRIPLE=1", NULL }, -1, 1, 1, 0 },
+    { "third buffer + 2 queued frames", { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", NULL }, 1, 2, 1, 0 },
+    // Item 2: the sound callback's core. The mode's table (plat_common.c s60Defaults) puts it on the game core, from
+    // when core 1 was the limit: 2.0 ms of each 60 fps frame. On core 1, and chosen for each callback.
+    { "sound callback on core 1", { "DKR_NDSP_CORE=1", NULL }, -1, 1, 1, 0 },
+    { "sound core chosen each callback", { "DKR_NDSP_CORE=2", NULL }, -1, 1, 1, 0 },
+    // Item 4, first half: the HUD's rectangles batched (Bench 27: Whale Bay core 1 -0.72 and -1.02 ms at 30).
+    { "HUD batched", { "DKR_HUD_BATCH=1", NULL }, -1, 1, 1, 0 },
+    // Together: what the 60 mode's table would become if each row above wins.
+    { "third buffer + 2 queued + sound core 1 + HUD batched",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", NULL }, 1, 2, 1, 0 },
+    // The same with the bench's anti-aliasing 2x kept at 60: the GPU was 10.4 ms with it at 30 (lean run 11).
+    { "the same, anti-aliasing 2x kept",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_O3DS_60_AA=1", NULL },
+      1, 2, 1, 0 },
+    // The third buffer's check (each presented buffer not on screen, nor maybe, nor presented last; a race with no
+    // frame on three buffers is wrong too), then broken on purpose (rule K6: it must report wrong).
+    { "third buffer self-check (1 lap)", { "DKR_O3DS_60_TRIPLE=1", "DKR_O3DS_60_TRIPLE_CHECK=1", NULL }, -1, 1, 1, 1 },
+    { "third buffer check broken on purpose (K6, 1 lap)",
+      { "DKR_O3DS_60_TRIPLE=1", "DKR_O3DS_60_TRIPLE_CHECK=2", NULL }, -1, 1, 1, 1 },
+    // The 3D slider up drops the mode to 30 (DKR_STEREO3D=2: 3D whatever the slider says), and the half-size buffers
+    // can't hold two eyes, so those frames must go back to two buffers. Check: 30 fps, clean 3D.
+    { "3D forced on with the third buffer: must run at 30 (1 lap)", { "DKR_STEREO3D", "DKR_O3DS_60_TRIPLE=1", NULL },
+      0, 2, 1, 1 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 static s32 sShort; // (Defined again below: the whole game run's short variant, the shelved switches bench (New 3DS)
@@ -1473,6 +1482,8 @@ static void build_short_list(void) {
                                               ASSET_LEVEL_JUNGLEFALLS, 8 };
     // Whale Bay, Windmill Plains, EverFrost Peak (#326's worst); Jungle Falls for its tunnel (T1, 2026-11-14).
     static const s8 sSwitchTracksOld3ds[] = { 8, 20, 13, 29 };
+    // The 60 fps bench (P93): Whale Bay (the heaviest, the target), EverFrost Peak (second), Jungle Falls (light).
+    static const s8 sSwitchTracks60[] = { 8, 13, 29 };
     static const s8 sQuickTracks[] = { 31, 29, 10, 8, 13 }; // Haunted Woods, Jungle Falls, Crescent Island,
                                                             // Whale Bay, EverFrost Peak
     static const s8 sBossTracks[] = {
@@ -1487,13 +1498,13 @@ static void build_short_list(void) {
                               : quick     ? sQuickTracks
                               : batch     ? batch_tracks(sBatch)
                               : newSwitch ? sSwitchTracksNew3ds
-                              : oldSwitch ? sSwitchTracksOld3ds
+                              : oldSwitch ? (sShort ? sSwitchTracks60 : sSwitchTracksOld3ds)
                                           : sBenchTracks;
     s32 numDefault = boss        ? (s32) ARRAY_COUNT(sBossTracks)
                      : quick     ? (s32) ARRAY_COUNT(sQuickTracks)
                      : batch     ? batch_track_count(sBatch)
                      : newSwitch ? (s32) ARRAY_COUNT(sSwitchTracksNew3ds)
-                     : oldSwitch ? (s32) ARRAY_COUNT(sSwitchTracksOld3ds)
+                     : oldSwitch ? (sShort ? (s32) ARRAY_COUNT(sSwitchTracks60) : (s32) ARRAY_COUNT(sSwitchTracksOld3ds))
                                  : (s32) ARRAY_COUNT(sBenchTracks);
     const char *prefix = boss                    ? "DKR_AUTORUN_BOSS"
                          : quick                 ? "DKR_AUTORUN_QUICK"
