@@ -397,10 +397,19 @@ Result cfguInit(void) {
 }
 void cfguExit(void) {
 }
+/* The hooks, called newest first as libctru's apt.c does (replay_apt_hooks, the "home" check's return from HOME). */
+static aptHookCookie sFirstHook;
 void aptHook(aptHookCookie *cookie, aptHookFn callback, void *param) {
-    (void) cookie;
-    (void) callback;
-    (void) param;
+    *cookie = sFirstHook;
+    sFirstHook.next = cookie;
+    sFirstHook.callback = callback;
+    sFirstHook.param = param;
+}
+void replay_apt_hooks(APT_HookType type) {
+    aptHookCookie *c;
+    for (c = &sFirstHook; c != NULL && c->callback != NULL; c = c->next) {
+        c->callback(type, c->param);
+    }
 }
 void aptUnhook(aptHookCookie *cookie) {
     (void) cookie;

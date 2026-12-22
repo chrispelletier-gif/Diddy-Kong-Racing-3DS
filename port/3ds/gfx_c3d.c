@@ -236,6 +236,7 @@ void C3Di_DirtyUniforms(GPU_SHADER_TYPE type);
 #define C3D_FLAG_ACTIVE (1u << 0)
 #define C3D_FLAG_DRAW_USED (1u << 1)
 #define C3D_FLAG_FOG_LUT (1u << 17)
+#define C3D_FLAG_GAS (1u << 18)
 static int sRawWanted;            // DKR_RAW_REGS
 static int sRawDraw;              // This frame's settings and draws are written as raw words
 static int sRawOnce;              // DKR_RAW_ONCE (G5g): raw words in a stereo frame made once (DKR_STEREO_ONCE) too
@@ -4205,6 +4206,18 @@ PLAT_COLD void gfxb_log_draws(int snapshotFrame) {
 /* Called on the main thread when the application closes, once the renderer has stopped with the GPU idle. */
 void gfxb_3ds_shutdown(void) {
     C3D_Fini();
+}
+
+/*
+ * DKR_HOME_GAS (default 1 both consoles, 0 = builds up to 19): back from the HOME menu, once citro3d's own hook has
+ * marked its state to be sent again (main_3ds.c apt_hook_last, the renderer still stopped). That marks gas too, which
+ * only a draw with gas fog clears, and the game has none: the flag stayed until a restart, so every kart was refused
+ * a chunk (KCW_PENDING) and raw_sync called citro3d at every draw. Sleep's hooks don't mark anything.
+ */
+void __attribute__((noinline, cold)) gfxb_3ds_home_restored(void) {
+    if (plat_switch("DKR_HOME_GAS", 1)) {
+        __C3D_Context.flags &= ~C3D_FLAG_GAS;
+    }
 }
 
 static void delete_mesh(void *mesh);

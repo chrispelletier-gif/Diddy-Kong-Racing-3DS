@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <3ds.h>
 
 #include "plat/plat.h"
 #include "plat/profile.h"
@@ -218,6 +219,64 @@ static void away_read(void) {
     }
 }
 
+/*
+ * REPLAY_HOME_AT=n (backend_replay.py home; DKR_HOME_GAS, gfx_c3d.c): at the top of the n-th frame the renderer stops,
+ * and every APT hook runs for the HOME menu and back, citro3d's own included (REPLAY_HOME_LID=1: for sleep and back).
+ * replay_home_line prints the karts copied up to then and since, and citro3d's flags left at the end of the frame after.
+ */
+static int sHomeAt = -1, sHomeFrame, sHomeNow, sHomeDone;
+static unsigned int sHomeHits, sHomeFlags;
+static aptHookCookie sHomeCookie;
+extern struct {
+    gxCmdQueue_s gxQueue;
+    u32 *cmdBuf;
+    size_t cmdBufSize;
+    float cmdBufUsage;
+    u32 flags;
+} __C3D_Context; // citro3d's (internal.h), as far as its flags
+void gfxb_3ds_home_restored(void) __attribute__((weak));
+void gfxb_kart_chunk_stats(unsigned int out[7]) __attribute__((weak));
+void replay_apt_hooks(APT_HookType type);
+
+static unsigned int home_hits(void) {
+    unsigned int k[7] = { 0 };
+    if (gfxb_kart_chunk_stats != NULL) {
+        gfxb_kart_chunk_stats(k);
+    }
+    return k[0];
+}
+
+static void home_last_hook(APT_HookType hook, void *param) { // main_3ds.c apt_hook_last
+    (void) param;
+    if (hook == APTHOOK_ONRESTORE && gfxb_3ds_home_restored != NULL) {
+        gfxb_3ds_home_restored();
+    }
+}
+
+/* Before the backend starts citro3d, as main_3ds.c does, so that the hook runs after citro3d's. */
+void replay_home_init(void) {
+    const char *env = getenv("REPLAY_HOME_AT");
+    sHomeAt = env != NULL ? atoi(env) : -1;
+    aptHook(&sHomeCookie, home_last_hook, NULL);
+}
+
+void replay_home_frame_start(void) {
+    sHomeNow = ++sHomeFrame == sHomeAt;
+}
+
+void replay_home_frame_end(void) {
+    if (sHomeDone && sHomeFrame == sHomeAt + 1) {
+        sHomeFlags = __C3D_Context.flags;
+    }
+}
+
+void replay_home_line(void) {
+    if (sHomeAt > 0) {
+        printf("return_done %d return_flags %u return_hits_before %u return_hits_after %u ", sHomeDone, sHomeFlags,
+               sHomeHits, home_hits() - sHomeHits);
+    }
+}
+
 static int sFrameCopies;
 
 /* gfx_c3d.c promote_textures: copies queued in the frame being drawn (which may end before the renderer stops). */
@@ -258,11 +317,20 @@ int plat_3ds_home_safe(void) {
     return plat_switch("DKR_HOME_SAFE", 1) != 0;
 }
 int plat_3ds_away_requested(void) {
-    return sAwayOn && plat_3ds_home_safe();
+    return (sAwayOn || sHomeNow) && plat_3ds_home_safe();
 }
 void replay_queue_suspend(void);
 unsigned int replay_queue_dropped(void);
 void plat_3ds_away_point(void) {
+    if (sHomeNow) {
+        const char *lid = getenv("REPLAY_HOME_LID");
+        int sleep = lid != NULL && atoi(lid) != 0;
+        sHomeNow = 0;
+        sHomeDone = 1;
+        sHomeHits = home_hits();
+        replay_apt_hooks(sleep ? APTHOOK_ONSLEEP : APTHOOK_ONSUSPEND);
+        replay_apt_hooks(sleep ? APTHOOK_ONWAKEUP : APTHOOK_ONRESTORE);
+    }
     if (plat_3ds_away_requested()) {
         replay_queue_suspend(); // citro3d's HOME hook stops the GPU queue (and clears what never started)
         sAwayOn = 0; // Back from the HOME menu at once

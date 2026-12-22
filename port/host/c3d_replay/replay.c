@@ -585,6 +585,7 @@ int main(int argc, char **argv) {
         unsigned int kindAt = gpuCmdBufOffset, kindTris = 0;
         switch (op) {
             case REC_INIT:
+                replay_home_init();
                 gfxb_init();
                 break;
             case REC_START_FRAME:
@@ -593,6 +594,7 @@ int main(int argc, char **argv) {
                 }
                 sFrame = (unsigned int) read_s32();
                 sDrawInFrame = 0;
+                replay_home_frame_start();
                 gfxb_start_frame();
                 if (sWalk) {
                     gfxb_walk_frame_start();
@@ -600,6 +602,7 @@ int main(int argc, char **argv) {
                 break;
             case REC_END_FRAME:
                 gfxb_end_frame();
+                replay_home_frame_end();
                 keptFrames++;
                 break;
             case REC_CLEAR_COLOR: {
@@ -862,6 +865,7 @@ done:
     {
         void replay_away_line(void); // stubs_plat.c: the "home" check
         replay_away_line();
+        replay_home_line();
     }
     if (gfxb_load_vram_stats != NULL) {
         unsigned int v[5];

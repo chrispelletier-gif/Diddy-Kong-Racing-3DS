@@ -57,6 +57,8 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          (DKR_STEREO3D=2 DKR_STEREO_ONCE=0 DKR_RAW_STEREO=1): the registers must be the same at every draw, and the backend's raw check
          (DKR_RAW_REGS_CHECK=1) must count 0 differ. Broken on purpose (DKR_GX_WATER2_RAW=0, rule K6: the water draw
          writes citro3d's stale settings over its raw block) must be reported, which also proves the water drew.
+  return (once the backend has DKR_HOME_GAS) the kart record with a trip to the HOME menu and back: as many karts
+         copied after it as without it, the raw words' registers those of citro3d, and the fix off (rule K6) reported.
   vram   (P85, once the backend has DKR_LOAD_VRAM_BATCH) an Old 3DS levels record with the loads' VRAM copy calls
          (DKR_RECORD_TO_VRAM=1) replayed with the copies batched and started during the load: the backend's copy check
          (DKR_LOAD_VRAM_CHECK=1: each copy read back and compared with its source) must compare textures and count 0
@@ -71,6 +73,7 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
   backend_replay.py switch --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py water --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py vram --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
+  backend_replay.py return --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py ci --deps DEPS --exe dkr --rom baserom.z64 --work DIR [--base-port OLD/port]
 
 `ci` does them all (the "Backend replay" step in .github/workflows/Port.yml). Writes DIR/report.md (also appended to
@@ -1273,6 +1276,104 @@ def check_home(head, rec, out_dir):
     return ok, lines
 
 
+FLAG_GAS = 1 << 18  # citro3d's C3DiF_Gas
+RETURN_EARLY, RETURN_RACE = "100", "350"  # The kart record's frames the HOME menu is opened at: menus, mid-race
+
+
+def check_home_return(head, rec, out_dir):
+    """DKR_HOME_GAS (gfx_c3d.c): a trip to the HOME menu and back (REPLAY_HOME_AT: every APT hook in libctru's order,
+    citro3d's own included) must cost the frames after it nothing. Kart record: as many karts copied as without the
+    trip, before and after it; no gas flag left; the raw words' registers at every draw those of citro3d after the same
+    trip; the backend's raw and kart checks 0 wrong. The lid's hooks (sleep) must leave the flag alone without the fix.
+    Broken on purpose (rule K6): DKR_HOME_GAS=0 must leave the flag, and copy no kart after a trip in the menus.
+    Returns (ok, lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = ["### Back from the HOME menu (DKR_HOME_GAS): bench tracks", ""]
+    old, new = {"REPLAY_OLD3DS": "1", "DKR_KART_CHUNK": "1"}, {"REPLAY_OLD3DS": "0", "DKR_RAW_REGS": "1"}
+    early, race = {"REPLAY_HOME_AT": RETURN_EARLY}, {"REPLAY_HOME_AT": RETURN_RACE}
+    broken = {"DKR_HOME_GAS": "0"}
+    checks = {"DKR_RAW_REGS_CHECK": "1", "DKR_KART_CHUNK_CHECK": "1"}
+    runs = {"Old, no HOME": dict(old),
+            "Old, HOME in the menus": dict(old, **early),
+            "Old, HOME in a race": dict(old, **race),
+            "Old, HOME in a race, checks on": dict(old, **race, **checks),
+            "Old, HOME in a race, karts drawn": dict(old, **dict(race, DKR_KART_CHUNK="2")),
+            # (Without the kart chunks' pool: with it only in one of the two, the buffers' addresses differ)
+            "Old, HOME in a race, no chunks": dict(old, **dict(race, DKR_KART_CHUNK="0")),
+            "Old, HOME in a race, no chunks, citro3d": dict(old, **dict(race, DKR_KART_CHUNK="0", DKR_RAW_REGS="0")),
+            "Old, lid in a race, no fix": dict(old, **race, **broken, REPLAY_HOME_LID="1"),
+            "Old, broken, HOME in the menus": dict(old, **early, **broken),
+            "Old, broken, HOME in a race": dict(old, **race, **broken),
+            "New, HOME in a race": dict(new, **race),
+            "New, HOME in a race, checks on": dict(new, **race, DKR_RAW_REGS_CHECK="1"),
+            "New, HOME in a race, citro3d": dict(new, **race, DKR_RAW_REGS="0"),
+            "New, broken, HOME in a race": dict(new, **race, **broken)}
+    pairs = [("Old, HOME in a race, no chunks, citro3d", "Old, HOME in a race, no chunks"),
+             ("Old, HOME in a race, karts drawn", "Old, HOME in a race"),
+             ("New, HOME in a race, citro3d", "New, HOME in a race")]
+    states = {n: os.path.join(out_dir, "return-%s.state" % n.replace(", ", "-").replace(" ", "_"))
+              for pair in pairs for n in pair}
+    res = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {name: pool.submit(replay, head, rec, env, None, states.get(name)) for name, env in runs.items()}
+        for name, j in jobs.items():
+            try:
+                res[name] = j.result()
+            except RuntimeError as e:
+                lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
+                return False, lines
+    ok = True
+    shown = []
+    plain = int(res["Old, no HOME"].get("kc_hits", 0))
+    lines.append("| run | gas flag after | karts copied before | after | raw blocks compared, wrong | karts compared, "
+                 "wrong | verdict |")
+    lines.append("|---|---|---|---|---|---|---|")
+    for name, r in res.items():
+        gas = bool(int(r.get("return_flags", 0)) & FLAG_GAS)
+        before, after = int(r.get("return_hits_before", 0)), int(r.get("return_hits_after", 0))
+        raw, kart = (int(r.get("raw_checked", 0)), int(r.get("raw_differ", 0))), \
+            (int(r.get("kc_checked", 0)), int(r.get("kc_wrong", 0)))
+        if name == "Old, no HOME":
+            good, verdict = plain > 0, "no HOME"
+            after = plain
+        elif "broken" in name:
+            good = r.get("return_done", 0) == 1 and gas
+            if name == "Old, broken, HOME in the menus":
+                good = good and after == 0
+            elif name.startswith("Old"):
+                good = good and before + after < plain
+            verdict = "reported (as it must)" if good else "**NOT reported: the check is blind**"
+        else:
+            good = r.get("return_done", 0) == 1 and not gas and raw[1] == 0 and kart[1] == 0
+            if "checks on" in name:
+                good = good and raw[0] > 0 and (kart[0] > 0 or name.startswith("New"))
+            elif name in ("Old, HOME in the menus", "Old, HOME in a race", "Old, lid in a race, no fix"):
+                good = good and before + after == plain and after > 0
+            if name == "Old, HOME in a race":
+                good = good and before > 0
+            verdict = "right" if good else "**WRONG**"
+        ok = ok and good
+        lines.append("| %s | %s | %d | %d | %d, %d | %d, %d | %s |" % (
+            (name, "yes" if gas else "no", before, after) + raw + kart + (verdict,)))
+    lines.append("")
+    with open(os.path.join(out_dir, "home-return-diff.txt"), "w") as d:
+        for want, got in pairs:
+            draws, differ, more = compare_states(states[want], states[got], got, d, ("expected", "got"), raw=True)
+            shown += more
+            ok = ok and draws > 0 and differ == 0
+            lines.append("- %s, against %s: %d draws, %d with other registers." % (got, want, draws, differ))
+    if shown:
+        lines += ["```"] + shown[:MAX_SHOWN] + ["```"]
+    for path in states.values():
+        os.remove(path)
+    return ok, lines
+
+
+def has_home_gas(port_dir):
+    with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
+        return "DKR_HOME_GAS" in f.read()
+
+
 def has_home_safe(port_dir):
     with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
         return "plat_3ds_away_requested" in f.read()
@@ -1456,6 +1557,13 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--record", help="a vram record made before (else one is made)")
     p.add_argument("--every", type=int, default=RECORD_EVERY)
+    p = sub.add_parser("return")
+    p.add_argument("--exe", required=True)
+    p.add_argument("--rom", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", help="a kart record made before (else one is made)")
+    p.add_argument("--every", type=int, default=RECORD_EVERY)
     p = sub.add_parser("vram")
     p.add_argument("--exe", required=True)
     p.add_argument("--rom", required=True)
@@ -1515,6 +1623,11 @@ def main():
         ok, lines = check_home(args.head, rec, args.out)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
+    elif args.cmd == "return":
+        rec = args.record or record_kart(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
+        ok, lines = check_home_return(args.head, rec, args.out)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
     elif args.cmd == "vram":
         rec = args.record or record_vram(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
         ok, lines = check_vram(args.head, rec, args.out)
@@ -1571,6 +1684,16 @@ def main():
                     f.write("\n" + text)
             print(text)
             ok = ok and kart_ok
+            if has_home_gas(PORT_DIR):
+                return_ok, lines = check_home_return(head, rec, out)
+                text = "\n".join(lines) + "\n"
+                with open(os.path.join(out, "report.md"), "a") as f:
+                    f.write("\n" + text)
+                if os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                        f.write("\n" + text)
+                print(text)
+                ok = ok and return_ok
             if has_raw_once(PORT_DIR):
                 once_ok, lines = check_once(head, rec, out)  # G5g: the same record in forced 3D
                 text = "\n".join(lines) + "\n"

@@ -111,8 +111,9 @@ static void apt_hook(APT_HookType hook, void *param) {
 /*
  * DKR_HOME_SAFE (plat_3ds.c): hooked before citro3d (C3D_Init, in port_boot), so libctru calls it after citro3d's
  * own hook both ways: the step lines then say whether citro3d's wait for the GPU queue (on the way to the HOME menu)
- * and its restore (on the way back) were passed.
+ * and its restore (on the way back) were passed. DKR_HOME_GAS (gfx_c3d.c) needs that order too.
  */
+void gfxb_3ds_home_restored(void);
 static aptHookCookie sAptLastCookie;
 static void apt_hook_last(APT_HookType hook, void *param) {
     (void) param;
@@ -121,6 +122,7 @@ static void apt_hook_last(APT_HookType hook, void *param) {
             plat_3ds_home_trace("citro3d's GPU queue is idle: the GPU and screens go to the HOME menu");
             break;
         case APTHOOK_ONRESTORE:
+            gfxb_3ds_home_restored();
             plat_3ds_home_trace_back();
             plat_3ds_home_trace("citro3d's state restored; sound next, then the renderer");
             break;
