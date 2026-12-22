@@ -35,6 +35,7 @@
 #include "port.h"
 #include "plat/plat.h"
 #include "port_track_cells.h"
+#include "port_cam_walls.h"
 #include "plat/gx_settings.h"
 #ifdef TARGET_PORT
 static s32 sPortClipOnce; // v31 DKR_SHADOW_CLIP_ONCE (func_8002FF6C), read at each shadow_update
@@ -3526,6 +3527,37 @@ LevelModel *get_current_level_model(void) {
 }
 
 #ifdef TARGET_PORT
+/* How far a point is from the nearest point of a level triangle. */
+static f32 cam_walls_distance(f32 x, f32 y, f32 z, Vertex *v[3]) {
+    f32 best = 1e18f, a[3], n[3], len, side;
+    s32 i, inside = 0;
+    for (i = 0; i < 3; i++) {
+        Vertex *p = v[i], *q = v[(i + 1) % 3];
+        f32 ex = q->x - p->x, ey = q->y - p->y, ez = q->z - p->z, dx = x - p->x, dy = y - p->y, dz = z - p->z;
+        f32 t = (dx * ex + dy * ey + dz * ez) / (ex * ex + ey * ey + ez * ez + 1e-6f);
+        t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+        dx -= ex * t, dy -= ey * t, dz -= ez * t;
+        if (dx * dx + dy * dy + dz * dz < best) {
+            best = dx * dx + dy * dy + dz * dz;
+        }
+    }
+    a[0] = v[1]->x - v[0]->x, a[1] = v[1]->y - v[0]->y, a[2] = v[1]->z - v[0]->z;
+    n[0] = a[1] * (v[2]->z - v[0]->z) - a[2] * (v[2]->y - v[0]->y);
+    n[1] = a[2] * (v[2]->x - v[0]->x) - a[0] * (v[2]->z - v[0]->z);
+    n[2] = a[0] * (v[2]->y - v[0]->y) - a[1] * (v[2]->x - v[0]->x);
+    for (i = 0; i < 3; i++) {
+        Vertex *p = v[i], *q = v[(i + 1) % 3];
+        f32 ex = q->x - p->x, ey = q->y - p->y, ez = q->z - p->z, dx = x - p->x, dy = y - p->y, dz = z - p->z;
+        side = (ey * dz - ez * dy) * n[0] + (ez * dx - ex * dz) * n[1] + (ex * dy - ey * dx) * n[2];
+        inside += side >= 0.0f;
+    }
+    if (inside == 3) {
+        len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        return fabsf((x - v[0]->x) * n[0] + (y - v[0]->y) * n[1] + (z - v[0]->z) * n[2]) / len;
+    }
+    return sqrtf(best);
+}
+
 /**
  * Steps a cutscene camera across the plane of a level wall that it would otherwise stop on.
  * In the intro's Banjo shot the camera moves about 12 units a frame and crosses the plane of a one-sided cave wall
@@ -3540,18 +3572,24 @@ LevelModel *get_current_level_model(void) {
  * that holds still, or moves along or away from a wall, is never moved.
  * Floors and ceilings are left alone, so a low camera never drops below the ground.
  * (prevX, prevY, prevZ) is where this camera was on the previous frame.
+ * DKR_CAM_OFF_WALLS (default 1) looks at all the walls the camera is passing together (port_cam_walls.h). One at a
+ * time, the step past the Banjo shot's first wall ended in front of its second one, seen in widescreen as a wide
+ * bar for one frame.
  */
 void track_camera_off_wall(f32 prevX, f32 prevY, f32 prevZ, f32 *x, f32 *y, f32 *z) {
     const f32 reach = 8.0f;   // A wall this close to edge-on is at most a few pixels wide on screen.
     const f32 around = 256.0f; // Walls further than this from the camera are too small to matter.
     LevelModel *model = gCurrentLevelModel;
     f32 ahead = 0.0f; // How far along this frame's move to take the camera on (1 = one more whole move).
-    s32 si, bi, ti, k;
+    f32 wallAt[CAM_WALLS_MAX], move;
+    s32 si, bi, ti, k, wallCount = 0;
+    s32 together = plat_switch("DKR_CAM_OFF_WALLS", 1);
 
     if (model == NULL || !plat_switch("DKR_CAM_OFF_WALL", 1)) {
         return;
     }
-    if ((*x - prevX) * (*x - prevX) + (*y - prevY) * (*y - prevY) + (*z - prevZ) * (*z - prevZ) > 100.0f * 100.0f) {
+    move = sqrtf((*x - prevX) * (*x - prevX) + (*y - prevY) * (*y - prevY) + (*z - prevZ) * (*z - prevZ));
+    if (move > 100.0f) {
         return; // A cut to another shot, not a move.
     }
     for (si = 0; si < model->numberOfSegments; si++) {
@@ -3590,17 +3628,23 @@ void track_camera_off_wall(f32 prevX, f32 prevY, f32 prevZ, f32 *x, f32 *y, f32 
                 }
                 // Positive on the side the wall is drawn from.
                 dist = (*x - v[0]->x) * nx + (*y - v[0]->y) * ny + (*z - v[0]->z) * nz;
+                close = (prevX - *x) * nx + (prevY - *y) * ny + (prevZ - *z) * nz;
+                for (k = 0; k < 3 && !nearby; k++) {
+                    f32 dx = *x - v[k]->x, dy = *y - v[k]->y, dz = *z - v[k]->z;
+                    nearby = dx * dx + dy * dy + dz * dz < around * around;
+                }
+                // A wall beside the camera that it is flying into (not along), just ahead or just passed.
+                if (together && close > 0.1f * move && wallCount < CAM_WALLS_MAX &&
+                    dist * move < 3.0f * CAM_WALLS_FRONT * close && dist * move > -3.0f * CAM_WALLS_FRONT * close &&
+                    cam_walls_distance(*x, *y, *z, v) < CAM_WALLS_NEAR) {
+                    wallAt[wallCount++] = dist * move / close;
+                }
                 if (dist <= 0.0f || dist >= reach) {
                     continue;
                 }
                 // Only a camera that will cross the wall's plane before its next frame.
-                close = (prevX - *x) * nx + (prevY - *y) * ny + (prevZ - *z) * nz;
                 if (close <= dist) {
                     continue;
-                }
-                for (k = 0; k < 3 && !nearby; k++) {
-                    f32 dx = *x - v[k]->x, dy = *y - v[k]->y, dz = *z - v[k]->z;
-                    nearby = dx * dx + dy * dy + dz * dz < around * around;
                 }
                 if (nearby && (dist + 0.5f) / close > ahead) {
                     ahead = (dist + 0.5f) / close;
@@ -3608,10 +3652,13 @@ void track_camera_off_wall(f32 prevX, f32 prevY, f32 prevZ, f32 *x, f32 *y, f32 
             }
         }
     }
-    if (ahead > 0.0f) {
-        if (ahead > 1.0f) {
-            ahead = 1.0f;
-        }
+    if (ahead > 1.0f) {
+        ahead = 1.0f;
+    }
+    if (wallCount > 0) {
+        ahead = cam_walls_shift(wallAt, wallCount, ahead * move) / move;
+    }
+    if (ahead != 0.0f) {
         *x += (*x - prevX) * ahead;
         *y += (*y - prevY) * ahead;
         *z += (*z - prevZ) * ahead;
