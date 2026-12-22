@@ -461,6 +461,8 @@ int plat_audio_callback_line(int reset, char *out, int size);
  * a window; called before the race's checks are taken. The host: DKR_HOST_AUDIO_CHECK=1 reports one right, 2 one wrong
  * (the test that the bench's "chk" cells get it). */
 void plat_audio_checks_report(void);
+/* The renderer's own (P93, DKR_O3DS_60_TRIPLE_CHECK: a race with no frame on the three screen buffers is wrong). */
+void plat_gfx_checks_report(void);
 /* P75 U3 (DKR_NDSP_CORE 2, DKR_REMOTE_AUTO; proposals/3ds-old3ds-core-balance-u3-plan.md): the four sound callback
  * reasons' counts (core 1 idle, core 0 idle, both busy to core 1, both busy to core 0) and the helper-off fallbacks
  * since the per-race window's start (plat_audio_callback_line with reset 1); zeros where there is none (host). */

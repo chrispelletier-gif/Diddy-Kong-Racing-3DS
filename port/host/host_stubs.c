@@ -52,6 +52,35 @@ void plat_audio_checks_report(void) {
     }
 }
 
+/* The host has no screen buffers: a stand-in for the test run's path (P93). With DKR_O3DS_60_TRIPLE on (Old 3DS
+ * stand-in), DKR_O3DS_60_TRIPLE_CHECK=1 runs the third buffer's rules (gfx/gfx_triple_pick.h) over a fixed
+ * presentation pattern and reports each pick, 2 with the pick broken on purpose (K6), as the console's check does
+ * with its real buffers: the 60 fps bench's check rows then show 0 wrong and wrong on the PC too. */
+#include "gfx/gfx_triple_pick.h"
+void plat_gfx_checks_report(void) {
+    int mode = plat_old_3ds() && plat_switch("DKR_O3DS_60_TRIPLE", 0) ? plat_switch("DKR_O3DS_60_TRIPLE_CHECK", 0) : 0;
+    int shown = -1, maybe = -1, presented = -1, frame;
+    unsigned int seed = 12345;
+    for (frame = 0; mode && frame < 600; frame++) {
+        int pending, buf;
+        seed = seed * 1664525u + 1013904223u;
+        pending = presented >= 0 && (seed >> 16) % 3 == 0; // (one frame in three ends before the last was shown)
+        if (presented >= 0 && !pending) {
+            shown = presented;
+            maybe = -1;
+        }
+        buf = triple_pick(shown, maybe, presented, mode >= 2);
+        if (buf < 0) {
+            shown = presented; // All three in use: the frame waits for the screen, as with two
+            maybe = -1;
+            pending = 0;
+            buf = triple_pick(shown, maybe, presented, mode >= 2);
+        }
+        plat_check_report("third buffer", buf < 0 || triple_pick_wrong(buf, shown, maybe, presented));
+        triple_pick_present(buf < 0 ? 0 : buf, pending, &shown, &maybe, &presented);
+    }
+}
+
 void plat_audio_callback_reasons(unsigned int out[5]) {
     int i;
     for (i = 0; i < 5; i++) {

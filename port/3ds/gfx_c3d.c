@@ -2276,12 +2276,27 @@ static int sTripleOnTop3D, sTripleOnTopWide; // The screen mode it was shown in
 static volatile int sHomeFirst; // DKR_HOME_VRAM_CHECK (gpu_home_check.inc)
 static void home_check_shown(const void *a, const void *b, u32 mode);
 #endif
+/*
+ * P93 (DKR_O3DS_60_TRIPLE, Old 3DS, default 0; proposals/3ds-60fps-05-plan.md item 1): the three buffers while frames
+ * run at the 60 cap. At 30 a frame never ends before the last one is on screen, so two buffers cost nothing there
+ * (#251). At 60 they do: run 97's 60-cap races waited 5.4-5.8 ms a frame for the screen on Jungle Falls (48 fps, with
+ * every core under 16.7 ms), as a New 3DS did before its third buffer (#246). The buffers are half size (one 400 pixel
+ * picture, 288 KB each: the 60 mode has no 800 pixels and no 3D), and only made while the GPU's memory keeps
+ * DKR_O3DS_60_TRIPLE_RESERVE_KB for textures (8 MB, the rule #252 led to); a frame they don't fit waits as with two.
+ * DKR_O3DS_60_TRIPLE_CHECK=1 (not in release builds): each buffer presented must be neither on screen, nor one that
+ * may be, nor the one presented last ("third buffer"), and a race where no frame used three reports wrong, so an
+ * empty check can't pass. 2 breaks it on purpose (K6): triple_free may pick the buffer on screen.
+ */
+static int sTriple60, sTriple60Now, sTriple60Check, sTripleHalf, sTriple60Logged;
+static unsigned int sTriple60Frames, sTriple60ReserveKb = 8192;
+#include "gfx/gfx_triple_pick.h"
+#define TRIPLE_ALLOC_BYTES triple_pick_bytes(sTripleHalf, TRIPLE_BYTES)
 
 u8 *__real_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height);
 __attribute__((used)) u8 *__wrap_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height) {
     u8 *fb = __real_gfxGetFramebuffer(screen, side, width, height); // libctru's sizes for the mode
     if (screen == GFX_TOP && sTripleGet) {
-        fb = sTriple[sTripleNext] + (gfxIs3D() && side != GFX_LEFT ? TRIPLE_BYTES / 2 : 0);
+        fb = sTriple[sTripleNext] + (gfxIs3D() && side != GFX_LEFT && !sTripleHalf ? TRIPLE_BYTES / 2 : 0);
     }
     return fb;
 }
@@ -2312,14 +2327,11 @@ static void triple_present_buf(int buf, bool hasStereo) {
     if (__builtin_expect(sTripleCheck, 0) && sStereo) {
         plat_check_report("triple stereo", buf == sTripleShown || buf == sTripleMaybe || buf == sTriplePresented);
     }
-#endif
-    if (gspIsPresentPending(GSP_SCREEN_TOP)) {
-        sTripleMaybe = sTriplePresented; // Replaced, unless the screen took it just now.
-    } else {
-        sTripleShown = sTriplePresented;
-        sTripleMaybe = -1;
+    if (__builtin_expect(sTriple60Check, 0) && sTriple60Now && !sStereo) {
+        plat_check_report("third buffer", triple_pick_wrong(buf, sTripleShown, sTripleMaybe, sTriplePresented));
     }
-    sTriplePresented = buf;
+#endif
+    triple_pick_present(buf, gspIsPresentPending(GSP_SCREEN_TOP), &sTripleShown, &sTripleMaybe, &sTriplePresented);
     sTripleOnTop = 1;
     sTripleOnTopRight = hasStereo;
     sTripleOnTop3D = gfxIs3D();
@@ -2402,14 +2414,12 @@ static int triple_free(void) {
         sTripleShown = sTriplePresented;
         sTripleMaybe = -1;
     }
-    for (i = 0; i < 3; i++) {
-        // DKR_TRIPLE_STEREO_CHECK=2, broken on purpose (K6): the buffer on screen (and the one presented last, which
-        // the screen has usually taken by now at a steady 60) may be picked, which the check must report.
-        if (((i != sTripleShown && i != sTriplePresented) || sTripleCheck == 2) && i != sTripleMaybe) {
-            return i;
-        }
-    }
-    return -1;
+    // DKR_TRIPLE_STEREO_CHECK=2 and DKR_O3DS_60_TRIPLE_CHECK=2, broken on purpose (K6): the buffer on screen (and the
+    // one presented last, which the screen has usually taken by now at a steady 60) may be picked, which the check
+    // must report.
+    (void) i;
+    return triple_pick(sTripleShown, sTripleMaybe, sTriplePresented,
+                       sTripleCheck == 2 || (sTriple60Check == 2 && sTriple60Now));
 }
 
 static int fb_vram_wanted(void);   // gpu_cuts.inc
@@ -2423,8 +2433,14 @@ static int triple_alloc(void) {
         if (!(fb_vram_wanted() && triple_use_set(1))) {
             // Textures come first: an Old 3DS has about 5 MB of linear memory for them, and taking 1.7 MB of it here
             // left 35 textures without a GPU copy (bug report #252).
+            if (sTripleSets[0][0] == NULL && plat_old_3ds()) {
+                // P93: made for the 60 fps mode alone (not for the 60 Hz picture, which may come later at any size
+                // the mode allows: it runs at 400 pixels in 2D too), so half size.
+                sTripleHalf = sTriple60Now && !sTripleWanted;
+            }
             if (sTripleSets[0][0] == NULL && plat_old_3ds() &&
-                linearSpaceFree() < 3 * TRIPLE_BYTES + TRIPLE_TEXTURE_RESERVE) {
+                linearSpaceFree() < 3 * TRIPLE_ALLOC_BYTES +
+                                        (sTripleHalf ? sTriple60ReserveKb * 1024u : TRIPLE_TEXTURE_RESERVE)) {
                 plat_log("top screen: %lu KB of linear memory free, too little for a third buffer: two kept",
                          (unsigned long) (linearSpaceFree() / 1024));
                 sTripleFail = 1;
@@ -2442,6 +2458,7 @@ static int triple_alloc(void) {
 
 static int triple_choose(void) {
     int i;
+    sTriple60Now = sTriple60 && plat_frame_retraces() == 1; // (once a frame: the 3D slider can end the 60 frames)
     if (sTripleFrame && !triple_poll(triple_swapped)) {
         plat_log("top screen: the last frame's swap never came, two buffers from now");
         sTripleFail = 1;
@@ -2451,8 +2468,16 @@ static int triple_choose(void) {
         sTripleWasStereo = sStereo; // Into or out of 3D: this frame on libctru's buffers (see sTripleStereo)
         return 0;
     }
-    if (!sTripleWanted || (sStereo && !sTripleStereo) || sTripleFail || !triple_alloc()) {
+    if (!(sTripleWanted || sTriple60Now) || (sStereo && !sTripleStereo) || sTripleFail || !triple_alloc()) {
         return 0;
+    }
+    if (!triple_pick_fits(sTripleHalf, gfxIsWide(), sStereo)) {
+        return 0; // P93: the 60 fps mode's half-size buffers hold one 400 pixel picture
+    }
+    if (sTriple60Now && !sTriple60Logged) {
+        sTriple60Logged = 1;
+        plat_log("top screen: three buffers for the 60 fps frames (%u KB each, %lu KB of linear memory left)",
+                 TRIPLE_ALLOC_BYTES / 1024, (unsigned long) (linearSpaceFree() / 1024));
     }
     i = triple_free();
     if (i < 0 && triple_poll(triple_shown)) {
@@ -2464,7 +2489,19 @@ static int triple_choose(void) {
     sTripleNext = i;
     sTripleQueued++;
     sTripleFrame = 1;
+    sTriple60Frames += sTriple60Now;
     return 1;
+}
+
+/* The race's own check reports, made before a test run takes its checks (plat.h). DKR_O3DS_60_TRIPLE_CHECK: a race in
+ * which no 60 fps frame went to the three buffers (no memory for them, 800 pixels, 3D, or no frame at the 60 cap) is
+ * wrong, so the check can't pass with nothing tested. */
+void plat_gfx_checks_report(void) {
+    static unsigned int sFramesAt;
+    if (sTriple60Check) {
+        plat_check_report("third buffer", sTriple60Frames == sFramesAt);
+    }
+    sFramesAt = sTriple60Frames;
 }
 
 /*
@@ -5788,6 +5825,12 @@ static void read_switches(void) {
     sFastClip = plat_switch("DKR_FAST_CLIP", 1) != 0;
     interp_read_switches(); // DKR_INTERP60 (gpu_interp.inc): needs the third top screen buffer and GPU vertex maths
     sTripleWanted = plat_switch("DKR_TRIPLE_BUFFER", !plat_old_3ds()) != 0 || sInterpWanted;
+    // P93: an Old 3DS's third buffer while frames are at the 60 cap (the mode live, or a bench row's pin).
+    sTriple60 = plat_old_3ds() && plat_switch("DKR_O3DS_60_TRIPLE", 0) != 0;
+    sTriple60ReserveKb = (unsigned int) plat_switch("DKR_O3DS_60_TRIPLE_RESERVE_KB", 8192);
+#ifndef PORT_RELEASE
+    sTriple60Check = sTriple60 ? plat_switch("DKR_O3DS_60_TRIPLE_CHECK", 0) : 0;
+#endif
     // P76 T3D: never on an Old 3DS; New 3DS default since the 3D bench (run 34, #666: 1% low 30 -> 56-58, pace changes
     // 118-162 -> 0-18 a race, renderer core no longer the limit; check 0 wrong of 1,710, K6 caught 1,705 of 1,706).
     sTripleStereo = !plat_old_3ds() && plat_switch("DKR_TRIPLE_STEREO", 1) != 0;

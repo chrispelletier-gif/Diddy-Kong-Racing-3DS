@@ -2444,6 +2444,7 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
     }
     if (stats != &empty) {
         plat_audio_checks_report(); // (before the checks are taken: record_cores' sound line comes after this row)
+        plat_gfx_checks_report();
     }
     screen_check_cells(line + length, sizeof(line) - length, stats == &empty ? NULL : stats);
     // Then (2026-11-30, P75 U1) the idle map, after the "umap" mark: the game's frame period, core 0 busy and idle,
