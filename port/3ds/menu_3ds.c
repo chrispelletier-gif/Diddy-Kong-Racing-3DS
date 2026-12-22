@@ -16,7 +16,6 @@
 #include <string.h>
 
 #include "dim_3ds.h"
-#include "exbanner_3ds.h"
 #include "menu_3ds.h"
 #include "plat/bottom_screen.h"
 #include "plat/gx_settings.h"
@@ -47,7 +46,6 @@ long port_autorun_shelved_count(void);
 long port_autorun_batch_count(void);
 const char *port_autorun_batch_label(long index);
 long port_autorun_batch_info(long index, long *races, long *minutes, long *shader);
-void gfxb_gs_ladder_arm(void);
 
 typedef struct MenuPage {
     const char *title;
@@ -537,34 +535,23 @@ static const MenuPage sScreenPage = {
     "Screen", screen_count, screen_label, screen_value, screen_change, screen_hint, "Changes show from the next frame"
 };
 
-/* The test run (port_autorun.c): stop the one running, or start one of its kinds; the GS freeze test row (gfx_c3d.c
- * gs_ladder) restarts the game and runs before the title. On an Old 3DS the Shelved switches row (a New 3DS bench) is
- * the 60 fps bench, and the last two rows turn the Old 3DS 60 fps mode and its far-kart models on or off (P55,
- * plat.h plat_o3ds_60_mode; saved, used from the next frame). The last row is the 60 Hz picture (DKR_INTERP60,
- * S8 / P39, gpu_interp.inc), a setting tried in play (left / right), never an env.txt line. The slim track shader row
- * (DKR_TRACK_SLIM with DKR_PROG_SWITCH, the race 19 freeze fix) is one too: off, with the light program switch, or
- * with the command list split before each switch (the freeze diagnosis); each way has its own hang marker. */
-#define TEST_ROWS 23
+/* The test run (port_autorun.c): stop the one running, or start one of its kinds. On an Old 3DS the Shelved switches row
+ * (a New 3DS bench) is the 60 fps bench, and the 60 fps mode and far-kart rows turn the Old 3DS 60 fps mode and its
+ * far-kart models on or off (P55, plat.h plat_o3ds_60_mode; saved, used from the next frame). The 60 Hz picture row
+ * (DKR_INTERP60, S8 / P39, gpu_interp.inc) is a setting tried in play (left / right), never an env.txt line. Removed
+ * 2026-12-22 (owner: "a massive list of already tested stuff"): the GS freeze test, the slim track shader row, Send
+ * test 6x, Long send test, Broken heap send test, Memory saver test and HOME banner test (their switches and the code
+ * behind them stay). */
+#define TEST_ROWS 16
 #define TEST_SHELVED 7
-#define TEST_GS_LADDER 11
-#define TEST_60_MODE 12
-#define TEST_60_LOD 13
-#define TEST_INTERP60 14
-#define TEST_SLIM 15
-#define TEST_SEND6 16 // Send test 6x (bugreport_3ds.c bugreport_send_test): the last results sent 6 times in a row
-void bugreport_send_test(int count);
-#define TEST_SEND_LONG 17 // Long send test (bugreport_3ds.c): a 200-race-sized results set sent 3 times in a row
-void bugreport_send_long_test(void);
-#define TEST_MEMORY 18 // Memory saver test (P88, main_3ds.c): restarts with the smaller pool and the trimmed ROM copy
-void memtest_arm(void);
-#define TEST_BANNER 19 // HOME banner test (exbanner_3ds.c): banner B's probe, a test picture in the extended banner
-#define TEST_BLUEBOX 20 // Blue box finder (rcp_dkr.c bgdraw_render, DKR_BLUEBOX_PROBE): a setting, Off / On
-#define TEST_SEND_BROKEN 21 // Broken heap send test (bugreport_3ds.c): the long send with the heap cut up as after a bench
-void bugreport_send_broken_heap_test(void);
-#define TEST_PANIC 22 // Crash report check (panic_check.h): libctru made to panic; the next start says PASS or FAIL
+#define TEST_60_MODE 11
+#define TEST_60_LOD 12
+#define TEST_INTERP60 13
+#define TEST_BLUEBOX 14 // Blue box finder (rcp_dkr.c bgdraw_render, DKR_BLUEBOX_PROBE): a setting, Off / On
+#define TEST_PANIC 15 // Crash report check (panic_check.h): libctru made to panic; the next start says PASS or FAIL
 void bugreport_panic_check(void);
-/* On an Old 3DS the bench batches come first (Bench 20, then Bench 1 to 12, 16 to 19 and 21, port_autorun.c enum
- * BenchBatch: the switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a
+/* On an Old 3DS the bench batches come first (Bench 31, the Confirm bench, 3D: every track, Bench 38 and 39, port_autorun.c
+ * enum BenchBatch: the switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a
  * row's number among those, or -1 - the batch's index for a batch. */
 #ifndef PORT_AUTORUN_BATCH_REQUEST
 #define PORT_AUTORUN_BATCH_REQUEST 100 // (port.h: port_autorun_request's 100 + a batch's index)
@@ -633,12 +620,9 @@ static const char *test_label_row(int i) {
     static const char *const sStart[TEST_ROWS] = { "Full test",    "Quick test", "Boss fights",        "GPU bench",
                                                    "Switch bench", "Whole game", "Whole game (short)",
                                                    "Shelved switches", "Lean switch bench", "Lean quick test",
-                                                   "Lean full test", "GS freeze test",
+                                                   "Lean full test",
                                                    "60 fps mode (Old 3DS)", "60 fps: far karts simpler",
-                                                   "60 Hz picture", "Slim track shader", "Send test 6x",
-                                                   "Long send test", "Memory saver test",
-                                                   "HOME banner test", "Blue box finder",
-                                                   "Broken heap send test", "Crash report check" };
+                                                   "60 Hz picture", "Blue box finder", "Crash report check" };
     if (port_autorun_enabled()) {
         return "Stop the test run";
     }
@@ -654,32 +638,8 @@ static int test_interp60_value(void) {
     return mode == 1 || mode == 2 ? mode : 0;
 }
 
-/* The slim track shader row's value: 0 off, 1 DKR_TRACK_SLIM with the light program switch, 2 with the list split. */
-static int test_slim_value(void) {
-    int mode = plat_switch("DKR_PROG_SWITCH", 1); // (gfx_c3d.c PROG_SWITCH_DEFAULT)
-    if (!plat_switch("DKR_TRACK_SLIM", 0)) {
-        return 0;
-    }
-    return mode == 2 ? 2 : 1;
-}
-
-/* The HOME banner test row: whether the test picture is written (-1: not looked yet; the menu asks every frame). */
-static int sBannerTest = -1;
-
 static void test_value_row(int i, char *out, int size) {
     static const char *const sInterp[4] = { "Off", "Smooth", "Ahead", "Smooth + check" };
-    static const char *const sSlim[3] = { "Off", "Light switch", "Split list" };
-    if (i == TEST_BANNER && !port_autorun_enabled()) {
-        if (sBannerTest < 0) {
-            sBannerTest = exbanner_3ds_present();
-        }
-        snprintf(out, size, "%s", sBannerTest ? "Test picture" : "Logo");
-        return;
-    }
-    if (i == TEST_SLIM && !port_autorun_enabled()) {
-        snprintf(out, size, "%s", port_text(sSlim[test_slim_value()]));
-        return;
-    }
     if (i == TEST_INTERP60 && !port_autorun_enabled()) {
         snprintf(out, size, "%s", port_text(sInterp[test_interp60_value()]));
         return;
@@ -705,24 +665,14 @@ static const char *test_hint_row(int i) {
         "Switch bench without the profiler",
         "Quick test without the profiler",
         "Full test without the profiler",
-        "Restarts; ~1 min, may need power-offs",
         "Old 3DS: 60 fps in 2D, AA off; 3D stays 30",
         "Other karts' models swap sooner at 60",
         "Old 3DS in 2D at 30: 60 pictures a second",
-        "Native track shader; split finds freezes",
-        "Sends the last results 6 times, ~10-20 min",
-        "200-race-size results sent 3x, ~10 min",
-        "Restarts with less memory, ~20 min",
-        "Test picture in the HOME banner; again: off",
         "Tracks menu: magenta or green = source",
-        "Heap cut up: 3 sends and a control",
         "Closes the game; restart for the result" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
         return "The results so far go out as a report";
-    }
-    if (i == TEST_BANNER && exbanner_3ds_status()[0] != '\0') {
-        return exbanner_3ds_status();
     }
     if (i == 4) {
         long sets = port_autorun_switch_count() + 1; // The usual settings, then each switch flipped
@@ -752,24 +702,12 @@ static const char *test_hint_row(int i) {
 }
 
 static void test_change_row(int i, int step) {
-    if (i == TEST_SLIM && !port_autorun_enabled()) {
-        // Off, Light switch, Split list. The native track draws on the GPU on an Old 3DS by default.
-        int v = (test_slim_value() + (step < 0 ? 2 : 1)) % 3;
-        plat_override_switch("DKR_TRACK_SLIM", v != 0 ? 1 : -1);
-        plat_override_switch("DKR_PROG_SWITCH", v != 0 ? v : -1);
-        return; // A setting: the menu stays open
-    }
     if (i == TEST_INTERP60 && !port_autorun_enabled()) {
         // Off, Smooth, Ahead, Smooth + check (the self-check's counts go to log.txt every 10 s).
         int v = (test_interp60_value() + (step < 0 ? 3 : 1)) % 4;
         plat_override_switch("DKR_INTERP60", v == 3 ? 1 : v);
         plat_override_switch("DKR_INTERP60_CHECK", v == 3 ? 1 : -1);
         return; // A setting: the menu stays open
-    }
-    if (i == TEST_BANNER && !port_autorun_enabled()) {
-        // A setting: writes the test picture or takes it away, then HOME shows the result. The page stays open.
-        sBannerTest = sBannerTest == 1 ? !exbanner_3ds_remove() : exbanner_3ds_write_test();
-        return;
     }
     if (i == TEST_BLUEBOX && !port_autorun_enabled()) {
         plat_override_switch("DKR_BLUEBOX_PROBE", plat_switch("DKR_BLUEBOX_PROBE", 0) ? -1 : 1);
@@ -790,30 +728,6 @@ static void test_change_row(int i, int step) {
     } else if (i == TEST_PANIC) {
         // Not a test run: written down on the SD card, then the renderer overfills the GPU queue at its next frame.
         bugreport_panic_check();
-    } else if (i == TEST_SEND_BROKEN) {
-        // Not a test run: the long send test's files, sent 3 times (and a control) with the heap cut into 40 KB pieces.
-        bugreport_send_broken_heap_test();
-    } else if (i == TEST_SEND_LONG) {
-        // Not a test run: made-up files the size of a 200-race run's, sent by the button thread (Old 3DS: game held).
-        bugreport_send_long_test();
-    } else if (i == TEST_SEND6) {
-        // Not a test run: the button thread sends while the game waits at the title (Old 3DS, DKR_NET_HOLD_RUN).
-        bugreport_send_test(6);
-    } else if (i == TEST_MEMORY) {
-        // Armed on the SD card for the next start only (main_3ds.c memtest_boot), which then runs the quick test.
-        memtest_arm();
-        if (!envIsHomebrew()) {
-            aptSetChainloaderToSelf();
-        }
-        plat_request_quit();
-    } else if (i == TEST_GS_LADDER) {
-        // Armed on the SD card, so it also carries on after a power-off; a .cia starts again by itself, a .3dsx goes
-        // back to the Homebrew Launcher to be started again.
-        gfxb_gs_ladder_arm();
-        if (!envIsHomebrew()) {
-            aptSetChainloaderToSelf();
-        }
-        plat_request_quit();
     } else {
         // port_autorun_request: 1 the full run, 3 the quick test, 4 the boss fights, 2 the GPU benchmark, 5 the switch
         // bench, 6 the whole game run, 7 its short variant, 8 the shelved switches bench, 9-11 the lean switch bench,

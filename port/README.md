@@ -260,7 +260,7 @@ controls) work there, as do these renderer switches:
   are written after the block with the draw's own (2 words a stage) and patched in a copied kart, as its matrix and
   light are. PC replay of a 60 s Windmill Plains race: 608 of 3,027 karts missed their chunk, 193 with it.
   `=2` (not in release builds) leaves the colour unpatched on purpose (rule K6); `backend_replay.py kart` checks it.
-- P91 (build 13, both off by default until Test run > Bench 37 on an Old 3DS; `proposals/3ds-o3ds-next-squeeze-p91.md`):
+- P91 (build 13, both off by default until Bench 37 on an Old 3DS (the button went 2026-12-22); `proposals/3ds-o3ds-next-squeeze-p91.md`):
   `DKR_NDSP_CORE_3D` (Old 3DS; -1 = as `DKR_NDSP_CORE`) is the sound callback's core while frames are 3D: 0 puts it
   back on the game's core for those frames, where 3D leaves idle time, and off core 1, which 3D fills; 2 chooses for
   each callback. `DKR_NDSP_CORE_3D_CHECK=1` counts 3D frames' callbacks that ran on the wrong core ("sound core 3D"),
@@ -373,7 +373,7 @@ controls) work there, as do these renderer switches:
   walk read the stamp, is left out of the check and counted apart ("n left out"): the check reads the game's buffer
   a second time, and a late walk (a race's first frames) can meet the next update there; the slot is written again
   at the next walk. `=0` counts it as wrong, as before. `DKR_KART_KIT_CHECK=4` (rule K6) acts such a write out once a
-  race: 1 left out with the rule on, 1 wrong with it off. Test run > Bench 24: kart kit.
+  race: 1 left out with the rule on, 1 wrong with it off. (Bench 24 went 2026-12-22.)
 - `DKR_SPLIT_LINES=1` (roadmap P66, off by default: the two-core renderer's queue hands its head to the backend every
   `DKR_SPLIT_PUBLISH_KB` (default 2; 0 = every record, as before) instead of after every record, the walk reads the
   backend's tail only when its copy says the queue is short of room, and the backend reads the head only when it has
@@ -406,7 +406,7 @@ controls) work there, as do these renderer switches:
   ladder's switches), raced first by the ladder below. Each mode has its own hang markers
   (`track_slim_m1.txt`, `wave_shader_m2.txt`, `kart_mtx2_m3.txt`, ...; mode 0 keeps the old names), written at a frame
   start or once a frame is done, never mid-list. The `slim shaders:` log line adds the most switches in a frame and
-  the light / split counts. Test run > Slim track shader (Off / Light switch / Split list) sets both switches.
+  the light / split counts. (The Test run > Slim track shader row went 2026-12-22: set both switches in `env.txt`.)
   `DKR_PROG_SWITCH_BREAK=1` (host replay check only, rule K6) leaves the light switch's entry point out.
 - `DKR_GS_GUARD=1` (2026-12-10, off by default, not raced on a console yet): with the sprite geometry shader
   (`DKR_SPRITE_GS=2`) the GPU finishes what it is drawing before the fourth shader unit changes its job: a flush before
@@ -578,7 +578,7 @@ stand-in for the channels (`host/audio_soft.c`), so `DKR_DUMP_AUDIO` records the
 
 ### GS hang ladder (debug build only)
 
-Test run > **GS freeze test** (or `DKR_GS_LADDER=1` in `env.txt`; P65 rank 4) runs, at the next start and before the
+`DKR_GS_LADDER=1` in `env.txt` (P65 rank 4; the Test run > GS freeze test button went 2026-12-22) runs, at the next start and before the
 game, nine steps of 30 frames each that find what makes the PICA geometry shader freeze a console (the sprite geometry
 shader froze an Old 3DS in bench run 50): (1) the geometry shader's program alone, (2) a geometry shader draw then
 ordinary draws, (3) ordinary draws then a geometry shader draw, (4) 20 program switches a frame, (5) ordinary draws
@@ -600,7 +600,7 @@ first geometry shader draw until 600 frames, then `passed`. A start that finds `
 and draws its sprites the usual way. Those three rows never tested it: with the Old 3DS's GPU vertex maths on, every
 batch is left to the CPU (log `not GS: GPU maths/format`), so they finished with 0 geometry shader batches.
 
-Test run > **GPU freeze ladder 2** (Old 3DS, 2026-12-10; proposals/3ds-o3ds-gpu-freeze-root.md) races the fixes for
+GPU freeze ladder 2 (Old 3DS, 2026-12-10; its Test run button and rows went 2026-12-22, every row passed; proposals/3ds-o3ds-gpu-freeze-root.md) raced the fixes for
 the program switch freezes: the usual settings once, then twelve one-lap rows on Whale Bay, safest first. Rows 1 to 7
 race the full switch in citro3d's order: written once with the usual kart draws (`DKR_PROG_SWITCH=4`), then twice
 (`=3`, the form meant to stay) with the usual kart draws, with two programs a kart (Bench 24's locked row, after its
@@ -692,8 +692,8 @@ autorun_cores.txt; frame 4 is the audited one) and is the switch's self-check (c
 break. Since build 11 an Old 3DS console's test runs (every lean, autorun and bench row) default to `DKR_WALK_AUDIT=0`
 (Bench 34 on 04fc361: Windmill Plains 21-28 in-race hitches a race with the audited frame, 0-3 without), so their
 draw mix waste columns read 0. The Profiler row by hand, the New 3DS and the PC build keep 1; `DKR_HOST_WALK_AUDIT_3DS=1`
-gives the PC the console's default. Test run > Bench 34 keeps a row that turns the audited frame back on, and the
-check pair.
+gives the PC the console's default. Bench 34 had a row that turned the audited frame back on, and the
+check pair (the bench went 2026-12-22).
 
 
 Where the game core's time goes, in more detail (roadmap P61 M, 2026-11-22; off unless set, so the usual races are
