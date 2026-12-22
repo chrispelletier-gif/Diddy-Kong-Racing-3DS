@@ -1478,6 +1478,10 @@ static NOINLINE TexCacheEntry *tex_reuse_take(TexCacheEntry *v, const TmemLoad *
     return v;
 }
 
+static u32 sDecodesFailed; // Decodes that found no memory, on the walk's thread (DKR_NMAT_RETRY reads it: nmat_capture)
+static s32 sDecodeFailFrom; // DKR_NMAT_RETRY_CHECK (debug): every decode fails for DECODE_FAIL_FRAMES from this frame
+#define DECODE_FAIL_FRAMES 30
+
 /*
  * Decodes a tile's texture into a cache entry (freeing what it held) and uploads it, or returns NULL when there is no
  * memory for it. Out of line, and with the backend's upload inlined into it rather than into find_texture: a lookup
@@ -1500,9 +1504,15 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
         }
         free_entry(e);
     }
-    pixels = plat_malloc(width * height * 4);
+    if (PLAT_DEBUG_TOOLS && UNLIKELY(sDecodeFailFrom > 0) && sFrameCount >= sDecodeFailFrom &&
+        sFrameCount < sDecodeFailFrom + DECODE_FAIL_FRAMES) {
+        pixels = NULL;
+    } else {
+        pixels = plat_malloc(width * height * 4);
+    }
     if (pixels == NULL) {
         gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED]++;
+        sDecodesFailed++;
         e->used = FALSE;
         if (!sBetweenFrames) {
             prof_add(PROF_TEXTURE, plat_time_ns() - texStart);
@@ -3004,6 +3014,7 @@ static u32 sNativeCopies; // Shared tables remade beside the old (profiler log)
 static u32 sNativeUnshares; // Drains for shared tables (profiler log)
 static u32 sTrisSkipped, sTrisMissed; // Track batches not compared, and changes found that skipping would have missed
 static s32 sWalkBackface; // P61 W1 DKR_WALK_BACKFACE (read_switches): the triangle loop reads mesh->backface
+static s32 sNMatRetry = 1; // DKR_NMAT_RETRY (read_switches; nmat_capture)
 static s32 sNMatDropCheck; // DKR_NMAT_DROPPED_CHECK (read_switches): 2 leaves a capture unrun once a race (nmat_capture)
 static u32 sNMatDropBreakEpoch = ~0u;
 static s32 sNmatOnce;     // P61 W2 DKR_NMAT_ONCE: a material's textures checked once a frame (nmat_textures_ok)
@@ -4039,6 +4050,8 @@ static COLD void read_switches_now(void) {
     sNmatOnce = plat_switch("DKR_NMAT_ONCE", 1) != 0;
     sNmatOnceCheck = plat_switch("DKR_NMAT_ONCE_CHECK", 0);
     sNMatDropCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_NMAT_DROPPED_CHECK", 0) : 0;
+    sNMatRetry = plat_switch("DKR_NMAT_RETRY", 1) != 0;
+    sDecodeFailFrom = PLAT_DEBUG_TOOLS ? plat_switch("DKR_NMAT_RETRY_CHECK", 0) : 0;
     sWalkPld = plat_switch("DKR_WALK_PLD", plat_old_3ds() ? 3 : 0);
     // R3: texture loads by handle (see TexHandle). Its game side (obj_asm.c) reads the same switch at level load.
     sTexHandleOn = plat_switch("DKR_NATIVE_TEXHANDLE", plat_old_3ds()); // P53: on by default on an Old 3DS
@@ -7241,6 +7254,7 @@ static s32 same_cache_texture(const GfxTexture *a, const GfxTexture *b) {
 
 static COLD void nmat_capture(u32 id) {
     NMat *m = &sNMats[id & (NMAT_MAX - 1)];
+    u32 decodesFailed = sDecodesFailed;
     s32 k;
     NMAT_KART_MOVED(id);
     if (PLAT_DEBUG_TOOLS && UNLIKELY(sNMatDropCheck == 2) && sNMatDropBreakEpoch != plat_checks_epoch()) {
@@ -7295,7 +7309,9 @@ static COLD void nmat_capture(u32 id) {
         m->texGen[k] = e < 0 ? 0 : sTexCache[e].gen;
     }
     sNDrawStats[1]++;
-    if (!m->valid) {
+    // DKR_NMAT_RETRY: a texture that found no memory is drawn blank this frame, as ever, but the material is asked for
+    // again the next time it is used. Without it (0) the material was kept, and stayed blank for as long as it lived.
+    if (!m->valid || (sNMatRetry && UNLIKELY(sDecodesFailed != decodesFailed))) {
         gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
     }
 }
