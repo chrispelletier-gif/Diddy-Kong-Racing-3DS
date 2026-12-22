@@ -124,6 +124,10 @@ int port_rcp_idle(void);
 void port_si_init(void);
 /* Writes pending save data to disk now (called on exit and when the application is suspended). */
 void port_si_flush(void);
+/* DKR_AUTORUN_SAVE_GUARD: what the game saves from hold to release (a test run) is thrown away, in memory too. */
+void port_si_saves_hold(void);
+s32 port_si_saves_held(void);
+void port_si_saves_release(void);
 void port_ai_init(void);
 
 /* Rendering and audio backends. */

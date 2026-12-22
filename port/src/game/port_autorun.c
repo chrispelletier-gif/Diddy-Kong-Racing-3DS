@@ -1046,6 +1046,7 @@ static void log_bench_conflicts(void) {
 
 static void set_phase(s32 phase);
 static void turn_off(const char *why);
+static s32 save_guard(void);
 static void census_start(void);
 
 enum Phase {
@@ -1125,6 +1126,9 @@ static s32 sTourSegments;   // Segments toured so far
 static s32 sInitialised;
 static volatile s32 sRequest;
 static s32 sQuitPending;
+static s32 sReleaseFrames; // Frames since the run ended with the saves still held (release_saves)
+static s32 sSaveCheckFrames = -1; // DKR_AUTORUN_SAVE_GUARD_CHECK: counts down to its save (-1: not read yet)
+#define RELEASE_FRAMES 5   // The quit it ends with saves in the frame after it
 static double sFpsSum;
 static s32 sFpsCount;
 // Since the game started, for the issue's summary: adaptive anti-aliasing's frames and those at the low resolution,
@@ -3396,6 +3400,9 @@ s32 port_autorun_title(void) {
         return 0;
     }
     sTitleFrames = 0;
+    if (save_guard()) {
+        port_si_saves_hold();
+    }
     race = &sRaces[sNext];
     port_log("autorun: race %d/%d: %s, %s, %s", (int) sNext + 1, (int) sNumRaces, stop_name(race),
              sCharacterNames[(s32) race->character], sVehicleNames[(s32) race->vehicle]);
@@ -4322,10 +4329,48 @@ static void send_results(const char *why) {
     plat_send_test_update(title, summary, sMode == MODE_WHOLE ? PLAT_RESULTS_FINAL : PLAT_RESULTS_NEW);
 }
 
+/* DKR_AUTORUN_SAVE_GUARD (default 1; 0 = as before): a run leaves no trace in the player's saves (port_si_saves_hold). */
+static s32 save_guard(void) {
+    return plat_switch("DKR_AUTORUN_SAVE_GUARD", 1) != 0;
+}
+
+/* Every frame while no run is on: the saves are put back once the last quit has made its save, and the game reads its
+ * records and settings from them again. */
+static void release_saves(void) {
+    if (PLAT_DEBUG_TOOLS && sSaveCheckFrames < 0) {
+        sSaveCheckFrames = plat_switch("DKR_AUTORUN_SAVE_GUARD_CHECK", 0) == 2 ? 300 : 0;
+    }
+    if (PLAT_DEBUG_TOOLS && sSaveCheckFrames > 0 && --sSaveCheckFrames == 0) {
+        // DKR_AUTORUN_SAVE_GUARD_CHECK (bench_save_test.py): save the records and settings, as the game might next for
+        // a player. 1: once a run has ended. 2: with no run, for the save to compare with.
+        mark_to_write_flap_and_course_times();
+        mark_write_eeprom_settings();
+        port_log("autorun: save guard check, saving now");
+    }
+    if (!port_si_saves_held()) {
+        return;
+    }
+    if (sQuitPending) {
+        sReleaseFrames = 0; // Stopped from the bottom screen: the quit is still to come
+        return;
+    }
+    if (++sReleaseFrames < RELEASE_FRAMES) {
+        return;
+    }
+    sReleaseFrames = 0;
+    port_si_saves_release();
+    mark_to_read_flap_and_course_times();
+    mark_read_eeprom_settings();
+    port_log("autorun: the saves are as they were before the run");
+}
+
 /* Ends the test run: saves are written again and the profiler goes away (unless DKR_PROFILE or its button is on). */
 static void turn_off(const char *why) {
-    if (sMode == MODE_WHOLE) {
+    sSaveCheckFrames = PLAT_DEBUG_TOOLS && plat_switch("DKR_AUTORUN_SAVE_GUARD_CHECK", 0) == 1 ? 60 : 0;
+    if (sMode == MODE_WHOLE || save_guard()) {
         put_back_progress();
+    }
+    if (sMode == MODE_WHOLE) {
         menu_release();
         if (sNext > 0 && sNext <= sNumRaces) {
             port_autorun_section_done(sPartNames[(s32) sRaces[sNext - 1].kind]);
@@ -4633,6 +4678,7 @@ void port_autorun_frame(s32 updateRate) {
     // 1-in-8 late check in every test-run race only when asked; Bench 38, which turned it on in its rows, went 2026-12-23.
     gPortTexLateRun = PLAT_DEBUG_TOOLS && plat_old_3ds() && port_autorun_active() && plat_switch("DKR_TEX_LATE_RUN", 0);
     if (!port_autorun_active()) {
+        release_saves();
         return;
     }
     if (sIoHeld > 0 && !io_quiet()) {
