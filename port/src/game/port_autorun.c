@@ -771,6 +771,20 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
 }
 /* Whether this switch bench run is the Old 3DS 60 fps bench. */
 #define BENCH_60 (plat_old_3ds() && sShort)
+
+/* The 60 fps bench (P93): Whale Bay, its first track, races every row. The tracks after it race only the usual
+ * settings, the 30 cap, the third screen buffer (the best single row expected) and everything together. */
+static s32 bench60_skips(s32 t, s32 config) {
+    const char *name;
+    if (!BENCH_60 || t == 0 || config < 1 || config >= SWITCH_CONFIGS) {
+        return FALSE;
+    }
+    name = sSwitches[config - 1].name;
+    return __builtin_strcmp(name, "30 fps cap, same defaults") != 0 &&
+           __builtin_strcmp(name, "third screen buffer") != 0 &&
+           __builtin_strcmp(name, "third buffer + 2 queued + sound core 1 + HUD batched") != 0;
+}
+
 /* With two switches or more (not counting the cost rows), a last race flips them all together: gains don't always add
  * up. */
 static s32 switch_all_config(void) {
@@ -1482,7 +1496,8 @@ static void build_short_list(void) {
                                               ASSET_LEVEL_JUNGLEFALLS, 8 };
     // Whale Bay, Windmill Plains, EverFrost Peak (#326's worst); Jungle Falls for its tunnel (T1, 2026-11-14).
     static const s8 sSwitchTracksOld3ds[] = { 8, 20, 13, 29 };
-    // The 60 fps bench (P93): Whale Bay (the heaviest, the target), EverFrost Peak (second), Jungle Falls (light).
+    // The 60 fps bench (P93): Whale Bay (the heaviest, the target: every row), then EverFrost Peak (second) and
+    // Jungle Falls (light) with four races each (bench60_skips).
     static const s8 sSwitchTracks60[] = { 8, 13, 29 };
     static const s8 sQuickTracks[] = { 31, 29, 10, 8, 13 }; // Haunted Woods, Jungle Falls, Crescent Island,
                                                             // Whale Bay, EverFrost Peak
@@ -1540,7 +1555,7 @@ static void build_short_list(void) {
             continue;
         }
         for (pass = 0; pass < passes && sNumRaces < MAX_RACES; pass++) {
-            if (batch && batch_skips(t, configs[pass])) {
+            if ((batch && batch_skips(t, configs[pass])) || (sMode == MODE_SWITCH && bench60_skips(t, configs[pass]))) {
                 continue;
             }
             sRaces[sNumRaces].track = tracks[t];
@@ -2339,7 +2354,8 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
                   "umap_mark,frame_ms,core0_busy_ms,core0_idle_ms,core1_busy_ms,core1_idle_ms,core1_record_wait_ms,"
                   "gpu_busy_ms,gpu_idle_ms,gov_mark,remote_share_pct,sound_bias8,cb_core1_idle,cb_core0_idle,"
                   "cb_busy_core1,cb_busy_core0,ld_mark,load_ms,load_textures_ms,load_vram_ms,load_vram_copies,"
-                  "load_vram_early,load_vram_jobs,load_sd_wait_ms,load_linear_low_kb,load_stage_peak_kb,load_stage_refused\n",
+                  "load_vram_early,load_vram_jobs,load_sd_wait_ms,load_linear_low_kb,load_stage_peak_kb,load_stage_refused,"
+                  "mem_mark,linear_free_kb,textures_failed\n",
                   sModes[sMode].extraColumn ? "," : "", sModes[sMode].extraColumn ? sModes[sMode].extraColumn : "");
     if (stats == NULL) {
         bzero(&empty, sizeof(empty));
@@ -2485,6 +2501,16 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
         plat_snprintf(line + length, sizeof(line) - length, ",%u", (unsigned) sSdWaitMs);
         length = strlen(line);
         gfx_load_linear_cells(line + length, (s32) sizeof(line) - length); // (#742: linear memory at the load)
+    }
+    // Then (2026-12-22, P93) after the "mem" mark: the linear memory free now, at the race's end, and the textures
+    // the GPU had no memory for since the last race's row (drawn white). A row that takes memory shows it here.
+    {
+        static u32 sFailedAt;
+        u32 failed = gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED];
+        length = strlen(line);
+        plat_snprintf(line + length, sizeof(line) - length, ",mem,%u,%u", plat_gfx_linear_free_kb(),
+                      (unsigned) (failed - sFailedAt));
+        sFailedAt = failed;
     }
     length = strlen(line);
     plat_snprintf(line + length, sizeof(line) - length, "\n");
