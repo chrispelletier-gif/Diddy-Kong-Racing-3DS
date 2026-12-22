@@ -773,7 +773,7 @@ static int triple_use_set(int vram) {
     int i;
     if (sTripleSets[vram][0] == NULL && !sTripleSetFailed[vram]) {
         for (i = 0; i < 3; i++) {
-            sTripleSets[vram][i] = vram ? vramAlloc(TRIPLE_ALLOC_BYTES) : linearAlloc(TRIPLE_ALLOC_BYTES);
+            sTripleSets[vram][i] = vram ? vramAlloc(TRIPLE_BYTES) : linearAlloc(TRIPLE_BYTES);
             if (sTripleSets[vram][i] == NULL) {
                 plat_log("top screen: no %s for a third buffer", vram ? "VRAM" : "memory");
                 sTripleSetFailed[vram] = 1;

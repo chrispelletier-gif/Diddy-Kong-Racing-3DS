@@ -463,6 +463,8 @@ int plat_audio_callback_line(int reset, char *out, int size);
 void plat_audio_checks_report(void);
 /* The renderer's own (P93, DKR_O3DS_60_TRIPLE_CHECK: a race with no frame on the three screen buffers is wrong). */
 void plat_gfx_checks_report(void);
+/* The GPU's linear memory free now, in KB (textures come from it); 0 where there is none (the host). */
+unsigned int plat_gfx_linear_free_kb(void);
 /* P75 U3 (DKR_NDSP_CORE 2, DKR_REMOTE_AUTO; proposals/3ds-old3ds-core-balance-u3-plan.md): the four sound callback
  * reasons' counts (core 1 idle, core 0 idle, both busy to core 1, both busy to core 0) and the helper-off fallbacks
  * since the per-race window's start (plat_audio_callback_line with reset 1); zeros where there is none (host). */

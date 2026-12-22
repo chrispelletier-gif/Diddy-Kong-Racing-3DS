@@ -56,6 +56,10 @@ void plat_audio_checks_report(void) {
  * stand-in), DKR_O3DS_60_TRIPLE_CHECK=1 runs the third buffer's rules (gfx/gfx_triple_pick.h) over a fixed
  * presentation pattern and reports each pick, 2 with the pick broken on purpose (K6), as the console's check does
  * with its real buffers: the 60 fps bench's check rows then show 0 wrong and wrong on the PC too. */
+unsigned int plat_gfx_linear_free_kb(void) {
+    return 0;
+}
+
 #include "gfx/gfx_triple_pick.h"
 void plat_gfx_checks_report(void) {
     int mode = plat_old_3ds() && plat_switch("DKR_O3DS_60_TRIPLE", 0) ? plat_switch("DKR_O3DS_60_TRIPLE_CHECK", 0) : 0;

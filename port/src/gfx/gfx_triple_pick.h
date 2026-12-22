@@ -35,12 +35,27 @@ static inline void triple_pick_present(int buf, int pending, int *shown, int *ma
     *presented = buf;
 }
 
-/* DKR_O3DS_60_TRIPLE (P93): an Old 3DS's buffers for the 60 fps mode hold one 400 pixel picture, half of the 800 pixel
- * or two-eye size (full). A frame that is 800 pixels across or in 3D can't use them. */
-static inline unsigned int triple_pick_bytes(int half, unsigned int full) {
-    return half ? full / 2 : full;
-}
+/*
+ * DKR_O3DS_60_TRIPLE (P93): an Old 3DS's three are inside libctru's two buffers, each two pictures in size: 0 is the
+ * first half of libctru's first, 1 the first half of its second, 2 the second half of its first. They hold one 400
+ * pixel picture: a frame that is 800 pixels across or in 3D goes libctru's way, into all of its back buffer.
+ */
 static inline int triple_pick_fits(int half, int wide, int stereo) {
     return !half || (!wide && !stereo);
+}
+
+/* Frames of ours may start again once libctru's last two frames were 400 pixel pictures: then no picture that can
+ * still be on screen uses a second half, and the first frame of ours goes into buffer 2. */
+static inline int triple_pick_enter_ok(int libFitsInARow) {
+    return libFitsInARow >= 2;
+}
+
+/* Before a frame of libctru's into its back buffer (0 its first, 1 its second): whether the picture on screen (shown,
+ * one of our three, or -1) is inside it, and the buffer outside it that the picture is moved to. */
+static inline int triple_pick_leave_conflict(int shown, int back) {
+    return shown >= 0 && (shown == back || (shown == 2 && back == 0));
+}
+static inline int triple_pick_leave_dest(int back) {
+    return back == 0 ? 1 : 0;
 }
 #endif

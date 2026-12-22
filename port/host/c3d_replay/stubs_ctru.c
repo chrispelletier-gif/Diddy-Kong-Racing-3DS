@@ -186,6 +186,12 @@ void *linearAlloc(size_t size) {
 void linearFree(void *mem) {
     arena_free(&sLinearArena, mem);
 }
+/* (P93, triple_borrow: libctru's top screen buffers hold two pictures; nothing here asks about another block) */
+u32 linearGetSize(void *mem) {
+    (void) mem;
+    return 800 * 240 * 3;
+}
+
 u32 linearSpaceFree(void) {
     return arena_space(&sLinearArena) - (LINEAR_BYTES - sLinearLimit); // (what lies over the limit is never used)
 }
