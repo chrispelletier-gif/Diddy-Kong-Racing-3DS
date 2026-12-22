@@ -3656,7 +3656,7 @@ void track_camera_off_wall(f32 prevX, f32 prevY, f32 prevZ, f32 *x, f32 *y, f32 
         ahead = 1.0f;
     }
     if (wallCount > 0) {
-        ahead = cam_walls_shift(wallAt, wallCount, ahead * move) / move;
+        ahead = cam_walls_shift(wallAt, wallCount, ahead * move, gPlatStereoFrames ? CAM_WALLS_EYES : 0.0f) / move;
     }
     if (ahead != 0.0f) {
         *x += (*x - prevX) * ahead;

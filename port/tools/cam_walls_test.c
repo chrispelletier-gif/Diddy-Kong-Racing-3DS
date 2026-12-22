@@ -3,6 +3,7 @@
  * planes 5.76 units apart along its path) is never drawn from just in front of either one, whatever the frame rate and
  * wherever its frames fall. The camera's start is moved in small steps, at Banjo's speed at 20, 30 and 60 fps. It must
  * also stay within CAM_WALLS_SHIFT of its real place, and never be drawn further back than on the frame before.
+ * All of it in 2D and in 3D, where each eye, up to 3 units either side along the path, must be clear too.
  * Rule K6: --break (each wall stepped past on its own, as DKR_CAM_OFF_WALL does alone) must report.
  * Exit status 0 when it comes out as it should.
  *   gcc -Wall -Werror -std=gnu99 -Iport/include -o /tmp/t port/tools/cam_walls_test.c && /tmp/t && /tmp/t --break
@@ -30,11 +31,12 @@ int main(int argc, char **argv) {
     static const float walls[2] = { 0.0f, 5.76f }, moves[3] = { 18.3f, 12.2f, 6.1f };
     int broken = argc > 1 && strcmp(argv[1], "--break") == 0;
     int m, start, i, frames = 0, inFront = 0, far = 0, backwards = 0;
-    for (m = 0; m < 3; m++) {
+    for (m = 0; m < 6; m++) {
+        float move = moves[m % 3], eyes = m < 3 ? 0.0f : CAM_WALLS_EYES;
         for (start = 0; start < 2000; start++) {
-            float x = -60.0f - moves[m] * start / 2000.0f, last = -1000.0f;
-            for (; x < 60.0f; x += moves[m]) {
-                float at[2], shift, view;
+            float x = -60.0f - move * start / 2000.0f, last = -1000.0f;
+            for (; x < 60.0f; x += move) {
+                float at[2], shift, view, eye;
                 int count = 0;
                 for (i = 0; i < 2; i++) {
                     float ahead = walls[i] - x;
@@ -42,16 +44,18 @@ int main(int argc, char **argv) {
                         at[count++] = ahead;
                     }
                 }
-                shift = one_wall_step(at, count, moves[m]);
+                shift = one_wall_step(at, count, move);
                 if (!broken) {
-                    shift = cam_walls_shift(at, count, shift);
+                    shift = cam_walls_shift(at, count, shift, eyes);
                 }
                 view = x + shift;
                 frames++;
                 for (i = 0; i < 2; i++) {
-                    inFront += view < walls[i] - 0.01f && view > walls[i] - CAM_WALLS_FRONT + 0.01f;
+                    for (eye = eyes > 0.0f ? -3.0f : 0.0f; eye <= 3.0f; eye += 6.0f) {
+                        inFront += view + eye < walls[i] - 0.01f && view + eye > walls[i] - CAM_WALLS_FRONT + 0.01f;
+                    }
                 }
-                far += shift > CAM_WALLS_SHIFT || shift < -CAM_WALLS_SHIFT;
+                far += shift > CAM_WALLS_SHIFT + eyes || shift < -CAM_WALLS_SHIFT - eyes;
                 backwards += view < last - 0.01f;
                 last = view;
             }
