@@ -14,7 +14,8 @@
 
 ## Never
 - Commit a ROM, anything extracted from one (assets, frames, textures, audio, portraits) or game screenshots.
-  The repository is public.
+  The repository is public. The only exception, approved by the owner: screenshots of the port running that
+  `README.md` shows, in `doc/images/`.
 - Push, open a pull request, create a tag or publish a release. The exception is the combine session for a build
   (see "Git and CI" in `port/CLAUDE.md`).
 - Edit `.github/newest-pin` without the owner's go. It decides which build the in-game updater serves.
