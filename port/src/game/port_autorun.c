@@ -2553,11 +2553,15 @@ s32 port_autorun_enabled(void) {
             length = plat_load_file_start(path, text, sizeof(text) - 1);
             if (length > 0) {
                 text[length] = '\0';
+                s32 batch = state_value(text, "batch", 0);
                 if (state_value(text, "active", 0) != 0 &&
-                    !(mode == MODE_SWITCH && !state_value(text, "short", 0) && state_value(text, "batch", 0) != 0 &&
-                      state_value(text, "batchid", 0) != batch_id(state_value(text, "batch", 0)))) {
+                    !(mode == MODE_SWITCH && !state_value(text, "short", 0) && batch != 0 &&
+                      (batch < BATCH_FIRST || batch >= BATCH_END ||
+                       state_value(text, "batchid", 0) != batch_id(batch)))) {
                     // (A bench batch run saved by a build whose batch numbers were others, or by one with a batch
-                    // this build has removed: not resumed, so the number can't start another batch's test.)
+                    // this build has removed: not resumed, so the number can't start another batch's test. A number
+                    // past this console's last batch has no id to compare: batch_select would make it 0, the whole
+                    // Switch bench.)
                     sMode = mode;
                     sShort = state_value(text, "short", 0);
                     sLeanRun = state_value(text, "lean", 0);
