@@ -547,11 +547,17 @@ static const BenchSwitch sSwitches60[] = {
     { "third screen buffer", { "DKR_O3DS_60_TRIPLE=1", NULL }, -1, 1, 1, 0 },
     { "third buffer + 2 queued frames", { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", NULL }, 1, 2, 1, 0 },
     // Item 2: the sound callback's core. The mode's table (plat_common.c s60Defaults) puts it on the game core, from
-    // when core 1 was the limit: 2.0 ms of each 60 fps frame. On core 1, and chosen for each callback.
+    // when core 1 was the limit: 2.0 ms of each 60 fps frame. On core 1. (Chosen for each callback went 2026-12-23:
+    // flat in Bench 37, and the list stays near 20 races.)
     { "sound callback on core 1", { "DKR_NDSP_CORE=1", NULL }, -1, 1, 1, 0 },
-    { "sound core chosen each callback", { "DKR_NDSP_CORE=2", NULL }, -1, 1, 1, 0 },
     // Item 4, first half: the HUD's rectangles batched (Bench 27: Whale Bay core 1 -0.72 and -1.02 ms at 30).
     { "HUD batched", { "DKR_HUD_BATCH=1", NULL }, -1, 1, 1, 0 },
+    // Where the race HUD is (2026-12-23). A player's default is the bottom screen, and the top screen then draws
+    // almost none of it; a test run otherwise has it wherever the tester's own setting puts it, so the usual race may
+    // be timing a top screen HUD (about 0.8 ms of game core a frame on the PC's model) that most players don't have.
+    // Read the game core ms, the hud kind's draws, and the bottom screen's cells (screen_ms_area, screen lock waits).
+    { "race HUD on the bottom screen only", { "DKR_RACE_HUD_ROW=1", NULL }, -1, 1, 1, 0 },
+    { "race HUD on the top screen only", { "DKR_RACE_HUD_ROW=0", NULL }, -1, 1, 1, 0 },
     // Together: what the 60 mode's table would become if each row above wins.
     { "third buffer + 2 queued + sound core 1 + HUD batched",
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", NULL }, 1, 2, 1, 0 },
@@ -774,15 +780,17 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
 
 /* The 60 fps bench (P93): Whale Bay, its first track, races every row. The tracks after it race only the usual
  * settings, the 30 cap, the third screen buffer (the best single row expected) and everything together. */
+static s32 bench60_row_everywhere(const char *name) {
+    return __builtin_strcmp(name, "30 fps cap, same defaults") == 0 ||
+           __builtin_strcmp(name, "third screen buffer") == 0 ||
+           __builtin_strcmp(name, "third buffer + 2 queued + sound core 1 + HUD batched") == 0;
+}
+
 static s32 bench60_skips(s32 t, s32 config) {
-    const char *name;
     if (!BENCH_60 || t == 0 || config < 1 || config >= SWITCH_CONFIGS) {
         return FALSE;
     }
-    name = sSwitches[config - 1].name;
-    return __builtin_strcmp(name, "30 fps cap, same defaults") != 0 &&
-           __builtin_strcmp(name, "third screen buffer") != 0 &&
-           __builtin_strcmp(name, "third buffer + 2 queued + sound core 1 + HUD batched") != 0;
+    return !bench60_row_everywhere(sSwitches[config - 1].name);
 }
 
 /* With two switches or more (not counting the cost rows), a last race flips them all together: gains don't always add
@@ -2767,6 +2775,16 @@ s32 port_autorun_switch_count(void) {
 }
 
 /* The shelved switches bench's switches on a New 3DS; on an Old 3DS, the same button's 60 fps bench's rows. */
+/* The Old 3DS 60 fps bench's races (its menu row's hint): every row and the usual settings on its first track, four
+ * races on each of the other two (bench60_skips). */
+s32 port_autorun_bench60_races(void) {
+    s32 i, everywhere = 1;
+    for (i = 0; sSwitches60[i].name != NULL; i++) {
+        everywhere += bench60_row_everywhere(sSwitches60[i].name);
+    }
+    return i + 1 + 2 * everywhere;
+}
+
 s32 port_autorun_shelved_count(void) {
     return plat_old_3ds() ? (s32) ARRAY_COUNT(sSwitches60) - 1 : (s32) ARRAY_COUNT(sSwitchesShelved) - 1;
 }

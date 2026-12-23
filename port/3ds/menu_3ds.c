@@ -43,6 +43,7 @@ long port_autorun_enabled(void);
 void port_autorun_request(long start);
 long port_autorun_switch_count(void);
 long port_autorun_shelved_count(void);
+long port_autorun_bench60_races(void);
 long port_autorun_batch_count(void);
 const char *port_autorun_batch_label(long index);
 long port_autorun_batch_info(long index, long *races, long *minutes, long *shader);
@@ -701,9 +702,9 @@ static const char *test_hint_row(int i) {
         return sSwitchHint;
     }
     if (i == TEST_SHELVED && plat_old_3ds()) {
-        long sets = port_autorun_shelved_count() + 1;
-        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("60 fps, 3 heavy tracks x %ld sets, ~%ld min"), sets,
-                 (sets * 13 + 1) / 2);
+        long races = port_autorun_bench60_races();
+        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("60 fps: %ld races on 3 tracks, ~%ld min"), races,
+                 (races * 13 + 3) / 6);
         return sSwitchHint;
     }
     if (i == TEST_SHELVED) {

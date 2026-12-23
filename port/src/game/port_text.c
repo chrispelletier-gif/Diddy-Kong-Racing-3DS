@@ -142,7 +142,7 @@ static const PortText sFrench[] = {
     { "%ld races, ~%ld min; shader, may freeze", "%ld courses, ~%ld min ; peut geler" },
     { "60 fps mode (Old 3DS)", "Mode 60 IPS (Old 3DS)" },
     { "Old 3DS: 60 fps in 2D, AA off; 3D stays 30", "Old 3DS : 60 IPS en 2D sans AA ; 3D a 30" },
-    { "60 fps, 3 heavy tracks x %ld sets, ~%ld min", "60 IPS, 3 circuits x %ld reglages, ~%ld min" },
+    { "60 fps: %ld races on 3 tracks, ~%ld min", "60 IPS : %ld courses, 3 circuits, ~%ld min" },
     { "Switch bench without the profiler", "Banc d'options sans le profileur" },
     { "Quick test without the profiler", "Test rapide sans le profileur" },
     { "Full test without the profiler", "Test complet sans le profileur" },
