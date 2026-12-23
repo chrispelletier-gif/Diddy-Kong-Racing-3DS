@@ -1412,6 +1412,9 @@ static NOINLINE TexCacheEntry *tex_reuse_take(TexCacheEntry *v, const TmemLoad *
             t->siz == tile->siz && t->lineSwapped == load->lineSwapped && t->wrapS == wrapS && t->wrapT == wrapT &&
             t->tlutType == tlutType && t->dying == 0 && t->atlasState[0] == 0 && t->atlasState[1] == 0 &&
             t->tex.hdPixels == NULL && !t->tex.packed && t->gxClass == 0 && t->tex.pixels != NULL &&
+#ifdef __arm__
+            t->tex.backendData != NULL && // (one that found no memory: the backend may try it again where it is)
+#endif
             tex_pending_free(i) && !texture_in_use(t, NULL)) {
             c = t;
             break;
@@ -1511,6 +1514,10 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
         pixels = plat_malloc(width * height * 4);
     }
     if (pixels == NULL) {
+        if ((gPlatCounters[PLAT_COUNTER_TEXTURE_NO_HEAP]++ % 50) == 0) {
+            plat_log("texture %ux%u: no heap memory to decode it (%u failures so far)", (unsigned) width,
+                     (unsigned) height, gPlatCounters[PLAT_COUNTER_TEXTURE_NO_HEAP]);
+        }
         gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED]++;
         sDecodesFailed++;
         e->used = FALSE;

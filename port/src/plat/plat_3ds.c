@@ -1529,10 +1529,12 @@ unsigned int plat_heap_free_kb(void) {
 void plat_log_memory(const char *when) {
     struct mallinfo info = mallinfo();
     plat_heap_census(when);
-    plat_log("memory %s: gpu free %lu KB, heap free %lu KB (in use %lu KB), texture failures %u", when,
+    plat_log("memory %s: gpu free %lu KB, heap free %lu KB (in use %lu KB), texture failures %u (%u for want of heap)",
+             when,
              (unsigned long) (linearSpaceFree() / 1024),
              (unsigned long) ((info.fordblks + (__ctru_heap_size - info.arena)) / 1024),
-             (unsigned long) (info.uordblks / 1024), gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED]);
+             (unsigned long) (info.uordblks / 1024), gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED],
+             gPlatCounters[PLAT_COUNTER_TEXTURE_NO_HEAP]);
 }
 
 /*

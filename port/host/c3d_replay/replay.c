@@ -35,6 +35,8 @@
 #include "record_format.h"
 #include "replay.h"
 
+extern unsigned int linearSpaceFree(void), vramSpaceFree(void); // stubs_ctru.c
+
 /*
  * DKR_WALK_VERTS (P54 step 2, PR #563): with REPLAY_WALK=1 each frame's draws go through the walk's side as on the
  * 3DS's two-core renderer: gfxb_walk_frame_start after the frame's start, then gfxb_walk_draw_indexed for each
@@ -60,6 +62,7 @@ extern void gfxb_kart_chunk_log(void) __attribute__((weak));
 extern void gfxb_textures_to_vram_early(void) __attribute__((weak));
 extern void gfxb_load_vram_stats(unsigned int out[5]) __attribute__((weak));
 extern unsigned int gfxb_load_stage_peak(void) __attribute__((weak));
+extern unsigned int gfxb_load_stages_held(void) __attribute__((weak));
 static int sWalk; // REPLAY_WALK=1 and the backend has the walk's side
 
 /*
@@ -516,6 +519,67 @@ static GfxTexture *read_texture(unsigned int id) {
     return tex;
 }
 
+/*
+ * REPLAY_MODES="load3+5:aa0,load5+20:aa2,..." (the "room" check, #761): at that replayed frame after the record's 3rd
+ * level load (5th, ...) anti-aliasing
+ * (aa0 off, aa1 4x, aa2 2x: PLAT_AA_*, as Settings or a test run sets it) or the 3D slider (3d1 up, 3d0 down) is
+ * changed, so the backend makes its render targets again while textures fill VRAM.
+ */
+extern void plat_set_gpu_config(int aa);
+extern void plat_3ds_set_screen_setting(int which, int on);
+extern int plat_antialias(void);
+static int sModeChanged;
+static int sLoads, sSinceLoad = -1; // The record's level loads so far (REC_TO_VRAM 0), frames since the last one
+static void modes_frame(void) {
+    const char *at = getenv("REPLAY_MODES");
+    while (at != NULL && *at != '\0') {
+        int load = 0, frame = -1;
+        char what[8] = "";
+        if (sscanf(at, "load%d+%d:%7[a-z0-9]", &load, &frame, what) == 3 && load == sLoads && frame == sSinceLoad) {
+            if (strncmp(what, "aa", 2) == 0) {
+                plat_set_gpu_config(atoi(what + 2));
+            } else {
+                *(volatile float *) (0x1FF81000 + 0x80) = what[2] == '1' ? 1.0f : 0.0f; // osGet3DSliderState
+                plat_3ds_set_screen_setting(2, 1);
+            }
+            replay_log("frame %u: mode %s", sFrame, what);
+            sModeChanged = 1;
+        }
+        at = strchr(at, ',');
+        at = at != NULL ? at + 1 : NULL;
+    }
+}
+
+/* The "room" check: how many textures the game holds have no GPU copy (drawn white), at each load's end. */
+static unsigned int missing_now(void) {
+    unsigned int i, n = 0;
+    for (i = 0; i < sNumThings; i++) {
+        n += sThings[i].pixels != NULL && sThings[i].p != NULL && ((GfxTexture *) sThings[i].p)->backendData == NULL;
+    }
+    return n;
+}
+static unsigned int sWorstMissing, sPixelsChecked, sPixelsWrong;
+static unsigned int sWorstShown; // The same at the end of every frame drawn: what the player would see white
+extern int gfxb_texture_right(const GfxTexture *tex) __attribute__((weak)); // Weak: older backends have none
+
+/* Every texture's GPU copy against its picture: after render targets were made again among them. */
+static void pixels_check(void) {
+    unsigned int i;
+    for (i = 0; gfxb_texture_right != NULL && i < sNumThings; i++) {
+        if (sThings[i].pixels != NULL && sThings[i].p != NULL) {
+            int right = gfxb_texture_right(sThings[i].p);
+            sPixelsChecked += right >= 0;
+            sPixelsWrong += right == 0;
+        }
+    }
+}
+static void room_note(void) {
+    unsigned int n = missing_now();
+    sWorstMissing = n > sWorstMissing ? n : sWorstMissing;
+    replay_log("load %d (frame %u): %u textures failed so far, %u missing, linear free %u KB, VRAM free %u KB", sLoads,
+               sFrame, gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED], n, linearSpaceFree() / 1024, vramSpaceFree() / 1024);
+}
+
 int main(int argc, char **argv) {
     RecHeader h;
     int i, frames = -1, keptFrames = 0, op;
@@ -568,6 +632,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     model_init();
+    replay_memory_init();
     {
         const char *walk = getenv("REPLAY_WALK");
         sWalk = walk != NULL && atoi(walk) != 0 && gfxb_walk_frame_start != NULL && gfxb_walk_draw_indexed != NULL;
@@ -594,14 +659,24 @@ int main(int argc, char **argv) {
                 }
                 sFrame = (unsigned int) read_s32();
                 sDrawInFrame = 0;
+                sSinceLoad += sLoads > 0;
+                modes_frame();
                 replay_home_frame_start();
                 gfxb_start_frame();
+                if (sModeChanged) {
+                    pixels_check();
+                    sModeChanged = 0;
+                }
                 if (sWalk) {
                     gfxb_walk_frame_start();
                 }
                 break;
             case REC_END_FRAME:
                 gfxb_end_frame();
+                if ((n = (int) missing_now()) > 0) {
+                    replay_log("frame %u (load %d+%d): drawn with %d textures missing", sFrame, sLoads, sSinceLoad, n);
+                    sWorstShown = (unsigned) n > sWorstShown ? (unsigned) n : sWorstShown;
+                }
                 replay_home_frame_end();
                 keptFrames++;
                 break;
@@ -785,6 +860,9 @@ int main(int argc, char **argv) {
             case REC_TO_VRAM:
                 if (read_s32() == 0) {
                     gfxb_textures_to_vram_now();
+                    sLoads++;
+                    sSinceLoad = -1;
+                    room_note();
                 } else if (gfxb_textures_to_vram_early != NULL) {
                     gfxb_textures_to_vram_early();
                 }
@@ -874,7 +952,14 @@ done:
         if (gfxb_load_stage_peak != NULL) {
             printf("lv_stage_peak_kb %u ", gfxb_load_stage_peak() / 1024);
         }
+        if (gfxb_load_stages_held != NULL) {
+            printf("lv_stages_held %u ", gfxb_load_stages_held());
+        }
     }
+    printf("tex_checked %u tex_wrong %u ", sPixelsChecked, sPixelsWrong);
+    printf("tex_failed %u tex_missing %u tex_missing_worst %u tex_missing_shown %u linear_low_kb %u aa_end %d ",
+           gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED], missing_now(), sWorstMissing, sWorstShown,
+           replay_linear_low() / 1024, plat_antialias());
     if (sKindWords) {
         for (i = 0; i < 16; i++) {
             if (sKindCalls[i] != 0) {

@@ -63,6 +63,11 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          (DKR_RECORD_TO_VRAM=1) replayed with the copies batched and started during the load: the backend's copy check
          (DKR_LOAD_VRAM_CHECK=1: each copy read back and compared with its source) must compare textures and count 0
          differ, and broken on purpose (=2, rule K6: the load's first copy job left out) must count some.
+  room   (#761, once the backend has DKR_TEX_ROOM) the vram record with an Old 3DS's memory (ROOM_LINEAR_KB, two VRAM
+         banks), anti-aliasing turned off and on or the 3D slider up and down among its loads: every load after must
+         find memory for every texture, and every texture moved must hold its picture. The old way (DKR_TEX_ROOM=0
+         DKR_TEX_RETRY=0) must fail; so must a move left out (DKR_TEX_ROOM=2, rule K6). With the old way of making room
+         and DKR_TEX_RETRY=1 textures fail, but none may be missing at a load's end.
 
   backend_replay.py deps --dir DEPS
   backend_replay.py build --deps DEPS --port PORT_DIR --out DIR
@@ -73,6 +78,7 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
   backend_replay.py switch --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py water --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py vram --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
+  backend_replay.py room --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py return --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py ci --deps DEPS --exe dkr --rom baserom.z64 --work DIR [--base-port OLD/port]
 
@@ -1112,7 +1118,12 @@ def has_raw_once(port_dir):
         return "DKR_RAW_ONCE" in f.read()
 
 
-STAGE_PEAK_BUDGET_KB = 512  # DKR_LOAD_VRAM_STAGE: 2 buffers of at most 256 KB (#742: 7-11 of 256 KB lost textures)
+# DKR_LOAD_VRAM_STAGE (#742: 7-11 buffers of 256 KB held at once lost textures): 2 buffers of at most 256 KB. Checked
+# with VRAM allocated from one bank first (REPLAY_VRAM_PACK), the worst case: in turns between the banks, as on the
+# console, a load's textures are hardly ever neighbours and staging buffers stay tiny. The break (rule K6: no cap on
+# held buffers) shows in how many are held, as this record's buffers are too small to pass the budget in KB.
+STAGE_PEAK_BUDGET_KB = 512
+STAGE_HELD_MAX = 2
 VRAM_RECORD_ENV = {"DKR_HOST_OLD3DS": "1", "DKR_RECORD_TO_VRAM": "1", "DKR_LOAD_VRAM_EARLY": "1"}
 
 
@@ -1128,11 +1139,12 @@ def check_vram(head, rec, out_dir):
             "batched at the end": {"REPLAY_OLD3DS": "1", "DKR_LOAD_VRAM_BATCH": "1", "DKR_LOAD_VRAM_EARLY": "0"},
             "batched": dict(base_env),
             "check": dict(base_env, DKR_LOAD_VRAM_CHECK="1"), "broken": dict(base_env, DKR_LOAD_VRAM_CHECK="2"),
-            "staged": dict(base_env, DKR_LOAD_VRAM_STAGE="1"),
-            "staged check": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="1"),
-            "staged broken": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="2"),
+            "staged": dict(base_env, DKR_LOAD_VRAM_STAGE="1", REPLAY_VRAM_PACK="1"),
+            "staged check": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="1", REPLAY_VRAM_PACK="1"),
+            "staged broken": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_CHECK="2", REPLAY_VRAM_PACK="1"),
             # 2026-12-17 (#742): the staging buffers' peak must stay within STAGE_PEAK_BUDGET_KB; K6: held without a cap
-            "staged uncapped": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_STAGE_HELD="8"),
+            "staged uncapped": dict(base_env, DKR_LOAD_VRAM_STAGE="1", DKR_LOAD_VRAM_STAGE_HELD="8",
+                                    REPLAY_VRAM_PACK="1"),
             "cpu": dict(base_env, DKR_LOAD_VRAM_CPU="1"),
             "cpu check": dict(base_env, DKR_LOAD_VRAM_CPU="1", DKR_LOAD_VRAM_CHECK="1"),
             "cpu broken": dict(base_env, DKR_LOAD_VRAM_CPU="1", DKR_LOAD_VRAM_CHECK="2")}
@@ -1155,7 +1167,8 @@ def check_vram(head, rec, out_dir):
     ok = ok and schecked > 0 and swrong == 0 and sbwrong > 0
     speak = int(res["staged"].get("lv_stage_peak_kb", -1))
     upeak = int(res["staged uncapped"].get("lv_stage_peak_kb", -1))
-    ok = ok and 0 < speak <= STAGE_PEAK_BUDGET_KB and upeak > STAGE_PEAK_BUDGET_KB
+    held, uheld = (int(res[name].get("lv_stages_held", 0)) for name in ("staged", "staged uncapped"))
+    ok = ok and 0 < speak <= STAGE_PEAK_BUDGET_KB and 0 < held <= STAGE_HELD_MAX < uheld
     cchecked, cwrong = int(res["cpu check"].get("lv_checked", 0)), int(res["cpu check"].get("lv_wrong", 0))
     cbwrong = int(res["cpu broken"].get("lv_wrong", 0))
     cjobs = int(res["cpu"].get("lv_jobs", 0))
@@ -1174,15 +1187,16 @@ def check_vram(head, rec, out_dir):
         lines.append("**The copy check compared %d textures, %d differ.**" % (checked, wrong))
     if bwrong == 0:
         lines.append("**The check broken on purpose (first copy job's VRAM filled with a pattern) reported nothing: the check is blind.**")
-    if not 0 < speak <= STAGE_PEAK_BUDGET_KB:
-        lines.append("**Staging buffers held at once peaked at %d KB (budget %d KB): linear memory at a load (#742).**"
-                     % (speak, STAGE_PEAK_BUDGET_KB))
-    if upeak <= STAGE_PEAK_BUDGET_KB:
-        lines.append("**Broken on purpose (no cap on held staging buffers) the peak was %d KB, within the budget: the "
-                     "peak check is blind.**" % upeak)
+    if not (0 < speak <= STAGE_PEAK_BUDGET_KB and 0 < held <= STAGE_HELD_MAX):
+        lines.append("**%d staging buffers held at once, peak %d KB (at most %d, %d KB): linear memory at a load "
+                     "(#742).**"
+                     % (held, speak, STAGE_HELD_MAX, STAGE_PEAK_BUDGET_KB))
+    if uheld <= STAGE_HELD_MAX:
+        lines.append("**Broken on purpose (no cap on held staging buffers) %d were held at once: the check is blind.**"
+                     % uheld)
     else:
-        lines.append("Staging peak %d KB a load (budget %d KB); with no cap on held buffers (K6) %d KB, reported."
-                     % (speak, STAGE_PEAK_BUDGET_KB, upeak))
+        lines.append("Staging: %d buffers held at once, peak %d KB (at most %d, %d KB); with no cap (K6) %d held, "
+                     "%d KB, reported." % (held, speak, STAGE_HELD_MAX, STAGE_PEAK_BUDGET_KB, uheld, upeak))
     if schecked == 0 or swrong or sbwrong == 0:
         lines.append("**Staged copies (DKR_LOAD_VRAM_STAGE): compared %d, %d differ; broken on purpose %d.**"
                      % (schecked, swrong, sbwrong))
@@ -1196,6 +1210,113 @@ def check_vram(head, rec, out_dir):
         lines.append("Batched copies (%d textures, %d started during the load) hold their sources' bytes: the check "
                      "compared %d, 0 differ, and broken on purpose reported %d." % (copies, early, checked, bwrong))
     return ok, lines
+
+
+# An Old 3DS's linear memory as the backend sees it: with a level loaded ~1.4 MB is left (#745, #759-#761: 1404-1446
+# KB), and a load dips to a few hundred KB.
+ROOM_LINEAR_KB = 9750
+ROOM_CASES = {
+    # A bench races with anti-aliasing off, then its end puts the player's 2x back just before the next load (#761)
+    "bench exit": ["load3+5:aa0,load5+20:aa2", "load8+5:aa0,load10+20:aa2", "load9+5:aa0,load11+20:aa2",
+                   "load12+5:aa0,load14+20:aa2"],
+    # Settings: played with it off, then turned on
+    "anti-aliasing on in Settings": ["load5+5:aa0,load8+3:aa2", "load9+5:aa0,load10+3:aa2",
+                                     "load13+5:aa0,load14+3:aa2"],
+    # 3D has anti-aliasing off on an Old 3DS. The slider alone never lost a texture (207 runs, 2026-12-23): the two
+    # eyes' targets take the 2x target's own holes and give them back. It did when 2x is turned on while 3D is up.
+    "anti-aliasing turned on in 3D, then 2D": ["load1+1:aa0,load5+5:3d1,load7+20:aa2,load7+25:3d0",
+                                               "load1+1:aa0,load8+5:3d1,load9+20:aa2,load9+25:3d0",
+                                               "load1+1:aa0,load9+5:3d1,load11+20:aa2,load11+25:3d0"],
+}
+# Where the old way loses nothing: only the fixed way is run
+ROOM_SAFE_CASES = {
+    "3D slider up, then down": ["load3+5:3d1,load5+20:3d0", "load8+5:3d1,load10+20:3d0", "load12+5:3d1,load14+20:3d0"],
+}
+# 4x on an Old 3DS: its target takes 3 of the 6 MB. A texture may find no memory at first, but none may be missing in a
+# frame drawn, and where 4x has no room 2x must come instead: the record decides whether it has (4 of 45 changes on
+# 2026-12-23), so one case takes either and the other has no hole for it. (changes, more settings, the anti-aliasing
+# at the end: 1 4x, 2 2x)
+ROOM_4X = {
+    "4x turned on": (["load3+20:aa1", "load6+20:aa1", "load7+3:aa1", "load7+20:aa1", "load11+20:aa1",
+                      "load8+20:aa1", "load5+5:aa0,load7+20:aa1", "load9+5:aa0,load11+20:aa1"], {}, (1, 2)),
+    "4x turned on, no room for it": (["load8+20:aa1", "load10+3:aa1", "load14+3:aa1"],
+                                     {"REPLAY_VRAM_LARGEST_KB": "1000"}, (2,)),
+}
+
+
+def check_room(head, rec, out_dir):
+    """#761 (DKR_TEX_ROOM, DKR_TEX_RETRY): render targets made again among an Old 3DS's textures, then more loads.
+    Returns (ok, lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    ways = {"fixed": ("1", "1"), "old way": ("0", "0"), "room only": ("1", "0"), "retry only": ("0", "1"),
+            "a move left out": ("2", "1")}
+    lines = ["### Textures when render targets are made again (DKR_TEX_ROOM, DKR_TEX_RETRY): Old 3DS memory", "",
+             "| case | way | textures failed | missing at a load's end | missing in a frame drawn | pictures "
+             "compared | wrong | wanted target at the end |", "|---|---|---|---|---|---|---|---|"]
+    keys = ("tex_failed", "tex_missing_worst", "tex_missing_shown", "tex_checked", "tex_wrong")
+    total = {way: [0] * 6 for way in ways}
+    base = {"REPLAY_OLD3DS": "1", "REPLAY_LINEAR_KB": str(ROOM_LINEAR_KB)}
+    old_failed = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [(case, way, [pool.submit(replay, head, rec, dict(base, REPLAY_MODES=m, DKR_TEX_ROOM=room,
+                                                                 DKR_TEX_RETRY=retry)) for m in modes])
+                for case, modes in ROOM_CASES.items() for way, (room, retry) in ways.items()]
+        for case, way, runs in jobs:
+            try:
+                res = [j.result() for j in runs]
+            except RuntimeError as e:
+                lines.append("\nreplay failed (%s, %s):\n\n```\n%s\n```" % (case, way, e))
+                return False, lines
+            row = [int(sum(r[k] for r in res)) for k in keys]
+            row.append(sum(1 for r in res if r["aa_end"] == 2))
+            if way == "old way":
+                old_failed[case] = row[0]
+            total[way] = [a + b for a, b in zip(total[way], row)]
+            lines.append("| %s | %s | %d | %d | %d | %d | %d | %d of %d |" % (case, way, *row, len(res)))
+        fixed = dict(base, DKR_TEX_ROOM="1", DKR_TEX_RETRY="1")
+        problems = []
+        old = dict(base, DKR_TEX_ROOM="0", DKR_TEX_RETRY="0")
+        for case, way, env, modes, aa in [(c, "fixed", fixed, m, (2,)) for c, m in ROOM_SAFE_CASES.items()] + [
+                (c, way, dict(env, **more), m, aa) for c, (m, more, aa) in ROOM_4X.items()
+                for way, env in (("fixed", fixed), ("old way", old))]:
+            try:
+                res = [j.result() for j in [pool.submit(replay, head, rec, dict(env, REPLAY_MODES=m)) for m in modes]]
+            except RuntimeError as e:
+                lines.append("\nreplay failed (%s, %s):\n\n```\n%s\n```" % (case, way, e))
+                return False, lines
+            row = [int(sum(r[k] for r in res)) for k in keys]
+            back = sum(1 for r in res if r["aa_end"] in aa)
+            lines.append("| %s | %s | %d | %d | %d | %d | %d | %d of %d |" % (case, way, *row, back, len(res)))
+            if way == "old way":
+                # Rule K6's break for the 4x rows
+                if row[2] == 0 or back == len(res):
+                    problems.append("the old way lost no texture or no target in \"%s\": the check is blind there"
+                                    % case)
+            elif row[1] or row[2] or row[4] or not row[3] or back != len(res):
+                problems.append("%s: %d textures missing at a load's end, %d in a frame drawn, %d of %d pictures "
+                                "wrong, the target wanted came in %d of %d runs"
+                                % (case, row[1], row[2], row[4], row[3], back, len(res)))
+    lines.append("")
+    count = sum(len(m) for m in ROOM_CASES.values())
+    for way in ("fixed", "room only"):
+        failed, missing, shown, checked, wrong, aa = total[way]
+        if failed or missing or shown or wrong or not checked or aa != count:
+            problems.append("%s: %d textures failed, %d missing, %d of %d pictures wrong, 2x came back in %d of %d runs"
+                            % (way, failed, missing, wrong, checked, aa, count))
+    if total["retry only"][0] == 0 or total["retry only"][1]:
+        problems.append("retry only: %d failed (some must), %d still missing at a load's end (none may)"
+                        % tuple(total["retry only"][:2]))
+    for case, failed in old_failed.items():
+        if failed == 0:
+            problems.append("the old way lost no texture in \"%s\": the check is blind there" % case)
+    if total["a move left out"][4] == 0:
+        problems.append("a move left out on purpose was not reported: the picture compare is blind")
+    lines += ["**%s**" % p for p in problems]
+    if not problems:
+        lines.append("No texture was missing in a frame drawn after any change (the old way lost %d at 2x); a move "
+                     "left out on purpose: %d wrong pictures reported."
+                     % (total["old way"][0], total["a move left out"][4]))
+    return not problems, lines
 
 
 def check_home(head, rec, out_dir):
@@ -1382,6 +1503,11 @@ def has_home_safe(port_dir):
 def has_load_vram_batch(port_dir):
     with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
         return "DKR_LOAD_VRAM_BATCH" in f.read()
+
+
+def has_tex_room(port_dir):
+    with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
+        return "gpu_tex_room.inc" in f.read()
 
 
 def record_vram(exe, rom, out_dir, every=RECORD_EVERY):
@@ -1571,6 +1697,13 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--record", help="a vram record made before (else one is made)")
     p.add_argument("--every", type=int, default=RECORD_EVERY)
+    p = sub.add_parser("room")
+    p.add_argument("--exe", required=True)
+    p.add_argument("--rom", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", help="a vram record made before (else one is made)")
+    p.add_argument("--every", type=int, default=RECORD_EVERY)
     p = sub.add_parser("water")
     p.add_argument("--exe", required=True)
     p.add_argument("--rom", required=True)
@@ -1631,6 +1764,11 @@ def main():
     elif args.cmd == "vram":
         rec = args.record or record_vram(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
         ok, lines = check_vram(args.head, rec, args.out)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
+    elif args.cmd == "room":
+        rec = args.record or record_vram(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
+        ok, lines = check_room(args.head, rec, args.out)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
     elif args.cmd == "water":
@@ -1722,6 +1860,10 @@ def main():
                 home_ok, more = check_home(head, rec, out)
                 lines += [""] + more
                 vram_ok = vram_ok and home_ok
+            if has_tex_room(PORT_DIR):
+                room_ok, more = check_room(head, rec, out)
+                lines += [""] + more
+                vram_ok = vram_ok and room_ok
             text = "\n".join(lines) + "\n"
             with open(os.path.join(out, "report.md"), "a") as f:
                 f.write("\n" + text)

@@ -7,7 +7,7 @@ once as it is, once with every texture decode of 30 frames at the race's load fa
 once like that with the fix off (DKR_NMAT_RETRY=0). While the decodes fail the picture must differ, or nothing was
 tested. Soon after, the fixed run's frames must be the untouched run's (up to MAX_PIXELS pixels, off by a shade). Rule
 K6: with the fix off the next STILL_WRONG dumped frames must be wrong (it lasts until something else has the
-materials captured again: past frame 980 in most runs, frame 840 in one).
+materials captured again: frame 740 on build 22's tree, past frame 980 on older ones).
 
   decode_fail_test.py --rom baserom.z64 --exe port/build/host/dkr --out DIR
 
@@ -26,7 +26,7 @@ SCENARIO = {"name": "decode-fail", "frames": 1000, "every": 20, "env": {"DKR_WAR
 FAIL_FROM, FAIL_FRAMES = 565, 30  # The race is loaded at frame 568; 30 is gfx_rdp.c's DECODE_FAIL_FRAMES
 FAILING = 580  # A dumped frame inside those
 MAX_PIXELS = 4
-STILL_WRONG = 10  # Dumped frames, 200 frames of the race
+STILL_WRONG = 6  # Dumped frames, 120 frames of the race
 RUNS = {"untouched": {}, "fixed": {"DKR_NMAT_RETRY_CHECK": str(FAIL_FROM)},
         "broken": {"DKR_NMAT_RETRY_CHECK": str(FAIL_FROM), "DKR_NMAT_RETRY": "0"}}
 

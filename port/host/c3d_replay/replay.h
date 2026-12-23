@@ -19,4 +19,7 @@ void replay_home_line(void);
 /* The replay's memory at a physical address (stubs_ctru.c), NULL when [phys, phys + bytes) is not all in one arena. */
 void *replay_phys_to_virt(uint32_t phys, uint32_t bytes);
 
+void replay_memory_init(void);         // stubs_ctru.c: REPLAY_LINEAR_KB
+unsigned int replay_linear_low(void); // the least linear memory free so far, bytes
+
 #endif

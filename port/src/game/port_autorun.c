@@ -4473,10 +4473,30 @@ static const char *kit_race_problem(const char *outcome) {
     return text;
 }
 
+/*
+ * 2026-12-23 (#745: 200 races "0 with problems" and 4,813 texture failures): a stop that ended as it should, but with
+ * textures that found no memory since the last stop's end (its load included), showed them white: a problem.
+ */
+static const char *texture_race_problem(const char *outcome) {
+    static char text[160];
+    static u32 sFailed, sNoHeap; // The counters at the last stop's end
+    u32 failed = gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED] - sFailed;
+    u32 noHeap = gPlatCounters[PLAT_COUNTER_TEXTURE_NO_HEAP] - sNoHeap;
+    sFailed += failed;
+    sNoHeap += noHeap;
+    if (failed == 0 || !outcome_ok(outcome)) {
+        return outcome;
+    }
+    plat_snprintf(text, sizeof(text), "%u texture failures (graphics memory %u; heap %u)", // (no comma: a CSV field)
+                  (unsigned) failed, (unsigned) (failed - noHeap), (unsigned) noHeap);
+    return text;
+}
+
 static void end_race(const char *outcome, s32 position) {
     prof_window_read(PROF_WINDOW_SESSION, &sRaceStats);
     outcome = kit_race_problem(outcome);
     outcome = page_race_problem(outcome);
+    outcome = texture_race_problem(outcome);
     port_hover_float_report(); /* (its check goes in this race's chk cells) */
     sOutcome = outcome;
     record_result(outcome, position, sPhase == PHASE_RACING ? &sRaceStats : NULL);

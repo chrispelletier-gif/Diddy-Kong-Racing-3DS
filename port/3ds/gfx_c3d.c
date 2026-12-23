@@ -405,17 +405,40 @@ static void fe_store(const void *data, u32 size) {
  * fetched its texels over the bus the CPU uses too; VRAM is the GPU's own. The CPU may not write VRAM (a write there
  * is a data abort, bug report #172), so with DKR_TEX_VRAM=1 a texture is still made and written in the linear heap,
  * then copied to VRAM by the GPU at the start of a later frame (promote_textures, a few a frame so the GPU queue
- * doesn't overflow), while that leaves VRAM_RESERVE free (room for the right eye's target when the 3D slider goes up).
+ * doesn't overflow), while that leaves vram_reserve free (room for the right eye's target when the 3D slider goes up).
  * Its linear copy is freed once the frames that may have used it are drawn. A render target that later finds no room
- * (anti-aliasing turned up, 3D) has every texture copied back to the linear heap and tries again
- * (evict_vram_textures), so the settings get the VRAM they always did. A texture written again gets new linear
- * memory first, as the CPU writes it (and the "Show" mipmap setting leaves the levels of one in VRAM as they were).
+ * (anti-aliasing turned up, 3D) has the textures in its way moved and tries again (make_target_room, gpu_tex_room.inc;
+ * before #761 evict_vram_textures moved them all), so the settings get the VRAM they always did. A texture written
+ * again gets new linear memory first, as the CPU writes it (and the "Show" mipmap setting leaves the levels of one in VRAM as they were).
  * Switch bench #176 measured no gain from it (the GPU's time isn't in texel fetches), so it stays off.
  */
 #define VRAM_RESERVE (TOP_WIDTH * TOP_HEIGHT * 8)
 #define PROMOTE_PER_FRAME 16
 static void forget_gpu_state(void);
 static void defer_delete(C3DTexture *t);
+/* gpu_tex_room.inc: room for a render target (DKR_TEX_ROOM), textures that found no memory (DKR_TEX_RETRY) */
+static int tex_room_setting(void);
+static int make_target_room(u32 size);
+static void target_room_done(void);
+static void missing_note(GfxTexture *tex, const GfxTexture *src);
+static void missing_between_frames(void);
+static int sMissingNew; // Textures that found no memory since missing_between_frames last ran
+static void missing_forget(const GfxTexture *tex);
+static void missing_frame(void);
+static void missing_load_end(void);
+static int sMissingCount, sMissingRetrying;
+static int sLinearShort; // An upload found no linear memory since the render target was made
+static int tex_retry_setting(void);
+
+/* The VRAM textures leave free. None of it while main memory is short (DKR_TEX_RETRY), nor beside a 4x target, whose
+ * 3 MB leave the textures too little: a target that needs room later has them moved (make_target_room). */
+static u32 vram_reserve(void) {
+    if (tex_retry_setting() != 0 && tex_room_setting() != 0 &&
+        (sLinearShort || (sRenderScale == 2 && sScaleX == 2 && sTarget != NULL))) {
+        return 0;
+    }
+    return VRAM_RESERVE;
+}
 #if PLAT_DEBUG_TOOLS
 /* DKR_TEX_LATE_CHECK (gpu_late_check.inc) */
 static void late_forget(const GfxTexture *tex);
@@ -496,6 +519,9 @@ static void promote_textures(void) {
     C3DTexture *t;
     int done = 0;
     vram_copies_settle(); // P85: the frame's start waited for the GPU, so a load's copies left over are done
+    if (__builtin_expect(sMissingCount > 0, 0)) {
+        missing_frame(); // DKR_TEX_RETRY
+    }
     if (sToVram == 0 || sInterpChain == 1 || sInterpChain == 2) {
         // The 60 Hz picture's second run is queued from the GSP's thread (gpu_interp.inc): not two threads adding
         // to the queue at once. The textures go to VRAM on a later frame.
@@ -512,7 +538,7 @@ static void promote_textures(void) {
         t->toVram = 0;
         sToVram--;
         total = C3D_TexCalcTotalSize(t->tex.size, t->levels);
-        if (vramSpaceFree() < total + VRAM_RESERVE || (old = calloc(1, sizeof(C3DTexture))) == NULL) {
+        if (vramSpaceFree() < total + vram_reserve() || (old = calloc(1, sizeof(C3DTexture))) == NULL) {
             continue;
         }
         if ((vram = vramAlloc(total)) == NULL) {
@@ -1466,12 +1492,15 @@ static C3D_RenderTarget *new_target(int width, int height) {
     int tries;
     // Textures in VRAM (P17) give way to a target: the second try is with them moved out.
     for (tries = 0; tries < 2 && target == NULL; tries++) {
-        if (tries == 1 && evict_vram_textures() == 0) {
+        if (tries == 1 && (tex_room_setting() != 0 ? make_target_room((u32) width * height * 4)
+                                                   : evict_vram_textures()) == 0) {
             break;
         }
         target = C3D_RenderTargetCreate(width, height, GPU_RB_RGBA8,
                                         sDepth24 ? GPU_RB_DEPTH24 : GPU_RB_DEPTH24_STENCIL8);
     }
+    target_room_done();
+    sLinearShort = 0;
     return target;
 }
 
@@ -1485,6 +1514,10 @@ static void create_target(int scale, int across) {
         sTarget = new_target(TOP_HEIGHT * scale, TOP_WIDTH * across);
         sRenderScale = scale;
         sScaleX = across;
+    }
+    if (sTarget == NULL && scale == 2 && across == 2 && tex_room_setting() != 0) {
+        sTarget = new_target(TOP_HEIGHT * 2, TOP_WIDTH); // DKR_TEX_ROOM: no room for 4x, so 2x before none at all
+        sScaleX = 1;
     }
     if (sTarget == NULL) {
         sTarget = new_target(TOP_HEIGHT, TOP_WIDTH);
@@ -2030,6 +2063,8 @@ static void apply_screen_mode(void) {
              sScaleX, sRenderScale, aa_name(plat_antialias()));
     if (newTarget && scale == 2 && sRenderScale != 2) {
         sWantedAa = PLAT_AA_OFF; // Didn't fit: don't try again every frame.
+    } else if (newTarget && aa == PLAT_AA_4X && sRenderScale == 2 && sScaleX == 1) {
+        sWantedAa = PLAT_AA_2X; // Only 2x did (create_target), the same
     }
 }
 
@@ -5854,6 +5889,9 @@ void gfxb_start_frame(void) {
     // No vblank throttling here: the emulated VI already paces the game.
     capture_pending_frame(); // Outside a frame, so the copy waits for the GPU to finish the previous one.
     apply_screen_mode();
+    if (__builtin_expect(sMissingNew > 0, 0)) {
+        missing_between_frames(); // DKR_TEX_RETRY
+    }
     adaptive_pick();
     fpart(GFXB_FPART_CAPTURE);
     // The first frame of a render target clears it with the GPU idle, and a snapshot frame is checked once the GPU
@@ -6757,6 +6795,8 @@ static void upload_level0(u8 *data, const GfxTexture *tex, int format, unsigned 
 }
 #undef UPLOAD_LEVEL0
 
+static int upload_find_memory(void);
+
 void gfxb_texture_upload(GfxTexture *tex) {
     tex_cache_dirty(); // gpu_cuts.inc
     C3DTexture *t = (C3DTexture *) tex->backendData;
@@ -6801,14 +6841,27 @@ void gfxb_texture_upload(GfxTexture *tex) {
                                    (C3D_TexInitParams) { pw, ph, levels, gpu_texcolor(format), GPU_TEX_2D, false })) {
             levels = 0; // No room for the levels: try one.
         }
-        if (t == NULL || (levels == 0 && !C3D_TexInit(&t->tex, pw, ph, gpu_texcolor(format)))) {
+        if (t != NULL && levels == 0) {
+            int made = C3D_TexInit(&t->tex, pw, ph, gpu_texcolor(format));
+            if (!made && tex_retry_setting() != 0 && upload_find_memory()) {
+                made = C3D_TexInit(&t->tex, pw, ph, gpu_texcolor(format));
+            }
+            if (!made) {
+                free(t);
+                t = NULL;
+            }
+        }
+        if (t == NULL) {
             static int sFailures;
+            missing_note(tex, NULL); // DKR_TEX_RETRY
+            if (sMissingRetrying) {
+                return; // Counted when it first failed
+            }
             gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED]++;
             if ((sFailures++ % 50) == 0) {
                 plat_log("texture %ux%u allocation failed (%d failures, linear free %lu)", pw, ph, sFailures,
                          (unsigned long) linearSpaceFree());
             }
-            free(t);
             return;
         }
         t->levels = levels;
@@ -6912,6 +6965,9 @@ PLAT_COLD static void verify_texture(const GfxTexture *tex) {
 void gfxb_texture_free(GfxTexture *tex) {
     tex_cache_dirty(); // gpu_cuts.inc
     C3DTexture *t = (C3DTexture *) tex->backendData;
+    if (__builtin_expect(sMissingCount > 0, 0)) {
+        missing_forget(tex);
+    }
     if (t == NULL) {
         return;
     }
@@ -6948,7 +7004,8 @@ void gfxb_texture_share(GfxTexture *dst, const GfxTexture *src) {
     const C3DTexture *s = (const C3DTexture *) src->backendData;
     C3DTexture *t;
     if (s == NULL || (t = malloc(sizeof(C3DTexture))) == NULL) {
-        return; // Drawn white, like a texture that couldn't be uploaded.
+        missing_note(dst, src);
+        return; // Drawn white, like a texture that couldn't be uploaded, until it is (DKR_TEX_RETRY).
     }
     // The same memory with another sampler setting: only the C3D_Tex's parameters differ.
     *t = *s;
@@ -8028,6 +8085,7 @@ static int sVcStageHeld = 2;         // DKR_LOAD_VRAM_STAGE_HELD (K6 of the repl
 static u32 sVcStageBytes;            // Staging bytes held now
 static u32 sVcStagePeak;             // This load's peak of them
 static u32 sVcStagePeakAll;          // Since start-up (the backend replay's check)
+static int sVcStagesMostAll;         // The most staging buffers held at once since start-up (the same check)
 static unsigned int sVcStageRefused; // Runs sent one job a texture for want of linear memory
 static u32 sVcLinearLow = 0xFFFFFFFFu; // The least linear memory free seen during this load's copies
 /* DKR_LOAD_VRAM_CPU (0.4 loading, 2026-12-10; REFUSED on the 3DS since crash #730, the CPU can't write VRAM there,
@@ -8046,6 +8104,9 @@ static unsigned int sVcTotals[5]; // Since start-up: copied, jobs, early, compar
 /* DKR_LOAD_VRAM_STAGE: the highest staging peak of any load since start-up, bytes (the backend replay's check). */
 unsigned int gfxb_load_stage_peak(void) {
     return sVcStagePeakAll;
+}
+unsigned int gfxb_load_stages_held(void) {
+    return (unsigned) sVcStagesMostAll;
 }
 
 void gfxb_load_vram_stats(unsigned int out[5]) {
@@ -8165,6 +8226,9 @@ PLAT_COLD static void vc_issue_run(void) {
             sVcStage[sVcStages] = buf; // (After the job: a wait for room above must not free it)
             sVcStageSize[sVcStages++] = size;
             sVcStageBytes += size;
+            if (sVcStages > sVcStagesMostAll) {
+                sVcStagesMostAll = sVcStages;
+            }
             if (sVcStageBytes > sVcStagePeak) {
                 sVcStagePeak = sVcStageBytes;
             }
@@ -8241,7 +8305,7 @@ PLAT_COLD static unsigned int vc_queue_all(void) {
         void *vram, *linear;
         t = sOrder[i];
         total = C3D_TexCalcTotalSize(t->tex.size, t->levels);
-        if (vramSpaceFree() < total + VRAM_RESERVE) {
+        if (vramSpaceFree() < total + vram_reserve()) {
             continue; // Left for promote_textures (which has the same rule)
         }
         if (sVcCount == sVcCap) {
@@ -8427,7 +8491,20 @@ PLAT_COLD static void textures_to_vram_batched(unsigned long long start) {
     sVcJobs = sVcCopies = sVcEarly = sVcBytes = sVcWaits = sVcLateWaits = sVcAwayStops = 0;
 }
 
-PLAT_COLD void gfxb_textures_to_vram_now(void) {
+/* An upload found no linear memory (DKR_TEX_RETRY): in a load whose copies to VRAM have begun (the GPU idle, no frame
+ * being made), the linear memory of all uploaded so far can be had back at once. Returns 0 when there is none. */
+PLAT_COLD static int upload_find_memory(void) {
+    u32 before = linearSpaceFree();
+    sLinearShort = 1;
+    if (!sVcOpen || (sVcCount == sVcFreed && sToVram == 0)) {
+        return 0;
+    }
+    sVcEarly += vc_queue_all();
+    vc_wait();
+    return linearSpaceFree() > before;
+}
+
+PLAT_COLD static void textures_to_vram_now(void) {
     unsigned long long start = plat_time_ns();
     unsigned int copied = 0, left = 0;
     u32 bytes = 0;
@@ -8461,7 +8538,7 @@ PLAT_COLD void gfxb_textures_to_vram_now(void) {
             t->toVram = 0;
             sToVram--;
             total = C3D_TexCalcTotalSize(t->tex.size, t->levels);
-            if (vramSpaceFree() < total + VRAM_RESERVE || (vram = vramAlloc(total)) == NULL) {
+            if (vramSpaceFree() < total + vram_reserve() || (vram = vramAlloc(total)) == NULL) {
                 left++;
                 continue;
             }
@@ -8485,6 +8562,15 @@ PLAT_COLD void gfxb_textures_to_vram_now(void) {
     forget_gpu_state();
     if (sRawBlocks != NULL) {
         raw_flush(); // Each block made again once, by the first frame, with the textures' VRAM addresses
+    }
+}
+
+#include "gpu_tex_room.inc" // DKR_TEX_ROOM, DKR_TEX_RETRY
+
+PLAT_COLD void gfxb_textures_to_vram_now(void) {
+    textures_to_vram_now();
+    if (__builtin_expect(sMissingCount > 0, 0)) {
+        missing_load_end();
     }
 }
 

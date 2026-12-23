@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "replay.h"
 
@@ -32,12 +33,22 @@ typedef struct Arena {
 #define LINEAR_BYTES (96u << 20)
 #define VRAM_BYTES (6u << 20)
 static u8 sLinear[LINEAR_BYTES] __attribute__((aligned(4096)));
-static u8 sVram[VRAM_BYTES] __attribute__((aligned(4096)));
-static Arena sLinearArena = { sLinear, LINEAR_BYTES, 0x20000000u }, sVramArena = { sVram, VRAM_BYTES, 0x18000000u };
+static Arena sLinearArena = { sLinear, LINEAR_BYTES, 0x20000000u }, sVramArena = { NULL, VRAM_BYTES, 0x18000000u };
 
 u32 __ctru_linear_heap = 0, __ctru_linear_heap_size = LINEAR_BYTES;
 
 static void arena_init(Arena *a) {
+    if (a->base == NULL) {
+        // VRAM at the address it has on the console: libctru and citro3d tell a VRAM address by its range (until
+        // 2026-12-23 it was an ordinary array, so C3D_TexDelete never freed a VRAM texture and both of a render
+        // target's buffers went to one bank).
+        a->base = mmap((void *) OS_VRAM_VADDR, VRAM_BYTES, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (a->base != (u8 *) OS_VRAM_VADDR) {
+            fprintf(stderr, "c3d_replay: can't map VRAM at 0x%08X\n", (unsigned) OS_VRAM_VADDR);
+            exit(2);
+        }
+    }
     if (a->blocks == NULL) {
         a->maxBlocks = 1 << 16;
         a->blocks = calloc(a->maxBlocks, sizeof(*a->blocks));
@@ -56,8 +67,9 @@ static void *arena_alloc(Arena *a, u32 size, u32 align, u32 lo, u32 hi) {
     align = align < 128 ? 128 : align;
     for (i = 0; i < a->numBlocks; i++) {
         struct Block *b = &a->blocks[i];
-        u32 start = (b->start + align - 1) & ~(align - 1), end = b->start + b->size;
-        if (b->used || start < lo || start + size > end || start + size > hi) {
+        u32 from = b->start < lo ? lo : b->start; // (a free block may begin before lo: bank B in untouched VRAM)
+        u32 start = (from + align - 1) & ~(align - 1), end = b->start + b->size;
+        if (b->used || start + size > end || start + size > hi) {
             continue;
         }
         if (a->numBlocks + 2 > a->maxBlocks) {
@@ -86,6 +98,19 @@ static void *arena_alloc(Arena *a, u32 size, u32 align, u32 lo, u32 hi) {
         return a->base + start;
     }
     return NULL;
+}
+
+/* REPLAY_LINEAR_KB=n: only the first n KB of the linear heap can be had, as on a console (the "room" check: an Old
+ * 3DS with a level loaded has ~1.4 MB left; the PC's 96 MB never ran out, so #761's missing textures never showed). */
+static u32 sLinearLimit = LINEAR_BYTES, sLinearLow = LINEAR_BYTES;
+void replay_memory_init(void) {
+    const char *kb = getenv("REPLAY_LINEAR_KB");
+    if (kb != NULL && atoi(kb) > 0 && (u32) atoi(kb) * 1024u < LINEAR_BYTES) {
+        sLinearLimit = (u32) atoi(kb) * 1024u;
+    }
+}
+u32 replay_linear_low(void) {
+    return sLinearLow;
 }
 
 static int arena_has(const Arena *a, const void *p) {
@@ -131,7 +156,11 @@ static u32 arena_space(Arena *a) {
 }
 
 void *linearMemAlign(size_t size, size_t alignment) {
-    return arena_alloc(&sLinearArena, size, alignment, 0, LINEAR_BYTES);
+    void *p = arena_alloc(&sLinearArena, size, alignment, 0, sLinearLimit);
+    if (linearSpaceFree() < sLinearLow) {
+        sLinearLow = linearSpaceFree();
+    }
+    return p;
 }
 void *linearAlloc(size_t size) {
     return linearMemAlign(size, 0x80);
@@ -140,16 +169,49 @@ void linearFree(void *mem) {
     arena_free(&sLinearArena, mem);
 }
 u32 linearSpaceFree(void) {
-    return arena_space(&sLinearArena);
+    return arena_space(&sLinearArena) - (LINEAR_BYTES - sLinearLimit); // (what lies over the limit is never used)
 }
-void *vramAlloc(size_t size) {
-    return arena_alloc(&sVramArena, size, 0x80, 0, VRAM_BYTES);
+/* As libctru 2.7.0's vram.cpp: two banks of 3 MB, no allocation across them, and with no bank asked for the one with
+ * more free space first. */
+static u32 bank_space(int bank) {
+    u32 total = 0, half = VRAM_BYTES / 2;
+    int i;
+    arena_init(&sVramArena);
+    for (i = 0; i < sVramArena.numBlocks; i++) {
+        const struct Block *b = &sVramArena.blocks[i];
+        u32 lo = bank ? half : 0, start = b->start > lo ? b->start : lo, end = b->start + b->size;
+        end = end < lo + half ? end : lo + half;
+        total += !b->used && end > start ? end - start : 0;
+    }
+    return total;
+}
+static void *bank_alloc(int bank, u32 size) {
+    u32 half = VRAM_BYTES / 2;
+    return arena_alloc(&sVramArena, size, 0x80, bank ? half : 0, bank ? VRAM_BYTES : half);
 }
 void *vramAllocAt(size_t size, vramAllocPos pos) {
-    u32 half = VRAM_BYTES / 2;
-    return pos == VRAM_ALLOC_A   ? arena_alloc(&sVramArena, size, 0x80, 0, half)
-           : pos == VRAM_ALLOC_B ? arena_alloc(&sVramArena, size, 0x80, half, VRAM_BYTES)
-                                 : vramAlloc(size);
+    // REPLAY_VRAM_PACK=1 (the staging peak check): bank A first while it has room, so a load's textures lie next to
+    // each other and its staging buffers are as big as they get; in turns between equal banks they hardly ever do.
+    // REPLAY_VRAM_LARGEST_KB (the "room" check): nothing larger is given, as if VRAM had no such hole: whether a 4x
+    // target finds one hangs on the record.
+    static int sPack = -1, sLargestKb;
+    int first;
+    if (sPack < 0) {
+        sPack = getenv("REPLAY_VRAM_PACK") != NULL && atoi(getenv("REPLAY_VRAM_PACK")) != 0;
+        sLargestKb = getenv("REPLAY_VRAM_LARGEST_KB") != NULL ? atoi(getenv("REPLAY_VRAM_LARGEST_KB")) : 0;
+    }
+    if (sLargestKb > 0 && size > (size_t) sLargestKb * 1024) {
+        return NULL;
+    }
+    first = pos == VRAM_ALLOC_A ? 0 : pos == VRAM_ALLOC_B ? 1 : sPack || bank_space(0) >= bank_space(1) ? 0 : 1;
+    void *p = bank_alloc(first, size);
+    if (p == NULL && pos != VRAM_ALLOC_A && pos != VRAM_ALLOC_B) {
+        p = bank_alloc(!first, size);
+    }
+    return p;
+}
+void *vramAlloc(size_t size) {
+    return vramAllocAt(size, VRAM_ALLOC_ANY);
 }
 void vramFree(void *mem) {
     arena_free(&sVramArena, mem);
