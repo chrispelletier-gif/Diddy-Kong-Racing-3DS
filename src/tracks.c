@@ -3527,6 +3527,11 @@ LevelModel *get_current_level_model(void) {
 }
 
 #ifdef TARGET_PORT
+#define CUTSCENE_INTRO_BANJO 7 // The title intro's cutscenes are its shots
+#define INTRO_WALLS_SEGMENT 3
+#define INTRO_WALLS_TRIANGLE 361 // And the one after it
+extern unsigned int gPortLevelLoads;
+
 /* How far a point is from the nearest point of a level triangle. */
 static f32 cam_walls_distance(f32 x, f32 y, f32 z, Vertex *v[3]) {
     f32 best = 1e18f, a[3], n[3], len, side;
@@ -3559,7 +3564,82 @@ static f32 cam_walls_distance(f32 x, f32 y, f32 z, Vertex *v[3]) {
 }
 
 /**
+ * The title intro's Banjo shot: its camera flies through two one-sided cave walls about 6 units apart, and just in front
+ * of each it sees the wall edge-on, as a strip or a 1-pixel line down the screen for a frame. The N64 draws it too.
+ * DKR_CAM_HIDE_WALLS (default 1): those two triangles are not drawn while that shot runs. Nothing else of them is ever
+ * seen in it. They are drawn in every other shot (one is a visible wall behind Conker). The camera is left alone:
+ * stepping the view past walls (DKR_CAM_OFF_WALL, used when this is 0) moved it on some 30 frames of the intro, and
+ * the racers jumped on screen.
+ * Called for each move of a cutscene camera. Returns whether this switch looks after the walls.
+ */
+s32 track_hide_cutscene_walls(void) {
+    static const s16 corners[2][3][3] = {
+        { { 3629, 322, -4056 }, { 3629, 34, -4079 }, { 3536, 54, -3955 } },
+        { { 3536, 338, -3955 }, { 3629, 322, -4056 }, { 3536, 54, -3955 } },
+    };
+    static u32 kept[2], level; // The triangles' first words, and the level load they are from
+    static s32 hidden;
+    LevelModel *model = gCurrentLevelModel;
+    LevelModelSegment *seg;
+    TriangleBatchInfo *batch;
+    s32 hide, i, k;
+
+    if (!plat_switch("DKR_CAM_HIDE_WALLS", 1)) {
+        return FALSE;
+    }
+    if (level != gPortLevelLoads) {
+        level = gPortLevelLoads; // Another level's data, with nothing hidden in it
+        hidden = FALSE;
+    }
+    hide = level_id() == ASSET_LEVEL_TITLESCREENSEQUENCE && cutscene_id() == CUTSCENE_INTRO_BANJO;
+    if (hide == hidden || model == NULL) {
+        return TRUE;
+    }
+    hidden = hide;
+    if (model->numberOfSegments <= INTRO_WALLS_SEGMENT) {
+        return TRUE;
+    }
+    seg = &model->segments[INTRO_WALLS_SEGMENT];
+    for (batch = seg->batches; batch < &seg->batches[seg->numberOfBatches]; batch++) {
+        if (batch[0].facesOffset <= INTRO_WALLS_TRIANGLE && batch[1].facesOffset >= INTRO_WALLS_TRIANGLE + 2) {
+            break;
+        }
+    }
+    if (batch == &seg->batches[seg->numberOfBatches]) {
+        return TRUE;
+    }
+    if (hide) {
+        for (i = 0; i < 2; i++) {
+            Triangle *tri = &seg->triangles[INTRO_WALLS_TRIANGLE + i];
+            for (k = 0; k < 3; k++) {
+                Vertex *v = &seg->vertices[batch->verticesOffset + tri->verticesArray[k + 1]];
+                if (v->x != corners[i][k][0] || v->y != corners[i][k][1] || v->z != corners[i][k][2]) {
+                    port_log("intro walls: not where they should be, left drawn");
+                    kept[0] = kept[1] = 0;
+                    return TRUE;
+                }
+            }
+        }
+    } else if (kept[0] == 0) {
+        return TRUE;
+    }
+    for (i = 0; i < 2; i++) {
+        Triangle *tri = &seg->triangles[INTRO_WALLS_TRIANGLE + i];
+        if (hide) {
+            kept[i] = tri->vertices;
+            tri->vi1 = tri->vi2 = tri->vi0; // No area: nothing is drawn
+        } else {
+            tri->vertices = kept[i];
+        }
+    }
+    port_tris_changed(&seg->triangles[batch->facesOffset]);
+    port_log("intro walls: %s", hide ? "hidden for Banjo's shot" : "drawn again");
+    return TRUE;
+}
+
+/**
  * Steps a cutscene camera across the plane of a level wall that it would otherwise stop on.
+ * Only with DKR_CAM_HIDE_WALLS=0: the step makes the picture jump (see track_hide_cutscene_walls).
  * In the intro's Banjo shot the camera moves about 12 units a frame and crosses the plane of a one-sided cave wall
  * (segment 3, triangle 362 of the intro level). On one frame it lands 0.4 units in front of that plane, so it sees
  * the wall exactly edge-on and the whole wall is squeezed into a 1-pixel line down the screen. The N64 draws that

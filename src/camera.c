@@ -342,18 +342,41 @@ void camera_reset(s32 xPos, s32 yPos, s32 zPos, s32 angleZ, s32 angleX, s32 angl
 #ifdef TARGET_PORT
 // How far the view of each cutscene camera (gCameras[4..7]) is stepped off a wall this frame.
 static f32 sCamViewStep[4][3];
+
+/* DKR_CAM_PATH_CHECK (port/tools/intro_view_test.py): the view a cutscene is drawn from must move as its camera does.
+ * Reports each time it moved more than a unit differently, which the player sees as everything jumping. */
+static void cam_path_check(s32 cam, const f32 *drawn, const f32 *path) {
+    static f32 last[4][3];
+    static s32 views, jumps;
+    f32 off[3], jump = 0.0f;
+    s32 i;
+    for (i = 0; i < 3; i++) {
+        off[i] = drawn[i] - path[i];
+        jump += (off[i] - last[cam][i]) * (off[i] - last[cam][i]);
+        last[cam][i] = off[i];
+    }
+    if (jump > 1.0f) {
+        jumps++;
+        port_log("cam path check: JUMP of %.1f units, view %d, cutscene %d", sqrtf(jump), views, cutscene_id());
+    }
+    if (++views % 500 == 0) {
+        port_log("cam path check: %d views, %d jumps, cutscene %d", views, jumps, cutscene_id());
+    }
+}
 #endif
 
 void write_to_object_render_stack(s32 stackPos, f32 xPos, f32 yPos, f32 zPos, s16 arg4, s16 arg5, s16 arg6) {
     stackPos += 4;
 #ifdef TARGET_PORT
     {
-        // Only the view the frame is drawn from steps off a wall (see track_camera_off_wall). The camera itself keeps
+        // With DKR_CAM_HIDE_WALLS=0 only, the view the frame is drawn from steps off a wall. The camera itself keeps
         // the position its path gives it, because the game's own logic reads that.
         // gCameras[stackPos] still holds this camera's previous frame.
         f32 x = xPos, y = yPos, z = zPos;
-        track_camera_off_wall(gCameras[stackPos].trans.x_position, gCameras[stackPos].trans.y_position,
-                              gCameras[stackPos].trans.z_position, &x, &y, &z);
+        if (!track_hide_cutscene_walls()) {
+            track_camera_off_wall(gCameras[stackPos].trans.x_position, gCameras[stackPos].trans.y_position,
+                                  gCameras[stackPos].trans.z_position, &x, &y, &z);
+        }
         sCamViewStep[stackPos - 4][0] = x - xPos;
         sCamViewStep[stackPos - 4][1] = y - yPos;
         sCamViewStep[stackPos - 4][2] = z - zPos;
@@ -975,6 +998,13 @@ void func_80067D3C(Gfx **dList, UNUSED Mtx **mtx) {
         gCameraTransform.x_position += sCamViewStep[gActiveCameraID - 4][0];
         gCameraTransform.y_position += sCamViewStep[gActiveCameraID - 4][1];
         gCameraTransform.z_position += sCamViewStep[gActiveCameraID - 4][2];
+        if (plat_switch("DKR_CAM_PATH_CHECK", 0)) {
+            f32 path[3];
+            path[0] = gCameras[gActiveCameraID].trans.x_position;
+            path[1] = gCameras[gActiveCameraID].trans.y_position;
+            path[2] = gCameras[gActiveCameraID].trans.z_position;
+            cam_path_check(gActiveCameraID - 4, &gCameraTransform.x_position, path);
+        }
     }
 #endif
 
