@@ -11,6 +11,10 @@ void replay_command_list(const uint32_t *words, uint32_t count);
 /* Any other GPU job (memory fill, display transfer, texture copy), written to the words output as one line. */
 void replay_gx_job(const char *what, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g,
                    uint32_t h);
+/* stubs_ctru.c: the GPU queue and the screens as on the 3DS (REPLAY_SCREENS), and the HOME menu's part in it. */
+int replay_screen_model(void);
+void replay_screens_home(void);
+void replay_screens_line(void);
 /* stubs_plat.c: a trip to the HOME menu and back at a frame's top (REPLAY_HOME_AT), and its part of the counts line. */
 void replay_home_init(void);
 void replay_home_frame_start(void);

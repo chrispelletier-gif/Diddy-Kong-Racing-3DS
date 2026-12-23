@@ -291,6 +291,8 @@ enum { PLAT_3DS_PARKED_GPU_IDLE = 1, PLAT_3DS_PARKED_GPU_BUSY = 2 };
 void plat_3ds_quit_point(int parkedState);
 /* Whether the renderer is to stop at its next quit point (closing or suspending): see gfxb_end_frame. */
 int plat_3ds_renderer_should_park(void);
+/* Whether it is stopped there now, waiting for the application to come back. */
+int plat_3ds_renderer_paused(void);
 void plat_3ds_pause_renderer(int pause);
 /* DKR_HOME_SAFE (default 1; plat_3ds.c): the HOME menu's or sleep's pause as the renderer sees it, for the load's GPU
  * copies and a frame's very start (plat_3ds_away_point waits it out there); a line in the log, written to the SD card

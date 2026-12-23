@@ -17,6 +17,24 @@
 
 #include "replay.h"
 
+/*
+ * REPLAY_SCREENS=1 (backend_replay.py picture; DKR_HOME_PICTURE, gfx_c3d.c): the GPU queue, the VRAM allocator and the
+ * screens as on the 3DS, instead of a GPU that is always done:
+ *  - jobs run when something waits for them (one a wait), in libctru's gxqueue.c order, and the queue's callback
+ *    (citro3d's screen swap) runs after its last job; a job cleared before it ran is lost;
+ *  - a display transfer writes its number all over its screen buffer when it is done;
+ *  - each picture presented must be the last transfer made, whole (screens_new: presented, screens_unfinished: not so);
+ *  - a trip to the HOME menu does what the system does with the pictures (replay_screens_home).
+ */
+int replay_screen_model(void) {
+    static int sOn = -1;
+    if (sOn < 0) {
+        const char *env = getenv("REPLAY_SCREENS");
+        sOn = env != NULL && atoi(env) != 0;
+    }
+    return sOn;
+}
+
 /******** Memory ********/
 
 typedef struct Arena {
@@ -241,11 +259,189 @@ void *replay_phys_to_virt(u32 phys, u32 bytes) {
     return NULL;
 }
 
+
+/******** The GPU queue and the screens as they are (REPLAY_SCREENS) ********/
+
+typedef struct ModelJob {
+    int kind; // 0 anything else, 1 a display transfer, 2 a texture copy
+    void *in, *out;
+    u32 dim, bytes;
+} ModelJob;
+#define MODEL_JOBS 1024
+static ModelJob sModelJobs[MODEL_JOBS];
+static gxCmdQueue_s *sModelBound, *sModelCur;
+static int sModelActive, sModelRunning;
+static unsigned int sModelLost;     // Jobs cleared before they ran
+static u32 sModelTransfers;         // Display transfers done
+static u32 sModelLeft, sModelRight; // The last frame's: its number in each eye's buffer
+static struct {
+    const u8 *fb[2];
+    u32 stride, mode;
+    int pending;
+} sModelTop, sModelBottom;
+static unsigned int sModelPresented, sModelUnfinished, sModelHomes, sModelHomeWrong, sModelModeWrong, sModelBackWrong;
+static unsigned int sModelInVram;
+static int sModelFresh; // The first new picture after a trip is still to come
+static u32 sModelTripTransfers;
+
+#define EYE_BYTES (400u * 240 * 3)
+
+/* Whether all of bytes at p is the transfer number n. */
+static int model_holds(const u8 *p, u32 bytes, u32 n) {
+    u32 i;
+    for (i = 0; i < bytes / 4; i++) {
+        if (((const u32 *) p)[i] != n) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static u32 model_first(const u8 *p) {
+    return *(const u32 *) p;
+}
+
+/* REPLAY_SCREENS_BREAK, on purpose (rule K6): 1 a swap on the way back with no transfer behind it, 2 the queue stopped
+ * and cleared without waiting for it, as citro3d's HOME hook would without its wait. */
+static int screens_break(void) {
+    const char *env = getenv("REPLAY_SCREENS_BREAK");
+    return env != NULL ? atoi(env) : 0;
+}
+
+/* The queue's next job done. */
+static void model_step(void) {
+    ModelJob *j;
+    gxCmdQueue_s *queue = sModelCur;
+    if (!sModelRunning) {
+        return;
+    }
+    j = &sModelJobs[queue->lastEntry];
+    if (j->kind == 1) {
+        u32 i, n = ++sModelTransfers, words = j->bytes / 4;
+        for (i = 0; i < words; i++) {
+            ((u32 *) j->out)[i] = n;
+        }
+    } else if (j->kind == 2) {
+        memmove(j->out, j->in, j->bytes);
+    }
+    if (++queue->lastEntry >= queue->numEntries) {
+        sModelRunning = 0;
+        if (queue->callback != NULL) {
+            queue->callback(queue);
+        }
+    }
+}
+
+/* Time passes: a job is done, and the next refresh takes the pictures waiting for it. */
+static void model_time(void) {
+    if (replay_screen_model()) {
+        model_step();
+        sModelTop.pending = sModelBottom.pending = 0;
+    }
+}
+
+static void model_add(int kind, void *in, void *out, u32 bytes) {
+    ModelJob *j;
+    if (!replay_screen_model() || sModelBound == NULL) {
+        return;
+    }
+    if (sModelBound->numEntries >= sModelBound->maxEntries || sModelBound->numEntries >= MODEL_JOBS) {
+        replay_log("the GPU queue is full: libctru would stop here");
+        abort();
+    }
+    j = &sModelJobs[sModelBound->numEntries++];
+    j->kind = kind;
+    j->in = in;
+    j->out = out;
+    j->bytes = bytes;
+    if (sModelBound == sModelCur && sModelActive) {
+        sModelRunning = 1;
+    }
+}
+
+/* A picture handed to the top screen: both eyes' buffers must hold the last frame's transfers, whole. */
+static void model_present(const u8 *left, const u8 *right, u32 stride, u32 mode) {
+    int stereo = (mode & BIT(5)) != 0, good;
+    u32 bytes = stride * ((mode & (BIT(5) | BIT(6))) == 0 ? 800 : 400); // 800 pixels: neither bit
+    u32 l = model_first(left), r = model_first(right);
+    int inVram = arena_has(&sVramArena, left);
+    good = l != 0 && model_holds(left, bytes, l) && (left == right || model_holds(right, bytes, r)) &&
+           (l > r ? l : r) == sModelTransfers;
+    if (stereo && left != right) {
+        good = good && (l > r ? l - r : r - l) == 1; // One frame's two transfers
+    }
+    if (sModelFresh) {
+        sModelFresh = 0;
+        sModelBackWrong += !good || (l < r ? l : r) <= sModelTripTransfers;
+    }
+    sModelModeWrong += ((mode >> 8) & 3) != (inVram ? 3u : 1u);
+    sModelPresented++;
+    sModelUnfinished += !good;
+    sModelLeft = l;
+    sModelRight = r;
+    sModelTop.fb[0] = left;
+    sModelTop.fb[1] = right;
+    sModelTop.stride = stride;
+    sModelTop.mode = mode;
+    sModelTop.pending = 1;
+}
+
+/*
+ * The HOME menu and back, once every hook of the way there has run. GSPGPU_SaveVramSysArea keeps VRAM, then copies the
+ * pictures on screen into it, the left eye's, the right eye's and the bottom screen's, at the places Citra's
+ * gsp_gpu.h gives. The HOME menu's picture of the game must be the last finished one, read from where it was on screen
+ * (ImportDisplayCaptureInfo's addresses) and in the copies. Then VRAM is the HOME menu's (written over), comes back,
+ * and the screen shows the same picture until a new frame's transfer is done.
+ */
+void replay_screens_home(void) {
+    static const u32 sSaveAt[3] = { 0x273000, 0x2B9800, 0x4C7800 };
+    static u8 sKept[VRAM_BYTES];
+    const u8 *shown[2] = { sModelTop.fb[0], sModelTop.fb[1] };
+    const u8 *bottom = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+    u32 want[2] = { sModelLeft, sModelRight };
+    int i, wrong = 0;
+    if (!replay_screen_model() || shown[0] == NULL) {
+        return;
+    }
+    sModelHomes++;
+    sModelInVram += arena_has(&sVramArena, shown[0]);
+    wrong |= sModelRunning || (want[0] > want[1] ? want[0] : want[1]) != sModelTransfers;
+    memcpy(sKept, sVramArena.base, VRAM_BYTES);
+    for (i = 0; i < 2; i++) {
+        memmove(sVramArena.base + sSaveAt[i], shown[i], EYE_BYTES);
+    }
+    memmove(sVramArena.base + sSaveAt[2], bottom, 320 * 240 * 2); // RGB565
+    for (i = 0; i < 2; i++) {
+        wrong |= !model_holds(shown[i], EYE_BYTES, want[i]) ||
+                 !model_holds(sVramArena.base + sSaveAt[i], EYE_BYTES, want[i]);
+    }
+    sModelHomeWrong += wrong;
+    memset(sVramArena.base, 0xA5, VRAM_BYTES);
+    memcpy(sVramArena.base, sKept, VRAM_BYTES);
+    for (i = 0; i < 2; i++) {
+        sModelBackWrong += !model_holds(shown[i], EYE_BYTES, want[i]);
+    }
+    sModelFresh = 1;
+    sModelTripTransfers = sModelTransfers;
+    if (screens_break() == 1) {
+        gfxScreenSwapBuffers(GFX_TOP, (sModelTop.mode & BIT(5)) != 0);
+    }
+}
+
+void replay_screens_line(void) {
+    if (replay_screen_model()) {
+        printf("screens_new %u screens_unfinished %u screens_lost_jobs %u screens_homes %u screens_in_vram %u "
+               "screens_home_wrong %u screens_mode_wrong %u screens_back_wrong %u ", sModelPresented, sModelUnfinished,
+               sModelLost, sModelHomes, sModelInVram, sModelHomeWrong, sModelModeWrong, sModelBackWrong);
+    }
+}
+
 /******** GPU jobs ********/
 
 Result GX_ProcessCommandList(u32 *buf0a, u32 buf0s, u8 flags) {
     (void) flags;
     replay_command_list(buf0a, buf0s / 4);
+    model_add(0, NULL, NULL, 0);
     return 0;
 }
 /* The fill is made (P85's K6 break fills a texture's VRAM and the copy check must see it): 16, 24 or 32-bit values. */
@@ -269,11 +465,16 @@ Result GX_MemoryFill(u32 *buf0a, u32 buf0v, u32 *buf0e, u16 control0, u32 *buf1a
     replay_fill(buf1a, buf1v, buf1e, control1);
     replay_gx_job("fill", osConvertVirtToPhys(buf0a), buf0v, osConvertVirtToPhys(buf0e), control0,
                   osConvertVirtToPhys(buf1a), buf1v, osConvertVirtToPhys(buf1e), control1);
+    model_add(0, NULL, NULL, 0);
     return 0;
 }
 Result GX_DisplayTransfer(u32 *inadr, u32 indim, u32 *outadr, u32 outdim, u32 flags) {
     replay_away_job(0);
     replay_gx_job("transfer", osConvertVirtToPhys(inadr), indim, osConvertVirtToPhys(outadr), outdim, flags, 0, 0, 0);
+    { // The target's size, halved across the screen's lines, or both ways, as the flags say (link_target)
+        u32 scale = (flags >> 24) & 3;
+        model_add(1, inadr, outadr, ((outdim & 0xFFFF) >> (scale != 0)) * ((outdim >> 16) >> (scale == 2)) * 3);
+    }
     return 0;
 }
 /*
@@ -299,36 +500,57 @@ Result GX_TextureCopy(u32 *inadr, u32 indim, u32 *outadr, u32 outdim, u32 size, 
     }
     // Textures moved to VRAM (promote_textures): the copy is made, so later frames read the same texels.
     void *out = outadr;
-    if (inadr != NULL && out != NULL && size > 0) {
+    model_add(2, inadr, outadr, size);
+    if (!(replay_screen_model() && sModelBound != NULL) && inadr != NULL && out != NULL && size > 0) {
         memmove(out, inadr, size);
     }
     replay_gx_job("copy", osConvertVirtToPhys(inadr), indim, osConvertVirtToPhys(outadr), outdim, size, flags, 0, 0);
     return 0;
 }
 void GX_BindQueue(gxCmdQueue_s *queue) {
-    (void) queue;
+    sModelBound = queue;
 }
 void gxCmdQueueRun(gxCmdQueue_s *queue) {
-    (void) queue;
     sQueueActive = 1;
     sQueueWaitingCopies = 0; // Started: they run
+    if (!sModelRunning) {
+        sModelCur = queue;
+        sModelActive = 1;
+        sModelRunning = replay_screen_model() && queue->lastEntry < queue->numEntries;
+    }
 }
 void gxCmdQueueStop(gxCmdQueue_s *queue) {
-    (void) queue;
     sQueueActive = 0;
+    if (replay_screen_model()) {
+        while (sModelRunning) {
+            model_step(); // (Never expected: citro3d and the backend wait before they stop it)
+        }
+        sModelActive = 0;
+        sModelCur = NULL;
+    }
 }
 void gxCmdQueueClear(gxCmdQueue_s *queue) {
     sQueueDroppedCopies += sQueueWaitingCopies;
     sQueueWaitingCopies = 0;
     if (queue != NULL) {
+        sModelLost += replay_screen_model() ? queue->numEntries - queue->lastEntry : 0;
         queue->numEntries = 0;
         queue->curEntry = 0;
         queue->lastEntry = 0;
     }
 }
 bool gxCmdQueueWait(gxCmdQueue_s *queue, s64 timeout) {
-    (void) queue;
-    (void) timeout;
+    if (timeout == 0) {
+        bool done = !sModelRunning;
+        model_step(); // Asked again and again: the GPU goes on
+        return done;
+    }
+    if (screens_break() == 2) {
+        sModelRunning = 0;
+    }
+    while (sModelRunning) {
+        model_step();
+    }
     return true;
 }
 Result GSPGPU_FlushDataCache(const void *adr, u32 size) {
@@ -362,54 +584,64 @@ Result svcInvalidateProcessDataCache(Handle process, u32 addr, u32 size) {
 
 /******** Screens ********/
 
-static u8 *sFramebuffer[2];
+static u8 *sFramebuffer[2][2];
+static u8 sCurBuf; // The top screen's (libctru's gfxCurBuf); the bottom one is not double buffered (plat_3ds.c)
 static bool sWide, s3d;
 
+static u8 *framebuffer(int s, int buf) {
+    if (sFramebuffer[s][buf] == NULL) {
+        sFramebuffer[s][buf] = linearAlloc(800 * 240 * 4);
+    }
+    return sFramebuffer[s][buf];
+}
 u8 *gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height) {
     int s = screen == GFX_TOP ? 0 : 1;
-    (void) side;
-    if (sFramebuffer[s] == NULL) {
-        sFramebuffer[s] = linearAlloc(800 * 240 * 4);
-    }
+    int model = replay_screen_model() && s == 0;
     if (width != NULL) {
         *width = 240;
     }
     if (height != NULL) {
         *height = s == 0 ? (sWide ? 800 : 400) : 320;
     }
-    return sFramebuffer[s];
+    return framebuffer(s, model ? sCurBuf ^ 1 : 0) + (model && s3d && side != GFX_LEFT ? EYE_BYTES : 0);
 }
 GSPGPU_FramebufferFormat gfxGetScreenFormat(gfxScreen_t screen) {
     (void) screen;
     return GSP_BGR8_OES;
 }
 void gfxScreenSwapBuffers(gfxScreen_t scr, bool hasStereo) {
-    (void) scr;
-    (void) hasStereo;
+    if (replay_screen_model() && scr == GFX_TOP) { // libctru's gfxPresentFramebuffer
+        const u8 *fb;
+        sCurBuf ^= 1;
+        fb = framebuffer(0, sCurBuf);
+        model_present(fb, s3d && hasStereo ? fb + EYE_BYTES : fb, 240 * 3,
+                      GSP_BGR8_OES | (1 << 8) | (s3d ? BIT(5) : sWide ? 0 : BIT(6)));
+    }
 }
 bool gfxIsWide(void) {
     return sWide;
 }
-void gfxSetWide(bool enable) {
+void gfxSetWide(bool enable) { // (One mode in libctru: 3D, 800 pixels or neither)
     sWide = enable;
+    s3d = false;
 }
 bool gfxIs3D(void) {
     return s3d;
 }
 void gfxSet3D(bool enable) {
     s3d = enable;
+    sWide = false;
 }
 bool gspIsPresentPending(unsigned screen) {
-    (void) screen;
-    return false;
+    bool pending = replay_screen_model() && screen == GSP_SCREEN_TOP && sModelTop.pending;
+    sModelTop.pending = 0; // (The next refresh, by the time it is asked again)
+    return pending;
 }
 bool gspPresentBuffer(unsigned screen, unsigned swap, const void *fb_a, const void *fb_b, u32 stride, u32 mode) {
-    (void) screen;
     (void) swap;
-    (void) fb_a;
-    (void) fb_b;
-    (void) stride;
-    (void) mode;
+    if (replay_screen_model() && screen == GSP_SCREEN_TOP) {
+        model_present(fb_a, fb_b, stride, mode);
+    }
     return true;
 }
 void gspSetEventCallback(GSPGPU_Event id, ThreadFunc cb, void *data, bool oneShot) {
@@ -441,6 +673,7 @@ s32 svcGetProcessorID(void) {
 }
 void svcSleepThread(s64 ns) {
     (void) ns;
+    model_time();
 }
 void svcBreak(UserBreakType breakReason) {
     replay_log("svcBreak(%d)", (int) breakReason);
@@ -483,6 +716,9 @@ Thread threadCreate(ThreadFunc entrypoint, void *arg, size_t stack_size, int pri
     (void) prio;
     (void) core_id;
     (void) detached;
+    if (replay_screen_model() && getenv("REPLAY_HELPER") != NULL) {
+        return (Thread) 1; // A helper that never gets to run: DKR_FE_QUEUE_HELPER's work is then the waiting thread's
+    }
     return NULL; // The backend's own workers (frame history) are test build extras: it carries on without them
 }
 void LightLock_Init(LightLock *lock) {
@@ -503,6 +739,21 @@ void LightEvent_Signal(LightEvent *event) {
 }
 void LightEvent_Wait(LightEvent *event) {
     (void) event;
+}
+
+int LightEvent_WaitTimeout(LightEvent *event, s64 timeout_ns) { // (DKR_FE_QUEUE_WRAPS's helper, REPLAY_HELPER)
+    (void) event;
+    (void) timeout_ns;
+    return 1; // Timed out
+}
+Handle threadGetHandle(Thread thread) {
+    (void) thread;
+    return 0;
+}
+Result svcSetThreadPriority(Handle thread, s32 prio) {
+    (void) thread;
+    (void) prio;
+    return 0;
 }
 
 /* citro3d's Tex3DS loader (tex3ds.c) is linked but never used by the backend. */

@@ -944,6 +944,7 @@ done:
         void replay_away_line(void); // stubs_plat.c: the "home" check
         replay_away_line();
         replay_home_line();
+        replay_screens_line();
     }
     if (gfxb_load_vram_stats != NULL) {
         unsigned int v[5];

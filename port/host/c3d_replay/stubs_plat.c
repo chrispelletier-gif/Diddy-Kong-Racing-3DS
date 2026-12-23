@@ -197,8 +197,21 @@ int plat_stereo_once_setting(void) {
     return 1;
 }
 
+/*
+ * REPLAY_SCREENS=1 (stubs_ctru.c; backend_replay.py picture): REPLAY_HOME_EVERY=n opens the HOME menu every n frames,
+ * in turn at a frame's top, with the last frame's jobs still queued, and at its end (gfxb_end_frame's stop).
+ * REPLAY_SLIDER_AT=n raises the 3D slider at the n-th frame.
+ */
+static int sScreensEnd; // 1: the HOME menu asked for while a frame is made
+void replay_apt_hooks(APT_HookType type);
+
 void plat_3ds_quit_point(int parkedState) {
-    (void) parkedState;
+    if (parkedState == 1 && sScreensEnd == 1) { // PLAT_3DS_PARKED_GPU_IDLE
+        sScreensEnd = 0;
+        replay_apt_hooks(APTHOOK_ONSUSPEND);
+        replay_screens_home();
+        replay_apt_hooks(APTHOOK_ONRESTORE);
+    }
 }
 
 /*
@@ -235,6 +248,7 @@ extern struct {
     u32 flags;
 } __C3D_Context; // citro3d's (internal.h), as far as its flags
 void gfxb_3ds_home_restored(void) __attribute__((weak));
+void gfxb_3ds_home_picture(void) __attribute__((weak));
 void gfxb_kart_chunk_stats(unsigned int out[7]) __attribute__((weak));
 void replay_apt_hooks(APT_HookType type);
 
@@ -248,6 +262,9 @@ static unsigned int home_hits(void) {
 
 static void home_last_hook(APT_HookType hook, void *param) { // main_3ds.c apt_hook_last
     (void) param;
+    if (hook == APTHOOK_ONSUSPEND && gfxb_3ds_home_picture != NULL && replay_screen_model()) {
+        gfxb_3ds_home_picture();
+    }
     if (hook == APTHOOK_ONRESTORE && gfxb_3ds_home_restored != NULL) {
         gfxb_3ds_home_restored();
     }
@@ -261,7 +278,19 @@ void replay_home_init(void) {
 }
 
 void replay_home_frame_start(void) {
+    const char *slider = getenv("REPLAY_SLIDER_AT"), *every = getenv("REPLAY_HOME_EVERY");
     sHomeNow = ++sHomeFrame == sHomeAt;
+    if (slider != NULL && sHomeFrame == atoi(slider)) {
+        OS_SharedConfig->slider_3d = 1.0f;
+    }
+    sScreensEnd = 0;
+    if (every != NULL && replay_screen_model() && sHomeFrame % atoi(every) == 0) {
+        if (sHomeFrame / atoi(every) % 2) {
+            sHomeNow = 1;
+        } else {
+            sScreensEnd = 1;
+        }
+    }
 }
 
 void replay_home_frame_end(void) {
@@ -311,7 +340,7 @@ void replay_away_job(int copy) {
 }
 
 int plat_3ds_renderer_should_park(void) {
-    return sAwayOn;
+    return sAwayOn || sScreensEnd == 1;
 }
 int plat_3ds_home_safe(void) {
     return plat_switch("DKR_HOME_SAFE", 1) != 0;
@@ -329,9 +358,17 @@ void plat_3ds_away_point(void) {
         sHomeDone = 1;
         sHomeHits = home_hits();
         replay_apt_hooks(sleep ? APTHOOK_ONSLEEP : APTHOOK_ONSUSPEND);
+        if (!sleep) {
+            replay_screens_home();
+        }
         replay_apt_hooks(sleep ? APTHOOK_ONWAKEUP : APTHOOK_ONRESTORE);
     }
     if (plat_3ds_away_requested()) {
+        if (replay_screen_model()) { // Between a load's copies: the whole trip (backend_replay.py picture)
+            replay_apt_hooks(APTHOOK_ONSUSPEND);
+            replay_screens_home();
+            replay_apt_hooks(APTHOOK_ONRESTORE);
+        }
         replay_queue_suspend(); // citro3d's HOME hook stops the GPU queue (and clears what never started)
         sAwayOn = 0; // Back from the HOME menu at once
         sAwayStopped = 1;

@@ -2269,6 +2269,8 @@ static int sTripleSetNow = -1; // 0: the buffers are in main memory, 1: in VRAM 
  * K6): triple_free may pick the buffer on screen or the one presented last, which the check must report.
  */
 static int sTripleStereo, sTripleCheck, sTripleWasStereo = -1;
+static int sTripleOnTop, sTripleOnTopRight; // The top screen's last picture is in sTriple[sTriplePresented], with a
+                                            // right eye's of its own (gfxb_3ds_home_picture)
 
 u8 *__real_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height);
 __attribute__((used)) u8 *__wrap_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height) {
@@ -2313,6 +2315,8 @@ static void triple_present_buf(int buf, bool hasStereo) {
         sTripleMaybe = -1;
     }
     sTriplePresented = buf;
+    sTripleOnTop = 1;
+    sTripleOnTopRight = hasStereo;
     sTripleId ^= 1;
     gspPresentBuffer(GSP_SCREEN_TOP, sTripleId, fbA, fbB, GSP_SCREEN_WIDTH * gspGetBytesPerPixel(format), mode);
 }
@@ -2343,6 +2347,7 @@ __attribute__((used)) void __wrap_gfxScreenSwapBuffers(gfxScreen_t scr, bool has
             triple_present(hasStereo);
             return;
         }
+        sTripleOnTop = 0;
     }
     __real_gfxScreenSwapBuffers(scr, hasStereo);
 }
@@ -4253,6 +4258,52 @@ void __attribute__((noinline, cold)) gfxb_3ds_home_restored(void) {
     if (plat_switch("DKR_HOME_GAS", 1)) {
         __C3D_Context.flags &= ~C3D_FLAG_GAS;
     }
+}
+
+/*
+ * DKR_HOME_PICTURE (default 1; 0 = builds up to 22; only a New 3DS has its screen buffers in VRAM): on the way to the
+ * HOME menu, the picture on the top screen is copied to libctru's own back buffer in main memory and shown from there.
+ * GSPGPU_SaveVramSysArea, libctru's next step, saves VRAM and then copies the pictures on screen into it, at 0x273000
+ * (left eye), 0x2B9800 (right eye) and 0x4C7800 (bottom screen), as Citra's gsp_gpu.h has it. With the 3D slider
+ * raised after a start in 2D, two of our three buffers (DKR_FB_VRAM, DKR_TRIPLE_STEREO) have their right eye's half
+ * there, so the HOME menu's picture of the game was overwritten: a glitchy flash on the way out and back. Up to 0.3, 3D
+ * pictures were always in libctru's buffers.
+ * Main thread, after citro3d's own hook (main_3ds.c apt_hook_last): the renderer has stopped, and citro3d's queue is
+ * empty and stopped, as it is left. Its callback is kept out of it, since it would swap the screens.
+ */
+void __real_gxCmdQueueRun(gxCmdQueue_s *queue);
+void __attribute__((noinline, cold)) gfxb_3ds_home_picture(void) {
+    gxCmdQueue_s *queue = &__C3D_Context.gxQueue;
+    void (*callback)(gxCmdQueue_s *) = queue->callback;
+    const u32 eye = TRIPLE_BYTES / 2;
+    const u8 *from;
+    u8 *left, *right;
+    if (!sTripleOnTop || sTripleSetNow != 1 || !plat_switch("DKR_HOME_PICTURE", 1)) {
+        return;
+    }
+    from = sTriple[sTriplePresented];
+    left = __real_gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+    // 3D: the right eye's buffer; 800 pixels: the rest of the picture, straight after its first half; else nothing.
+    right = gfxIs3D() ? (sTripleOnTopRight ? __real_gfxGetFramebuffer(GFX_TOP, GFX_RIGHT, NULL, NULL) : NULL)
+                      : (gfxIsWide() ? left + eye : NULL);
+    if (left == NULL || queue->numEntries != 0) {
+        plat_log("home menu: the picture stays in VRAM (%u GPU jobs left)", (unsigned) queue->numEntries);
+        return;
+    }
+    GSPGPU_FlushDataCache(left, TRIPLE_BYTES); // No old line of the CPU's may be written over the copy later
+    queue->callback = NULL;
+    GX_TextureCopy((u32 *) from, 0, (u32 *) left, 0, eye, GX_TRANSFER_RAW_COPY(1));
+    if (right != NULL) {
+        GX_TextureCopy((u32 *) (from + eye), 0, (u32 *) right, 0, eye, GX_TRANSFER_RAW_COPY(1));
+    }
+    __real_gxCmdQueueRun(queue);
+    gxCmdQueueWait(queue, -1);
+    gxCmdQueueStop(queue);
+    gxCmdQueueClear(queue);
+    queue->callback = callback;
+    __real_gfxScreenSwapBuffers(GFX_TOP, sTripleOnTopRight);
+    sTripleOnTop = 0;
+    triple_poll(triple_shown); // On the screen before the system reads which picture that is
 }
 
 static void delete_mesh(void *mesh);

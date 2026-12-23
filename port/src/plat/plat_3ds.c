@@ -337,6 +337,10 @@ void plat_3ds_quit_point(int parkedState) {
     }
 }
 
+int plat_3ds_renderer_paused(void) {
+    return sRendererPaused;
+}
+
 int plat_3ds_renderer_should_park(void) {
     return sPauseRequested || sQuitting;
 }

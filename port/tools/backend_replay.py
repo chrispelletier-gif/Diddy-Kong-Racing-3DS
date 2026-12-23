@@ -59,6 +59,9 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          writes citro3d's stale settings over its raw block) must be reported, which also proves the water drew.
   return (once the backend has DKR_HOME_GAS) the kart record with a trip to the HOME menu and back: as many karts
          copied after it as without it, the raw words' registers those of citro3d, and the fix off (rule K6) reported.
+  picture (once the backend has DKR_HOME_PICTURE) the title intro with the HOME menu opened every 5 frames, both
+         consoles in every screen mode, with the GPU queue and the screens as on the 3DS: the picture on screen going out
+         and coming back must be the last finished frame's. Three breaks on purpose (rule K6) must be reported.
   vram   (P85, once the backend has DKR_LOAD_VRAM_BATCH) an Old 3DS levels record with the loads' VRAM copy calls
          (DKR_RECORD_TO_VRAM=1) replayed with the copies batched and started during the load: the backend's copy check
          (DKR_LOAD_VRAM_CHECK=1: each copy read back and compared with its source) must compare textures and count 0
@@ -1490,6 +1493,63 @@ def check_home_return(head, rec, out_dir):
     return ok, lines
 
 
+def check_home_picture(head, rec, out_dir):
+    """DKR_HOME_PICTURE (gfx_c3d.c): the HOME menu opened every 5 frames of the title intro, in turn at a frame's top and
+    at its end, with the GPU queue, the VRAM allocator and the screens as on the 3DS (stubs_ctru.c, REPLAY_SCREENS).
+    Going out, the HOME menu's picture of the game must be the last finished frame, also once the system has copied the
+    pictures on screen into VRAM; coming back, that picture must stay until a new frame's transfer is done; no picture
+    is ever shown before its transfer, and no GPU job is lost. Broken on purpose (rule K6): DKR_HOME_PICTURE=0 must
+    report the way out (3D slider raised after a 2D start), a HOME hook that doesn't wait for the GPU the lost jobs, and
+    a swap without a transfer the way back. Returns (ok, lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = ["### The picture on the way to the HOME menu and back (DKR_HOME_PICTURE): title intro", ""]
+    old, new = {"REPLAY_OLD3DS": "1"}, {"REPLAY_OLD3DS": "0"}
+    narrow, up = {"BENCH_WIDE800": "0"}, {"REPLAY_SLIDER_AT": "12"}
+    runs = {"New, 800 pixels, 4x": dict(new, DKR_AA="1"), "New, 800 pixels, 2x": dict(new, DKR_AA="2"),
+            "New, 4x": dict(new, **narrow, DKR_AA="1"), "New, 2x": dict(new, **narrow, DKR_AA="2"),
+            "New, 3D from the start": dict(new, REPLAY_SLIDER_AT="1"),
+            "New, 800 pixels, then 3D": dict(new, **up, DKR_AA="1"),
+            "New, 4x, then 3D": dict(new, **up, **narrow, DKR_AA="1"),
+            "New, 2x, then 3D": dict(new, **up, **narrow, DKR_AA="2"),
+            "Old, 2x": dict(old, DKR_AA="2"), "Old, 4x": dict(old, DKR_AA="1"), "Old, no anti-aliasing": dict(old, DKR_AA="0"),
+            "Old, 800 pixels": dict(old, BENCH_WIDE800="1"), "Old, 3D": dict(old, DKR_STEREO3D="2"),
+            "broken (DKR_HOME_PICTURE=0), New, 800 pixels, then 3D": dict(new, **up, DKR_AA="1", DKR_HOME_PICTURE="0"),
+            "broken (GPU jobs not waited for), Old, 2x": dict(old, DKR_AA="2", REPLAY_SCREENS_BREAK="2"),
+            "broken (a swap on the way back), New, 800 pixels, 4x": dict(new, DKR_AA="1", REPLAY_SCREENS_BREAK="1"),
+            "broken (a swap on the way back), Old, 2x": dict(old, DKR_AA="2", REPLAY_SCREENS_BREAK="1")}
+    model = {"REPLAY_SCREENS": "1", "REPLAY_HOME_EVERY": "5"}
+    res = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {name: pool.submit(replay, head, rec, dict(env, **model)) for name, env in runs.items()}
+        for name, j in jobs.items():
+            try:
+                res[name] = j.result()
+            except RuntimeError as e:
+                lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
+                return False, lines
+    ok = True
+    lines += ["| run | trips | pictures shown | shown unfinished | GPU jobs lost | wrong going out | wrong coming back | "
+              "wrong memory bits | verdict |", "|---|---|---|---|---|---|---|---|---|"]
+    for name, r in res.items():
+        n = [int(r.get("screens_" + k, 0)) for k in ("homes", "new", "unfinished", "lost_jobs", "home_wrong", "back_wrong",
+                                                    "mode_wrong")]
+        if name.startswith("broken"):
+            good = n[0] > 0 and n[4 if "PICTURE" in name else 3 if "jobs" in name else 5] > 0
+            verdict = "reported (as it must)" if good else "**NOT reported: the check is blind**"
+        else:
+            good = n[0] > 0 and n[1] > n[0] and not any(n[2:])
+            verdict = "right" if good else "**WRONG**"
+        ok = ok and good
+        lines.append("| %s | %s | %s |" % (name, " | ".join(str(v) for v in n), verdict))
+    lines.append("")
+    return ok, lines
+
+
+def has_home_picture(port_dir):
+    with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
+        return "DKR_HOME_PICTURE" in f.read()
+
+
 def has_home_gas(port_dir):
     with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
         return "DKR_HOME_GAS" in f.read()
@@ -1683,6 +1743,10 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--record", help="a vram record made before (else one is made)")
     p.add_argument("--every", type=int, default=RECORD_EVERY)
+    p = sub.add_parser("picture")
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", required=True, help="the intro record (record's or ci's)")
     p = sub.add_parser("return")
     p.add_argument("--exe", required=True)
     p.add_argument("--rom", required=True)
@@ -1756,6 +1820,10 @@ def main():
         ok, lines = check_home(args.head, rec, args.out)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
+    elif args.cmd == "picture":
+        ok, lines = check_home_picture(args.head, args.record, args.out)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
     elif args.cmd == "return":
         rec = args.record or record_kart(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
         ok, lines = check_home_return(args.head, rec, args.out)
@@ -1788,6 +1856,17 @@ def main():
         recs = record(args.exe, args.rom, os.path.join(args.work, "records"), args.every)
         out = os.path.join(args.work, "out")
         ok = check(recs, head, base, out, expected_change())
+        intro = [r for r in recs if os.path.basename(r) == "intro.rec"]
+        if has_home_picture(PORT_DIR) and intro:
+            picture_ok, lines = check_home_picture(head, intro[0], out)
+            text = "\n".join(lines) + "\n"
+            with open(os.path.join(out, "report.md"), "a") as f:
+                f.write("\n" + text)
+            if os.environ.get("GITHUB_STEP_SUMMARY"):
+                with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                    f.write("\n" + text)
+            print(text)
+            ok = ok and picture_ok
         if has_prog_switch(PORT_DIR):
             rec = record_prog(args.exe, args.rom, os.path.join(args.work, "records"), args.every)
             prog_ok, lines = check_prog(head, rec, out)
