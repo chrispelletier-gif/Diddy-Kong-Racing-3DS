@@ -58,6 +58,16 @@ static s32 sStamps[RACE_HUD_RACERS][MAX_STAMPS];
 enum { RACE_HUD_TOP, RACE_HUD_BOTTOM, RACE_HUD_BOTH };
 
 s32 port_race_hud_setting(void) {
+    // DKR_RACE_HUD_ROW (P93, the 60 fps bench's rows; -1 off): the place for this race only, nothing saved. A test
+    // run's top screen otherwise has the HUD wherever the tester's own setting puts it.
+    static s32 sRowEpoch = -1, sRow = -1;
+    if (sRowEpoch != gPlatSwitchEpoch) {
+        sRowEpoch = gPlatSwitchEpoch;
+        sRow = plat_switch("DKR_RACE_HUD_ROW", -1);
+    }
+    if (sRow >= RACE_HUD_TOP && sRow <= RACE_HUD_BOTH) {
+        return sRow == RACE_HUD_TOP || plat_race_hud_screen() ? sRow : RACE_HUD_TOP;
+    }
     if (sSetting < 0) {
         const char *env = plat_getenv("DKR_RACE_HUD");
         // Without a bottom screen (PC, unless DKR_BOTTOM_RACE wants its pictures) the N64's HUD.

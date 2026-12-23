@@ -764,7 +764,14 @@ void mode_game(s32 updateRate) {
     }
     rdp_init(&gCurrDisplayList);
     divider_draw(&gCurrDisplayList);
+#ifdef TARGET_PORT
+    // The map and its markers are HUD, not "menus/other" (P93: 9 of that kind's sprites a frame were these).
+    port_draw_tag(gCurrDisplayList++, PORT_DRAW_HUD);
+#endif
     hud_render_general(&gCurrDisplayList, &gGameCurrMatrix, &gGameCurrVertexList, updateRate);
+#ifdef TARGET_PORT
+    port_draw_tag(gCurrDisplayList++, PORT_DRAW_OTHER);
+#endif
     divider_clear_coverage(&gCurrDisplayList);
     if (gFutureFunLandLevelTarget) {
         if (func_800214C4() != 0) {
