@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "dim_3ds.h"
+#include "exbanner_3ds.h"
 #include "menu_3ds.h"
 #include "plat/controls.h"
 #include "plat/options.h"
@@ -403,6 +404,7 @@ int main(int argc, char **argv) {
     menu_3ds_add_page_hint("Saves", saves_option_count, saves_option_label, saves_option_value, saves_option_change,
                            saves_option_hint, "Saved as N64 dkr.eep and dkr.mpk");
     add_game_menu_options();
+    exbanner_3ds_clear_test();
     bugreport_start();
     // The Homebrew Launcher passes the path of the .3dsx as argv[0].
     update_3ds_start(argc > 0 ? argv[0] : NULL);

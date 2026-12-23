@@ -519,7 +519,7 @@ void bgdraw_render(Gfx **dList, Mtx **mtx, s32 drawBG) {
     //!@bug: the scissor does not need the off by one here, despite being intended for fill mode.
 #ifdef TARGET_PORT
     /*
-     * The bottom row (DKR_CLEAR_LAST_ROW, default 1; found with Test run > Blue box finder, 2026-12-13): a fill
+     * The bottom row (DKR_CLEAR_LAST_ROW, default 1; found with DKR_BLUEBOX_PROBE, 2026-12-13): a fill
      * includes the scissor's right column but not its bottom row, so with the scissor at h - 1 neither the depth
      * clear nor the screen fill below reaches row 239. On an N64 TV the overscan hides that row; on the 3DS it is a
      * line along the bottom of the top screen, of whatever the row held before (the 3D fails the depth test there
@@ -546,7 +546,7 @@ void bgdraw_render(Gfx **dList, Mtx **mtx, s32 drawBG) {
                 gBGDrawFunc(dList, mtx);
             } else {
 #ifdef TARGET_PORT
-                // Blue box finder (Test run row, DKR_BLUEBOX_PROBE): this whole-screen fill drawn green.
+                // Blue box finder (DKR_BLUEBOX_PROBE): this whole-screen fill drawn green.
                 if (plat_switch("DKR_BLUEBOX_PROBE", 0)) {
                     gDPSetFillColor((*dList)++, GPACK_RGBA5551(0, 255, 0, 1) << 16 | GPACK_RGBA5551(0, 255, 0, 1));
                 } else
@@ -558,7 +558,7 @@ void bgdraw_render(Gfx **dList, Mtx **mtx, s32 drawBG) {
             // fillmode.
 #ifdef TARGET_PORT
             /*
-             * The blue box in the tracks menu (0.4, found with Test run > Blue box finder; DKR_BACKING_EDGE, default
+             * The blue box in the tracks menu (0.4, found with DKR_BLUEBOX_PROBE; DKR_BACKING_EDGE, default
              * 1): as a track's card slides off the left edge its view narrows to nothing, and the widening above takes
              * the right edge below 0 (x2 = -25 while x1 is held at 0). A rectangle's x is 10 bits, so -25 wraps to
              * 1023 and the backing filled the whole 4:3 width behind the cards for a frame or two: a box of the
@@ -572,8 +572,8 @@ void bgdraw_render(Gfx **dList, Mtx **mtx, s32 drawBG) {
                 gDPSetCycleType((*dList)++, G_CYC_1CYCLE);
 #ifdef TARGET_PORT
                 /*
-                 * Blue box finder (0.4 TODO "blue box in track select", 2026-12-10; Test run > Blue box finder, a
-                 * setting, never env.txt): the prime suspect for the box that flashes while scrolling the tracks menu
+                 * Blue box finder (0.4 TODO "blue box in track select", 2026-12-10; DKR_BLUEBOX_PROBE, its Test
+                 * run row went 2026-12-23): the prime suspect for the box that flashes while scrolling the tracks menu
                  * on a 3DS is this backing, which has the loaded level's sky colour (game.c, black while one is
                  * freed) and shows wherever the track preview and its card leave a gap, e.g. while the next track
                  * loads. With DKR_BLUEBOX_PROBE=1 it is drawn magenta and the whole-screen fill above green, so a box

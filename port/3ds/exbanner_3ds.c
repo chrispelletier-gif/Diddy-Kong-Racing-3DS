@@ -4,10 +4,10 @@
  * (/ExBanner/COMMON.bin, 3dbrew "Extended Banner"): one texture that replaces the texture of the same name in the
  * title's own banner.cgfx, whose DKRRacers panel is transparent until then (port/tools/banner3d --slot).
  *
- * Step 1, the hardware probe (DKR_EXBANNER, default on; Test run > "HOME banner test"): writes a test picture
+ * Step 1, the hardware probe (DKR_EXBANNER, default on; its Test run row went 2026-12-22): writes a test picture
  * (exbanner_tex.h) or removes it, so a look at the HOME menu shows whether HOME swaps the texture and which way up it
  * lands. Only the .cia has the banner and the extdata (dkr.rsf UseExtSaveData); a .3dsx says so.
- * Every result goes to log.txt and to the row's hint.
+ * Every result goes to log.txt. A test picture left there is taken away at the next start (exbanner_3ds_clear_test).
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -171,4 +171,12 @@ int exbanner_3ds_remove(void) {
     plat_log("exbanner: remove 0x%08lX", (unsigned long) r);
     snprintf(sStatus, sizeof(sStatus), "%s", R_SUCCEEDED(r) ? "Removed: the logo banner is back" : "Nothing to remove");
     return R_SUCCEEDED(r);
+}
+
+/* At each start: the test picture has no button to remove it any more, so one left in the extdata goes. Nothing else
+ * writes an extended banner yet; when banner B does, this call goes. */
+void exbanner_3ds_clear_test(void) {
+    if (exbanner_3ds_present()) {
+        exbanner_3ds_remove();
+    }
 }

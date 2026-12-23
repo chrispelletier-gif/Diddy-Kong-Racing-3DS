@@ -536,21 +536,19 @@ static const MenuPage sScreenPage = {
 };
 
 /* The test run (port_autorun.c): stop the one running, or start one of its kinds. On an Old 3DS the Shelved switches row
- * (a New 3DS bench) is the 60 fps bench, and the 60 fps mode and far-kart rows turn the Old 3DS 60 fps mode and its
- * far-kart models on or off (P55, plat.h plat_o3ds_60_mode; saved, used from the next frame). The 60 Hz picture row
+ * (a New 3DS bench) is the 60 fps bench, and the 60 fps mode row turns the Old 3DS 60 fps mode on or off (P55,
+ * plat.h plat_o3ds_60_mode; saved, used from the next frame). The 60 Hz picture row
  * (DKR_INTERP60, S8 / P39, gpu_interp.inc) is a setting tried in play (left / right), never an env.txt line. Removed
  * 2026-12-22 (owner: "a massive list of already tested stuff"): the GS freeze test, the slim track shader row, Send
- * test 6x, Long send test, Broken heap send test, Memory saver test and HOME banner test (their switches and the code
- * behind them stay). */
-#define TEST_ROWS 16
+ * test 6x, Long send test, Broken heap send test, Memory saver test and HOME banner test, and 2026-12-23 60 fps: far
+ * karts simpler and Blue box finder (cause found: DKR_BACKING_EDGE). Their switches and the code behind them stay. */
+#define TEST_ROWS 14
 #define TEST_SHELVED 7
 #define TEST_60_MODE 11
-#define TEST_60_LOD 12
-#define TEST_INTERP60 13
-#define TEST_BLUEBOX 14 // Blue box finder (rcp_dkr.c bgdraw_render, DKR_BLUEBOX_PROBE): a setting, Off / On
-#define TEST_PANIC 15 // Crash report check (panic_check.h): libctru made to panic; the next start says PASS or FAIL
+#define TEST_INTERP60 12
+#define TEST_PANIC 13 // Crash report check (panic_check.h): libctru made to panic; the next start says PASS or FAIL
 void bugreport_panic_check(void);
-/* On an Old 3DS the bench batches come first (Bench 31, the Confirm bench, 3D: every track and Bench 38, port_autorun.c
+/* On an Old 3DS the bench batches come first (Bench 31, the Confirm bench and 3D: every track, port_autorun.c
  * enum BenchBatch: the switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a
  * row's number among those, or -1 - the batch's index for a batch. */
 #ifndef PORT_AUTORUN_BATCH_REQUEST
@@ -561,12 +559,8 @@ static int test_batches(void) {
 }
 
 /* Rows with nothing to do on this console (2026-12-22): the Switch bench and Lean switch bench race only rows the batch
- * buttons have on an Old 3DS; the 60 fps mode and
- * 60 Hz picture rows are Old 3DS settings; the far karts row is hidden everywhere (its switch stays). */
+ * buttons have on an Old 3DS; the 60 fps mode and 60 Hz picture rows are Old 3DS settings. */
 static int test_row_hidden(int r) {
-    if (r == TEST_60_LOD) {
-        return 1; /* far karts simpler: the owner never wants low-detail racers (60 fps thread, 2026-12-22) */
-    }
     if (plat_old_3ds()) {
         return r == 4 || r == 8; /* Switch bench and Lean switch bench: the Old 3DS list is Bench 31's rows again */
     }
@@ -651,8 +645,8 @@ static const char *test_label_row(int i) {
                                                    "Switch bench", "Whole game", "Whole game (short)",
                                                    "Shelved switches", "Lean switch bench", "Lean quick test",
                                                    "Lean full test",
-                                                   "60 fps mode (Old 3DS)", "60 fps: far karts simpler",
-                                                   "60 Hz picture", "Blue box finder", "Crash report check" };
+                                                   "60 fps mode (Old 3DS)", "60 Hz picture",
+                                                   "Crash report check" };
     if (port_autorun_enabled()) {
         return "Stop the test run";
     }
@@ -674,13 +668,8 @@ static void test_value_row(int i, char *out, int size) {
         snprintf(out, size, "%s", port_text(sInterp[test_interp60_value()]));
         return;
     }
-    if (i == TEST_BLUEBOX && !port_autorun_enabled()) {
-        snprintf(out, size, "%s", port_text(plat_switch("DKR_BLUEBOX_PROBE", 0) ? "On" : "Off"));
-        return;
-    }
-    if (!port_autorun_enabled() && (i == TEST_60_MODE || i == TEST_60_LOD)) {
-        int on = i == TEST_60_MODE ? plat_o3ds_60_setting() : plat_o3ds_60_lod_setting();
-        snprintf(out, size, "%s", port_text(on ? "On" : "Off"));
+    if (!port_autorun_enabled() && i == TEST_60_MODE) {
+        snprintf(out, size, "%s", port_text(plat_o3ds_60_setting() ? "On" : "Off"));
         return;
     }
     out[0] = '\0';
@@ -696,9 +685,7 @@ static const char *test_hint_row(int i) {
         "Quick test without the profiler",
         "Full test without the profiler",
         "Old 3DS: 60 fps in 2D, AA off; 3D stays 30",
-        "Other karts' models swap sooner at 60",
         "Old 3DS in 2D at 30: 60 pictures a second",
-        "Tracks menu: magenta or green = source",
         "Closes the game; restart for the result" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
@@ -739,19 +726,10 @@ static void test_change_row(int i, int step) {
         plat_override_switch("DKR_INTERP60_CHECK", v == 3 ? 1 : -1);
         return; // A setting: the menu stays open
     }
-    if (i == TEST_BLUEBOX && !port_autorun_enabled()) {
-        plat_override_switch("DKR_BLUEBOX_PROBE", plat_switch("DKR_BLUEBOX_PROBE", 0) ? -1 : 1);
-        return; // A setting: the menu stays open
-    }
     (void) step;
-    if (!port_autorun_enabled() && (i == TEST_60_MODE || i == TEST_60_LOD)) {
-        // A setting, not a run: the page stays open.
-        if (i == TEST_60_MODE) {
-            plat_set_o3ds_60_setting(!plat_o3ds_60_setting());
-        } else {
-            plat_set_o3ds_60_lod_setting(!plat_o3ds_60_lod_setting());
-        }
-        return;
+    if (!port_autorun_enabled() && i == TEST_60_MODE) {
+        plat_set_o3ds_60_setting(!plat_o3ds_60_setting());
+        return; // A setting, not a run: the page stays open
     }
     if (port_autorun_enabled()) {
         port_autorun_request(0);

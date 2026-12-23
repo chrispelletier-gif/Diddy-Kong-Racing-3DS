@@ -445,11 +445,10 @@ static const SwitchDefault s60LodDefaults[] = {
 };
 
 static int switch_read(const char *name, int fallback);
-static volatile int sO3ds60Setting = -1, sO3ds60LodSetting = -1;
+static volatile int sO3ds60Setting = -1;
 
 static void read_o3ds_60_settings(void) {
     if (sO3ds60Setting < 0) {
-        sO3ds60LodSetting = settings_get("o3ds60lod", 0) != 0;
         sO3ds60Setting = settings_get("o3ds60", 0) != 0;
     }
 }
@@ -469,7 +468,7 @@ static int o3ds_60_default(const char *name, int *value) {
     }
     for (t = 0; t < 2; t++) {
         table = t == 0 ? s60Defaults : s60LodDefaults;
-        if (t == 1 && switch_read("DKR_O3DS_60_LOD", sO3ds60LodSetting) == 0) {
+        if (t == 1 && switch_read("DKR_O3DS_60_LOD", 0) == 0) {
             break;
         }
         for (; table->name != NULL; table++) {
@@ -843,19 +842,6 @@ void plat_set_o3ds_60_setting(int on) {
     settings_set("o3ds60", sO3ds60Setting);
     gPlatSwitchEpoch++; // The 60-mode defaults change every switch's answer
     plat_log("Old 3DS 60 fps mode: %s", on ? "on" : "off");
-}
-
-int plat_o3ds_60_lod_setting(void) {
-    read_o3ds_60_settings();
-    return sO3ds60LodSetting;
-}
-
-void plat_set_o3ds_60_lod_setting(int on) {
-    read_o3ds_60_settings();
-    sO3ds60LodSetting = on != 0;
-    settings_set("o3ds60lod", sO3ds60LodSetting);
-    gPlatSwitchEpoch++;
-    plat_log("Old 3DS 60 fps mode, far karts simpler: %s", on ? "on" : "off");
 }
 
 int plat_frame_rate_setting(void) {
