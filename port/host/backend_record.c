@@ -13,6 +13,7 @@
  * Record with DKR_SPLIT_RENDER=0 (port/tools/backend_replay.py does): the two-core renderer would make the walk's own
  * calls (gfxb_mesh_create) and the backend thread's interleave differently from run to run.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,9 @@
 #include "c3d_replay/record_format.h"
 
 static FILE *sOut;
+static unsigned char *sPending; // What was recorded since the last frame's end: written in one go there (put, commit)
+static size_t sPendingBytes, sPendingSize;
+static pthread_mutex_t sCommitLock = PTHREAD_MUTEX_INITIALIZER;
 static int sState = -1; // -1 not decided yet, 0 off, 1 on
 static int sEvery = 1;
 static unsigned int sFrame, sNextId = 1;
@@ -87,6 +91,26 @@ static void map_remove(const void *p) {
     }
 }
 
+/*
+ * The main thread leaves main() while the game's threads still run, so the file could end in the middle of a record
+ * (CI runs 50092165973 and 51609836990: "ends in the middle of a record"). So it only grows by whole frames, and at
+ * exit the lock is taken for good: a frame being written is finished, and no other is begun.
+ */
+static void stop_at_exit(void) {
+    pthread_mutex_lock(&sCommitLock);
+}
+
+static void commit(void) {
+    pthread_mutex_lock(&sCommitLock);
+    if (sPendingBytes > 0 && fwrite(sPending, 1, sPendingBytes, sOut) != sPendingBytes) {
+        plat_log("backend record: write failed");
+        abort();
+    }
+    fflush(sOut);
+    sPendingBytes = 0;
+    pthread_mutex_unlock(&sCommitLock);
+}
+
 static int on(void) {
     if (sState < 0) {
         const char *path = plat_getenv("DKR_BACKEND_RECORD");
@@ -111,6 +135,8 @@ static int on(void) {
             h.sizeofMeshPart = sizeof(GfxMeshPart);
             h.sizeofPointer = sizeof(void *);
             fwrite(&h, sizeof(h), 1, sOut);
+            fflush(sOut);
+            atexit(stop_at_exit);
             plat_log("backend record: writing %s (every %d frames)", path, sEvery);
             sState = 1;
         }
@@ -119,9 +145,17 @@ static int on(void) {
 }
 
 static void put(const void *p, size_t n) {
-    if (n > 0 && fwrite(p, 1, n, sOut) != n) {
-        plat_log("backend record: write failed");
-        abort();
+    if (sPendingBytes + n > sPendingSize) {
+        sPendingSize = (sPendingBytes + n) * 2 + 65536;
+        sPending = realloc(sPending, sPendingSize);
+        if (sPending == NULL) {
+            plat_log("backend record: no memory for a frame");
+            abort();
+        }
+    }
+    if (n > 0) {
+        memcpy(sPending + sPendingBytes, p, n);
+        sPendingBytes += n;
     }
 }
 
@@ -190,7 +224,7 @@ void __wrap_gfxb_end_frame(void) {
         sFrame++;
         sInFrame = 0;
         sKeepFrame = 1;
-        fflush(sOut);
+        commit();
     }
 }
 
