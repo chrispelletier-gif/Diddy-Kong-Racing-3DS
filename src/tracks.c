@@ -35,6 +35,8 @@
 #include "port.h"
 #include "plat/plat.h"
 #include "port_track_cells.h"
+#include "port_cam_walls.h"
+#include "plat/gx_settings.h"
 #ifdef TARGET_PORT
 static s32 sPortClipOnce; // v31 DKR_SHADOW_CLIP_ONCE (func_8002FF6C), read at each shadow_update
 static s32 sPortShc; // P74 DKR_SHADOW_COUNT (port_profile.c), read at each shadow_update
@@ -172,6 +174,9 @@ s32 gScenePlayerViewports;
 UNUSED f32 gCurrBBoxDistanceToCamera; // Used in a comparison check, but functionally unused.
 u32 gWaveBlockCount;
 FogData gFogData[4];
+#ifdef TARGET_PORT
+static u32 gPortSkyTicks; // Game ticks drawn (60 a second), for the drifting clouds (plat/gx_settings.h)
+#endif
 Vec3i gScenePerspectivePos;
 VoidMesh *gVoidMesh;     // 0x10 bytes struct?
 unk8011D478 *D_8011D478; // 0xC bytes struct?
@@ -379,6 +384,16 @@ void render_scene(Gfx **dList, Mtx **mtx, Vertex **vtx, Triangle **tris, s32 upd
     gDPSetEnvColor(gTrackDL++, 255, 255, 255, 0);
     rain_fog();
     update_fog(numViewports, tempUpdateRate);
+#ifdef TARGET_PORT
+    {
+        // Graphics upgrades (plat/gx_settings.h): the clouds drift with the game's time, and the boost blur follows
+        // player one's boost (both read where the frame is drawn; neither changes anything the game works with).
+        Object *portRacer = get_racer_object_by_port(0);
+        s32 portBoost = (portRacer != NULL && portRacer->racer != NULL) ? portRacer->racer->boostTimer : 0;
+        gPortSkyTicks += (u32) tempUpdateRate;
+        gGxBoost = portBoost > 0 ? (portBoost >= 16 ? 255 : portBoost * 16) : 0;
+    }
+#endif
     scroll_particle_textures(tempUpdateRate);
     if (gCurrentLevelModel->numberOfAnimatedTextures > 0) {
         track_tex_anim(tempUpdateRate);
@@ -435,17 +450,34 @@ void render_scene(Gfx **dList, Mtx **mtx, Vertex **vtx, Triangle **tris, s32 upd
         // Show weather effects in single player.
         if (gCurrentLevelHeader2->weatherEnable > 0 && numViewports < 2
 #ifdef TARGET_PORT
-            && !port_portrait_active()
+            && !port_portrait_active() && !port_skip_game_kind(PORT_DRAW_EFFECTS) // (cost rows: weather is an effect)
 #endif
         ) {
             weather_update(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, &gTrackTriPtr, tempUpdateRate);
         }
         lensflare_override(cam_get_active_camera());
+#ifdef TARGET_PORT
+        if (!port_skip_game_kind(PORT_DRAW_EFFECTS))
+#endif
         lensflare_render(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, cam_get_active_camera());
         port_draw_tag(gTrackDL++, PORT_DRAW_HUD);
         port_game_section(PORT_SEC_HUD);
 #ifdef TARGET_PORT
-        if (!port_portrait_active())
+        if (port_skip_game_kind(PORT_DRAW_HUD)) {
+            // DKR_SKIP_GAME_KINDS bit 8 (switch bench cost row): the HUD's draws, not its logic. The HUD runs (it starts
+            // the race: race_starting), and what it wrote is dropped, so the renderer never sees it: the most a cached
+            // HUD command list could save on the walk and core 1 (its build time is the "hud" game core section).
+            Gfx *hudDL = gTrackDL;
+            Mtx *hudMtx = gTrackMtxPtr;
+            Vertex *hudVtx = gTrackVtxPtr;
+            if (!port_portrait_active()) {
+                hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr,
+                                  get_racer_object_by_port(gSceneCurrentPlayerID), updateRate);
+            }
+            gTrackDL = hudDL;
+            gTrackMtxPtr = hudMtx;
+            gTrackVtxPtr = hudVtx;
+        } else if (!port_portrait_active())
 #endif
         hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, get_racer_object_by_port(gSceneCurrentPlayerID),
                           updateRate);
@@ -1806,7 +1838,18 @@ void skydome_render(void) {
 
     mtx_world_origin(&gTrackDL, &gTrackMtxPtr);
     if (gSceneRenderSkyDome) {
+#ifdef TARGET_PORT
+        // Graphics upgrades (G24, plat/gx_settings.h): the dome turns slowly, so its clouds drift. Only for the draw:
+        // the object's own angle is put back.
+        s16 portYaw = gSkydomeSegment->trans.rotation.y_rotation;
+        if (gx_get(GX_CLOUDS)) {
+            gSkydomeSegment->trans.rotation.y_rotation = (s16) (portYaw + gx_sky_yaw(gPortSkyTicks));
+        }
+#endif
         render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, gSkydomeSegment);
+#ifdef TARGET_PORT
+        gSkydomeSegment->trans.rotation.y_rotation = portYaw;
+#endif
     }
 }
 
@@ -1945,6 +1988,12 @@ void render_level_geometry_and_objects(void) {
                      objCount - sp160);
 #endif
 
+#ifdef PORT_TRACK_TILES_COUNT
+    {
+        extern volatile int gPortTtcLevel; // DKR_TRACK_TILES_COUNT (port/host/track_tiles.c): the course, for its lines
+        gPortTtcLevel = get_settings()->courseId;
+    }
+#endif
 #ifdef PORT_OCCL_COUNT
     // DKR_OCCL_COUNT (host only, port/host/occl_count.c): counts the track batches hidden behind the track.
     port_occl_frame(&gViewProjMatrixF[0][0], gSceneActiveCamera->cameraSegmentID, gCurrentLevelModel,
@@ -2089,9 +2138,19 @@ void render_level_geometry_and_objects(void) {
     }
 
     PORT_LATE_PART(portLate, PORT_LATE_WAVES);
-    if (gWaveBlockCount != 0) {
+    if (gWaveBlockCount != 0
+#ifdef TARGET_PORT
+        && !port_skip_game_kind(PORT_DRAW_SEE_THROUGH) // (cost rows: the waves are drawn as see-through)
+#endif
+    ) {
         port_draw_tag(gTrackDL++, PORT_DRAW_SEE_THROUGH);
+#ifdef TARGET_PORT
+        gDPNoOpTag(gTrackDL++, PORT_DRAW_TAG | PORT_DRAW_WATER | PORT_DRAW_SEE_THROUGH); // Graphics upgrades: water
+#endif
         waves_render(&gTrackDL, &gTrackMtxPtr, get_current_viewport());
+#ifdef TARGET_PORT
+        gDPNoOpTag(gTrackDL++, PORT_DRAW_TAG | PORT_DRAW_SEE_THROUGH);
+#endif
     }
 
     PORT_LATE_PART(portLate, PORT_LATE_SETUP);
@@ -2146,8 +2205,13 @@ void render_level_geometry_and_objects(void) {
                 PORT_LATE_PART(portLate, PORT_LATE_SHIELDS);
                 OVC_TAG(obj, OVC_RACER_PARTS);
                 port_draw_tag(gTrackDL++, PORT_DRAW_EFFECTS);
-                render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
-                render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+#ifdef TARGET_PORT
+                if (!port_skip_game_kind(PORT_DRAW_EFFECTS)) // (cost rows)
+#endif
+                {
+                    render_racer_shield(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                    render_racer_magnet(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
+                }
                 OVC_END();
             }
             PORT_LATE_PART(portLate, PORT_LATE_LOOP); // (Back to the pass's own work)
@@ -2202,7 +2266,8 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
     s32 textureFlags;
 #ifdef TARGET_PORT
     s32 nativeTrack;
-    s32 nativeDraw, anyNative = FALSE;
+    s32 nativeDraw, anyNative = FALSE, trackNmat;
+    s32 portWater = FALSE;
     if (port_portrait_active()) {
         return; // The portrait camera shows the model alone.
     }
@@ -2211,6 +2276,7 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
     }
     nativeTrack = port_native_track();
     nativeDraw = port_native_draw();
+    trackNmat = (nativeTrack && nativeDraw) ? port_track_nmat() : 0;
 #endif
     port_draw_tag(gTrackDL++, nonOpaque ? PORT_DRAW_SEE_THROUGH : PORT_DRAW_TRACK);
     //! @bug: batchInfo is uninitalized
@@ -2255,6 +2321,13 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
         if (!renderBatch) {
             continue;
         }
+#ifdef TARGET_PORT
+        if (nonOpaque && (s32) ((batchFlags & RENDER_WATER) != 0) != portWater) {
+            // Graphics upgrades (port_drawtag.h PORT_DRAW_WATER): the water batches are marked for the renderer.
+            portWater = (batchFlags & RENDER_WATER) != 0;
+            gDPNoOpTag(gTrackDL++, PORT_DRAW_TAG | (portWater ? PORT_DRAW_WATER : 0) | PORT_DRAW_SEE_THROUGH);
+        }
+#endif
         numberTriangles = batchInfo->facesOffset;
         do { // Fakematch
             numberVertices = (batchInfo + 1)->verticesOffset - batchInfo->verticesOffset;
@@ -2322,6 +2395,25 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
             gDPSetPrimColor(gTrackDL++, 0, 0, 255, 255, 255, 255);
         } else {
 #ifdef PICA_ALL
+            if (trackNmat) {
+                // P79 L1 (DKR_TRACK_NMAT, port_drawtag.h PORT_NTRACK_TAG): the material by id; its lists only when
+                // captured (with the self-check, every time as before, so the renderer can compare).
+                int capture;
+                s32 id = port_nmat_key(texture, batchFlags, texOffset, &capture);
+                if (capture) {
+                    gForceFlags = TRUE;
+                    gCurrentTextureHeader = NULL;
+                    material_set(&gTrackDL, texture, batchFlags, texOffset);
+                    gDPNoOpTag(gTrackDL++, PORT_NMAT_TAG | id);
+                } else if (trackNmat == 2) {
+                    material_set(&gTrackDL, texture, batchFlags, texOffset);
+                }
+                gDPNoOpTag(gTrackDL++, PORT_NTRACK_TAG | id);
+                gSPVertexDKR(gTrackDL++, OS_K0_TO_PHYSICAL(vertices), numberVertices, 0);
+                gSPPolygon(gTrackDL++, OS_K0_TO_PHYSICAL(triangles), numberTriangles, texture != NULL);
+                anyNative = TRUE;
+                continue;
+            }
             // With the native track (NR4, DKR_NATIVE_TRACK) the batch goes to gfx_rdp.c native_track instead, which
             // draws it from a GPU copy with the GPU's vertex maths (T1, 2026-11-14: the records left it unused).
             if (nativeDraw && !nativeTrack) {
@@ -2359,6 +2451,11 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
             gSPPolygon(gTrackDL++, OS_K0_TO_PHYSICAL(triangles), numberTriangles, batchFlags);
         }
     }
+#ifdef TARGET_PORT
+    if (portWater) {
+        gDPNoOpTag(gTrackDL++, PORT_DRAW_TAG | PORT_DRAW_SEE_THROUGH); // The water mark ends with the segment
+    }
+#endif
     if (anyNative) {
         // The renderer's settings are the last captured material's: the next material_set sets everything again.
         gForceFlags = TRUE;
@@ -3369,10 +3466,18 @@ void generate_track(s32 modelId) {
     if (temp_s4 > LEVEL_MODEL_MAX_SIZE) {
         rmonPrintf("ERROR!! TrackMem overflow .. %d\n", temp_s4);
     }
+#ifdef TARGET_PORT
+    // P88: a track heap that overflowed a smaller pool to the C heap (DKR_POOL_KB) is kept whole: it can't be shrunk
+    // in place by freeing it and taking its start again.
+    if (!port_native_heap_owns(gTrackModelHeap)) {
+#endif
     mempool_free_timer(0);
     mempool_free(gTrackModelHeap);
     mempool_alloc_fixed(temp_s4, (u8 *) gTrackModelHeap, COLOUR_TAG_YELLOW);
     mempool_free_timer(2);
+#ifdef TARGET_PORT
+    }
+#endif
     minimap_init(gCurrentLevelModel);
 
     for (i = 0; i < gCurrentLevelModel->numberOfSegments; i++) {
@@ -3420,6 +3525,226 @@ void func_8002C71C(LevelModelSegment *segment) {
 LevelModel *get_current_level_model(void) {
     return gCurrentLevelModel;
 }
+
+#ifdef TARGET_PORT
+#define CUTSCENE_INTRO_BANJO 7 // The title intro's cutscenes are its shots
+#define INTRO_WALLS_SEGMENT 3
+#define INTRO_WALLS_TRIANGLE 361 // And the one after it
+extern unsigned int gPortLevelLoads;
+
+/* How far a point is from the nearest point of a level triangle. */
+static f32 cam_walls_distance(f32 x, f32 y, f32 z, Vertex *v[3]) {
+    f32 best = 1e18f, a[3], n[3], len, side;
+    s32 i, inside = 0;
+    for (i = 0; i < 3; i++) {
+        Vertex *p = v[i], *q = v[(i + 1) % 3];
+        f32 ex = q->x - p->x, ey = q->y - p->y, ez = q->z - p->z, dx = x - p->x, dy = y - p->y, dz = z - p->z;
+        f32 t = (dx * ex + dy * ey + dz * ez) / (ex * ex + ey * ey + ez * ez + 1e-6f);
+        t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+        dx -= ex * t, dy -= ey * t, dz -= ez * t;
+        if (dx * dx + dy * dy + dz * dz < best) {
+            best = dx * dx + dy * dy + dz * dz;
+        }
+    }
+    a[0] = v[1]->x - v[0]->x, a[1] = v[1]->y - v[0]->y, a[2] = v[1]->z - v[0]->z;
+    n[0] = a[1] * (v[2]->z - v[0]->z) - a[2] * (v[2]->y - v[0]->y);
+    n[1] = a[2] * (v[2]->x - v[0]->x) - a[0] * (v[2]->z - v[0]->z);
+    n[2] = a[0] * (v[2]->y - v[0]->y) - a[1] * (v[2]->x - v[0]->x);
+    for (i = 0; i < 3; i++) {
+        Vertex *p = v[i], *q = v[(i + 1) % 3];
+        f32 ex = q->x - p->x, ey = q->y - p->y, ez = q->z - p->z, dx = x - p->x, dy = y - p->y, dz = z - p->z;
+        side = (ey * dz - ez * dy) * n[0] + (ez * dx - ex * dz) * n[1] + (ex * dy - ey * dx) * n[2];
+        inside += side >= 0.0f;
+    }
+    if (inside == 3) {
+        len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        return fabsf((x - v[0]->x) * n[0] + (y - v[0]->y) * n[1] + (z - v[0]->z) * n[2]) / len;
+    }
+    return sqrtf(best);
+}
+
+/**
+ * The title intro's Banjo shot: its camera flies through two one-sided cave walls about 6 units apart, and just in front
+ * of each it sees the wall edge-on, as a strip or a 1-pixel line down the screen for a frame. The N64 draws it too.
+ * DKR_CAM_HIDE_WALLS (default 1): those two triangles are not drawn while that shot runs. Nothing else of them is ever
+ * seen in it. They are drawn in every other shot (one is a visible wall behind Conker). The camera is left alone:
+ * stepping the view past walls (DKR_CAM_OFF_WALL, used when this is 0) moved it on some 30 frames of the intro, and
+ * the racers jumped on screen.
+ * Called for each move of a cutscene camera. Returns whether this switch looks after the walls.
+ */
+s32 track_hide_cutscene_walls(void) {
+    static const s16 corners[2][3][3] = {
+        { { 3629, 322, -4056 }, { 3629, 34, -4079 }, { 3536, 54, -3955 } },
+        { { 3536, 338, -3955 }, { 3629, 322, -4056 }, { 3536, 54, -3955 } },
+    };
+    static u32 kept[2], level; // The triangles' first words, and the level load they are from
+    static s32 hidden;
+    LevelModel *model = gCurrentLevelModel;
+    LevelModelSegment *seg;
+    TriangleBatchInfo *batch;
+    s32 hide, i, k;
+
+    if (!plat_switch("DKR_CAM_HIDE_WALLS", 1)) {
+        return FALSE;
+    }
+    if (level != gPortLevelLoads) {
+        level = gPortLevelLoads; // Another level's data, with nothing hidden in it
+        hidden = FALSE;
+    }
+    hide = level_id() == ASSET_LEVEL_TITLESCREENSEQUENCE && cutscene_id() == CUTSCENE_INTRO_BANJO;
+    if (hide == hidden || model == NULL) {
+        return TRUE;
+    }
+    hidden = hide;
+    if (model->numberOfSegments <= INTRO_WALLS_SEGMENT) {
+        return TRUE;
+    }
+    seg = &model->segments[INTRO_WALLS_SEGMENT];
+    for (batch = seg->batches; batch < &seg->batches[seg->numberOfBatches]; batch++) {
+        if (batch[0].facesOffset <= INTRO_WALLS_TRIANGLE && batch[1].facesOffset >= INTRO_WALLS_TRIANGLE + 2) {
+            break;
+        }
+    }
+    if (batch == &seg->batches[seg->numberOfBatches]) {
+        return TRUE;
+    }
+    if (hide) {
+        for (i = 0; i < 2; i++) {
+            Triangle *tri = &seg->triangles[INTRO_WALLS_TRIANGLE + i];
+            for (k = 0; k < 3; k++) {
+                Vertex *v = &seg->vertices[batch->verticesOffset + tri->verticesArray[k + 1]];
+                if (v->x != corners[i][k][0] || v->y != corners[i][k][1] || v->z != corners[i][k][2]) {
+                    port_log("intro walls: not where they should be, left drawn");
+                    kept[0] = kept[1] = 0;
+                    return TRUE;
+                }
+            }
+        }
+    } else if (kept[0] == 0) {
+        return TRUE;
+    }
+    for (i = 0; i < 2; i++) {
+        Triangle *tri = &seg->triangles[INTRO_WALLS_TRIANGLE + i];
+        if (hide) {
+            kept[i] = tri->vertices;
+            tri->vi1 = tri->vi2 = tri->vi0; // No area: nothing is drawn
+        } else {
+            tri->vertices = kept[i];
+        }
+    }
+    port_tris_changed(&seg->triangles[batch->facesOffset]);
+    port_log("intro walls: %s", hide ? "hidden for Banjo's shot" : "drawn again");
+    return TRUE;
+}
+
+/**
+ * Steps a cutscene camera across the plane of a level wall that it would otherwise stop on.
+ * Only with DKR_CAM_HIDE_WALLS=0: the step makes the picture jump (see track_hide_cutscene_walls).
+ * In the intro's Banjo shot the camera moves about 12 units a frame and crosses the plane of a one-sided cave wall
+ * (segment 3, triangle 362 of the intro level). On one frame it lands 0.4 units in front of that plane, so it sees
+ * the wall exactly edge-on and the whole wall is squeezed into a 1-pixel line down the screen. The N64 draws that
+ * line too. On the next frame the camera is behind the wall and the wall is culled. The Bumper shot does the same
+ * with a rock face (a brown wedge for one frame).
+ * When a camera will cross a one-sided wall's plane before its next frame and is within a few units in front of it,
+ * it is taken on along its own move until it is just behind the wall, so the wall is culled one frame early. That is
+ * at most one more frame's move along the path it is already flying (about 2 units in the Banjo shot), and never
+ * after a cut. A camera
+ * that holds still, or moves along or away from a wall, is never moved.
+ * Floors and ceilings are left alone, so a low camera never drops below the ground.
+ * (prevX, prevY, prevZ) is where this camera was on the previous frame.
+ * DKR_CAM_OFF_WALLS (default 1) looks at all the walls the camera is passing together (port_cam_walls.h). One at a
+ * time, the step past the Banjo shot's first wall ended in front of its second one, seen in widescreen as a wide
+ * bar for one frame.
+ */
+void track_camera_off_wall(f32 prevX, f32 prevY, f32 prevZ, f32 *x, f32 *y, f32 *z) {
+    const f32 reach = 8.0f;   // A wall this close to edge-on is at most a few pixels wide on screen.
+    const f32 around = 256.0f; // Walls further than this from the camera are too small to matter.
+    LevelModel *model = gCurrentLevelModel;
+    f32 ahead = 0.0f; // How far along this frame's move to take the camera on (1 = one more whole move).
+    f32 wallAt[CAM_WALLS_MAX], move;
+    s32 si, bi, ti, k, wallCount = 0;
+    s32 together = plat_switch("DKR_CAM_OFF_WALLS", 1);
+
+    if (model == NULL || !plat_switch("DKR_CAM_OFF_WALL", 1)) {
+        return;
+    }
+    move = sqrtf((*x - prevX) * (*x - prevX) + (*y - prevY) * (*y - prevY) + (*z - prevZ) * (*z - prevZ));
+    if (move > 100.0f) {
+        return; // A cut to another shot, not a move.
+    }
+    for (si = 0; si < model->numberOfSegments; si++) {
+        LevelModelSegmentBoundingBox *box = &model->segmentsBoundingBoxes[si];
+        LevelModelSegment *seg = &model->segments[si];
+        if (*x < box->x1 - around || *x > box->x2 + around || *y < box->y1 - around || *y > box->y2 + around ||
+            *z < box->z1 - around || *z > box->z2 + around) {
+            continue;
+        }
+        for (bi = 0; bi < seg->numberOfBatches; bi++) {
+            TriangleBatchInfo *batch = &seg->batches[bi];
+            if (batch->flags & RENDER_HIDDEN) {
+                continue;
+            }
+            for (ti = batch->facesOffset; ti < batch[1].facesOffset; ti++) {
+                Triangle *tri = &seg->triangles[ti];
+                Vertex *v[3];
+                f32 nx, ny, nz, len, dist, close, ax, ay, az, bx, by, bz;
+                s32 nearby = FALSE;
+                if (tri->flags & 0x40) {
+                    continue; // Drawn from both sides: stepping across would not hide it.
+                }
+                v[0] = &seg->vertices[batch->verticesOffset + tri->vi0];
+                v[1] = &seg->vertices[batch->verticesOffset + tri->vi1];
+                v[2] = &seg->vertices[batch->verticesOffset + tri->vi2];
+                ax = v[1]->x - v[0]->x, ay = v[1]->y - v[0]->y, az = v[1]->z - v[0]->z;
+                bx = v[2]->x - v[0]->x, by = v[2]->y - v[0]->y, bz = v[2]->z - v[0]->z;
+                nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+                len = sqrtf(nx * nx + ny * ny + nz * nz);
+                if (len < 1.0f) {
+                    continue;
+                }
+                nx /= len, ny /= len, nz /= len;
+                if (ny > 0.7f || ny < -0.7f) {
+                    continue; // A floor or a ceiling.
+                }
+                // Positive on the side the wall is drawn from.
+                dist = (*x - v[0]->x) * nx + (*y - v[0]->y) * ny + (*z - v[0]->z) * nz;
+                close = (prevX - *x) * nx + (prevY - *y) * ny + (prevZ - *z) * nz;
+                for (k = 0; k < 3 && !nearby; k++) {
+                    f32 dx = *x - v[k]->x, dy = *y - v[k]->y, dz = *z - v[k]->z;
+                    nearby = dx * dx + dy * dy + dz * dz < around * around;
+                }
+                // A wall beside the camera that it is flying into (not along), just ahead or just passed.
+                if (together && close > 0.1f * move && wallCount < CAM_WALLS_MAX &&
+                    dist * move < 3.0f * CAM_WALLS_FRONT * close && dist * move > -3.0f * CAM_WALLS_FRONT * close &&
+                    cam_walls_distance(*x, *y, *z, v) < CAM_WALLS_NEAR) {
+                    wallAt[wallCount++] = dist * move / close;
+                }
+                if (dist <= 0.0f || dist >= reach) {
+                    continue;
+                }
+                // Only a camera that will cross the wall's plane before its next frame.
+                if (close <= dist) {
+                    continue;
+                }
+                if (nearby && (dist + 0.5f) / close > ahead) {
+                    ahead = (dist + 0.5f) / close;
+                }
+            }
+        }
+    }
+    if (ahead > 1.0f) {
+        ahead = 1.0f;
+    }
+    if (wallCount > 0) {
+        ahead = cam_walls_shift(wallAt, wallCount, ahead * move, gPlatStereoFrames ? CAM_WALLS_EYES : 0.0f) / move;
+    }
+    if (ahead != 0.0f) {
+        *x += (*x - prevX) * ahead;
+        *y += (*y - prevY) * ahead;
+        *z += (*z - prevZ) * ahead;
+    }
+}
+#endif
 
 /**
  * Frees and unloads level data from RAM.
@@ -4979,7 +5304,13 @@ void update_fog(s32 viewportCount, s32 updateRate) {
 void apply_fog(s32 playerID) {
     gDPSetFogColor(gTrackDL++, gFogData[playerID].fog.r >> 0x10, gFogData[playerID].fog.g >> 0x10,
                    gFogData[playerID].fog.b >> 0x10, 0xFF);
+#ifdef TARGET_PORT
+    // Graphics upgrades (G11b draw distance, plat/gx_settings.h): the fog pushed out; the same when the setting is off.
+    gSPFogPosition(gTrackDL++, gx_fog_position(gFogData[playerID].fog.near >> 0x10),
+                   gx_fog_position(gFogData[playerID].fog.far >> 0x10));
+#else
     gSPFogPosition(gTrackDL++, (gFogData[playerID].fog.near >> 0x10), (gFogData[playerID].fog.far >> 0x10));
+#endif
 }
 
 /**

@@ -101,6 +101,13 @@ unsigned long long plat_render_idle_ns(void);
 unsigned long long plat_screen_busy_ns(void);
 /* Nonzero on an Old 3DS: some switches default differently there. */
 int plat_old_3ds(void);
+/* DKR_KART_KIT's default (P77 kart kit + K5: 3 on an Old 3DS since Bench 24 run 93). The game (obj_asm.c), the renderer
+ * (gfx_rdp.c) and the backend's two-matrix hang test (gfx_c3d.c) all read the switch: one default for all of them, so
+ * the game's side can't be on while the renderer's is off (c34973f: kit records all drawn the old way). */
+#define PLAT_KART_KIT_DEFAULT() (plat_old_3ds() ? 3 : 0)
+/* DKR_KART_PAGE's default (P86 kart page: 2 on an Old 3DS since Bench 33 run 113, owner OK 2026-12-13). Read by the
+ * renderer (gfx_rdp.c) and by the bench's "kart page drew no karts" problem (port_autorun.c). */
+#define PLAT_KART_PAGE_DEFAULT() (plat_old_3ds() ? 2 : 0)
 /* fn run on the system core as N64 thread osThread, the caller waiting; 0 if it can't be (Old 3DS only). */
 int plat_syscore_call(void (*fn)(void), void *osThread);
 int plat_core_id(void); /* The core the calling thread runs on (-1 if unknown) */
@@ -124,6 +131,11 @@ void plat_screen_hang_info(char *out, int size);
  */
 void plat_check_report(const char *name, int wrong);
 void plat_checks_take(unsigned *run, unsigned *wrong, const char **firstWrong);
+/* The same totals so far, without starting them again (the profiler's page 1). */
+void plat_checks_peek(unsigned *run, unsigned *wrong, const char **firstWrong);
+/* How many times plat_checks_take has started the totals again (each race's start and end): a check broken on purpose
+ * once (rule K6) fires again when this changes, so a race always counts its break, wherever an earlier one fired. */
+unsigned plat_checks_epoch(void);
 
 /* Monotonic time. */
 unsigned long long plat_time_ns(void);
@@ -188,10 +200,22 @@ void plat_log_waits(unsigned int *count, unsigned long long *ns);
 /* How many plat_save_file_later writes have failed since start-up, so the caller can write those saves again. */
 unsigned int plat_saves_failed(void);
 /* Adds data to the end of a file, making it if there is none. Returns 0 if anything failed. */
+/* A small text replaced often (bench state files): fixed size, written in place after the first save
+   (DKR_STATE_IN_PLACE, file_in_place.h). Returns as plat_save_file. */
+int plat_save_small_file(const char *path, const char *text, unsigned int length);
 int plat_append_file(const char *path, const void *data, unsigned int size);
 /* Reads up to size bytes from the start of a file. Returns the number read, or -1 if it cannot be opened. */
 int plat_load_file_start(const char *path, void *data, unsigned int size);
+/* P88: size bytes from offset on (the ROM trim's dropped bytes); returns the bytes read or -1. */
+int plat_load_file_part(const char *path, unsigned long offset, void *data, unsigned int size);
+/* A file kept open for reads at any offset (the ROM trim's check and dropped bytes): one open, not one per read, which
+ * on a 3DS SD card made each 512-byte read cost an open (the Memory saver test's freeze, build 10). Not thread-safe:
+ * the caller serialises. NULL when it cannot be opened; plat_file_read_at returns the bytes read or -1. */
+void *plat_file_open_read(const char *path);
+int plat_file_read_at(void *file, unsigned long offset, void *data, unsigned int size);
+void plat_file_close(void *file);
 void *plat_malloc(size_t size);
+void *plat_realloc(void *ptr, size_t size);
 void plat_free(void *ptr);
 int plat_snprintf(char *buf, size_t size, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 
@@ -245,6 +269,19 @@ void plat_log_keep(void) __attribute__((cold));
 void plat_log_copy_to(const char *path) __attribute__((cold));
 /* Logs free memory (3DS: GPU-readable and heap) or memory in use (PC), so a leak shows from load to load. */
 void plat_log_memory(const char *when) __attribute__((cold));
+/*
+ * P88 heap census (DKR_HEAP_CENSUS, default 1; 3DS only, the PC logs nothing): one walk over the C heap's blocks,
+ * logged as "heap census <when>: ..." with what is in use and free, in how many pieces, the largest free piece, use by
+ * size class and the biggest blocks (named when plat_heap_name knows them). DKR_HEAP_CENSUS_CHECK (default 1) compares
+ * the walk with malloc's own totals; 2 is rule K6's break (the walk leaves a block out) and must say WRONG.
+ * plat_heap_census_text gives a short form for send_errors.txt; it returns 0 (and leaves out empty) when off.
+ */
+void plat_heap_census(const char *when) __attribute__((cold));
+int plat_heap_census_text(char *out, unsigned int size) __attribute__((cold));
+/* Names a heap block for the census's biggest-blocks list (up to 16 names; NULL block forgets the name). */
+void plat_heap_name(const void *block, const char *name) __attribute__((cold));
+/* The heap memory left, in KB (a PC says plenty). */
+unsigned int plat_heap_free_kb(void);
 
 /*
  * 3DS only: closing the application. The game's threads keep running until the process ends, so the renderer stops
@@ -254,7 +291,21 @@ enum { PLAT_3DS_PARKED_GPU_IDLE = 1, PLAT_3DS_PARKED_GPU_BUSY = 2 };
 void plat_3ds_quit_point(int parkedState);
 /* Whether the renderer is to stop at its next quit point (closing or suspending): see gfxb_end_frame. */
 int plat_3ds_renderer_should_park(void);
+/* Whether it is stopped there now, waiting for the application to come back. */
+int plat_3ds_renderer_paused(void);
 void plat_3ds_pause_renderer(int pause);
+/* DKR_HOME_SAFE (default 1; plat_3ds.c): the HOME menu's or sleep's pause as the renderer sees it, for the load's GPU
+ * copies and a frame's very start (plat_3ds_away_point waits it out there); a line in the log, written to the SD card
+ * (its own file, home_trace.txt) before going on (plat_3ds_home_trace), at each step of the way to the HOME menu and
+ * back. */
+int plat_3ds_home_safe(void);
+int plat_3ds_away_requested(void);
+void plat_3ds_away_point(void);
+void plat_3ds_home_trace(const char *what);
+void plat_3ds_home_trace_back(void); /* DKR_HOME_TRACE_BACK: the way back from HOME has begun */
+/* DKR_LOG_TAIL: the last log lines to log_tail.txt, if any were logged since the last write (debug builds). */
+void plat_3ds_log_tail_write(const char *why);
+void plat_3ds_home_trace_end(void);
 /* Holds the game (as the HOME menu does) while a network transfer runs, on an Old 3DS (DKR_NET_HOLD). Counted.
  * Returns nonzero if this call holds (or still holds) the game. */
 int plat_3ds_hold_game_for_net(int hold);
@@ -382,16 +433,14 @@ void plat_set_60fps_setting(int on);
  * Test run row's saved choice (settings.txt "o3ds60"). While on (an Old 3DS only): 60 fps cap, anti-aliasing and 800
  * pixels off (unless DKR_O3DS_60_AA), back to 30 with the 3D slider up or more than one player, and the 60-mode
  * defaults table (plat_common.c s60Defaults) gives the speed pieces' switches their 60 fps defaults.
- * DKR_O3DS_60_LOD (Test run row, settings "o3ds60lod", default off; needs the owner's OK to ship): the other karts at
- * 4-player model distances in the 60 mode (brings back the swap #548 fixed).
+ * DKR_O3DS_60_LOD (env.txt or the 60 fps bench only, default off): the other karts at 4-player model distances in the
+ * 60 mode (brings back the swap #548 fixed). Its Test run row went 2026-12-23; a saved "o3ds60lod" is not read.
  * plat_o3ds_60_live: the mode is on and this frame may run at 60 (not 3D, one player).
  */
 int plat_o3ds_60_mode(void);
 int plat_o3ds_60_live(void);
 int plat_o3ds_60_setting(void);
 void plat_set_o3ds_60_setting(int on);
-int plat_o3ds_60_lod_setting(void);
-void plat_set_o3ds_60_lod_setting(int on);
 /* Set by the renderer (gfx_c3d.c apply_screen_mode) to whether the frames now drawn are in 3D. */
 extern volatile int gPlatStereoFrames;
 /* The Frame rate row: 30, 60 or the steady 20 (an Old 3DS's choice; three retraces a frame). */
@@ -408,6 +457,41 @@ int plat_renderer_syscore_share(void);
 /* P73 (DKR_NDSP_CORE): the sound callback's per-race line (which core ran it, the hand-overs to the system core, the
  * DSP's dropped frames) since the last call with reset 1; "" (0) where there is none (host, no callback). */
 int plat_audio_callback_line(int reset, char *out, int size);
+/* The sound core checks (DKR_NDSP_CORE_CHECK, DKR_NDSP_CORE_3D_CHECK) into the race's checks (plat_check_report), once
+ * a window; called before the race's checks are taken. The host: DKR_HOST_AUDIO_CHECK=1 reports one right, 2 one wrong
+ * (the test that the bench's "chk" cells get it). */
+void plat_audio_checks_report(void);
+/* P75 U3 (DKR_NDSP_CORE 2, DKR_REMOTE_AUTO; proposals/3ds-old3ds-core-balance-u3-plan.md): the four sound callback
+ * reasons' counts (core 1 idle, core 0 idle, both busy to core 1, both busy to core 0) and the helper-off fallbacks
+ * since the per-race window's start (plat_audio_callback_line with reset 1); zeros where there is none (host). */
+void plat_audio_callback_reasons(unsigned int out[5]);
+/* DKR_HOME_SOUND (audio_ndsp.c, audio/sound_home.h): holds the sound callback off the helper on core 1 (bit 1: the
+ * system core's share goes away; bit 2: the DSP sleeps) and waits until none is in flight: ms waited, -1 after maxMs. */
+int plat_audio_home_settle(int bit, int maxMs);
+void plat_audio_home_release(int bit);
+/* DKR_HOME_SOUND, as 0.3: 1 at the start of the way to the HOME menu or sleep (every callback inline on the ndsp thread
+ * from then), 0 when the game is back (the helper again once the DSP is awake too). */
+void plat_audio_home_inline(int on);
+
+/*
+ * P75 U3: core 0's state, for the sound callback's core (DKR_NDSP_CORE 2) and the frame governor (gfx_rdp.c). One word,
+ * changed only with atomic ops (plat_core0_set): PLAT_C0_GAME_WAITING while the game thread is blocked in its two
+ * waits (frames.c: the frame slot and the retrace), PLAT_C0_WALK_WORKING while the walk runs a frame (port_gfx_run_frame).
+ * Core 0 is idle when the game waits and the walk doesn't (plat_core0_idle: one volatile load, so the ndsp thread,
+ * which preempts both, reads the state it interrupted). gPlatCore0IdleNs adds up that idle time: the thread whose
+ * change starts an idle spell takes the clock off it, the one whose change ends it adds the clock back, so it is the
+ * total only while core 0 is not idle (the walk reads it mid-frame, with its own bit set). Real in release builds.
+ * gPlatSoundBias8: the governor's share (0..8 of 8) of the sound callbacks that find both cores busy which go to core 0.
+ */
+#define PLAT_C0_GAME_WAITING 1
+#define PLAT_C0_WALK_WORKING 2
+extern volatile int gPlatCore0State;
+extern volatile long long gPlatCore0IdleNs;
+extern volatile int gPlatSoundBias8;
+void plat_core0_set(int bit, int on);
+static inline int plat_core0_idle(void) {
+    return gPlatCore0State == PLAT_C0_GAME_WAITING;
+}
 
 /*
  * Progress counters, for diagnosing hangs: on the 3DS a watchdog shows them on the bottom screen, so the one that
@@ -429,6 +513,24 @@ enum PlatCounter {
     PLAT_COUNTER_LATE_WAKES,     /* Game threads that ran more than 3 ms after the retrace they waited for (frames.c). */
     PLAT_COUNTER_PANEL_CACHE_WRONG, /* P59 A: pixels the profiler's cached panels drew unlike the old way (_CHECK). */
     PLAT_COUNTER_SCREEN_LOCK_WAIT_US, /* P59 B: microseconds the game waited for the bottom screen's console lock. */
+    PLAT_COUNTER_KIT_KARTS,      /* Karts the kart kit drew (gfx_kart_kit.inc); a kit bench race with none is a problem. */
+    /* GPU freeze ladder 2 (never cleared; port_autorun.c takes a race's difference: a row whose shader or switch
+     * never ran is a problem, not a pass): */
+    PLAT_COUNTER_PROG_FULL,      /* Program switches written whole in citro3d's order (DKR_PROG_SWITCH=3 or 4). */
+    PLAT_COUNTER_PROG_SLIM,      /* Switches to the slim track program (DKR_TRACK_SLIM), */
+    PLAT_COUNTER_PROG_WAVES,     /* to the wave program (DKR_WAVE_SHADER), */
+    PLAT_COUNTER_PROG_MTX2,      /* and to the two-matrix program (the kart kit's). */
+    PLAT_COUNTER_TABLE_DRAWS,    /* Draws by the sprite table program (DKR_SPRITE_TABLE). */
+    PLAT_COUNTER_GS_BATCHES,     /* Sprite point batches the geometry shader drew (DKR_SPRITE_GS=2), */
+    PLAT_COUNTER_POINT_BATCHES_CPU, /* and those the backend's CPU made the corners of. */
+    /* P86 (never cleared; port_autorun.c takes a race's difference: a kart page race with no paged kart is a
+     * problem): */
+    PLAT_COUNTER_KIT_PAGED,      /* Karts drawn with their texture page (DKR_KART_PAGE), */
+    PLAT_COUNTER_KIT_PAGE_NOMEM, /* pages not made for want of memory, */
+    PLAT_COUNTER_KIT_PAGE_EMPTY, /* and karts with no batch a page can hold. */
+    PLAT_COUNTER_SPRITE_KIT,     /* P90: sprite tiles the sprite kit wrote (DKR_SPRITE_KIT); Bench 36's proof. */
+    PLAT_COUNTER_WATER2,         /* Shader water draws (DKR_GX_WATER2, never cleared): its test rows drew. */
+    PLAT_COUNTER_TEXTURE_NO_HEAP, /* Of TEXTURE_FAILED, those the heap had no memory to decode (the rest: the GPU's). */
     PLAT_COUNTER_COUNT
 };
 extern volatile unsigned int gPlatCounters[PLAT_COUNTER_COUNT];

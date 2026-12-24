@@ -45,6 +45,20 @@ int plat_audio_callback_line(int reset, char *out, int size) {
     return 0;
 }
 
+void plat_audio_checks_report(void) {
+    int mode = plat_switch("DKR_HOST_AUDIO_CHECK", 0);
+    if (mode) {
+        plat_check_report("sound core 3D", mode >= 2);
+    }
+}
+
+void plat_audio_callback_reasons(unsigned int out[5]) {
+    int i;
+    for (i = 0; i < 5; i++) {
+        out[i] = 0;
+    }
+}
+
 /* DKR_AUDIO_RATE runs the mixer at another rate (32000 for the 3DS's "High" sound quality). */
 u32 port_audio_output_rate(u32 requested) {
     const char *env = getenv("DKR_AUDIO_RATE");

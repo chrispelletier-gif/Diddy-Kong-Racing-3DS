@@ -177,7 +177,8 @@ PLAT_HOT_GAME PLAT_NOINLINE void run_native_frame(const Gfx *dl) {
     native_frame_body(dl, 0);
 }
 
-/* P55 S4 (DKR_FLAT_FRAME): the flat dispatcher. */
-PLAT_HOT_GAME PLAT_NOINLINE void run_flat_frame(const Gfx *dl) {
+/* P55 S4 (DKR_FLAT_FRAME): the flat dispatcher. Not in .text.hot.game since build 12 (as native_record_flat): off by
+ * default on both consoles; a DKR_FLAT_FRAME row now runs it from ordinary .text. */
+PLAT_NOINLINE void run_flat_frame(const Gfx *dl) {
     native_frame_body(dl, 1);
 }

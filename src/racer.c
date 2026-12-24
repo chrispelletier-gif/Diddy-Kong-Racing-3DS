@@ -2186,7 +2186,16 @@ void func_80046524(s32 updateRate, f32 updateRateF, Object *obj, Object_Racer *r
         rotate_racer_in_water(obj, racer, &water_rotation, wave_properties, updateRate, iTemp, 1.0f);
     }
     if (racer->buoyancy > 0.0) {
-        obj->trans.y_position += PORT_STEP(racer->buoyancy * racer->unkC4); //!@Delta
+#ifdef TARGET_PORT
+        // The lift goes straight into the position, which the end of this function turns into speed: see
+        // port_hover_lift (port_rate.c, DKR_HOVER_LIFT) for why a half step takes a quarter of it, not a half.
+        obj->trans.y_position += port_hover_lift(racer->buoyancy * racer->unkC4); //!@Delta
+        if (racer->playerIndex == PLAYER_ONE) {
+            port_hover_float_sample(racer->buoyancy);
+        }
+#else
+        obj->trans.y_position += racer->buoyancy * racer->unkC4; //!@Delta
+#endif
         racer->unkC4 += (0.75 - racer->unkC4) * PORT_LERP(0.125); //!@Delta
     }
 

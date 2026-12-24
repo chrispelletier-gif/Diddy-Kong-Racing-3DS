@@ -30,6 +30,9 @@ static unsigned long long sLastSaveWrite;
 static s32 sSaveLoaded;
 /* After a restore: the game's memory still has the old progress, which must not be written over the restored one. */
 static s32 sSavesFrozen;
+/* DKR_AUTORUN_SAVE_GUARD: the EEPROM and the Controller Pak as they were before a test run, while one is on. */
+static u8 *sHeldSaves;
+static s32 sHeldEepromDirty, sHeldMempakDirty; // The player's own changes that weren't written before it
 static PortControllerState sControllers[MAXCONTROLLERS];
 
 u8 __osContLastCmd;
@@ -142,16 +145,23 @@ static void retry_failed_later_saves(void) {
 
 static void flush_saves(s32 force) {
     if (!force) {
-        do_save_request();
+        if (sHeldSaves == NULL) { // (a backup made now would hold the test run's saves: it waits for the release)
+            do_save_request();
+        }
         retry_failed_later_saves();
     }
     if (!sEepromDirty && !sMempakDirty) {
         return;
     }
     plat_sleep_lock(&sSaveLock, 1000000ULL);
-    if (port_autorun_enabled() || sSavesFrozen) {
+    if (port_autorun_enabled() || sSavesFrozen || sHeldSaves != NULL) {
         // The unattended test run never touches the player's saves (its races would set track records), and after a
         // restore the game's memory has the old progress.
+        if (sHeldSaves == NULL && !sSavesFrozen) {
+            // Asked for but not begun: these are the player's, for port_si_saves_release.
+            sHeldEepromDirty |= sEepromDirty;
+            sHeldMempakDirty |= sMempakDirty;
+        }
         sEepromDirty = FALSE;
         sMempakDirty = FALSE;
     } else if (force) {
@@ -281,6 +291,50 @@ long port_save_restore(const unsigned char *eeprom, const unsigned char *pak, co
 
 void port_si_flush(void) {
     flush_saves(TRUE);
+}
+
+/*
+ * DKR_AUTORUN_SAVE_GUARD: a test run's races and hub visits save like any others. The files were never written while one
+ * was on, but the copy in memory was, and the last quit saves after the run is over: Bench 31, which ends in a hub
+ * with all the progress given, put that progress in save slot 1. From hold to release nothing is written, and release
+ * puts both saves back as they were at the hold.
+ */
+void port_si_saves_hold(void) {
+    u8 *held;
+    if (sHeldSaves != NULL) {
+        return;
+    }
+    held = malloc(EEPROM_SIZE + MEMPAK_SIZE);
+    if (held == NULL) {
+        plat_log("saves: no memory to hold them over the test run");
+        return;
+    }
+    plat_sleep_lock(&sSaveLock, 1000000ULL);
+    bcopy(sEeprom, held, EEPROM_SIZE);
+    bcopy(sMempak, held + EEPROM_SIZE, MEMPAK_SIZE);
+    sHeldSaves = held;
+    plat_sleep_unlock(&sSaveLock);
+}
+
+s32 port_si_saves_held(void) {
+    return sHeldSaves != NULL;
+}
+
+void port_si_saves_release(void) {
+    u8 *held;
+    plat_sleep_lock(&sSaveLock, 1000000ULL);
+    held = sHeldSaves;
+    if (held != NULL) {
+        bcopy(held, sEeprom, EEPROM_SIZE);
+        bcopy(held + EEPROM_SIZE, sMempak, MEMPAK_SIZE);
+        sEepromDirty = sHeldEepromDirty;
+        sMempakDirty = sHeldMempakDirty;
+        sHeldEepromDirty = sHeldMempakDirty = FALSE;
+        sLastSaveWrite = plat_time_ns();
+        sHeldSaves = NULL;
+    }
+    plat_sleep_unlock(&sSaveLock);
+    free(held);
 }
 
 void port_si_init(void) {

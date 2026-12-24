@@ -50,6 +50,7 @@ extern Object *gSkydomeSegment;
 #ifdef TARGET_PORT
 #include "port.h"
 #include "plat/plat.h"
+#include "plat/gx_settings.h"
 #endif
 #include "port_step.h"
 #ifdef TARGET_PORT
@@ -3554,10 +3555,26 @@ void render_3d_model(Object *obj) {
             racerObj = NULL;
         }
         if (modInst->animUpdateTimer <= 0) {
+#ifdef TARGET_PORT
+            s32 portAnimated = FALSE; // P77 K5: obj_animate wrote the buffer
+#endif
             obj->curVertData = modInst->vertices[modInst->animationTaskNum];
             if (modInst->modelType == MODELTYPE_ANIMATED) {
+#ifdef TARGET_PORT
+                portAnimated = obj_animate(obj);
+#ifdef PORT_KART_KIT_COUNT
+                if (racerObj != NULL) {
+                    port_kkc_update(obj, racerObj->playerIndex != PLAYER_COMPUTER, portAnimated);
+                }
+#endif
+#else
                 obj_animate(obj);
+#endif
             }
+#ifdef TARGET_PORT
+            port_kit_shade_begin(obj, modInst, racerObj != NULL, portAnimated,
+                                 modInst->modelType != MODELTYPE_BASIC && objModel->normals != NULL);
+#endif
             if (modInst->modelType != MODELTYPE_BASIC && objModel->normals != NULL) {
                 flags = TRUE;
                 if (racerObj != NULL && racerObj->vehicleID < VEHICLE_BOSSES &&
@@ -3577,7 +3594,9 @@ void render_3d_model(Object *obj) {
                 }
             }
 #ifdef TARGET_PORT
-            port_kart_stamp_bump(modInst, racerObj != NULL); // P72 A: the buffer obj_animate / obj_shade_* wrote
+            if (port_kit_shade_end()) { // P77 K5: not when the update wrote nothing (DKR_KART_KIT=3)
+                port_kart_stamp_bump(modInst, racerObj != NULL); // P72 A: the buffer obj_animate / obj_shade_* wrote
+            }
 #endif
             // Set the animation ticker for non player racers to 2, making them animate at half the framerate.
             if ((racerObj != NULL) && (racerObj->playerIndex == PLAYER_COMPUTER) &&
@@ -3803,7 +3822,12 @@ void render_object(Gfx **dList, Mtx **mtx, Vertex **verts, Object *obj) {
     if (obj->objectID == ASSET_OBJECT_ID_N64LOGO) {
         return;
     }
-    if (obj->behaviorId == BHV_RACER && port_skip_game_kind(PORT_DRAW_RACERS)) {
+    // DKR_SKIP_GAME_KINDS (switch bench cost rows): racers, effects (particles) and other objects by their draw kind,
+    // as tagged below; the sky dome only with the sky's bit. Their logic still runs.
+    if (port_skip_game_kind(obj == gSkydomeSegment               ? PORT_DRAW_SKY
+                            : obj->behaviorId == BHV_RACER          ? PORT_DRAW_RACERS
+                            : (obj->trans.flags & OBJ_FLAGS_PARTICLE) ? PORT_DRAW_EFFECTS
+                                                                      : PORT_DRAW_OBJECTS)) {
         return;
     }
 #endif
@@ -4054,17 +4078,20 @@ void set_temp_model_transforms(Object *obj) {
                         if (get_current_viewport() != objRacer->playerIndex) {
                             s32 bias = plat_switch("DKR_RACER_LOD", plat_old_3ds() ? 2 : 0); // Old 3DS: 3-player distances (bench run 16)
                             /*
-                             * DKR_RACER_LOD_FAR=n (Old 3DS 255, else 0 = the rows above; bug report #548): on an Old 3DS
-                             * the 3-player row puts other karts on model 3 at best, model 4 past 384 units and the
-                             * 14-triangle model 5 past 544, a visible swap as the camera closes in. n > 0 (1 player
+                             * DKR_RACER_LOD_FAR=n (255 on both consoles, 0 = the rows above; bug report #548): on an
+                             * Old 3DS the 3-player row puts other karts on model 3 at best, model 4 past 384 units and
+                             * the 14-triangle model 5 past 544, a visible swap as the camera closes in. n > 0 (1 player
                              * only) uses the 1-player row with every threshold times n (4: model 1 to 1280 units, 2 to
                              * 2240, 3 to 4160, 4 to 5760; 255: always model 1, never model 0, as on the N64) and no
                              * adaptive boost, so a slow patch can't bring the swaps back. Hold and smoothing work on
-                             * the scaled thresholds. Old 3DS bench #553 (Whale Bay 29.8 fps, 99% of frames at 30)
-                             * held 30 fps with 255, so it is the Old 3DS default; 0 brings back the 3-player row.
+                             * the scaled thresholds. Old 3DS bench #553 (Whale Bay 29.8 fps, 99% of frames at 30) held
+                             * 30 fps with 255, so it is the Old 3DS default; 0 brings back the 3-player row. New 3DS
+                             * 255 too since 2026-12-10 (0.4 "kart pop-in": its karts still swapped at the N64's
+                             * 1-player distances, and the owner rules lower detail models out at any distance,
+                             * 2026-12-09); 0 brings back those swaps. Raced in the New 3DS Switch bench.
                              */
                             if (lodLayout == 0) {
-                                lodFar = plat_switch("DKR_RACER_LOD_FAR", plat_old_3ds() ? 255 : 0); // Old 3DS: always (#553)
+                                lodFar = plat_switch("DKR_RACER_LOD_FAR", 255); // Always model 1 (#553, 0.4 pop-in)
                                 if (lodFar > 0) {
                                     bias = 0; // The 1-player row, scaled below (DKR_RACER_LOD_FAR)
                                 }
@@ -4589,6 +4616,84 @@ void obj_tick_anims(void) {
  */
 extern s16 gForceFlags;
 extern TextureHeader *gCurrentTextureHeader;
+#ifdef TARGET_PORT
+/*
+ * P77 kart kit (DKR_KART_KIT, port_drawtag.h PORT_KART_TAG): a racer's opaque pass as one record. The materials that
+ * still need their capture are captured first, in batch order, then the record names every batch's material. Returns
+ * what render_mesh returns (the first see-through batch, or -1), or -2 when the kart can't go this way (more batches
+ * than the record holds, no model instance): render_mesh then records it batch by batch.
+ */
+static s32 render_mesh_kit(ObjectModel *objModel, Object *obj, s32 startIndex, s32 overrideVerts, s32 lit,
+                           const float light[4], u32 kartStamp) {
+    Gfx *dList = gObjectCurrDisplayList;
+    ModelInstance *inst = obj->modelInstances[obj->modelIndex];
+    u16 ids[PORT_KART_MAX_BATCHES + 3];
+    s32 i, n, words, any = FALSE;
+
+    for (n = 0; startIndex + n < objModel->numberOfBatches; n++) {
+        if (objModel->batches[startIndex + n].flags & RENDER_SEMI_TRANSPARENT) {
+            break;
+        }
+    }
+    if (n > PORT_KART_MAX_BATCHES || inst == NULL) {
+        return -2;
+    }
+    for (i = 0; i < n; i++) {
+        TriangleBatchInfo *b = &objModel->batches[startIndex + i];
+        TextureHeader *tex = NULL;
+        s32 texOffset = 0, id, texFlags;
+        int capture;
+        if (b->flags & RENDER_HIDDEN) {
+            ids[i] = 0xFFFF;
+            continue;
+        }
+        if (b->textureIndex != 0xFF) {
+            texOffset = b->texOffset << 14;
+            tex = objModel->textures[b->textureIndex].texture;
+        }
+        texFlags = b->flags | RENDER_FOG_ACTIVE;
+        id = port_nmat_key(tex, texFlags, texOffset, &capture);
+        if (capture) {
+            gForceFlags = TRUE;
+            gCurrentTextureHeader = NULL;
+            material_set(&dList, tex, texFlags, texOffset);
+            gDPNoOpTag(dList++, PORT_NMAT_TAG | id);
+        }
+        ids[i] = (u16) id;
+        any = TRUE;
+    }
+    ids[n] = ids[n + 1] = ids[n + 2] = 0xFFFF;
+    words = 2 + (lit ? 2 : 0) + (n + 3) / 4;
+    gDPNoOpTag(dList++, PORT_KART_TAG | words);
+    dList->words.w0 = (u32) (uintptr_t) objModel;
+    dList->words.w1 = (u32) (uintptr_t) obj->curVertData;
+    dList++;
+    dList->words.w0 = (u32) startIndex | ((u32) n << 8) | ((u32) (overrideVerts != 0) << 16) |
+                      ((u32) (lit != 0) << 17) | kartStamp;
+    dList->words.w1 = (u32) (uintptr_t) inst;
+    dList++;
+    if (lit) {
+        __builtin_memcpy(&dList->words.w0, &light[0], 4);
+        __builtin_memcpy(&dList->words.w1, &light[1], 4);
+        dList++;
+        __builtin_memcpy(&dList->words.w0, &light[2], 4);
+        __builtin_memcpy(&dList->words.w1, &light[3], 4);
+        dList++;
+    }
+    for (i = 0; i < n; i += 4) {
+        dList->words.w0 = (u32) ids[i] | ((u32) ids[i + 1] << 16);
+        dList->words.w1 = (u32) ids[i + 2] | ((u32) ids[i + 3] << 16);
+        dList++;
+    }
+    if (any) {
+        // As render_mesh: the renderer's settings are the last captured material's
+        gForceFlags = TRUE;
+        gCurrentTextureHeader = NULL;
+    }
+    gObjectCurrDisplayList = dList;
+    return startIndex + n >= objModel->numberOfBatches ? -1 : startIndex + n;
+}
+#endif
 s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s32 overrideVerts) {
     s32 i;
     s32 textureIndex;
@@ -4620,6 +4725,19 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
         s32 nativeDraw = obj != NULL && port_native_draw() && !gObjectTexAnim, anyNative = FALSE;
         // P72 A (DKR_KART_STAMP): the racer's vertex buffer's stamp, for the renderer to see it unchanged
         u32 kartStamp = nativeDraw && obj->behaviorId == BHV_RACER ? port_kart_stamp_bits(obj) : 0;
+#ifdef PORT_KART_KIT_COUNT
+        int kkcCapture = 0;
+#endif
+        if (nativeDraw && obj->behaviorId == BHV_RACER && !(flags & RENDER_SEMI_TRANSPARENT) && port_kart_kit()) {
+            // P77 kart kit: the opaque pass as one record (port_drawtag.h PORT_KART_TAG)
+            s32 r = render_mesh_kit(objModel, obj, startIndex, overrideVerts, lit, light, kartStamp);
+            if (r != -2) {
+                return r;
+            }
+        }
+#endif
+#ifdef PORT_KART_KIT_COUNT
+        port_kkc_mesh_begin(obj, flags);
 #endif
     while (i < objModel->numberOfBatches && !endLoop) {
         if (!(objModel->batches[i].flags & RENDER_SEMI_TRANSPARENT) || flags & RENDER_SEMI_TRANSPARENT) {
@@ -4653,6 +4771,9 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
                 if (nativeDraw) {
                     // The material's commands only when the renderer hasn't kept them yet.
                     int capture; s32 id = port_nmat_key(texToSet, texToSetFlags, texOffset, &capture);
+#ifdef PORT_KART_KIT_COUNT
+                    kkcCapture = capture;
+#endif
                     if (capture) {
                         gForceFlags = TRUE;
                         gCurrentTextureHeader = NULL;
@@ -4690,6 +4811,9 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
                     }
                 }
                 if (nativeDraw) {
+#ifdef PORT_KART_KIT_COUNT
+                    port_kkc_batch(textureIndex, lightOn, offsetStartVertex != numVertices, kkcCapture, numVertices);
+#endif
                     gDPNoOpTag(dList++, PORT_NDRAW_TAG | textureIndex);
                     dList->words.w0 = OS_K0_TO_PHYSICAL(vtx);
                     dList->words.w1 = OS_K0_TO_PHYSICAL(tris);
@@ -4727,6 +4851,9 @@ s32 render_mesh(ObjectModel *objModel, Object *obj, s32 startIndex, s32 flags, s
         }
     }
 #ifdef TARGET_PORT
+#ifdef PORT_KART_KIT_COUNT
+    port_kkc_mesh_end(obj, objModel, i >= objModel->numberOfBatches ? -1 : (endLoop ? i : -1), gObjectTexAnim);
+#endif
     if (lightOn) {
         gDPNoOpTag(dList++, PORT_LIGHT_TAG);
     }

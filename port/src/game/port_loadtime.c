@@ -14,6 +14,7 @@
 #include "types.h"
 #include "port.h"
 #include "plat/plat.h"
+#include "gfx/gfx_split.h"
 
 #define MAX_STEPS 12
 #define LONG_FRAME_MS 150
@@ -38,6 +39,7 @@ static s32 sBgStartDelayMs;           // How long the background load then took 
  * Not for the tracks menu's background loads, which must not block on the renderer. */
 static s32 sPrewarmLoad;
 #define START_FRAMES 90 // P53: the race start's frames measured (race_start_frame)
+static u32 sLastLoadMs, sLastTexturesMs; // P85: the last level load's ms and its textures step's (port_load_last)
 static s32 sStartFrames = -1; // Frames measured so far; -1 none (0: the next frame start is the baseline)
 static unsigned long long sStartPrevNs, sStartExcessNs, sStartWorstNs;
 s32 bgload_active(void);
@@ -80,6 +82,7 @@ void port_load_begin(void) {
         sBgQueuedNs = 0;
     }
     sStepCount = 0;
+    gfx_load_vram_check_clear(); // P85: a race's chk cells count only its own load's VRAM copy check
     sLoadStartNs = sLastMarkNs = plat_time_ns();
     sActive = TRUE;
     sPrewarmLoad = plat_switch("DKR_LOAD_PREWARM", 1) != 0 && !bgload_active();
@@ -131,8 +134,27 @@ void port_load_end(s32 levelId, const char *kind) {
         port_load_step("bests"); // P58: a time trial's best run read here, behind black
     }
     prewarm_step(TRUE); // The uploads done too, so the first frame has none
+    {
+        // P85 (DKR_LOAD_SD_OVERLAP): the test run's SD writes, started before the load, finished behind black
+        unsigned long long mark = plat_time_ns();
+        if (kind[0] != 'b' && port_autorun_load_end() && sStepCount < MAX_STEPS) {
+            sStepName[sStepCount] = "bench SD";
+            sStepNs[sStepCount++] = plat_time_ns() - mark;
+            sLastMarkNs = plat_time_ns();
+        }
+    }
     sActive = FALSE;
     now = plat_time_ns();
+    if (kind[0] != 'b') {
+        // P85: the test run's "ld" cells (port_load_last)
+        sLastLoadMs = (u32) ((now - sLoadStartNs) / 1000000ULL);
+        sLastTexturesMs = 0;
+        for (i = 0; i < sStepCount; i++) {
+            if (same_name(sStepName[i], "textures")) {
+                sLastTexturesMs = (u32) ((sStepNs[i] + 500000ULL) / 1000000ULL);
+            }
+        }
+    }
     len = plat_snprintf(sLine, sizeof(sLine), "level load %d (%s): %d ms:", (int) levelId, kind,
                         (int) ((now - sLoadStartNs) / 1000000ULL));
     for (i = 0; i < sStepCount && len < (s32) sizeof(sLine) - 1; i++) {
@@ -203,6 +225,12 @@ static void race_start_frame(unsigned long long now) {
     sStartFrames++;
 }
 
+/* P85: the last level load (not the tracks menu's background ones): its ms, and its "textures" step's. */
+void port_load_last(u32 *totalMs, u32 *texturesMs) {
+    *totalMs = sLastLoadMs;
+    *texturesMs = sLastTexturesMs;
+}
+
 void port_race_start_stats(float *excessMs, float *worstMs) {
     *excessMs = sStartFrames > 1 ? sStartExcessNs / 1e6f : 0.0f;
     *worstMs = sStartFrames > 1 ? sStartWorstNs / 1e6f : 0.0f;
@@ -239,15 +267,55 @@ void port_load_frame_done(void) {
         } else {
             plat_log("%s; first frame +%d ms", sLine, (int) ((now - sLoadEndNs) / 1000000ULL));
         }
+        port_rom_trim(); // P88 DKR_ROM_TRIM: once the DSP voices hold every sample (os_pi.c)
         plat_log_memory("after the load");
+        if (port_rom_trim_level() != 0) {
+            static u32 sFileReadsBefore;
+            u32 kept, sdReads, sdBytes, wrong, checked, fileReads;
+            port_rom_trim_stats(&kept, &sdReads, &sdBytes, &wrong, &checked, &fileReads);
+            char check[112];
+            check[0] = '\0';
+            if (checked != 0) {
+                // The card reads this load made for the check and dropped bytes (DKR_ROM_FILE_WINDOW, #720)
+                plat_snprintf(check, sizeof(check), "; check: %lu %s, %lu KB checked; %lu card reads this load",
+                              (unsigned long) wrong, wrong ? "WRONG" : "wrong", (unsigned long) (checked / 1024),
+                              (unsigned long) (fileReads - sFileReadsBefore));
+            }
+            sFileReadsBefore = fileReads;
+            plat_log(
+                "ROM after the load: %lu KB kept (trim %d), %lu reads of dropped bytes from the SD card (%lu KB)%s",
+                (unsigned long) (kept / 1024), (int) port_rom_trim_level(), (unsigned long) sdReads,
+                (unsigned long) (sdBytes / 1024), check);
+        }
         {
             u32 used, big, slots;
             port_mempool_stats(&used, &big, &slots);
             extern u32 gPortPoolPeakUsed;
+            extern u32 gPortPoolHighWater, gPortPoolTopReserve, gPortMainPoolSize;
+            u32 port_pool_hwm_check(void);
+            void port_pool_overflow_stats(u32 *count, u32 *bytes, u32 *failed);
+            u32 spills, spillBytes, spillFailed;
+            static s32 sHwmCheck = -1;
+            char check[48];
+            if (sHwmCheck < 0) {
+                sHwmCheck = plat_switch("DKR_POOL_HWM_CHECK", 0); // 2 is the K6 break (port_main.c)
+            }
+            check[0] = '\0';
+            if (sHwmCheck != 0) {
+                u32 wrong = port_pool_hwm_check();
+                plat_snprintf(check, sizeof(check), "; check: %lu %s", (unsigned long) wrong,
+                              wrong ? "WRONG" : "wrong");
+            }
+            port_pool_overflow_stats(&spills, &spillBytes, &spillFailed);
             plat_log("game pool after the load: %lu KB used, largest free block %lu KB, %lu slots; most used at a load "
-                     "%lu KB",
+                     "%lu KB; needs %lu KB of %lu (high water %lu + top %lu), %lu overflowed to the heap (%lu KB, %lu "
+                     "failed)%s",
                      (unsigned long) (used / 1024), (unsigned long) (big / 1024), (unsigned long) slots,
-                     (unsigned long) (gPortPoolPeakUsed / 1024));
+                     (unsigned long) (gPortPoolPeakUsed / 1024),
+                     (unsigned long) ((gPortPoolHighWater + gPortPoolTopReserve + 1023) / 1024),
+                     (unsigned long) (gPortMainPoolSize / 1024), (unsigned long) (gPortPoolHighWater / 1024),
+                     (unsigned long) (gPortPoolTopReserve / 1024), (unsigned long) spills,
+                     (unsigned long) (spillBytes / 1024), (unsigned long) spillFailed, check);
             if (port_native_heap_on()) {
                 u32 blocks, bytes, peakBytes, peakBlocks;
                 port_native_heap_stats(&blocks, &bytes, &peakBytes, &peakBlocks);

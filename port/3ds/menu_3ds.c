@@ -15,12 +15,15 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "dim_3ds.h"
 #include "menu_3ds.h"
 #include "plat/bottom_screen.h"
+#include "plat/gx_settings.h"
 #include "plat/options.h"
 #include "plat/plat.h"
 #include "plat/profile.h"
 #include "plat/settings.h"
+#include "plat/texpack.h"
 
 void plat_3ds_menu_draw(const BsMenu *menu);
 void plat_3ds_set_antialias_setting(int aa);
@@ -43,7 +46,6 @@ long port_autorun_shelved_count(void);
 long port_autorun_batch_count(void);
 const char *port_autorun_batch_label(long index);
 long port_autorun_batch_info(long index, long *races, long *minutes, long *shader);
-void gfxb_gs_ladder_arm(void);
 
 typedef struct MenuPage {
     const char *title;
@@ -107,7 +109,9 @@ enum {
     MAIN_PICTURE_DELAY,
     MAIN_PICTURE,
     MAIN_RESEND_RESULTS,
-    MAIN_O3DS_RENDER
+    MAIN_TEX_DUMP,
+    MAIN_O3DS_RENDER,
+    MAIN_TEX_PACK // (the Picture page's; after the Tools page's rows, which are numbered from MAIN_PROFILER)
 };
 
 /* The Old 3DS renderer row (plat_init): the game's core, or the system core with a share of its time. */
@@ -129,6 +133,11 @@ static const char *const sMipmapModes[3] = { "Off", "On", "Show" };
 /* The performance switches and the debug tools: the profiler, updates (which install test builds) and bug reports
  * (which need a GitHub token). */
 static int main_hidden(int row) {
+    if (row == MAIN_TEX_PACK) {
+        // G8: New 3DS first (an Old 3DS has DKR_TEX_PACK_OLD3DS until its memory is known, P88), and only with a
+        // pack on the card (looked for at start-up), so a player without one keeps the four-row page.
+        return is_old_3ds() || texpack_count() == 0;
+    }
     return !PLAT_DEBUG_TOOLS && (row == MAIN_AHEAD || row >= MAIN_GPU_MATHS);
 }
 
@@ -174,6 +183,10 @@ static const char *row_label(int i) {
         return "Renderer (restart)";
     } else if (i == MAIN_RESEND_RESULTS) {
         return "Send test results again";
+    } else if (i == MAIN_TEX_PACK) {
+        return "Texture pack";
+    } else if (i == MAIN_TEX_DUMP) {
+        return "Dump textures (HD pack)";
     }
     return "Send a bug report";
 }
@@ -200,6 +213,13 @@ static void row_value(int i, char *out, int size) {
         snprintf(out, size, "%s", prof_user_enabled() ? "On" : "Off");
     } else if (i == MAIN_O3DS_RENDER) {
         snprintf(out, size, "%s", sO3dsRender[settings_get("o3ds_render", 0) & 3]);
+    } else if (i == MAIN_TEX_PACK) {
+        // The pack's folder name, cut to what a chip as wide as the page's others holds (bottom_screen.c stepper: 8
+        // letters; a longer value would widen its chip past its neighbours' left edge).
+        int pack = texpack_setting();
+        snprintf(out, size < 9 ? size : 9, "%s", pack >= 0 ? texpack_name(pack) : "Off");
+    } else if (i == MAIN_TEX_DUMP) {
+        snprintf(out, size, "%s", texpack_dumping() ? "On" : "Off");
     } else {
         out[0] = '\0';
     }
@@ -235,6 +255,10 @@ static const char *row_hint(int i) {
         return "Old 3DS: lend it the system core";
     } else if (i == MAIN_RESEND_RESULTS) {
         return "The last run's results, from the SD card";
+    } else if (i == MAIN_TEX_PACK) {
+        return "HD textures, from the next load";
+    } else if (i == MAIN_TEX_DUMP) {
+        return "PNG files, named for packs, in textures-dump";
     }
     return "Log and snapshot (also SELECT+touch)";
 }
@@ -279,25 +303,31 @@ static void row_change(int i, int step) {
         settings_set("o3ds_render", ((settings_get("o3ds_render", 0) & 3) + step + 4) % 4);
     } else if (i == MAIN_RESEND_RESULTS) {
         sResult = MENU_RESEND_RESULTS;
+    } else if (i == MAIN_TEX_PACK) {
+        // Off, then each pack on the card.
+        int at = texpack_setting(), n = texpack_count() + 1;
+        texpack_set_setting((at + 1 + step + n) % n - 1);
+    } else if (i == MAIN_TEX_DUMP) {
+        texpack_set_dumping(!texpack_dumping());
     } else {
         sResult = MENU_BUGREPORT;
     }
 }
 
 /* The Picture page: the players' settings first, then the performance switches. */
-static const int sPictureRows[7] = { MAIN_AA,    MAIN_FPS,       MAIN_MIPMAPS,    MAIN_COLOUR,
-                                     MAIN_AHEAD, MAIN_GPU_MATHS, MAIN_STEREO_ONCE };
+static const int sPictureRows[8] = { MAIN_AA,       MAIN_FPS,   MAIN_MIPMAPS,   MAIN_COLOUR,
+                                     MAIN_TEX_PACK, MAIN_AHEAD, MAIN_GPU_MATHS, MAIN_STEREO_ONCE };
 
 static int picture_hidden(int row) {
     return main_hidden(sPictureRows[row]);
 }
 
 static int picture_row(int i) {
-    return sPictureRows[options_visible_row(7, picture_hidden, i)];
+    return sPictureRows[options_visible_row(8, picture_hidden, i)];
 }
 
 static int picture_count(void) {
-    return options_visible_count(7, picture_hidden);
+    return options_visible_count(8, picture_hidden);
 }
 
 static const char *picture_label(int i) {
@@ -316,13 +346,66 @@ static void picture_change(int i, int step) {
     row_change(picture_row(i), step);
 }
 
-static const MenuPage sPicturePage = { "Picture", picture_count, picture_label, picture_value,
-                                       picture_change, picture_hint, NULL };
+/*
+ * The bottom screen's Picture page also lists the graphics upgrades (plat/gx_settings.h; a New 3DS's only, none on an
+ * Old 3DS) after its own rows. They are not in the game's own Video options (sVideo below keeps the plain functions).
+ */
+/* One list: the upgrades follow the page's own rows directly. */
+static int picture_page_own(void) {
+    return picture_count();
+}
 
-/* The Tools page (a debug build's only): the profiler, updates, bug reports and sending test results again, and on an
- * Old 3DS where its renderer runs. */
+static int picture_page_count(void) {
+    return gx_page_count(picture_page_own(), ROWS_PER_PAGE);
+}
+
+/* The list's row at the page's position i (gx_page_row: the 0.4 list is dealt evenly over its pages), or one past
+ * the list for a slot that stays empty. */
+static int picture_page_row(int i) {
+    int row = gx_page_row(i, picture_page_own(), ROWS_PER_PAGE);
+    return row >= 0 ? row : picture_page_own() + gx_option_count();
+}
+
+static const char *picture_page_label(int i) {
+    i = picture_page_row(i);
+    if (i >= picture_page_own() + gx_option_count()) {
+        return NULL;
+    }
+    return i < picture_count() ? picture_label(i) : i < picture_page_own() ? NULL : gx_option_label(i - picture_page_own());
+}
+
+static void picture_page_value(int i, char *out, int size) {
+    i = picture_page_row(i);
+    if (i < picture_count()) {
+        picture_value(i, out, size);
+    } else if (i >= picture_page_own()) {
+        gx_option_value(i - picture_page_own(), out, size);
+    } else if (size > 0) {
+        out[0] = '\0';
+    }
+}
+
+static const char *picture_page_hint(int i) {
+    i = picture_page_row(i);
+    return i < picture_count() ? picture_hint(i) : i < picture_page_own() ? NULL : gx_option_hint(i - picture_page_own());
+}
+
+static void picture_page_change(int i, int step) {
+    i = picture_page_row(i);
+    if (i < picture_count()) {
+        picture_change(i, step);
+    } else if (i >= picture_page_own()) {
+        gx_option_change(i - picture_page_own(), step);
+    }
+}
+
+static const MenuPage sPicturePage = { "Picture", picture_page_count, picture_page_label, picture_page_value,
+                                       picture_page_change, picture_page_hint, NULL };
+
+/* The Tools page (a debug build's only): the profiler, updates, bug reports, sending test results again and the
+ * texture dumper (G8: a pack author's file names), and on an Old 3DS where its renderer runs. */
 static int tools_count(void) {
-    return is_old_3ds() ? 7 : 6;
+    return is_old_3ds() ? 8 : 7;
 }
 
 static const char *tools_label(int i) {
@@ -348,18 +431,19 @@ static const MenuPage sToolsPage = { "Tools", tools_count, tools_label, tools_va
  * where widescreen puts the race HUD (plat_hud_edges), and edge trimming (the guard band clip, a test toggle for the
  * blue patches in widescreen, issue #147, which a player's build leaves out). As on the main page, the screen_row_*
  * functions number every row. */
-enum { SCREEN_STEREO_FIRST = 3, SCREEN_HUD = 8, SCREEN_GUARD_BAND = 9, SCREEN_ROWS = 10 };
+enum { SCREEN_STEREO_FIRST = 3, SCREEN_HUD = 8, SCREEN_DIM = 9, SCREEN_GUARD_BAND = 10, SCREEN_ROWS = 11 };
 #define SCREEN_STEREO_ROW(i) ((i) >= SCREEN_STEREO_FIRST && (i) < SCREEN_HUD)
 
 static int screen_hidden(int row) {
-    return !PLAT_DEBUG_TOOLS && row == SCREEN_GUARD_BAND;
+    /* DKR_DIM (default on): 0 takes the Dim screens row away (dim_3ds then never touches the backlights) */
+    return (!PLAT_DEBUG_TOOLS && row == SCREEN_GUARD_BAND) || (row == SCREEN_DIM && !plat_switch("DKR_DIM", 1));
 }
 
 static const char *screen_row_label(int i) {
     static const char *const sLabels[SCREEN_ROWS] = { "Widescreen",       "800 pixels",     "Stereo 3D",
                                                       "3D depth",         "3D convergence", "3D HUD depth",
                                                       "Auto convergence", "Comfort target", "HUD",
-                                                      "Edge trimming" };
+                                                      "Dim screens",      "Edge trimming" };
     return sLabels[i];
 }
 
@@ -379,6 +463,8 @@ static void screen_row_value(int i, char *out, int size) {
         }
     } else if (i == SCREEN_HUD) {
         snprintf(out, size, "%s", plat_hud_edges() ? "Screen edges" : "4:3");
+    } else if (i == SCREEN_DIM) {
+        snprintf(out, size, "%s", dim_3ds_value());
     } else if (i == SCREEN_GUARD_BAND) {
         snprintf(out, size, "%s", plat_3ds_guard_band_setting() ? "On" : "Off");
     } else {
@@ -401,6 +487,8 @@ static const char *screen_row_hint(int i) {
         return sStereoHints[i - SCREEN_STEREO_FIRST];
     } else if (i == SCREEN_HUD) {
         return plat_hud_edges() ? "Widescreen HUD out at the sides" : "Widescreen HUD in the 4:3 middle";
+    } else if (i == SCREEN_DIM) {
+        return dim_3ds_hint();
     } else if (i == SCREEN_GUARD_BAND) {
         return "Cuts triangles far off screen";
     }
@@ -414,6 +502,8 @@ static void screen_row_change(int i, int step) {
         plat_3ds_step_stereo_tuning(i - SCREEN_STEREO_FIRST, step);
     } else if (i == SCREEN_HUD) {
         plat_set_hud_edges(!plat_hud_edges());
+    } else if (i == SCREEN_DIM) {
+        dim_3ds_step(step);
     } else if (i == SCREEN_GUARD_BAND) {
         plat_3ds_set_guard_band_setting(!plat_3ds_guard_band_setting());
     } else {
@@ -445,24 +535,21 @@ static const MenuPage sScreenPage = {
     "Screen", screen_count, screen_label, screen_value, screen_change, screen_hint, "Changes show from the next frame"
 };
 
-/* The test run (port_autorun.c): stop the one running, or start one of its kinds; the GS freeze test row (gfx_c3d.c
- * gs_ladder) restarts the game and runs before the title. On an Old 3DS the Shelved switches row (a New 3DS bench) is
- * the 60 fps bench, and the last two rows turn the Old 3DS 60 fps mode and its far-kart models on or off (P55,
- * plat.h plat_o3ds_60_mode; saved, used from the next frame). The last row is the 60 Hz picture (DKR_INTERP60,
- * S8 / P39, gpu_interp.inc), a setting tried in play (left / right), never an env.txt line. The slim track shader row
- * (DKR_TRACK_SLIM with DKR_PROG_SWITCH, the race 19 freeze fix) is one too: off, with the light program switch, or
- * with the command list split before each switch (the freeze diagnosis); each way has its own hang marker. */
-#define TEST_ROWS 17
+/* The test run (port_autorun.c): stop the one running, or start one of its kinds. On an Old 3DS the Shelved switches row
+ * (a New 3DS bench) is the 60 fps bench, and the 60 fps mode row turns the Old 3DS 60 fps mode on or off (P55,
+ * plat.h plat_o3ds_60_mode; saved, used from the next frame). The 60 Hz picture row
+ * (DKR_INTERP60, S8 / P39, gpu_interp.inc) is a setting tried in play (left / right), never an env.txt line. Removed
+ * 2026-12-22 (owner: "a massive list of already tested stuff"): the GS freeze test, the slim track shader row, Send
+ * test 6x, Long send test, Broken heap send test, Memory saver test and HOME banner test, and 2026-12-23 60 fps: far
+ * karts simpler and Blue box finder (cause found: DKR_BACKING_EDGE). Their switches and the code behind them stay. */
+#define TEST_ROWS 14
 #define TEST_SHELVED 7
-#define TEST_GS_LADDER 11
-#define TEST_60_MODE 12
-#define TEST_60_LOD 13
-#define TEST_INTERP60 14
-#define TEST_SLIM 15
-#define TEST_SEND6 16 // Send test 6x (bugreport_3ds.c bugreport_send_test): the last results sent 6 times in a row
-void bugreport_send_test(int count);
-/* On an Old 3DS the bench batches come first (Bench 20, then Bench 1 to 12, 16 to 19 and 21, port_autorun.c enum
- * BenchBatch: the switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a
+#define TEST_60_MODE 11
+#define TEST_INTERP60 12
+#define TEST_PANIC 13 // Crash report check (panic_check.h): libctru made to panic; the next start says PASS or FAIL
+void bugreport_panic_check(void);
+/* On an Old 3DS the bench batches come first (Bench 31, the Confirm bench and 3D: every track, port_autorun.c
+ * enum BenchBatch: the switch bench a few features at a time, owner 2026-11-26), then the rows above: test_row gives a
  * row's number among those, or -1 - the batch's index for a batch. */
 #ifndef PORT_AUTORUN_BATCH_REQUEST
 #define PORT_AUTORUN_BATCH_REQUEST 100 // (port.h: port_autorun_request's 100 + a batch's index)
@@ -471,12 +558,38 @@ static int test_batches(void) {
     return (int) port_autorun_batch_count();
 }
 
+/* Rows with nothing to do on this console (2026-12-22): the Switch bench and Lean switch bench race only rows the batch
+ * buttons have on an Old 3DS; the 60 fps mode and 60 Hz picture rows are Old 3DS settings. */
+static int test_row_hidden(int r) {
+    if (plat_old_3ds()) {
+        return r == 4 || r == 8; /* Switch bench and Lean switch bench: the Old 3DS list is Bench 31's rows again */
+    }
+    return r == TEST_60_MODE || r == TEST_INTERP60;
+}
+
+static int test_rows_shown(void) {
+    int r, n = 0;
+    for (r = 0; r < TEST_ROWS; r++) {
+        n += !test_row_hidden(r);
+    }
+    return n;
+}
+
 static int test_row(int i) {
-    return i < test_batches() ? -1 - i : i - test_batches();
+    int r, k = i - test_batches();
+    if (i < test_batches()) {
+        return -1 - i;
+    }
+    for (r = 0; r < TEST_ROWS; r++) {
+        if (!test_row_hidden(r) && k-- == 0) {
+            return r;
+        }
+    }
+    return 0;
 }
 
 static int test_count(void) {
-    return port_autorun_enabled() ? 1 : test_batches() + TEST_ROWS;
+    return port_autorun_enabled() ? 1 : test_batches() + test_rows_shown();
 }
 
 static const char *test_label_row(int i);
@@ -531,9 +644,9 @@ static const char *test_label_row(int i) {
     static const char *const sStart[TEST_ROWS] = { "Full test",    "Quick test", "Boss fights",        "GPU bench",
                                                    "Switch bench", "Whole game", "Whole game (short)",
                                                    "Shelved switches", "Lean switch bench", "Lean quick test",
-                                                   "Lean full test", "GS freeze test",
-                                                   "60 fps mode (Old 3DS)", "60 fps: far karts simpler",
-                                                   "60 Hz picture", "Slim track shader", "Send test 6x" };
+                                                   "Lean full test",
+                                                   "60 fps mode (Old 3DS)", "60 Hz picture",
+                                                   "Crash report check" };
     if (port_autorun_enabled()) {
         return "Stop the test run";
     }
@@ -549,29 +662,14 @@ static int test_interp60_value(void) {
     return mode == 1 || mode == 2 ? mode : 0;
 }
 
-/* The slim track shader row's value: 0 off, 1 DKR_TRACK_SLIM with the light program switch, 2 with the list split. */
-static int test_slim_value(void) {
-    int mode = plat_switch("DKR_PROG_SWITCH", 0);
-    if (!plat_switch("DKR_TRACK_SLIM", 0)) {
-        return 0;
-    }
-    return mode == 2 ? 2 : 1;
-}
-
 static void test_value_row(int i, char *out, int size) {
     static const char *const sInterp[4] = { "Off", "Smooth", "Ahead", "Smooth + check" };
-    static const char *const sSlim[3] = { "Off", "Light switch", "Split list" };
-    if (i == TEST_SLIM && !port_autorun_enabled()) {
-        snprintf(out, size, "%s", port_text(sSlim[test_slim_value()]));
-        return;
-    }
     if (i == TEST_INTERP60 && !port_autorun_enabled()) {
         snprintf(out, size, "%s", port_text(sInterp[test_interp60_value()]));
         return;
     }
-    if (!port_autorun_enabled() && (i == TEST_60_MODE || i == TEST_60_LOD)) {
-        int on = i == TEST_60_MODE ? plat_o3ds_60_setting() : plat_o3ds_60_lod_setting();
-        snprintf(out, size, "%s", port_text(on ? "On" : "Off"));
+    if (!port_autorun_enabled() && i == TEST_60_MODE) {
+        snprintf(out, size, "%s", port_text(plat_o3ds_60_setting() ? "On" : "Off"));
         return;
     }
     out[0] = '\0';
@@ -583,15 +681,12 @@ static const char *test_hint_row(int i) {
         "All 10 boss races once, ~30 minutes", "3 heavy tracks x 5 GPU settings, ~30 min",
         NULL, "Every part of the game, ~5 hours",
         "Every part, 1 lap each, ~1 hour", NULL,
-        "Switch bench, profiler off as in a player's build",
-        "Quick test, profiler off as in a player's build",
-        "Full test, profiler off as in a player's build",
-        "Restarts the game; ~1 min, may need power-offs",
+        "Switch bench without the profiler",
+        "Quick test without the profiler",
+        "Full test without the profiler",
         "Old 3DS: 60 fps in 2D, AA off; 3D stays 30",
-        "Test: other karts' models swap sooner at 60",
-        "Old 3DS at 30 fps, 3D off: a picture every retrace",
-        "Native track's shader; split = freeze diagnosis",
-        "Sends the last results 6 times, ~10-20 min" };
+        "Old 3DS in 2D at 30: 60 pictures a second",
+        "Closes the game; restart for the result" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
         return "The results so far go out as a report";
@@ -607,7 +702,7 @@ static const char *test_hint_row(int i) {
     }
     if (i == TEST_SHELVED && plat_old_3ds()) {
         long sets = port_autorun_shelved_count() + 1;
-        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("60 fps mode, 3 heavy tracks x %ld sets, ~%ld min"), sets,
+        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("60 fps, 3 heavy tracks x %ld sets, ~%ld min"), sets,
                  (sets * 13 + 1) / 2);
         return sSwitchHint;
     }
@@ -616,7 +711,7 @@ static const char *test_hint_row(int i) {
         if (sets < 2) {
             return "Shelved switches: a New 3DS bench";
         }
-        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("3 heavy tracks x %ld shelved switch sets, ~%ld min"),
+        snprintf(sSwitchHint, sizeof(sSwitchHint), port_text("3 heavy tracks x %ld shelved sets, ~%ld min"),
                  sets, (sets * 13 + 1) / 2);
         return sSwitchHint;
     }
@@ -624,13 +719,6 @@ static const char *test_hint_row(int i) {
 }
 
 static void test_change_row(int i, int step) {
-    if (i == TEST_SLIM && !port_autorun_enabled()) {
-        // Off, Light switch, Split list. The native track draws on the GPU on an Old 3DS by default.
-        int v = (test_slim_value() + (step < 0 ? 2 : 1)) % 3;
-        plat_override_switch("DKR_TRACK_SLIM", v != 0 ? 1 : -1);
-        plat_override_switch("DKR_PROG_SWITCH", v != 0 ? v : -1);
-        return; // A setting: the menu stays open
-    }
     if (i == TEST_INTERP60 && !port_autorun_enabled()) {
         // Off, Smooth, Ahead, Smooth + check (the self-check's counts go to log.txt every 10 s).
         int v = (test_interp60_value() + (step < 0 ? 3 : 1)) % 4;
@@ -639,28 +727,15 @@ static void test_change_row(int i, int step) {
         return; // A setting: the menu stays open
     }
     (void) step;
-    if (!port_autorun_enabled() && (i == TEST_60_MODE || i == TEST_60_LOD)) {
-        // A setting, not a run: the page stays open.
-        if (i == TEST_60_MODE) {
-            plat_set_o3ds_60_setting(!plat_o3ds_60_setting());
-        } else {
-            plat_set_o3ds_60_lod_setting(!plat_o3ds_60_lod_setting());
-        }
-        return;
+    if (!port_autorun_enabled() && i == TEST_60_MODE) {
+        plat_set_o3ds_60_setting(!plat_o3ds_60_setting());
+        return; // A setting, not a run: the page stays open
     }
     if (port_autorun_enabled()) {
         port_autorun_request(0);
-    } else if (i == TEST_SEND6) {
-        // Not a test run: the button thread sends while the game waits at the title (Old 3DS, DKR_NET_HOLD_RUN).
-        bugreport_send_test(6);
-    } else if (i == TEST_GS_LADDER) {
-        // Armed on the SD card, so it also carries on after a power-off; a .cia starts again by itself, a .3dsx goes
-        // back to the Homebrew Launcher to be started again.
-        gfxb_gs_ladder_arm();
-        if (!envIsHomebrew()) {
-            aptSetChainloaderToSelf();
-        }
-        plat_request_quit();
+    } else if (i == TEST_PANIC) {
+        // Not a test run: written down on the SD card, then the renderer overfills the GPU queue at its next frame.
+        bugreport_panic_check();
     } else {
         // port_autorun_request: 1 the full run, 3 the quick test, 4 the boss fights, 2 the GPU benchmark, 5 the switch
         // bench, 6 the whole game run, 7 its short variant, 8 the shelved switches bench, 9-11 the lean switch bench,
@@ -742,8 +817,12 @@ static void draw(void) {
     for (slot = 0; slot < ROWS_PER_PAGE && sFirst + slot < count; slot++) {
         BsMenuRow *row = &menu.rows[slot];
         int i = sFirst + slot;
-        const char *hint = sPage->hint != NULL ? sPage->hint(i) : NULL;
-        snprintf(row->label, sizeof(row->label), "%s", sPage->label(i));
+        const char *hint, *label = sPage->label(i);
+        if (label == NULL) {
+            break; // An empty slot: the rest of this page stays empty (the Picture page's upgrades start a new one)
+        }
+        hint = sPage->hint != NULL ? sPage->hint(i) : NULL;
+        snprintf(row->label, sizeof(row->label), "%s", label);
         sPage->value(i, row->value, sizeof(row->value));
         snprintf(row->hint, sizeof(row->hint), "%s", hint != NULL ? hint : "");
         menu.rowCount++;
@@ -833,7 +912,7 @@ int menu_3ds_tap(int x, int y) {
         return MENU_STAY;
     }
     i = sFirst + slot;
-    if (slot >= ROWS_PER_PAGE || i >= sPage->count()) {
+    if (slot >= ROWS_PER_PAGE || i >= sPage->count() || sPage->label(i) == NULL) {
         return MENU_STAY;
     }
     sPage->value(i, value, sizeof(value));

@@ -12,13 +12,28 @@ typedef struct StrBuf {
     size_t length;
     size_t capacity;
     int failed; /* An allocation failed: later additions do nothing; data is whatever was written before. */
+    int fixed;  /* data is a buffer the caller owns (sb_fixed): it never grows, and sb_free leaves it */
 } StrBuf;
+
+/* Writes into buffer (size bytes) instead of growing in the heap: an addition that does not fit sets failed. */
+static inline void sb_fixed(StrBuf *sb, char *buffer, size_t size) {
+    sb->data = buffer;
+    sb->length = 0;
+    sb->capacity = size;
+    sb->failed = 0;
+    sb->fixed = 1;
+    buffer[0] = '\0';
+}
 
 /* Makes room for extra more characters and the NUL. */
 static inline void sb_reserve(StrBuf *sb, size_t extra) {
     size_t need = sb->length + extra + 1;
     char *data;
     if (sb->failed || need <= sb->capacity) {
+        return;
+    }
+    if (sb->fixed) {
+        sb->failed = 1;
         return;
     }
     if (need < sb->capacity * 2) {
@@ -68,7 +83,9 @@ static inline void sb_addf(StrBuf *sb, const char *fmt, ...) {
 }
 
 static inline void sb_free(StrBuf *sb) {
-    free(sb->data);
+    if (!sb->fixed) {
+        free(sb->data);
+    }
     memset(sb, 0, sizeof(*sb));
 }
 

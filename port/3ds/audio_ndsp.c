@@ -17,6 +17,8 @@
 #include "plat/profile.h"
 #include "plat/settings.h"
 #include "audio/voices.h"
+#include "audio/sound_core.h"
+#include "audio/sound_home.h"
 
 u32 port_audio_output_remaining_bytes(void);
 static u32 queued_bytes(void);
@@ -93,12 +95,115 @@ static void explain_missing_dsp_firmware(void) {
     }
 }
 
+/* DKR_HOME_SAFE (plat_3ds.c): the sound's own steps to the HOME menu or sleep and back, in the step trace. */
+static dspHookCookie sDspTraceCookie, sDspAfterCookie;
+
+/* DKR_HOME_SOUND (audio/sound_home.h): a callback in flight on the ndsp thread, and the holds that keep the next one
+ * off the helper on core 1 (bit 1: the system core's share is going away, plat_3ds.c; bit 2: the DSP goes to sleep). */
+static volatile int sCbInFlight, sCbHold;
+static void sleep_1ms(void) {
+    svcSleepThread(1000000);
+}
+static int home_sound_on(void) {
+    return plat_switch("DKR_HOME_SOUND", 1) != 0;
+}
+
+/* plat.h: sets the hold bit and waits until no callback is in flight (ms waited, -1 if one still was after maxMs). */
+int plat_audio_home_settle(int bit, int maxMs) {
+    __sync_fetch_and_or(&sCbHold, bit);
+    return sound_home_settle(&sCbInFlight, maxMs, sleep_1ms);
+}
+void plat_audio_home_release(int bit) {
+    __sync_fetch_and_and(&sCbHold, ~bit);
+}
+
+/*
+ * DKR_HOME_SOUND, as 0.3 (Lead 2026-12-18): from the start of the way to the HOME menu or sleep until the DSP has woken
+ * again, every callback runs inline on the ndsp thread, with no hand-over to the helper at all (hold bit 4). The bit is
+ * set before the renderer is asked to stop and the share drops; it goes when both the game is back
+ * (plat_3ds_pause_renderer(0)) and the DSP is awake (dsp_after_hook), whichever comes last.
+ */
+static volatile int sCbHelper; // (Defined with the helper below: 0 not started, 1 running, -1 couldn't be created)
+static volatile int sDspAsleep, sAwayBack = 1;
+static void home_inline_end(int traced) {
+    if ((sCbHold & 4) == 0) {
+        return;
+    }
+    plat_audio_home_release(4);
+    if (traced) {
+        plat_3ds_home_trace("sound back on core 1");
+    } else {
+        plat_log("home menu: sound back on core 1 (after the DSP woke)");
+    }
+}
+void plat_audio_home_inline(int on) {
+    if (!home_sound_on() || sCbHelper <= 0) {
+        return; // (No helper: every callback runs inline already)
+    }
+    if (on) {
+        char line[96];
+        int busy = sCbInFlight, ms;
+        sAwayBack = 0;
+        ms = plat_audio_home_settle(4, 100);
+        snprintf(line, sizeof(line), "sound inline for HOME (%s, %d ms)", busy ? "a callback was in flight" : "none in flight",
+                 ms);
+        plat_3ds_home_trace(line);
+    } else {
+        sAwayBack = 1;
+        if (!sDspAsleep) {
+            home_inline_end(1);
+        }
+    }
+}
+
+static void dsp_trace_hook(DSP_HookType hook) {
+    if (hook == DSPHOOK_ONSLEEP && home_sound_on()) {
+        // Runs before ndsp's own hook: ndsp's sleep needs the ndsp thread to keep handing the DSP frames, so no
+        // callback may be waiting for the helper on core 1 then (audio/sound_home.h).
+        char line[128];
+        int busy = sCbInFlight;
+        int ms = plat_audio_home_settle(2, 100);
+        snprintf(line, sizeof(line), "sound callback %s (%s, %d ms); the DSP goes to sleep next (libctru's ndsp)",
+                 ms >= 0 ? "settled" : "STILL WAITING", busy ? "one was in flight" : "none in flight", ms);
+        plat_3ds_home_trace(line);
+        return;
+    }
+    if (hook != DSPHOOK_ONSLEEP) {
+        plat_3ds_home_trace_back(); // The DSP's wake (or cancelled sleep) is the first step of the way back
+    }
+    plat_3ds_home_trace(hook == DSPHOOK_ONSLEEP    ? "screens handed over; the DSP goes to sleep next (libctru's ndsp)"
+                        : hook == DSPHOOK_ONWAKEUP ? "the DSP wakes next (libctru's ndsp)"
+                                                   : "the DSP's sleep cancelled");
+}
+
+/* DKR_HOME_SOUND: hooked before ndspInit, so libctru calls it after ndsp's own hook (newest first). */
+static void dsp_after_hook(DSP_HookType hook) {
+    if (!home_sound_on()) {
+        return;
+    }
+    if (hook == DSPHOOK_ONSLEEP) {
+        sDspAsleep = 1;
+        plat_3ds_home_trace("the DSP is asleep (libctru's ndsp sleep returned); libctru releases the GPU and jumps to "
+                            "the HOME menu next (the next line is the way back)");
+    } else {
+        sDspAsleep = 0;
+        plat_3ds_home_trace_back();
+        plat_audio_home_release(2);
+        if (sAwayBack) {
+            home_inline_end(0); // The game came back first: the helper again now
+        }
+        plat_3ds_home_trace(hook == DSPHOOK_ONWAKEUP ? "the DSP is awake (libctru's ndsp)"
+                                                     : "the DSP's sleep cancelled (libctru's ndsp)");
+    }
+}
+
 void port_audio_output_init(u32 frequency) {
     float mix[12];
     int i;
 
     sFrequency = frequency;
     load_settings();
+    dspHook(&sDspAfterCookie, dsp_after_hook); // DKR_HOME_SOUND: before ndspInit, so it runs after ndsp's hook
     if (ndspInit() != 0) {
         plat_log("ndspInit failed, audio disabled");
         explain_missing_dsp_firmware();
@@ -109,6 +214,8 @@ void port_audio_output_init(u32 frequency) {
         ndspExit();
         return;
     }
+    // DKR_HOME_SAFE: hooked after ndspInit, so libctru calls it before ndsp's own hook (newest first)
+    dspHook(&sDspTraceCookie, dsp_trace_hook);
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
     ndspChnReset(0);
     apply_interp();
@@ -485,7 +592,8 @@ static void voices_frame_run(void *arg) {
  * hand-overs over 3 ms (a DSP frame is 4.9 ms), the DSP's dropped frames (libctru ndspGetDroppedFrames: audio gaps),
  * and core 1's busy time with the callback added (mean and worst frame). The helper is only used while the system
  * core lends us 30% or more (the two-core renderer's share, plat_split_render_cores); otherwise, and on a New 3DS,
- * the callback runs where it always did. 0 (default) = today's.
+ * the callback runs where it always did. 1 is the Old 3DS default since Bench 20 (run 84, 2026-12-01) in the 30 fps
+ * mode; the 60 fps mode keeps 0 (plat_common.c s60Defaults); 0 = the callback on core 0 as before.
  */
 int plat_3ds_syscore_share(void);
 #define NDSP_HELPER_MIN_SHARE 30
@@ -532,10 +640,61 @@ static void ndsp_cb_helper(void *unused) {
     }
 }
 
-/* Whether this DSP frame's callback goes to the helper on core 1 (starting it the first time). */
+/*
+ * P75 U3/U4 (DKR_NDSP_CORE 2, proposals/3ds-old3ds-core-balance-u3-plan.md): the core chosen per DSP frame
+ * (audio/sound_core.h sound_core_choose: core 1 when its backend isn't mid-frame, core 0 when it is idle, else the
+ * frame governor's bias), counted by reason (the per-race line, the results' cb_ columns). DKR_NDSP_CORE_CHECK 1: each
+ * chosen callback's DSP frame must run once on the chosen core (sCbOnCore before and after), and the reasons must add up
+ * to the callbacks chosen; plat_check_report("sound core") once a race. 2 (rule K6): one callback's reason left out
+ * once a race; must report wrong.
+ */
+/*
+ * P91 (DKR_NDSP_CORE_3D, Old 3DS, default -1: as DKR_NDSP_CORE; proposals/3ds-o3ds-next-squeeze-p91.md): the sound
+ * callback's core while frames are 3D. Bench 35 run 112: in Windmill Plains' heavy 3D races core 1 is busy 28-30 ms of
+ * each 34.4 ms frame, all its 80% share gives (the renderer the longer side on 77-85% of frames), with the callback's
+ * 4.3 ms a frame in that, while core 0 idles about 14 ms. 0 puts the callback back on core 0 for those frames only, 2
+ * chooses per callback; 2D frames keep DKR_NDSP_CORE. DKR_NDSP_CORE_3D_CHECK 1: with 0 (or 1) every callback of a 3D
+ * frame must have run on that core (sCbOnCore before and after); plat_check_report("sound core 3D") once a race, wrong
+ * too when no 3D frame's callback was seen. 2 (rule K6): one callback a race is placed as in 2D; must report 1 wrong
+ * (when the two modes differ). The choice and the verdict are audio/sound_core.h's (tools/sound_core_test.c).
+ */
+extern volatile int gGfx3dsStereoFrame;     // gfx_c3d.c: frames are drawn for both eyes
+static int sCb3dWant = -1;                  // This DSP frame's DKR_NDSP_CORE_3D (-1: not a 3D frame, or the switch off)
+static volatile int sCb3dBreakArmed;
+static u32 sCb3dSeen, sCb3dWrong;           // Written by the ndsp thread only
+static void ndsp_cb_3d_count(u32 before0, u32 before1) {
+    u32 on0 = sCbOnCore[0] - before0, on1 = sCbOnCore[1] - before1;
+    if (sCb3dWant != 0 && sCb3dWant != 1) {
+        return;
+    }
+    sCb3dSeen++;
+    if (sound_core_3d_wrong(sCb3dWant, on0, on1,
+                            sCbHelper > 0 && plat_3ds_syscore_share() >= NDSP_HELPER_MIN_SHARE)) {
+        sCb3dWrong++;
+    }
+}
+
+static SoundCoreCounts sCbCounts;           // Written by the ndsp thread only (sound_core_count, no wait inside)
+static unsigned int sCbBusyCount;
+static volatile int sCbBreakArmed;
+static int sCbReason = -1;                  // This DSP frame's reason (-1: not mode 2)
+
+/* Whether this DSP frame's callback goes to the helper on core 1 (starting it the first time); with DKR_NDSP_CORE 2 the
+ * reason is left in sCbReason. */
 static int ndsp_cb_on_core1(void) {
-    if (!plat_old_3ds() || plat_switch("DKR_NDSP_CORE", 0) != 1 || sCbHelper < 0 ||
-        plat_3ds_syscore_share() < NDSP_HELPER_MIN_SHARE) {
+    int mode = plat_old_3ds() ? plat_switch("DKR_NDSP_CORE", 1) : 0;
+    int mode3d = plat_old_3ds() ? plat_switch("DKR_NDSP_CORE_3D", -1) : -1;
+    sCbReason = -1;
+    {
+        int armed = sCb3dBreakArmed;
+        mode = sound_core_3d_mode(mode, mode3d, gGfx3dsStereoFrame, &sCb3dWant, &armed);
+        sCb3dBreakArmed = armed;
+    }
+    if (mode != 1 && mode != 2) {
+        return 0;
+    }
+    if (sCbHelper < 0 || plat_3ds_syscore_share() < NDSP_HELPER_MIN_SHARE) {
+        sCbReason = mode == 2 ? SOUND_HELPER_OFF : -1;
         return 0;
     }
     if (sCbHelper == 0) {
@@ -543,20 +702,50 @@ static int ndsp_cb_on_core1(void) {
         LightSemaphore_Init(&sCbDone, 0, 1);
         // 0x18: the ndsp thread's own priority, above everything else of ours on that core.
         sCbHelper = threadCreate(ndsp_cb_helper, NULL, 16 * 1024, 0x18, 1, true) != NULL ? 1 : -1;
-        plat_log("sound callback on the system core (DKR_NDSP_CORE 1): helper %s",
+        plat_log("sound callback on the system core (DKR_NDSP_CORE %d): helper %s", mode,
                  sCbHelper > 0 ? "started (priority 0x18, core 1)" : "NOT started: the callback stays on core 0");
     }
-    return sCbHelper > 0;
+    if (sCbHelper <= 0) {
+        sCbReason = mode == 2 ? SOUND_HELPER_OFF : -1;
+        return 0;
+    }
+    if (mode == 2) {
+        sCbReason = sound_core_choose(gGfxSplitBackendWorking, plat_core0_idle(), gPlatSoundBias8, &sCbBusyCount);
+        return sound_core_is_core1(sCbReason);
+    }
+    return 1;
 }
 
 /* The DSP frame callback, on libctru's ndsp thread (priority 0x18, the application's core: the game's). */
 static void voices_frame(void *arg) {
     static u16 sSeenFrameId = 0xFFFF;
     unsigned long long start, ns;
-    if (ndspFrameId == sSeenFrameId || !ndsp_cb_on_core1()) {
+    u32 before0 = sCbOnCore[0], before1 = sCbOnCore[1];
+    int home = home_sound_on(), mayHand = 1;
+    if (ndspFrameId == sSeenFrameId) {
         // (Not a new DSP frame: voices_frame_run skips it, cheaply, here as before.)
+        voices_frame_timed(arg);
+        return;
+    }
+    if (home) {
+        mayHand = sound_home_enter(&sCbInFlight, &sCbHold); // DKR_HOME_SOUND: marked before the share is read
+    }
+    if (!mayHand || !ndsp_cb_on_core1()) {
+        if (!mayHand) {
+            sCbReason = -1; // Held: on this core, not counted as a choice
+            sCb3dWant = -1;
+        }
         sSeenFrameId = ndspFrameId;
         voices_frame_timed(arg);
+        ndsp_cb_3d_count(before0, before1);
+        if (sCbReason >= 0) { // P75 U3: counted after the frame ran (on this thread, no wait between: read whole)
+            int armed = sCbBreakArmed;
+            sound_core_count(&sCbCounts, sCbReason, before0, before1, sCbOnCore[0], sCbOnCore[1], &armed);
+            sCbBreakArmed = armed;
+        }
+        if (home) {
+            sound_home_leave(&sCbInFlight);
+        }
         return;
     }
     sSeenFrameId = ndspFrameId;
@@ -573,6 +762,47 @@ static void voices_frame(void *arg) {
     if (ns > NDSP_HANDOFF_LATE_NS) {
         sCbHandoffsLate++;
     }
+    ndsp_cb_3d_count(before0, before1);
+    if (sCbReason >= 0) { // P75 U3 (as above; the helper's frame is done)
+        int armed = sCbBreakArmed;
+        sound_core_count(&sCbCounts, sCbReason, before0, before1, sCbOnCore[0], sCbOnCore[1], &armed);
+        sCbBreakArmed = armed;
+    }
+    if (home) {
+        sound_home_leave(&sCbInFlight);
+    }
+}
+
+/* P75 U3: the reasons' counts since the per-race window's start (plat.h). */
+static SoundCoreCounts sCbCountsAt;
+void plat_audio_callback_reasons(unsigned int out[5]) {
+    int i;
+    for (i = 0; i < SOUND_REASONS && i < 5; i++) {
+        out[i] = sCbCounts.reasons[i] - sCbCountsAt.reasons[i];
+    }
+}
+
+/*
+ * The sound core checks' verdicts for the race's "chk" cells (plat.h; port_autorun.c record_result calls it just before
+ * it takes the race's checks). Until build 15 plat_audio_callback_line made these reports, and the bench writes that
+ * line after it has taken the checks: Bench 37 run 119's sound core 3D rows read "chk 1 / 0" while the line itself said
+ * "12798 compared, 0 on the wrong core" and, broken on purpose, "1 on the wrong core, WRONG". Once a race: a second
+ * call before the next window (reset 1) reports nothing.
+ */
+static u32 s3dSeenAt, s3dWrongAt;
+static int sCbChecksReported;
+void plat_audio_checks_report(void) {
+    if (!plat_old_3ds() || sCbChecksReported) {
+        return;
+    }
+    sCbChecksReported = 1;
+    if (plat_switch("DKR_NDSP_CORE", 1) == 2 && plat_switch("DKR_NDSP_CORE_CHECK", 0) && sCbOnCore[0] + sCbOnCore[1]) {
+        plat_check_report("sound core", sound_core_wrong(&sCbCounts, &sCbCountsAt));
+    }
+    if (plat_switch("DKR_NDSP_CORE_3D", -1) >= 0 && plat_switch("DKR_NDSP_CORE_3D_CHECK", 0)) {
+        // (No 3D frame's callback seen: nothing was checked, which must not read as a pass.)
+        plat_check_report("sound core 3D", sCb3dSeen == s3dSeenAt || sCb3dWrong != s3dWrongAt);
+    }
 }
 
 /* The per-race line (port_profile.c prof_core_breakdown; reset 1 starts the window): "" when no callback ran. */
@@ -583,6 +813,12 @@ int plat_audio_callback_line(int reset, char *out, int size) {
     u32 core0 = sCbOnCore[0] - sCore0At, core1 = sCbOnCore[1] - sCore1At, handoffs = sCbHandoffs - sHandoffsAt;
     int n = 0;
     if (reset) {
+        sCbCountsAt = sCbCounts; // P75 U3 (the game's core: the ndsp thread, above it there, never stops mid-count)
+        sCbBreakArmed = plat_switch("DKR_NDSP_CORE_CHECK", 0) >= 2;
+        sCb3dBreakArmed = plat_switch("DKR_NDSP_CORE_3D_CHECK", 0) >= 2;
+        s3dSeenAt = sCb3dSeen;
+        s3dWrongAt = sCb3dWrong;
+        sCbChecksReported = 0;
         sCore0At = sCbOnCore[0];
         sCore1At = sCbOnCore[1];
         sHandoffsAt = sCbHandoffs;
@@ -601,10 +837,36 @@ int plat_audio_callback_line(int reset, char *out, int size) {
     n = snprintf(out, size,
                  "sound callback (DKR_NDSP_CORE %d): %lu on core 0, %lu on core 1; hand-overs %lu, mean %.2f worst %.2f "
                  "ms, over 3 ms %lu; DSP dropped frames %lu",
-                 plat_switch("DKR_NDSP_CORE", 0), (unsigned long) core0, (unsigned long) core1,
+                 plat_switch("DKR_NDSP_CORE", 1), (unsigned long) core0, (unsigned long) core1,
                  (unsigned long) handoffs, handoffs ? (sCbHandoffNs - sHandoffNsAt) / 1e6 / handoffs : 0.0,
                  sCbHandoffWorstNs / 1e6, (unsigned long) (sCbHandoffsLate - sLateAt),
                  (unsigned long) (dropped - sDroppedAt));
+    if (n < size && plat_old_3ds() && plat_switch("DKR_NDSP_CORE", 1) == 2) {
+        // P75 U3: the reasons (also in the governor's line), and the check
+        unsigned int cb[5];
+        int check = plat_switch("DKR_NDSP_CORE_CHECK", 0);
+        plat_audio_callback_reasons(cb);
+        n += snprintf(out + n, size - n, "; chosen: core 1 idle %u, core 0 idle %u, both busy to core 1 %u, to core 0 %u, "
+                      "helper off %u", cb[0], cb[1], cb[2], cb[3], cb[4]);
+        if (check && n < size) {
+            int wrong = sound_core_wrong(&sCbCounts, &sCbCountsAt); // (reported by plat_audio_checks_report)
+            n += snprintf(out + n, size - n, "; sound core check%s: %u chosen, %u misplaced, %s",
+                          check >= 2 ? " (broken on purpose)" : "", sCbCounts.chosen - sCbCountsAt.chosen,
+                          sCbCounts.misplaced - sCbCountsAt.misplaced, wrong ? "WRONG" : "ok");
+        }
+    }
+    if (n < size && plat_old_3ds() && plat_switch("DKR_NDSP_CORE_3D", -1) >= 0) {
+        int check = plat_switch("DKR_NDSP_CORE_3D_CHECK", 0);
+        u32 seen = sCb3dSeen - s3dSeenAt, wrong = sCb3dWrong - s3dWrongAt;
+        n += snprintf(out + n, size - n, "; in 3D frames (DKR_NDSP_CORE_3D %d): %lu callbacks",
+                      plat_switch("DKR_NDSP_CORE_3D", -1), (unsigned long) seen);
+        if (check && n < size) {
+            // (plat_audio_checks_report makes the report, with no callback seen as wrong too)
+            n += snprintf(out + n, size - n, "; sound core 3D check%s: %lu compared, %lu on the wrong core, %s",
+                          check >= 2 ? " (broken on purpose)" : "", (unsigned long) seen, (unsigned long) wrong,
+                          wrong || seen == 0 ? "WRONG" : "ok");
+        }
+    }
     return n < size ? n : size - 1;
 }
 

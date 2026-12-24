@@ -13,6 +13,7 @@
  * Record with DKR_SPLIT_RENDER=0 (port/tools/backend_replay.py does): the two-core renderer would make the walk's own
  * calls (gfxb_mesh_create) and the backend thread's interleave differently from run to run.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,9 @@
 #include "c3d_replay/record_format.h"
 
 static FILE *sOut;
+static unsigned char *sPending; // What was recorded since the last frame's end: written in one go there (put, commit)
+static size_t sPendingBytes, sPendingSize;
+static pthread_mutex_t sCommitLock = PTHREAD_MUTEX_INITIALIZER;
 static int sState = -1; // -1 not decided yet, 0 off, 1 on
 static int sEvery = 1;
 static unsigned int sFrame, sNextId = 1;
@@ -87,6 +91,26 @@ static void map_remove(const void *p) {
     }
 }
 
+/*
+ * The main thread leaves main() while the game's threads still run, so the file could end in the middle of a record
+ * (CI runs 50092165973 and 51609836990: "ends in the middle of a record"). So it only grows by whole frames, and at
+ * exit the lock is taken for good: a frame being written is finished, and no other is begun.
+ */
+static void stop_at_exit(void) {
+    pthread_mutex_lock(&sCommitLock);
+}
+
+static void commit(void) {
+    pthread_mutex_lock(&sCommitLock);
+    if (sPendingBytes > 0 && fwrite(sPending, 1, sPendingBytes, sOut) != sPendingBytes) {
+        plat_log("backend record: write failed");
+        abort();
+    }
+    fflush(sOut);
+    sPendingBytes = 0;
+    pthread_mutex_unlock(&sCommitLock);
+}
+
 static int on(void) {
     if (sState < 0) {
         const char *path = plat_getenv("DKR_BACKEND_RECORD");
@@ -111,6 +135,8 @@ static int on(void) {
             h.sizeofMeshPart = sizeof(GfxMeshPart);
             h.sizeofPointer = sizeof(void *);
             fwrite(&h, sizeof(h), 1, sOut);
+            fflush(sOut);
+            atexit(stop_at_exit);
             plat_log("backend record: writing %s (every %d frames)", path, sEvery);
             sState = 1;
         }
@@ -119,9 +145,17 @@ static int on(void) {
 }
 
 static void put(const void *p, size_t n) {
-    if (n > 0 && fwrite(p, 1, n, sOut) != n) {
-        plat_log("backend record: write failed");
-        abort();
+    if (sPendingBytes + n > sPendingSize) {
+        sPendingSize = (sPendingBytes + n) * 2 + 65536;
+        sPending = realloc(sPending, sPendingSize);
+        if (sPending == NULL) {
+            plat_log("backend record: no memory for a frame");
+            abort();
+        }
+    }
+    if (n > 0) {
+        memcpy(sPending + sPendingBytes, p, n);
+        sPendingBytes += n;
     }
 }
 
@@ -190,7 +224,7 @@ void __wrap_gfxb_end_frame(void) {
         sFrame++;
         sInFrame = 0;
         sKeepFrame = 1;
-        fflush(sOut);
+        commit();
     }
 }
 
@@ -275,6 +309,57 @@ void __wrap_gfxb_draw_meshes(const GfxDrawState *state, const GfxModelParams *pa
     __real_gfxb_draw_meshes(state, params, parts, numParts);
 }
 
+/* P84 s7 #2: a kit kart's draws in one call (DKR_KART_CHUNK), queued by the walk: the head, then its draws with their
+ * meshes as ids. */
+void __real_gfxb_draw_kart_call(void *payload);
+void __wrap_gfxb_draw_kart_call(void *payload) {
+    if (draws_kept()) {
+        const GfxKartHead *head = payload;
+        const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+        int i;
+        put_op(REC_KART);
+        put(head, sizeof(*head));
+        for (i = 0; i < head->numDraws; i++) {
+            GfxKartDraw k = d[i];
+            put_state(&k.state);
+            put(&k.params, sizeof(k.params));
+            k.part.mesh = (void *) (unsigned long) map_get(d[i].part.mesh);
+            put(&k.part, sizeof(k.part));
+        }
+    }
+    __real_gfxb_draw_kart_call(payload);
+}
+
+/* P85 (DKR_RECORD_TO_VRAM=1, the backend replay's "vram" check): a level load's VRAM copies, at the load's texture
+ * passes (early) and its end, in order with the uploads. Not recorded otherwise, so the other checks' records stay as
+ * they were. */
+static int record_to_vram(void) {
+    static int sOn = -1;
+    if (sOn < 0) {
+        const char *v = getenv("DKR_RECORD_TO_VRAM");
+        sOn = v != NULL && atoi(v) != 0;
+    }
+    return sOn && on();
+}
+
+void __real_gfxb_textures_to_vram_now(void);
+void __wrap_gfxb_textures_to_vram_now(void) {
+    if (record_to_vram()) {
+        put_op(REC_TO_VRAM);
+        put_s32(0);
+    }
+    __real_gfxb_textures_to_vram_now();
+}
+
+void __real_gfxb_textures_to_vram_early(void);
+void __wrap_gfxb_textures_to_vram_early(void) {
+    if (record_to_vram()) {
+        put_op(REC_TO_VRAM);
+        put_s32(1);
+    }
+    __real_gfxb_textures_to_vram_early();
+}
+
 void *__real_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,
                               int numIndices);
 void *__wrap_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,
@@ -289,6 +374,30 @@ void *__wrap_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const u
         put(indices, 2 * (size_t) numIndices);
     }
     return mesh;
+}
+
+/* P77 kart kit: a mesh rewritten in place is recorded as the old one freed and a new one made with what it holds now
+ * (the draws after it name the new one), so the replay needs nothing new. */
+void gfx_soft_mesh_data(void *mesh, const GfxModelVertex **verts, int *numVerts, const unsigned short **indices,
+                        int *numIndices);
+void __real_gfxb_mesh_written(void *mesh, int first, int count);
+void __wrap_gfxb_mesh_written(void *mesh, int first, int count) {
+    __real_gfxb_mesh_written(mesh, first, count);
+    if (on() && mesh != NULL && map_get(mesh) != 0) {
+        const GfxModelVertex *verts;
+        const unsigned short *indices;
+        int numVerts, numIndices;
+        gfx_soft_mesh_data(mesh, &verts, &numVerts, &indices, &numIndices);
+        put_op(REC_MESH_FREE);
+        put_s32((int) map_get(mesh));
+        map_remove(mesh);
+        put_op(REC_MESH_CREATE);
+        put_s32((int) map_new(mesh));
+        put_s32(numVerts);
+        put(verts, sizeof(GfxModelVertex) * (size_t) numVerts);
+        put_s32(numIndices);
+        put(indices, 2 * (size_t) numIndices);
+    }
 }
 
 void __real_gfxb_mesh_free(void *mesh);
@@ -307,8 +416,16 @@ void __wrap_gfxb_texture_upload(GfxTexture *tex) {
         unsigned int id = map_get(tex);
         put_op(REC_TEXTURE_UPLOAD);
         put_s32((int) (id != 0 ? id : map_new(tex)));
-        put_texture(tex);
-        put(tex->pixels, 4 * (size_t) tex->width * tex->height);
+        {
+            // (G8: a texture pack's picture is recorded as the texture, at its own size.)
+            GfxTexture image = *tex;
+            unsigned int w, h;
+            image.pixels = gfx_tex_image(tex, &w, &h);
+            image.width = w;
+            image.height = h;
+            put_texture(&image);
+            put(image.pixels, 4 * (size_t) w * h);
+        }
     }
     __real_gfxb_texture_upload(tex);
 }
@@ -336,6 +453,28 @@ void __wrap_gfxb_texture_share(GfxTexture *dst, const GfxTexture *src) {
         put_s32((int) map_get(src));
     }
     __real_gfxb_texture_share(dst, src);
+}
+
+void __real_gfxb_gx_big_call(void *payload);
+void __wrap_gfxb_gx_big_call(void *payload) {
+    if (draws_kept()) {
+        put_op(REC_GX_BIG);
+        put(payload, sizeof(int));
+    }
+    __real_gfxb_gx_big_call(payload);
+}
+
+void __real_gfxb_draw_water2_call(void *payload);
+void __wrap_gfxb_draw_water2_call(void *payload) {
+    if (draws_kept()) {
+        const GfxWater2Draw *d = (const GfxWater2Draw *) payload;
+        put_op(REC_WATER2);
+        put_state(&d->state);
+        put((const char *) d + sizeof(GfxDrawState), sizeof(GfxWater2Draw) - sizeof(GfxDrawState));
+        put(d + 1, sizeof(GfxWater2Vertex) * (size_t) d->numVerts);
+        put((const GfxWater2Vertex *) (d + 1) + d->numVerts, 6 * (size_t) d->numTriangles);
+    }
+    __real_gfxb_draw_water2_call(payload);
 }
 
 void __real_gfxb_gpu_kind(int kind);

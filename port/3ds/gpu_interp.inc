@@ -20,7 +20,9 @@
 
 #include "gfx/gfx_interp_math.h"
 
-#define INTERP_LIST_WORDS 64 // Per slot: the two short lists (target, formats, ipk: ~25 words each)
+// Per slot: the two short lists (target, formats, ipk: ~32 words each with FINALIZE). 64 left no spare word, and
+// GPUCMD_Add drops overflow silently (a lost FINALIZE runs the GPU off the list), so 128 as EYE_CMD_WORDS (review D).
+#define INTERP_LIST_WORDS 128
 
 static shaderProgram_s sProgramI;
 static int sProgramIUsable;

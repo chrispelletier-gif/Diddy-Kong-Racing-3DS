@@ -1,0 +1,42 @@
+; Vertex shader for shader water (DKR_GX_WATER2, New 3DS Picture page "Shader water"; gx_fx.inc gx_water2_pass,
+; gfx_c3d.c draw_water2). The water's triangles a second time, lit by the GPU's fragment lighting: a normal map that
+; scrolls across the water bends each pixel's normal, the sun's highlight (D0 table) gives the glints and the Fresnel
+; table (FR, on N.V) the sky's sheen. The CPU works out everything per corner (gx_fx.inc), so the shader passes it on:
+;   v0 = the position in clip space, already as the 3DS screen has it (to_screen_scaled, as shader.v.pica's input)
+;   v1 = (u0, v0, u1, v1): the normal map's and the glint mask's texture coordinates
+;   v2 = (view x, y, z, a): the world vector from the corner to the camera, and the pass's strength (fog fades it)
+; The lighting is done in world space: the normal map's tangent space turns onto the water's (x across, y along, up)
+; by a fixed quaternion (a quarter turn about x, backwards), and the light's direction is given in world space too.
+; Stereo 3D: the position moves across (clip y) by eye.x * w + eye.y, as in shader.v.pica (same uniform, same
+; register: picasso gives uniforms of the same name the same register in every program of the blob).
+; Rules for a shader that a real 3DS runs (transform.v.pica): every output register written whole, once, no branches.
+
+.entry water_main
+
+; Uniforms
+.fvec eye
+
+; Constants
+.constf wq(-0.70710678, 0.0, 0.0, 0.70710678)
+
+; Outputs
+.out outpos position
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outclr color
+.out outq normalquat
+.out outview view
+
+.proc water_main
+	mov r0, v0
+	mul r1, eye.xxxx, v0.wwww
+	add r1, eye.yyyy, r1
+	add r0.y, r0.y, r1.x
+	mov outpos, r0
+	mov outtc0, v1
+	mov outtc1, v1.zwzw
+	mov outclr, v2.wwww
+	mov outq, wq
+	mov outview, v2
+	end
+.end

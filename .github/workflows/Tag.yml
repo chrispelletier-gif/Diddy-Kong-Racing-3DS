@@ -1,7 +1,8 @@
 name: Tag a 3DS release
 
 # Makes a version tag from the GitHub website (Actions > Tag a 3DS release > Run workflow), for when there is no
-# computer with git to hand. It tags the chosen commit (master by default) and then starts the 3DS port workflow on
+# computer with git to hand. It tags the chosen commit (by default the pinned build in master's .github/newest-pin,
+# the one players tested on Updates newest; master's own HEAD only holds the pin file) and then starts the 3DS port workflow on
 # that tag, which builds it and makes the draft GitHub Release (job release-3ds in Port.yml). A tag pushed with the
 # workflow's own token does not start other workflows by itself, hence the explicit start.
 
@@ -12,7 +13,7 @@ on:
         description: Version tag, vX.Y.Z or vX.Y.Z-label (for example v0.1.0-alpha)
         required: true
       commit:
-        description: Commit to tag (empty for the newest master)
+        description: Commit to tag (empty for the pinned newest build in .github/newest-pin)
         required: false
         default: ""
 
@@ -45,7 +46,17 @@ jobs:
             echo "::error::$TAG already exists; pick a new version."
             exit 1
           fi
-          sha=$(git rev-parse --verify "${COMMIT:-HEAD}^{commit}")
+          if [ -z "$COMMIT" ]; then
+            # Master is far behind the tested builds; the pin names the build on Updates newest.
+            COMMIT=$(sed -n 's/^commit=\([0-9a-f]\{7,40\}\)$/\1/p' .github/newest-pin 2>/dev/null | head -n 1)
+            if [ -z "$COMMIT" ]; then
+              echo "::error::No commit given and .github/newest-pin names none; give the commit to tag."
+              exit 1
+            fi
+            echo "No commit given: tagging the pinned newest build $COMMIT." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          git fetch -q origin "$COMMIT" 2>/dev/null || true
+          sha=$(git rev-parse --verify "${COMMIT}^{commit}")
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "Diddy Kong Racing 3DS ${TAG#v}" "$sha"

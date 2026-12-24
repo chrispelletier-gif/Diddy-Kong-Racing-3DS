@@ -49,10 +49,11 @@ PORT_GAME_SRC := $(wildcard src/*.c src/os/*.c src/game/*.c src/gfx/*.c src/audi
 # Port sources that use the platform's own headers.
 PORT_SYS_SRC := src/plat/plat_common.c src/plat/input_script.c $(wildcard src/gfx/sys/*.c src/audio/sys/*.c)
 PORT_SYS_SRC += src/plat/settings.c src/plat/controls.c src/plat/bottom_screen.c src/plat/options.c \
-                src/plat/save_backups.c src/plat/recorder.c src/plat/pgo.c
+                src/plat/save_backups.c src/plat/recorder.c src/plat/pgo.c src/plat/texpack.c \
+                src/plat/gx_settings.c
 
 ifeq ($(TARGET),3ds)
-  PORT_SYS_SRC += src/plat/plat_3ds.c src/plat/bugreport.c $(wildcard 3ds/*.c)
+  PORT_SYS_SRC += src/plat/plat_3ds.c src/plat/bugreport.c src/plat/net_arena.c $(wildcard 3ds/*.c)
 else
   PORT_SYS_SRC += src/plat/plat_posix.c $(wildcard host/*.c)
 endif
@@ -62,7 +63,7 @@ endif
 ifeq ($(RELEASE),1)
   PORT_GAME_SRC := $(filter-out src/game/port_autorun.c src/game/port_profile.c src/game/port_recorder.c,$(PORT_GAME_SRC)) \
                    src/release/debug_stubs.c
-  PORT_SYS_SRC  := $(filter-out src/plat/bugreport.c src/plat/recorder.c 3ds/net_3ds.c 3ds/gfx_ref.c,$(PORT_SYS_SRC))
+  PORT_SYS_SRC  := $(filter-out src/plat/bugreport.c src/plat/net_arena.c src/plat/recorder.c 3ds/net_3ds.c 3ds/alloc_3ds.c 3ds/gfx_ref.c,$(PORT_SYS_SRC))
 endif
 
 #### Flags ####
@@ -175,6 +176,8 @@ ifeq ($(TARGET),3ds)
   # P57 E step 2 (DKR_FE_QUEUE_HELPER, gfx_c3d.c DKR_FE_QUEUE_WRAPS): the GPU queue's wait, stop and clear first wait
   # for a queue start handed to the game core's helper.
   LDFLAGS   += -Wl,--wrap=gxCmdQueueWait -Wl,--wrap=gxCmdQueueStop -Wl,--wrap=gxCmdQueueClear
+  # DKR_PANIC_REPORT (review A1, bugreport_3ds.c): libctru's panics written up in user mode before svcBreak.
+  LDFLAGS   += -Wl,--wrap=svcBreak
   # One link-time partition, so that the renderer's per-draw functions (plat.h PLAT_HOT) come out in one .text.hot
   # section: with several, each partition's .text.hot lands among the others' cold code (roadmap O9).
   LDFLAGS   += $(if $(filter 1,$(LTO)),-flto-partition=one)
@@ -191,7 +194,8 @@ else
   # backend: the calls it writes down are wrapped here.
   RECORD_WRAPS := init start_frame end_frame clear_color clear_depth draw_triangles draw_indexed draw_model \
                   draw_meshes mesh_create mesh_free texture_upload texture_free texture_share gpu_kind gpu_kind_call \
-                  gpu_kinds_frame gpu_transform
+                  gpu_kinds_frame gpu_transform mesh_written draw_kart_call textures_to_vram_now textures_to_vram_early \
+                  draw_water2_call gx_big_call
   LDFLAGS   += $(foreach f,$(RECORD_WRAPS),-Wl,--wrap=gfxb_$(f))
   LIBS      := -lm -lpthread
   EXE       := $(BUILD_DIR)/dkr
@@ -207,6 +211,15 @@ ifneq ($(TARGET),3ds)
   # The off-screen object count (port/src/game/obj_view_count.c, DKR_OBJ_VIEW_COUNT, P71): host only.
   GAME_DEFINES += -DPORT_OBJ_VIEW_COUNT=1
   SYS_CFLAGS += -DPORT_OBJ_VIEW_COUNT=1
+  # The track tiles count (port/host/track_tiles.c, DKR_TRACK_TILES_COUNT, Whale Bay cost finder step C): host only.
+  GAME_DEFINES += -DPORT_TRACK_TILES_COUNT=1
+  SYS_CFLAGS += -DPORT_TRACK_TILES_COUNT=1
+  # The kart kit's host count (port/src/game/kart_kit_count.c, DKR_KART_KIT_COUNT, P77 step 0): host only.
+  GAME_DEFINES += -DPORT_KART_KIT_COUNT=1
+  SYS_CFLAGS += -DPORT_KART_KIT_COUNT=1
+  # P80 X0 batch-break and sprite tile counts (port/src/gfx/gfx_break_count.inc, DKR_BREAK_COUNT): host only.
+  GAME_DEFINES += -DPORT_BREAK_COUNT=1
+  SYS_CFLAGS += -DPORT_BREAK_COUNT=1
 endif
 
 GAME_CFLAGS := $(ARCH) $(GAME_ARCH_FLAGS) $(OPT_FLAGS) $(PGO_FLAGS) $(COMMON_FLAGS) -std=gnu99 $(GAME_SYSINC) $(GAME_INCLUDES) $(GAME_DEFINES) \

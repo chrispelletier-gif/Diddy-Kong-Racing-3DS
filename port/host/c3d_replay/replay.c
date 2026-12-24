@@ -31,8 +31,11 @@
 #include <sys/mman.h>
 
 #include "gfx/gfx_backend.h"
+#include "plat/plat.h" // plat_log (stubs_plat.c): an implicit declaration is an error in GCC 14
 #include "record_format.h"
 #include "replay.h"
+
+extern unsigned int linearSpaceFree(void), vramSpaceFree(void); // stubs_ctru.c
 
 /*
  * DKR_WALK_VERTS (P54 step 2, PR #563): with REPLAY_WALK=1 each frame's draws go through the walk's side as on the
@@ -47,7 +50,48 @@ extern void gfxb_walk_stats(unsigned int *drawn, unsigned int *checked, unsigned
 /* DKR_RAW_REGS (P55 S3): the raw path's counts, with DKR_RAW_REGS_CHECK's. Weak: older backends have none. */
 extern void gfxb_raw_stats(unsigned int *draws, unsigned int *hits, unsigned int *checked, unsigned int *differ)
     __attribute__((weak));
+/* P84 A (DKR_RAW_GROUPS): draws written by groups, group words, and DKR_RAW_GROUPS_CHECK's counts. Weak, as above. */
+extern void gfxb_raw_group_stats(unsigned int *deltas, unsigned int *words, unsigned int *checked, unsigned int *wrong)
+    __attribute__((weak));
+/* P84 s7 #2 (DKR_KART_CHUNK): hits, kept, live, declined, checked, wrong, words copied. Weak, as above. */
+extern void gfxb_kart_chunk_stats(unsigned int out[7]) __attribute__((weak));
+extern int gfxb_frame_cuts_line(int reader, char *out, int size) __attribute__((weak)); // (+ kart chunks)
+extern void gfxb_kart_chunk_log(void) __attribute__((weak));
+/* P85 (DKR_LOAD_VRAM_BATCH / _EARLY / _CHECK): a load's VRAM copies, and the run's totals: textures copied, GPU jobs,
+ * started early, compared by the check, differing. Weak, as above (gfxb_textures_to_vram_now is older: round 3). */
+extern void gfxb_textures_to_vram_early(void) __attribute__((weak));
+extern void gfxb_load_vram_stats(unsigned int out[5]) __attribute__((weak));
+extern unsigned int gfxb_load_stage_peak(void) __attribute__((weak));
+extern unsigned int gfxb_load_stages_held(void) __attribute__((weak));
 static int sWalk; // REPLAY_WALK=1 and the backend has the walk's side
+
+/*
+ * REPLAY_GS_PROBE=N (GPU freeze ladder 2; port/tools/pica_switch_lint.py's "role" rule and backend_replay.py's switch
+ * check): the records hold no sprite points (the host backend takes none, so the frontend expands them into indexed
+ * draws), so every Nth textured indexed draw is followed by a batch of four points made from its first vertex, drawn
+ * with its state by gfxb_draw_sprites. With DKR_SPRITE_GS=2 and no GPU vertex maths the geometry shader draws them,
+ * between two ordinary draws as in a race, so the words show how the backend turns the geometry stage on and off
+ * around a draw. Not a picture of anything: only the words count.
+ */
+static int sGsProbe, sGsProbeCount;
+static void gs_probe(const GfxDrawState *state, const GfxVertex *v) {
+    GfxSpritePoint pts[4];
+    int i;
+    memset(pts, 0, sizeof(pts));
+    for (i = 0; i < 4; i++) {
+        pts[i].p[0] = v->x + 8.0f * (float) i;
+        pts[i].p[1] = v->y;
+        pts[i].p[2] = v->z;
+        pts[i].p[3] = v->w;
+        pts[i].e1[0] = 4.0f;
+        pts[i].e2[1] = 4.0f;
+        pts[i].uv[2] = 1.0f;
+        pts[i].uv[5] = 1.0f;
+        memset(pts[i].rgba, 255, 4);
+        memset(pts[i].alpha, 255, 3);
+    }
+    gfxb_draw_sprites(state, pts, 4);
+}
 
 /******** GPU register model ********/
 
@@ -106,8 +150,82 @@ static uint32_t sShadowRegs[NUM_REGS]; // Each key's value at the last draw writ
 static uint32_t *sShadowPort[NUM_PORTS];
 
 static FILE *sWordsOut, *sStateOut;
+/* P84 s7 #2 (REC_KART): a backend from before it has no kart call: its draws are then made one by one. */
+#ifndef GFX_KART_MAX_DRAWS
+#define GFX_KART_MAX_DRAWS 64
+typedef struct GfxKartDraw {
+    GfxDrawState state;
+    GfxModelParams params;
+    GfxMeshPart part;
+} GfxKartDraw;
+typedef struct GfxKartHead {
+    int numDraws, hasMtx2;
+    float mtx2[4][4];
+} GfxKartHead;
+#endif
+extern void gfxb_draw_kart(const GfxKartHead *head) __attribute__((weak));
+extern void gfxb_model_mtx2(const float m[4][4]) __attribute__((weak));
+#ifdef GFX_HAS_WATER2
+extern void gfxb_draw_water2_call(void *payload) __attribute__((weak));
+#endif
+#ifdef GFX_BIG_SUN
+extern void gfxb_gx_big_call(void *payload) __attribute__((weak));
+#endif
+static void replay_kart(const GfxKartHead *head) {
+    const GfxKartDraw *d = (const GfxKartDraw *) (head + 1);
+    int i;
+    if (gfxb_draw_kart != NULL) {
+        gfxb_draw_kart(head);
+        return;
+    }
+    if (head->hasMtx2 && gfxb_model_mtx2 != NULL) {
+        gfxb_model_mtx2(head->mtx2);
+    }
+    for (i = 0; i < head->numDraws; i++) {
+        gfxb_draw_meshes(&d[i].state, &d[i].params, &d[i].part, 1);
+    }
+}
+
+/* REPLAY_KIND_WORDS=1 (P84 s7 #2 step 0): per draw kind (gfxb_gpu_kind), the backend calls, the command words they
+ * wrote (gpuCmdBufOffset before and after each call) and the triangles; printed at the end as "kind_K calls/words/tris". */
+extern unsigned int gpuCmdBufOffset;
+extern unsigned int *gpuCmdBuf;
+static int sKindWords, sKindNow;
+static unsigned long long sKindCalls[16], sKindWordsN[16], sKindTris[16];
+/* ... and the words by what their command sets: 0 settings, 1 float uniforms, 2 program (shader code, entry, outmaps,
+ * attribute layout), 3 draw (index buffer, count, start), 4 vertex buffers; and the draws (DRAWELEMENTS). */
+enum { KW_SET, KW_UNIF, KW_PROG, KW_DRAW, KW_VBUF, KW_KINDS };
+static unsigned long long sKindCat[16][KW_KINDS], sKindDraws[16];
+static int kw_cat(unsigned int reg) {
+    if (reg >= 0x2C0 && reg <= 0x2C8) {
+        return KW_UNIF;
+    }
+    if (reg >= 0x200 && reg <= 0x226) {
+        return KW_VBUF;
+    }
+    if (reg == 0x227 || reg == 0x228 || reg == 0x22A || reg == 0x22E || reg == 0x22F || reg == 0x231 || reg == 0x232 ||
+        reg == 0x245 || reg == 0x25F || reg == 0x229 || reg == 0x253 || reg == 0x25E) {
+        return KW_DRAW;
+    }
+    if ((reg >= 0x280 && reg <= 0x2DF) || reg == 0x242 || reg == 0x24A || reg == 0x251 || reg == 0x252 ||
+        reg == 0x254 || (reg >= 0x04F && reg <= 0x056) || reg == 0x064 || reg == 0x06F || reg == 0x2B9) {
+        return KW_PROG;
+    }
+    return KW_SET;
+}
+static void kw_scan(int kind, unsigned int from, unsigned int to) {
+    unsigned int i = from;
+    while (i + 1 < to) {
+        unsigned int header = gpuCmdBuf[i + 1], reg = header & 0x3FF, extra = (header >> 20) & 0xFF;
+        unsigned int n = 2 + extra + (extra & 1);
+        sKindCat[kind][kw_cat(reg)] += n;
+        sKindDraws[kind] += reg == 0x22F || reg == 0x22E;
+        i += n;
+    }
+}
 static unsigned int sFrame, sDrawInFrame;
 static unsigned long long sDraws, sWordsTotal, sJobs;
+static unsigned long long sLists; // Command lists handed to the GPU (build 11: DKR_ONCE_JOIN's one a 3D frame)
 static uint32_t *sPending; // The words since the last draw
 static unsigned int sNumPending, sMaxPending;
 
@@ -293,6 +411,7 @@ static void pending_add(const uint32_t *w, unsigned int n) {
 }
 
 void replay_command_list(const uint32_t *words, uint32_t count) {
+    sLists++;
     uint32_t i = 0;
     if (words == NULL) {
         replay_log("frame %u: a command list outside the GPU's memory", sFrame);
@@ -400,6 +519,67 @@ static GfxTexture *read_texture(unsigned int id) {
     return tex;
 }
 
+/*
+ * REPLAY_MODES="load3+5:aa0,load5+20:aa2,..." (the "room" check, #761): at that replayed frame after the record's 3rd
+ * level load (5th, ...) anti-aliasing
+ * (aa0 off, aa1 4x, aa2 2x: PLAT_AA_*, as Settings or a test run sets it) or the 3D slider (3d1 up, 3d0 down) is
+ * changed, so the backend makes its render targets again while textures fill VRAM.
+ */
+extern void plat_set_gpu_config(int aa);
+extern void plat_3ds_set_screen_setting(int which, int on);
+extern int plat_antialias(void);
+static int sModeChanged;
+static int sLoads, sSinceLoad = -1; // The record's level loads so far (REC_TO_VRAM 0), frames since the last one
+static void modes_frame(void) {
+    const char *at = getenv("REPLAY_MODES");
+    while (at != NULL && *at != '\0') {
+        int load = 0, frame = -1;
+        char what[8] = "";
+        if (sscanf(at, "load%d+%d:%7[a-z0-9]", &load, &frame, what) == 3 && load == sLoads && frame == sSinceLoad) {
+            if (strncmp(what, "aa", 2) == 0) {
+                plat_set_gpu_config(atoi(what + 2));
+            } else {
+                *(volatile float *) (0x1FF81000 + 0x80) = what[2] == '1' ? 1.0f : 0.0f; // osGet3DSliderState
+                plat_3ds_set_screen_setting(2, 1);
+            }
+            replay_log("frame %u: mode %s", sFrame, what);
+            sModeChanged = 1;
+        }
+        at = strchr(at, ',');
+        at = at != NULL ? at + 1 : NULL;
+    }
+}
+
+/* The "room" check: how many textures the game holds have no GPU copy (drawn white), at each load's end. */
+static unsigned int missing_now(void) {
+    unsigned int i, n = 0;
+    for (i = 0; i < sNumThings; i++) {
+        n += sThings[i].pixels != NULL && sThings[i].p != NULL && ((GfxTexture *) sThings[i].p)->backendData == NULL;
+    }
+    return n;
+}
+static unsigned int sWorstMissing, sPixelsChecked, sPixelsWrong;
+static unsigned int sWorstShown; // The same at the end of every frame drawn: what the player would see white
+extern int gfxb_texture_right(const GfxTexture *tex) __attribute__((weak)); // Weak: older backends have none
+
+/* Every texture's GPU copy against its picture: after render targets were made again among them. */
+static void pixels_check(void) {
+    unsigned int i;
+    for (i = 0; gfxb_texture_right != NULL && i < sNumThings; i++) {
+        if (sThings[i].pixels != NULL && sThings[i].p != NULL) {
+            int right = gfxb_texture_right(sThings[i].p);
+            sPixelsChecked += right >= 0;
+            sPixelsWrong += right == 0;
+        }
+    }
+}
+static void room_note(void) {
+    unsigned int n = missing_now();
+    sWorstMissing = n > sWorstMissing ? n : sWorstMissing;
+    replay_log("load %d (frame %u): %u textures failed so far, %u missing, linear free %u KB, VRAM free %u KB", sLoads,
+               sFrame, gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED], n, linearSpaceFree() / 1024, vramSpaceFree() / 1024);
+}
+
 int main(int argc, char **argv) {
     RecHeader h;
     int i, frames = -1, keptFrames = 0, op;
@@ -452,6 +632,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     model_init();
+    replay_memory_init();
     {
         const char *walk = getenv("REPLAY_WALK");
         sWalk = walk != NULL && atoi(walk) != 0 && gfxb_walk_frame_start != NULL && gfxb_walk_draw_indexed != NULL;
@@ -460,12 +641,16 @@ int main(int argc, char **argv) {
         }
     }
 
+    sKindWords = getenv("REPLAY_KIND_WORDS") != NULL && atoi(getenv("REPLAY_KIND_WORDS")) != 0;
+    sGsProbe = getenv("REPLAY_GS_PROBE") != NULL ? atoi(getenv("REPLAY_GS_PROBE")) : 0;
     while ((op = fgetc(sIn)) != EOF) {
         GfxDrawState state;
         GfxModelParams params;
         int n, m;
+        unsigned int kindAt = gpuCmdBufOffset, kindTris = 0;
         switch (op) {
             case REC_INIT:
+                replay_home_init();
                 gfxb_init();
                 break;
             case REC_START_FRAME:
@@ -474,13 +659,26 @@ int main(int argc, char **argv) {
                 }
                 sFrame = (unsigned int) read_s32();
                 sDrawInFrame = 0;
+                sSinceLoad += sLoads > 0;
+                modes_frame();
+                replay_home_frame_start();
                 gfxb_start_frame();
+                if (sModeChanged) {
+                    pixels_check();
+                    sModeChanged = 0;
+                }
                 if (sWalk) {
                     gfxb_walk_frame_start();
                 }
                 break;
             case REC_END_FRAME:
+                replay_home_frame_mid();
                 gfxb_end_frame();
+                if ((n = (int) missing_now()) > 0) {
+                    replay_log("frame %u (load %d+%d): drawn with %d textures missing", sFrame, sLoads, sSinceLoad, n);
+                    sWorstShown = (unsigned) n > sWorstShown ? (unsigned) n : sWorstShown;
+                }
+                replay_home_frame_end();
                 keptFrames++;
                 break;
             case REC_CLEAR_COLOR: {
@@ -519,6 +717,10 @@ int main(int argc, char **argv) {
                 if (!sWalk || !gfxb_walk_draw_indexed(&state, v, n, idx, m)) {
                     gfxb_draw_indexed(&state, v, n, idx, m);
                 }
+                if (sGsProbe > 0 && n > 0 && state.textures[0] != NULL && state.textures[1] == NULL &&
+                    ++sGsProbeCount % sGsProbe == 0) {
+                    gs_probe(&state, v);
+                }
                 break;
             }
             case REC_DRAW_MODEL: {
@@ -533,6 +735,7 @@ int main(int argc, char **argv) {
                 idx = scratch(1, 6 * (size_t) m);
                 read_bytes(idx, 6 * (size_t) m);
                 gfxb_draw_model(&state, &params, v, n, idx, m);
+                kindTris = (unsigned int) m;
                 break;
             }
             case REC_DRAW_MESHES: {
@@ -551,6 +754,9 @@ int main(int argc, char **argv) {
                 }
                 if (kept > 0) {
                     gfxb_draw_meshes(&state, &params, parts, kept);
+                }
+                for (k = 0; k < kept; k++) {
+                    kindTris += (unsigned int) parts[k].numTriangles;
                 }
                 break;
             }
@@ -614,7 +820,8 @@ int main(int argc, char **argv) {
                 break;
             }
             case REC_GPU_KIND:
-                gfxb_gpu_kind(read_s32());
+                sKindNow = read_s32();
+                gfxb_gpu_kind(sKindNow);
                 break;
             case REC_GPU_KINDS_FRAME:
                 gfxb_gpu_kinds_frame(read_s32());
@@ -622,9 +829,83 @@ int main(int argc, char **argv) {
             case REC_GPU_TRANSFORM:
                 gfxb_gpu_transform();
                 break;
+#ifdef GFX_HAS_WATER2
+            case REC_WATER2: {
+                // Shader water: the payload made again as the walk queued it (GfxWater2Draw, vertices, indices)
+                GfxWater2Draw head;
+                GfxWater2Draw *d;
+                read_state(&head.state);
+                read_bytes((char *) &head + sizeof(GfxDrawState), sizeof(GfxWater2Draw) - sizeof(GfxDrawState));
+                d = scratch(0, sizeof(GfxWater2Draw) + sizeof(GfxWater2Vertex) * (size_t) head.numVerts +
+                                   6 * (size_t) head.numTriangles + 4);
+                *d = head;
+                read_bytes(d + 1, sizeof(GfxWater2Vertex) * (size_t) head.numVerts);
+                read_bytes((GfxWater2Vertex *) (d + 1) + head.numVerts, 6 * (size_t) head.numTriangles);
+                if (gfxb_draw_water2_call != NULL) {
+                    gfxb_draw_water2_call(d);
+                }
+                break;
+            }
+#endif
+#ifdef GFX_BIG_SUN
+            case REC_GX_BIG: {
+                // The two big upgrades: the marker call before a pass's draws (which are ordinary draws)
+                int which;
+                read_bytes(&which, sizeof(which));
+                if (gfxb_gx_big_call != NULL) {
+                    gfxb_gx_big_call(&which);
+                }
+                break;
+            }
+#endif
+            case REC_TO_VRAM:
+                if (read_s32() == 0) {
+                    gfxb_textures_to_vram_now();
+                    sLoads++;
+                    sSinceLoad = -1;
+                    room_note();
+                } else if (gfxb_textures_to_vram_early != NULL) {
+                    gfxb_textures_to_vram_early();
+                }
+                break;
+            case REC_KART: {
+                // P84 s7 #2: a kit kart's draws in one call (gfxb_draw_kart)
+                GfxKartHead *head = scratch(0, sizeof(GfxKartHead) + sizeof(GfxKartDraw) * GFX_KART_MAX_DRAWS);
+                GfxKartDraw *d = (GfxKartDraw *) (head + 1);
+                int k, kept = 0;
+                read_bytes(head, sizeof(*head));
+                if (head->numDraws < 0 || head->numDraws > GFX_KART_MAX_DRAWS) {
+                    replay_log("frame %u: a kart call with %d draws", sFrame, head->numDraws);
+                    return 2;
+                }
+                for (k = 0; k < head->numDraws; k++) {
+                    unsigned int id;
+                    read_state(&d[kept].state);
+                    read_bytes(&d[kept].params, sizeof(d[kept].params));
+                    read_bytes(&d[kept].part, sizeof(d[kept].part));
+                    id = (unsigned int) (unsigned long) d[kept].part.mesh;
+                    d[kept].part.mesh = id != 0 ? thing(id)->p : NULL;
+                    kindTris += (unsigned int) d[kept].part.numTriangles;
+                    kept += d[kept].part.mesh != NULL; // A mesh the 3DS backend had no room for is left out
+                }
+                head->numDraws = kept;
+                replay_kart(head);
+                break;
+            }
             default:
                 replay_log("%s: unknown record %d", sInName, op);
                 return 2;
+        }
+        if (sKindWords && (op == REC_DRAW_TRIANGLES || op == REC_DRAW_INDEXED || op == REC_DRAW_MODEL ||
+                           op == REC_DRAW_MESHES || op == REC_KART || op == REC_WATER2 || op == REC_CLEAR_COLOR ||
+                           op == REC_CLEAR_DEPTH)) {
+            int k = sKindNow & 15;
+            sKindCalls[k]++;
+            sKindWordsN[k] += gpuCmdBufOffset >= kindAt ? gpuCmdBufOffset - kindAt : 0;
+            if (gpuCmdBufOffset > kindAt) {
+                kw_scan(k, kindAt, gpuCmdBufOffset);
+            }
+            sKindTris[k] += kindTris;
         }
     }
 done:
@@ -638,8 +919,61 @@ done:
         gfxb_raw_stats(&draws, &hits, &checked, &differ);
         printf("raw_draws %u raw_hits %u raw_checked %u raw_differ %u ", draws, hits, checked, differ);
     }
-    printf("frames %d draws %llu words %llu words/draw %.2f jobs %llu\n", keptFrames, sDraws, sWordsTotal,
-           sDraws ? (double) sWordsTotal / (double) sDraws : 0.0, sJobs);
+    if (gfxb_raw_group_stats != NULL) {
+        unsigned int deltas, words, checked, wrong;
+        gfxb_raw_group_stats(&deltas, &words, &checked, &wrong);
+        printf("group_draws %u group_words %u group_checked %u group_wrong %u ", deltas, words, checked, wrong);
+    }
+    if (gfxb_kart_chunk_stats != NULL) {
+        unsigned int k[7];
+        gfxb_kart_chunk_stats(k);
+        if (gfxb_kart_chunk_log != NULL && k[1] + k[2] + k[3] != 0) {
+            gfxb_kart_chunk_log(); // (its log line, before the counts line)
+        }
+        if (gfxb_frame_cuts_line != NULL) {
+            // Build 11: a race's line as autorun_cores.txt gets it (the kart chunks' part; its "compared nothing"
+            // report goes to plat_check_report as in a race)
+            static char line[2048];
+            if (gfxb_frame_cuts_line(1, line, sizeof(line)) > 0) {
+                plat_log("race line:%s", line);
+            }
+        }
+        printf("kc_hits %u kc_kept %u kc_live %u kc_declined %u kc_checked %u kc_wrong %u kc_words %u ", k[0], k[1],
+               k[2], k[3], k[4], k[5], k[6]);
+    }
+    {
+        void replay_away_line(void); // stubs_plat.c: the "home" check
+        replay_away_line();
+        replay_home_line();
+        replay_screens_line();
+    }
+    if (gfxb_load_vram_stats != NULL) {
+        unsigned int v[5];
+        gfxb_load_vram_stats(v);
+        printf("lv_copies %u lv_jobs %u lv_early %u lv_checked %u lv_wrong %u ", v[0], v[1], v[2], v[3], v[4]);
+        if (gfxb_load_stage_peak != NULL) {
+            printf("lv_stage_peak_kb %u ", gfxb_load_stage_peak() / 1024);
+        }
+        if (gfxb_load_stages_held != NULL) {
+            printf("lv_stages_held %u ", gfxb_load_stages_held());
+        }
+    }
+    printf("tex_checked %u tex_wrong %u ", sPixelsChecked, sPixelsWrong);
+    printf("tex_failed %u tex_missing %u tex_missing_worst %u tex_missing_shown %u linear_low_kb %u aa_end %d ",
+           gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED], missing_now(), sWorstMissing, sWorstShown,
+           replay_linear_low() / 1024, plat_antialias());
+    if (sKindWords) {
+        for (i = 0; i < 16; i++) {
+            if (sKindCalls[i] != 0) {
+                printf("kind_%d_calls %llu kind_%d_words %llu kind_%d_tris %llu kind_%d_draws %llu kind_%d_set %llu "
+                       "kind_%d_unif %llu kind_%d_prog %llu kind_%d_draw %llu kind_%d_vbuf %llu ", i, sKindCalls[i], i,
+                       sKindWordsN[i], i, sKindTris[i], i, sKindDraws[i], i, sKindCat[i][KW_SET], i, sKindCat[i][KW_UNIF],
+                       i, sKindCat[i][KW_PROG], i, sKindCat[i][KW_DRAW], i, sKindCat[i][KW_VBUF]);
+            }
+        }
+    }
+    printf("frames %d draws %llu words %llu words/draw %.2f jobs %llu lists %llu\n", keptFrames, sDraws, sWordsTotal,
+           sDraws ? (double) sWordsTotal / (double) sDraws : 0.0, sJobs, sLists);
     if (sWordsOut != NULL) {
         fclose(sWordsOut);
     }
