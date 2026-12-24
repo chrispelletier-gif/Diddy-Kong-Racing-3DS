@@ -148,6 +148,19 @@ static NOINLINE COLD void gfx_governor_frame(void) { // (Out of port_gfx_run_fra
         sGovLastNs = 0;
         goto stats;
     }
+#ifndef __arm__
+    // The self-check in a repeatable run (CI "Remote share check"): scripted times, core 0 the longer for 32 frames and
+    // then core 1, so the share goes all the way up and down in every run. With the PC's own times it was chance
+    // whether the share moved at all (0 to 39 order-dependent records sent of 14,210; one run of 7 failed at 0).
+    if (sRemoteAutoCheck && plat_getenv("DKR_LOCKSTEP") != NULL) {
+        static unsigned int sScripted;
+        int up = (sScripted++ / 32) % 2 == 0;
+        sGovC0 = up ? 20000 : 15000;
+        sGovC1 = up ? 15000 : 20000;
+        governor_rule();
+        goto stats;
+    }
+#endif
     // The inputs: core 0's busy time over the last frame (the walk's bit is set, so the idle sum is whole), core 1's.
     now = plat_time_ns();
     idle = gPlatCore0IdleNs;
