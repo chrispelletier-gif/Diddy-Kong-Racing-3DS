@@ -61,7 +61,9 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          copied after it as without it, the raw words' registers those of citro3d, and the fix off (rule K6) reported.
   picture (once the backend has DKR_HOME_PICTURE) the title intro with the HOME menu opened every 5 frames, both
          consoles in every screen mode, with the GPU queue and the screens as on the 3DS: the picture on screen going out
-         and coming back must be the last finished frame's. Three breaks on purpose (rule K6) must be reported.
+         and coming back must be the last finished frame's. Also with the renderer not
+         stopped in time, and the 3D slider moved in the frame the HOME menu opens in. Breaks on purpose (rule K6)
+         must be reported.
   vram   (P85, once the backend has DKR_LOAD_VRAM_BATCH) an Old 3DS levels record with the loads' VRAM copy calls
          (DKR_RECORD_TO_VRAM=1) replayed with the copies batched and started during the load: the backend's copy check
          (DKR_LOAD_VRAM_CHECK=1: each copy read back and compared with its source) must compare textures and count 0
@@ -1513,6 +1515,17 @@ def check_home_picture(head, rec, out_dir):
             "New, 2x, then 3D": dict(new, **up, **narrow, DKR_AA="2"),
             "Old, 2x": dict(old, DKR_AA="2"), "Old, 4x": dict(old, DKR_AA="1"), "Old, no anti-aliasing": dict(old, DKR_AA="0"),
             "Old, 800 pixels": dict(old, BENCH_WIDE800="1"), "Old, 3D": dict(old, DKR_STEREO3D="2"),
+            # The slider moved in the very frame the HOME menu opens in: the picture shown is the last mode's
+            "New, 800 pixels, slider up and down": dict(new, DKR_AA="1", REPLAY_SLIDER_EVERY="10"),
+            "New, 4x, slider up and down": dict(new, **narrow, DKR_AA="1", REPLAY_SLIDER_EVERY="10"),
+            "Old, 2x, slider up and down": dict(old, DKR_AA="2", REPLAY_SLIDER_EVERY="10"),
+            # The renderer not stopped in its 2 s: the trip between a frame's start and its end
+            "New, 800 pixels, late renderer": dict(new, DKR_AA="1", REPLAY_HOME_LATE="1"),
+            "New, 4x, then 3D, late renderer": dict(new, **up, **narrow, DKR_AA="1", REPLAY_HOME_LATE="1"),
+            "Old, 2x, late renderer": dict(old, DKR_AA="2", REPLAY_HOME_LATE="1"),
+            "Old, 3D, late renderer": dict(old, DKR_STEREO3D="2", REPLAY_HOME_LATE="1"),
+            "broken (DKR_HOME_PICTURE=0), New, 4x, then 3D, late renderer":
+                dict(new, **up, **narrow, DKR_AA="1", REPLAY_HOME_LATE="1", DKR_HOME_PICTURE="0"),
             "broken (DKR_HOME_PICTURE=0), New, 800 pixels, then 3D": dict(new, **up, DKR_AA="1", DKR_HOME_PICTURE="0"),
             "broken (GPU jobs not waited for), Old, 2x": dict(old, DKR_AA="2", REPLAY_SCREENS_BREAK="2"),
             "broken (a swap on the way back), New, 800 pixels, 4x": dict(new, DKR_AA="1", REPLAY_SCREENS_BREAK="1"),

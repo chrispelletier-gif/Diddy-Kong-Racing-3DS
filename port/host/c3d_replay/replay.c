@@ -672,6 +672,7 @@ int main(int argc, char **argv) {
                 }
                 break;
             case REC_END_FRAME:
+                replay_home_frame_mid();
                 gfxb_end_frame();
                 if ((n = (int) missing_now()) > 0) {
                     replay_log("frame %u (load %d+%d): drawn with %d textures missing", sFrame, sLoads, sSinceLoad, n);

@@ -268,7 +268,7 @@ typedef struct ModelJob {
     u32 dim, bytes;
 } ModelJob;
 #define MODEL_JOBS 1024
-static ModelJob sModelJobs[MODEL_JOBS];
+static ModelJob sModelJobs[MODEL_JOBS], sModelOwnJobs[4]; // citro3d's queue's; gfxb_3ds_home_picture's own
 static gxCmdQueue_s *sModelBound, *sModelCur;
 static int sModelActive, sModelRunning;
 static unsigned int sModelLost;     // Jobs cleared before they ran
@@ -315,7 +315,7 @@ static void model_step(void) {
     if (!sModelRunning) {
         return;
     }
-    j = &sModelJobs[queue->lastEntry];
+    j = &(queue == sModelBound ? sModelJobs : sModelOwnJobs)[queue->lastEntry];
     if (j->kind == 1) {
         u32 i, n = ++sModelTransfers, words = j->bytes / 4;
         for (i = 0; i < words; i++) {
@@ -357,6 +357,21 @@ static void model_add(int kind, void *in, void *out, u32 bytes) {
     if (sModelBound == sModelCur && sModelActive) {
         sModelRunning = 1;
     }
+}
+
+/* A texture copy put in a queue of its own, not citro3d's (gfxb_3ds_home_picture). */
+void gxCmdQueueAdd(gxCmdQueue_s *queue, const gxCmdEntry_s *entry) {
+    ModelJob *j = &sModelOwnJobs[queue->numEntries];
+    if (queue->numEntries >= queue->maxEntries || queue->numEntries >= 4 || queue == sModelBound ||
+        (entry->data[0] & 0xFF) != 4) {
+        replay_log("gxCmdQueueAdd: not expected here");
+        abort();
+    }
+    queue->numEntries++;
+    j->kind = 2;
+    j->in = (void *) entry->data[1];
+    j->out = (void *) entry->data[2];
+    j->bytes = entry->data[3];
 }
 
 /* A picture handed to the top screen: both eyes' buffers must hold the last frame's transfers, whole. */

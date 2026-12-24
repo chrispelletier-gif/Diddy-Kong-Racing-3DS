@@ -18,6 +18,7 @@ void replay_screens_line(void);
 /* stubs_plat.c: a trip to the HOME menu and back at a frame's top (REPLAY_HOME_AT), and its part of the counts line. */
 void replay_home_init(void);
 void replay_home_frame_start(void);
+void replay_home_frame_mid(void);
 void replay_home_frame_end(void);
 void replay_home_line(void);
 /* The replay's memory at a physical address (stubs_ctru.c), NULL when [phys, phys + bytes) is not all in one arena. */

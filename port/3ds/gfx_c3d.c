@@ -2271,6 +2271,7 @@ static int sTripleSetNow = -1; // 0: the buffers are in main memory, 1: in VRAM 
 static int sTripleStereo, sTripleCheck, sTripleWasStereo = -1;
 static int sTripleOnTop, sTripleOnTopRight; // The top screen's last picture is in sTriple[sTriplePresented], with a
                                             // right eye's of its own (gfxb_3ds_home_picture)
+static int sTripleOnTop3D, sTripleOnTopWide; // The screen mode it was shown in
 
 u8 *__real_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height);
 __attribute__((used)) u8 *__wrap_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height) {
@@ -2317,6 +2318,8 @@ static void triple_present_buf(int buf, bool hasStereo) {
     sTriplePresented = buf;
     sTripleOnTop = 1;
     sTripleOnTopRight = hasStereo;
+    sTripleOnTop3D = gfxIs3D();
+    sTripleOnTopWide = gfxIsWide();
     sTripleId ^= 1;
     gspPresentBuffer(GSP_SCREEN_TOP, sTripleId, fbA, fbB, GSP_SCREEN_WIDTH * gspGetBytesPerPixel(format), mode);
 }
@@ -4268,42 +4271,63 @@ void __attribute__((noinline, cold)) gfxb_3ds_home_restored(void) {
  * raised after a start in 2D, two of our three buffers (DKR_FB_VRAM, DKR_TRIPLE_STEREO) have their right eye's half
  * there, so the HOME menu's picture of the game was overwritten: a glitchy flash on the way out and back. Up to 0.3, 3D
  * pictures were always in libctru's buffers.
- * Main thread, after citro3d's own hook (main_3ds.c apt_hook_last): the renderer has stopped, and citro3d's queue is
- * empty and stopped, as it is left. Its callback is kept out of it, since it would swap the screens.
+ * Main thread, after citro3d's own hook (main_3ds.c apt_hook_last), which has waited for the GPU and stopped the queue.
+ * The renderer has stopped too, or not within its 2 s (plat_3ds_pause_renderer; mostly idle while a level loads). So
+ * the copy has a queue of its own, citro3d's is not touched, and a renderer about to start citro3d's waits for the
+ * copy (__wrap_gxCmdQueueRun, gpu_cuts.inc): the picture shown stays the last finished one either way.
  */
-void __real_gxCmdQueueRun(gxCmdQueue_s *queue);
+static void home_picture_copy(gxCmdQueue_s *queue, const u8 *from, u8 *to, u32 bytes) {
+    // (GX_TextureCopy would put it in the queue bound, citro3d's)
+    gxCmdEntry_s entry = { { 0x01000104, (u32) from, (u32) to, bytes, 0, 0, GX_TRANSFER_RAW_COPY(1), 0 } };
+    gxCmdQueueAdd(queue, &entry);
+}
+
+static void home_picture_mode(int is3D, int isWide) {
+    if (isWide) {
+        gfxSetWide(true);
+    } else {
+        gfxSet3D(is3D);
+    }
+}
+
 void __attribute__((noinline, cold)) gfxb_3ds_home_picture(void) {
-    gxCmdQueue_s *queue = &__C3D_Context.gxQueue;
-    void (*callback)(gxCmdQueue_s *) = queue->callback;
+    static gxCmdEntry_s sEntries[2];
+    static gxCmdQueue_s sQueue = { .entries = sEntries, .maxEntries = 2 };
     const u32 eye = TRIPLE_BYTES / 2;
     const u8 *from;
     u8 *left, *right;
+    int is3D, isWide;
     if (!sTripleOnTop || sTripleSetNow != 1 || !plat_switch("DKR_HOME_PICTURE", 1)) {
         return;
     }
+    sHomePictureBusy = 1;
+    __sync_synchronize();
+    gxCmdQueueWait(NULL, -1); // (Whatever queue a late renderer had just started)
     from = sTriple[sTriplePresented];
+    // Shown in the mode the picture was made for: the next frame's may be set already (the 3D slider just moved).
+    is3D = gfxIs3D();
+    isWide = gfxIsWide();
+    home_picture_mode(sTripleOnTop3D, sTripleOnTopWide);
     left = __real_gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     // 3D: the right eye's buffer; 800 pixels: the rest of the picture, straight after its first half; else nothing.
-    right = gfxIs3D() ? (sTripleOnTopRight ? __real_gfxGetFramebuffer(GFX_TOP, GFX_RIGHT, NULL, NULL) : NULL)
-                      : (gfxIsWide() ? left + eye : NULL);
-    if (left == NULL || queue->numEntries != 0) {
-        plat_log("home menu: the picture stays in VRAM (%u GPU jobs left)", (unsigned) queue->numEntries);
-        return;
-    }
+    right = sTripleOnTop3D ? (sTripleOnTopRight ? __real_gfxGetFramebuffer(GFX_TOP, GFX_RIGHT, NULL, NULL) : NULL)
+                           : (sTripleOnTopWide ? left + eye : NULL);
     GSPGPU_FlushDataCache(left, TRIPLE_BYTES); // No old line of the CPU's may be written over the copy later
-    queue->callback = NULL;
-    GX_TextureCopy((u32 *) from, 0, (u32 *) left, 0, eye, GX_TRANSFER_RAW_COPY(1));
+    gxCmdQueueStop(NULL); // (citro3d's hook has, unless a late renderer started it again)
+    gxCmdQueueClear(&sQueue);
+    home_picture_copy(&sQueue, from, left, eye);
     if (right != NULL) {
-        GX_TextureCopy((u32 *) (from + eye), 0, (u32 *) right, 0, eye, GX_TRANSFER_RAW_COPY(1));
+        home_picture_copy(&sQueue, from + eye, right, eye);
     }
-    __real_gxCmdQueueRun(queue);
-    gxCmdQueueWait(queue, -1);
-    gxCmdQueueStop(queue);
-    gxCmdQueueClear(queue);
-    queue->callback = callback;
+    __real_gxCmdQueueRun(&sQueue);
+    gxCmdQueueWait(&sQueue, -1);
+    gxCmdQueueStop(&sQueue);
     __real_gfxScreenSwapBuffers(GFX_TOP, sTripleOnTopRight);
+    home_picture_mode(is3D, isWide);
     sTripleOnTop = 0;
     triple_poll(triple_shown); // On the screen before the system reads which picture that is
+    __sync_synchronize();
+    sHomePictureBusy = 0;
 }
 
 static void delete_mesh(void *mesh);

@@ -200,9 +200,12 @@ int plat_stereo_once_setting(void) {
 /*
  * REPLAY_SCREENS=1 (stubs_ctru.c; backend_replay.py picture): REPLAY_HOME_EVERY=n opens the HOME menu every n frames,
  * in turn at a frame's top, with the last frame's jobs still queued, and at its end (gfxb_end_frame's stop).
- * REPLAY_SLIDER_AT=n raises the 3D slider at the n-th frame.
+ * REPLAY_HOME_LATE=1: every trip comes between a frame's start and its end instead, the renderer not stopped (it missed
+ * plat_3ds_pause_renderer's 2 s).
+ * REPLAY_SLIDER_AT=n raises the 3D slider at the n-th frame; REPLAY_SLIDER_EVERY=n moves it up or down every n frames.
  */
 static int sScreensEnd; // 1: the HOME menu asked for while a frame is made
+static int sScreensLate; // 1: opened before this frame's end
 void replay_apt_hooks(APT_HookType type);
 
 void plat_3ds_quit_point(int parkedState) {
@@ -283,13 +286,27 @@ void replay_home_frame_start(void) {
     if (slider != NULL && sHomeFrame == atoi(slider)) {
         OS_SharedConfig->slider_3d = 1.0f;
     }
-    sScreensEnd = 0;
-    if (every != NULL && replay_screen_model() && sHomeFrame % atoi(every) == 0) {
+    if (getenv("REPLAY_SLIDER_EVERY") != NULL && sHomeFrame % atoi(getenv("REPLAY_SLIDER_EVERY")) == 0) {
+        OS_SharedConfig->slider_3d = OS_SharedConfig->slider_3d > 0.0f ? 0.0f : 1.0f;
+    }
+    sScreensEnd = sScreensLate = 0;
+    if (every != NULL && getenv("REPLAY_HOME_LATE") != NULL) {
+        sScreensLate = replay_screen_model() && sHomeFrame % atoi(every) == 0;
+    } else if (every != NULL && replay_screen_model() && sHomeFrame % atoi(every) == 0) {
         if (sHomeFrame / atoi(every) % 2) {
             sHomeNow = 1;
         } else {
             sScreensEnd = 1;
         }
+    }
+}
+
+void replay_home_frame_mid(void) {
+    if (sScreensLate) {
+        sScreensLate = 0;
+        replay_apt_hooks(APTHOOK_ONSUSPEND);
+        replay_screens_home();
+        replay_apt_hooks(APTHOOK_ONRESTORE);
     }
 }
 

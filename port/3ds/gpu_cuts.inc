@@ -185,7 +185,11 @@ static void PLAT_COLD timeline_init(void) {
 }
 
 /* citro3d's C3D_FrameEnd starts the frame's queue here. */
+static volatile int sHomePictureBusy; // DKR_HOME_PICTURE (gfxb_3ds_home_picture): its copy has the GPU queue
 __attribute__((used)) void __wrap_gxCmdQueueRun(gxCmdQueue_s *queue) {
+    while (__builtin_expect(sHomePictureBusy, 0)) {
+        svcSleepThread(1000000);
+    }
     if (sFillRaceArm == 1) {
         sFillRaceListTick = svcGetSystemTick(); // DKR_FILL_RACE: the frame's list (and fills, unless waited for) start
         __sync_synchronize();

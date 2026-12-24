@@ -3,6 +3,7 @@
 #include "recorder.h"
 #include "profile.h"
 #include "bottom_screen.h"
+#include "screen_home.h"
 #include "setup_screen.h"
 #include "settings.h"
 
@@ -280,6 +281,10 @@ static volatile int sPauseRequested; // sAwayPause || sNetHold
 static volatile int sAwayPause;      // HOME menu or sleep (plat_3ds_pause_renderer)
 static volatile int sNetHold;        // A network transfer (plat_3ds_hold_game_for_net)
 static volatile int sRendererPaused;
+static ScreenHome sScreenHome; // DKR_HOME_BOTTOM
+static void screen_home_begin(void);
+static void screen_home_wait(void);
+static void screen_home_end(void);
 
 /*
  * Called by the renderer between frames (with the GPU idle) and while it waits for the GPU. Holds it while
@@ -335,10 +340,6 @@ void plat_3ds_quit_point(int parkedState) {
     for (;;) {
         svcSleepThread(1000000000LL);
     }
-}
-
-int plat_3ds_renderer_paused(void) {
-    return sRendererPaused;
 }
 
 int plat_3ds_renderer_should_park(void) {
@@ -446,12 +447,14 @@ void plat_3ds_pause_renderer(int pause) {
     int was = sAwayPause;
     if (pause && !was) {
         plat_audio_home_inline(1); // DKR_HOME_SOUND: the sound callback stays on its own thread until the DSP woke
+        screen_home_begin();       // (Before the renderer's wait, which a copy under way mostly ends in)
     }
     sAwayPause = pause;
     sPauseRequested = sAwayPause || sNetHold;
     if (!pause) {
         if (was) {
             plat_audio_home_inline(0); // (Its trace line before the trace file is removed)
+            screen_home_end();
         }
         if (was && plat_3ds_home_safe()) {
             plat_3ds_home_trace("the renderer goes on");
@@ -461,6 +464,9 @@ void plat_3ds_pause_renderer(int pause) {
     }
     while (!sRendererPaused && plat_time_ns() - start < 2000000000ULL) {
         svcSleepThread(1000000);
+    }
+    if (!was) {
+        screen_home_wait();
     }
     if (!was && plat_3ds_home_safe()) {
         char line[128];
@@ -1802,12 +1808,16 @@ static void screen_copy(int first, int end) {
 /* Draws what changed. Only one thread at a time: the screen's own, or before it starts the caller (lock held). */
 static void screen_draw(unsigned changes) {
     int area;
+    changes |= screen_home_take(&sScreenHome);
     for (area = 0; area < BS_AREA_COUNT; area++) {
         if (changes & (1 << area)) {
             int first, end;
             bs_draw(sImage, area);
             bs_area_rows(area, &first, &end);
-            screen_copy(first, end);
+            if (screen_home_enter(&sScreenHome, area)) {
+                screen_copy(first, end);
+                screen_home_leave(&sScreenHome);
+            }
         }
     }
 }
@@ -1826,6 +1836,29 @@ static void screen_changed(void) {
         LightEvent_Signal(sSys ? &sScreenSysEvent : &sScreenEvent);
     } else {
         screen_draw(bs_take_changes());
+    }
+}
+
+static void screen_home_sleep(void) {
+    svcSleepThread(1000000);
+}
+
+/* DKR_HOME_BOTTOM (screen_home.h), the main thread: hold the copies, wait out one under way, let them go again. */
+static void screen_home_begin(void) {
+    sScreenHome.hold = plat_switch("DKR_HOME_BOTTOM", 1) != 0;
+}
+static void screen_home_wait(void) {
+    if (sScreenHome.hold) {
+        int ms = screen_home_settle(&sScreenHome, 200, screen_home_sleep);
+        plat_log("home menu: bottom screen %s (%d ms)", ms >= 0 ? "held" : "STILL BEING DRAWN", ms);
+    }
+}
+static void screen_home_end(void) {
+    if (sScreenHome.hold) {
+        sScreenHome.hold = 0;
+        LightLock_Lock(&sConsoleLock);
+        screen_changed();
+        LightLock_Unlock(&sConsoleLock);
     }
 }
 
@@ -1876,6 +1909,9 @@ static void screen_thread(void *arg) {
     for (;;) {
         unsigned changes;
         LightEvent_Wait(event);
+        if (sScreenHome.hold) {
+            continue; // DKR_HOME_BOTTOM: what changed stays noted, and screen_home_end wakes this thread again
+        }
         LightLock_Lock(&sDrawLock); // One of the two threads at a time (DKR_BS_SYSCORE changes between races)
         // P59 B, DKR_BS_LOCK_CEILING (default 1 on an Old 3DS, 0 on a New 3DS): the system core's screen thread runs
         // at 0x3E, under the backend (0x31), which could preempt it while it holds the console lock to copy the
@@ -1892,7 +1928,7 @@ static void screen_thread(void *arg) {
             svcSetThreadPriority(CUR_THREAD_HANDLE, 0x30);
         }
         LightLock_Lock(&sConsoleLock);
-        changes = bs_take_changes();
+        changes = bs_take_changes() | screen_home_take(&sScreenHome);
         LightLock_Unlock(&sConsoleLock);
         if (arg != NULL && sCeiling) {
             svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3E);
@@ -1909,14 +1945,12 @@ static void screen_thread(void *arg) {
                     sDrawingArea = area;
                     bs_draw(sImage, area);
                     bs_area_rows(area, &first, &end);
-                    if (sCopyLockOn) {
-                        LightLock_Lock(&sCopyLock);
+                    if (screen_home_enter(&sScreenHome, area)) { // (DKR_HOME_BOTTOM: held for the HOME menu)
+                        LightLock *lock = sCopyLockOn ? &sCopyLock : &sConsoleLock;
+                        LightLock_Lock(lock);
                         screen_copy(first, end);
-                        LightLock_Unlock(&sCopyLock);
-                    } else {
-                        LightLock_Lock(&sConsoleLock);
-                        screen_copy(first, end);
-                        LightLock_Unlock(&sConsoleLock);
+                        LightLock_Unlock(lock);
+                        screen_home_leave(&sScreenHome);
                     }
                     sScreenDraws++;
                     sDrawingArea = -1;

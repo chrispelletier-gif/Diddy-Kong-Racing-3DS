@@ -121,11 +121,10 @@ static void apt_hook_last(APT_HookType hook, void *param) {
     (void) param;
     switch (hook) {
         case APTHOOK_ONSUSPEND:
-            plat_3ds_home_trace("citro3d's GPU queue is idle: the picture on screen to main memory next");
-            if (plat_3ds_renderer_paused()) {
-                gfxb_3ds_home_picture(); // DKR_HOME_PICTURE (gfx_c3d.c)
-            }
-            plat_3ds_home_trace("the GPU and screens go to the HOME menu");
+            // (One line: each costs an SD card write, up to 170 ms on an Old 3DS)
+            plat_3ds_home_trace("citro3d's GPU queue is idle: the picture to main memory (New 3DS), then the GPU and "
+                                "screens go to the HOME menu");
+            gfxb_3ds_home_picture(); // DKR_HOME_PICTURE (gfx_c3d.c)
             break;
         case APTHOOK_ONRESTORE:
             gfxb_3ds_home_restored();
