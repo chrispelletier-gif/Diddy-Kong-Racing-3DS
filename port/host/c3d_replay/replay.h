@@ -15,6 +15,7 @@ void replay_gx_job(const char *what, uint32_t a, uint32_t b, uint32_t c, uint32_
 int replay_screen_model(void);
 void replay_screens_home(void);
 void replay_screens_line(void);
+void replay_screens_report(void);
 /* stubs_plat.c: a trip to the HOME menu and back at a frame's top (REPLAY_HOME_AT), and its part of the counts line. */
 void replay_home_init(void);
 void replay_home_frame_start(void);

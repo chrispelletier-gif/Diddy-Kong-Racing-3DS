@@ -283,6 +283,8 @@ static unsigned int sModelPresented, sModelUnfinished, sModelHomes, sModelHomeWr
 static unsigned int sModelInVram;
 static int sModelFresh; // The first new picture after a trip is still to come
 static u32 sModelTripTransfers;
+static const void *sModelFirst[2]; // That picture's buffers
+static unsigned int sModelChecked, sModelCheckLost, sModelCheckWrong; // DKR_HOME_VRAM_CHECK's reports
 
 #define EYE_BYTES (400u * 240 * 3)
 
@@ -302,7 +304,8 @@ static u32 model_first(const u8 *p) {
 }
 
 /* REPLAY_SCREENS_BREAK, on purpose (rule K6): 1 a swap on the way back with no transfer behind it, 2 the queue stopped
- * and cleared without waiting for it, as citro3d's HOME hook would without its wait. */
+ * and cleared without waiting for it, as citro3d's HOME hook would without its wait; 3 VRAM comes back as the HOME menu
+ * left it (DKR_HOME_VRAM_CHECK must say so). */
 static int screens_break(void) {
     const char *env = getenv("REPLAY_SCREENS_BREAK");
     return env != NULL ? atoi(env) : 0;
@@ -387,6 +390,8 @@ static void model_present(const u8 *left, const u8 *right, u32 stride, u32 mode)
     }
     if (sModelFresh) {
         sModelFresh = 0;
+        sModelFirst[0] = left;
+        sModelFirst[1] = right;
         sModelBackWrong += !good || (l < r ? l : r) <= sModelTripTransfers;
     }
     sModelModeWrong += ((mode >> 8) & 3) != (inVram ? 3u : 1u);
@@ -432,7 +437,9 @@ void replay_screens_home(void) {
     }
     sModelHomeWrong += wrong;
     memset(sVramArena.base, 0xA5, VRAM_BYTES);
-    memcpy(sVramArena.base, sKept, VRAM_BYTES);
+    if (screens_break() != 3) {
+        memcpy(sVramArena.base, sKept, VRAM_BYTES);
+    }
     for (i = 0; i < 2; i++) {
         sModelBackWrong += !model_holds(shown[i], EYE_BYTES, want[i]);
     }
@@ -443,8 +450,40 @@ void replay_screens_home(void) {
     }
 }
 
+/* As GSP keeps it: the buffers on screen. */
+Result GSPGPU_ImportDisplayCaptureInfo(GSPGPU_CaptureInfo *info) {
+    info->screencapture[0].framebuf0_vaddr = (u32 *) sModelTop.fb[0];
+    info->screencapture[0].framebuf1_vaddr = (u32 *) sModelTop.fb[1];
+    info->screencapture[1].framebuf0_vaddr = info->screencapture[1].framebuf1_vaddr =
+        (u32 *) gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+    info->screencapture[0].framebuf_widthbytesize = sModelTop.stride;
+    info->screencapture[0].format = sModelTop.mode;
+    return 0;
+}
+
+/* gpu_home_check.inc's report of a trip, once its first new picture was shown (REPLAY_SCREENS): the picture it names
+ * must be the one shown first. */
+void gfxb_3ds_home_check_text(char *out, int size) __attribute__((weak));
+void replay_screens_report(void) {
+    static unsigned int sSeen;
+    char text[900], first[64];
+    if (!replay_screen_model() || gfxb_3ds_home_check_text == NULL || sModelFresh || sSeen == sModelHomes) {
+        return;
+    }
+    sSeen = sModelHomes;
+    gfxb_3ds_home_check_text(text, sizeof(text));
+    snprintf(first, sizeof(first), "after: %p / %p", sModelFirst[0], sModelFirst[1]);
+    sModelChecked += strstr(text, "kept (") != NULL || strstr(text, "LOST (") != NULL;
+    sModelCheckLost += strstr(text, "LOST (") != NULL;
+    sModelCheckWrong += strstr(text, first) == NULL;
+    if (getenv("REPLAY_SCREENS_TEXT") != NULL) {
+        fprintf(stderr, "%s\n", text);
+    }
+}
+
 void replay_screens_line(void) {
     if (replay_screen_model()) {
+        printf("check_read %u check_lost %u check_first_wrong %u ", sModelChecked, sModelCheckLost, sModelCheckWrong);
         printf("screens_new %u screens_unfinished %u screens_lost_jobs %u screens_homes %u screens_in_vram %u "
                "screens_home_wrong %u screens_mode_wrong %u screens_back_wrong %u ", sModelPresented, sModelUnfinished,
                sModelLost, sModelHomes, sModelInVram, sModelHomeWrong, sModelModeWrong, sModelBackWrong);

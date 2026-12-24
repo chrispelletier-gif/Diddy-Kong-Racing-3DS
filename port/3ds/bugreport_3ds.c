@@ -25,6 +25,7 @@
 #include "plat/settings.h"
 #include "audio/voices.h"
 #if PLAT_DEBUG_TOOLS
+void gfxb_3ds_home_check_text(char *out, int size); // gpu_home_check.inc
 #include "plat/bugreport.h"
 #include "net_3ds.h"
 #include "panic_check.h"
@@ -503,6 +504,13 @@ static void build_body(Report *report, const char *crashText, const char *recent
         settings_describe(settings, sizeof(settings));
         ADD("**Settings now:** %s\n", settings[0] != '\0' ? settings : "(none saved: all defaults)");
         ADD("**Up:** %llu s; debug build\n", plat_time_ns() / 1000000000ULL);
+        {
+            char home[900]; // DKR_HOME_VRAM_CHECK: this run's last trip to the HOME menu
+            gfxb_3ds_home_check_text(home, sizeof(home));
+            if (home[0] != '\0') {
+                ADD("```\n%s\n```\n", home);
+            }
+        }
     }
     if (report->sendTrace[0] != '\0') {
         ADD("**Froze while sending:** %s\n", report->sendTrace);

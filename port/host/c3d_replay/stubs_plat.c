@@ -206,6 +206,7 @@ int plat_stereo_once_setting(void) {
  */
 static int sScreensEnd; // 1: the HOME menu asked for while a frame is made
 static int sScreensLate; // 1: opened before this frame's end
+static int sScreensMid;  // 1: that trip, the renderer not stopped
 void replay_apt_hooks(APT_HookType type);
 
 void plat_3ds_quit_point(int parkedState) {
@@ -252,6 +253,11 @@ extern struct {
 } __C3D_Context; // citro3d's (internal.h), as far as its flags
 void gfxb_3ds_home_restored(void) __attribute__((weak));
 void gfxb_3ds_home_picture(void) __attribute__((weak));
+void gfxb_3ds_home_check_out(void) __attribute__((weak)); // DKR_HOME_VRAM_CHECK (gpu_home_check.inc)
+void gfxb_3ds_home_check_back(void) __attribute__((weak));
+int plat_3ds_renderer_paused(void) {
+    return !sScreensMid;
+}
 void gfxb_kart_chunk_stats(unsigned int out[7]) __attribute__((weak));
 void replay_apt_hooks(APT_HookType type);
 
@@ -267,9 +273,15 @@ static void home_last_hook(APT_HookType hook, void *param) { // main_3ds.c apt_h
     (void) param;
     if (hook == APTHOOK_ONSUSPEND && gfxb_3ds_home_picture != NULL && replay_screen_model()) {
         gfxb_3ds_home_picture();
+        if (gfxb_3ds_home_check_out != NULL) {
+            gfxb_3ds_home_check_out();
+        }
     }
     if (hook == APTHOOK_ONRESTORE && gfxb_3ds_home_restored != NULL) {
         gfxb_3ds_home_restored();
+        if (gfxb_3ds_home_check_back != NULL && replay_screen_model()) {
+            gfxb_3ds_home_check_back();
+        }
     }
 }
 
@@ -304,13 +316,16 @@ void replay_home_frame_start(void) {
 void replay_home_frame_mid(void) {
     if (sScreensLate) {
         sScreensLate = 0;
+        sScreensMid = 1;
         replay_apt_hooks(APTHOOK_ONSUSPEND);
         replay_screens_home();
         replay_apt_hooks(APTHOOK_ONRESTORE);
+        sScreensMid = 0;
     }
 }
 
 void replay_home_frame_end(void) {
+    replay_screens_report();
     if (sHomeDone && sHomeFrame == sHomeAt + 1) {
         sHomeFlags = __C3D_Context.flags;
     }

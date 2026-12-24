@@ -116,6 +116,11 @@ static void apt_hook(APT_HookType hook, void *param) {
  */
 void gfxb_3ds_home_restored(void);
 void gfxb_3ds_home_picture(void);
+#if PLAT_DEBUG_TOOLS
+void gfxb_3ds_home_check_out(void); // DKR_HOME_VRAM_CHECK (gpu_home_check.inc)
+void gfxb_3ds_home_check_back(void);
+void gfxb_3ds_home_check_tick(void);
+#endif
 static aptHookCookie sAptLastCookie;
 static void apt_hook_last(APT_HookType hook, void *param) {
     (void) param;
@@ -125,9 +130,15 @@ static void apt_hook_last(APT_HookType hook, void *param) {
             plat_3ds_home_trace("citro3d's GPU queue is idle: the picture to main memory (New 3DS), then the GPU and "
                                 "screens go to the HOME menu");
             gfxb_3ds_home_picture(); // DKR_HOME_PICTURE (gfx_c3d.c)
+#if PLAT_DEBUG_TOOLS
+            gfxb_3ds_home_check_out();
+#endif
             break;
         case APTHOOK_ONRESTORE:
             gfxb_3ds_home_restored();
+#if PLAT_DEBUG_TOOLS
+            gfxb_3ds_home_check_back();
+#endif
             plat_3ds_home_trace_back();
             plat_3ds_home_trace("citro3d's state restored; sound next, then the renderer");
             break;
@@ -169,6 +180,9 @@ int plat_main_loop_iteration(void) {
     // The game runs on its own threads; the main thread only has to keep servicing APT (home menu, sleep).
     svcSleepThread(16 * 1000 * 1000);
     dim_3ds_tick();
+#if PLAT_DEBUG_TOOLS
+    gfxb_3ds_home_check_tick();
+#endif
     gPlatCounters[PLAT_COUNTER_MAIN]++;
     {
         // For the start-up log: shows whether the main thread still gets to run (it is the lowest priority one).

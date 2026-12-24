@@ -2272,6 +2272,10 @@ static int sTripleStereo, sTripleCheck, sTripleWasStereo = -1;
 static int sTripleOnTop, sTripleOnTopRight; // The top screen's last picture is in sTriple[sTriplePresented], with a
                                             // right eye's of its own (gfxb_3ds_home_picture)
 static int sTripleOnTop3D, sTripleOnTopWide; // The screen mode it was shown in
+#if PLAT_DEBUG_TOOLS
+static volatile int sHomeFirst; // DKR_HOME_VRAM_CHECK (gpu_home_check.inc)
+static void home_check_shown(const void *a, const void *b, u32 mode);
+#endif
 
 u8 *__real_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height);
 __attribute__((used)) u8 *__wrap_gfxGetFramebuffer(gfxScreen_t screen, gfx3dSide_t side, u16 *width, u16 *height) {
@@ -2321,6 +2325,11 @@ static void triple_present_buf(int buf, bool hasStereo) {
     sTripleOnTop3D = gfxIs3D();
     sTripleOnTopWide = gfxIsWide();
     sTripleId ^= 1;
+#if PLAT_DEBUG_TOOLS
+    if (__builtin_expect(sHomeFirst == 1, 0)) {
+        home_check_shown(fbA, fbB, mode);
+    }
+#endif
     gspPresentBuffer(GSP_SCREEN_TOP, sTripleId, fbA, fbB, GSP_SCREEN_WIDTH * gspGetBytesPerPixel(format), mode);
 }
 
@@ -2351,6 +2360,15 @@ __attribute__((used)) void __wrap_gfxScreenSwapBuffers(gfxScreen_t scr, bool has
             return;
         }
         sTripleOnTop = 0;
+#if PLAT_DEBUG_TOOLS
+        if (__builtin_expect(sHomeFirst == 1, 0)) { // (libctru's back buffer is the one it shows next)
+            gfx3dSide_t second = gfxIs3D() && hasStereo ? GFX_RIGHT : GFX_LEFT;
+            home_check_shown(__real_gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL),
+                             __real_gfxGetFramebuffer(GFX_TOP, second, NULL, NULL),
+                             gfxGetScreenFormat(GFX_TOP) | (1u << 8) |
+                                 (gfxIs3D() ? BIT(5) : gfxIsWide() ? 0 : BIT(6)));
+        }
+#endif
     }
     __real_gfxScreenSwapBuffers(scr, hasStereo);
 }
@@ -4329,6 +4347,8 @@ void __attribute__((noinline, cold)) gfxb_3ds_home_picture(void) {
     __sync_synchronize();
     sHomePictureBusy = 0;
 }
+
+#include "gpu_home_check.inc"
 
 static void delete_mesh(void *mesh);
 

@@ -1527,6 +1527,11 @@ def check_home_picture(head, rec, out_dir):
             "broken (DKR_HOME_PICTURE=0), New, 4x, then 3D, late renderer":
                 dict(new, **up, **narrow, DKR_AA="1", REPLAY_HOME_LATE="1", DKR_HOME_PICTURE="0"),
             "broken (DKR_HOME_PICTURE=0), New, 800 pixels, then 3D": dict(new, **up, DKR_AA="1", DKR_HOME_PICTURE="0"),
+            # DKR_HOME_VRAM_CHECK (gpu_home_check.inc): its marker spoiled, and VRAM really lost over the trip
+            "broken (marker spoiled), New, 4x": dict(new, **narrow, DKR_AA="1", DKR_HOME_VRAM_CHECK="2"),
+            "broken (marker spoiled), Old, 2x": dict(old, DKR_AA="2", DKR_HOME_VRAM_CHECK="2"),
+            "broken (VRAM lost), New, 4x": dict(new, **narrow, DKR_AA="1", REPLAY_SCREENS_BREAK="3"),
+            "broken (VRAM lost), Old, 2x": dict(old, DKR_AA="2", REPLAY_SCREENS_BREAK="3"),
             "broken (GPU jobs not waited for), Old, 2x": dict(old, DKR_AA="2", REPLAY_SCREENS_BREAK="2"),
             "broken (a swap on the way back), New, 800 pixels, 4x": dict(new, DKR_AA="1", REPLAY_SCREENS_BREAK="1"),
             "broken (a swap on the way back), Old, 2x": dict(old, DKR_AA="2", REPLAY_SCREENS_BREAK="1")}
@@ -1542,18 +1547,25 @@ def check_home_picture(head, rec, out_dir):
                 return False, lines
     ok = True
     lines += ["| run | trips | pictures shown | shown unfinished | GPU jobs lost | wrong going out | wrong coming back | "
-              "wrong memory bits | verdict |", "|---|---|---|---|---|---|---|---|---|"]
+              "wrong memory bits | VRAM markers read, lost | first picture misreported | verdict |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
     for name, r in res.items():
         n = [int(r.get("screens_" + k, 0)) for k in ("homes", "new", "unfinished", "lost_jobs", "home_wrong", "back_wrong",
                                                     "mode_wrong")]
-        if name.startswith("broken"):
+        read, lost, first = [int(r.get("check_" + k, 0)) for k in ("read", "lost", "first_wrong")]
+        if "marker" in name or "VRAM lost" in name:
+            good = read > 0 and lost == read
+            verdict = "reported (as it must)" if good else "**NOT reported: the check is blind**"
+        elif name.startswith("broken"):
             good = n[0] > 0 and n[4 if "PICTURE" in name else 3 if "jobs" in name else 5] > 0
             verdict = "reported (as it must)" if good else "**NOT reported: the check is blind**"
         else:
-            good = n[0] > 0 and n[1] > n[0] and not any(n[2:])
+            # (No marker with a late renderer: the check says so)
+            good = n[0] > 0 and n[1] > n[0] and not any(n[2:]) and lost == first == 0 and (read > 0) != ("late" in name)
             verdict = "right" if good else "**WRONG**"
         ok = ok and good
-        lines.append("| %s | %s | %s |" % (name, " | ".join(str(v) for v in n), verdict))
+        lines.append("| %s | %s | %d, %d | %d | %s |" % (name, " | ".join(str(v) for v in n), read, lost, first,
+                                                         verdict))
     lines.append("")
     return ok, lines
 
