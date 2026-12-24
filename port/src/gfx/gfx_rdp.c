@@ -542,6 +542,7 @@ static u32 sTexFull[TEX_CACHE_SIZE];
 /* P61 W2 (DKR_NMAT_ONCE): moves whenever a cache entry stops being usable (free_entry, free_entry_later: used cleared,
  * gen moved), so a material whose textures were found usable earlier in this frame, at this epoch, still has them. */
 static u32 sTexFreeEpoch;
+static u32 sLaneEpoch = 1; // P93 (DKR_SPRITE_LANE): moves when a texture's place in a pinned page may have (lane_tile)
 /* The texture queue's position (see prewarm_textures) that decodes are stamped with: the notice being run, or during a
  * frame the next one. */
 static u32 sTexSeqNow;
@@ -932,6 +933,7 @@ static void free_entry(TexCacheEntry *e) {
     gfx_split_texture_free(&e->tex);
     entry_pixels_free(e);
     e->atlasState[0] = e->atlasState[1] = 0; // Its place in a page is not given out again (see atlas_place)
+    sLaneEpoch++;
     e->used = FALSE;
     e->gen++;
     sTexFreeEpoch++; // P61 W2
@@ -970,6 +972,7 @@ static void free_entry_later(TexCacheEntry *e) {
         entry_pixels_free(e);
     }
     e->atlasState[0] = e->atlasState[1] = 0;
+    sLaneEpoch++;
     e->used = FALSE;
     e->gen++;
     sTexFreeEpoch++; // P61 W2
@@ -1563,6 +1566,7 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
     e->tex.packed = 0;
     e->hdBytes = 0;
     e->atlasState[0] = e->atlasState[1] = 0;
+    sLaneEpoch++;
     if (UNLIKELY(sTexPackOn)) {
         texpack_replace(e, load, tile, width, height, tlut);
     }
@@ -2070,6 +2074,8 @@ static s32 sHudBatchCheck;  // DKR_HUD_BATCH_CHECK: 1 checks, 2 broken on purpos
 static s32 sSpriteBatch;      // P80 E: DKR_SPRITE_BATCH (native_sprite_free, spr_batch_begin)
 static s32 sSpriteBatchCheck; // DKR_SPRITE_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteKit;         // P90: DKR_SPRITE_KIT (sprite_kit_tile)
+static s32 sSpriteLane;        // P93: DKR_SPRITE_LANE (lane_tile)
+static s32 sSpriteLaneCheck;   // DKR_SPRITE_LANE_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteKitCheck;    // DKR_SPRITE_KIT_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteRunOn;       // P80 S: DKR_SPRITE_RUN (or its check): the walk draws a sprite's run as one
 static s32 sSpriteRunCheck;    // DKR_SPRITE_RUN_CHECK: 1 checks, 2 broken on purpose (rule K6)
@@ -2133,6 +2139,7 @@ static void atlas_reset_kind(s32 kind) {
     }
     sAtlasLastReset[kind] = sFrameCount;
     sAtlasStats[2]++;
+    sLaneEpoch++;
 }
 
 /* Starts every page set again and forgets which textures may go in (after DKR_TEX_ATLAS changes). */
@@ -3825,6 +3832,14 @@ static COLD void read_switches_now(void) {
     // until Bench 27 has raced it.
     // P90: a sprite tile's corners written straight into the batch (sprite_kit_tile). Off until Bench 36 has raced
     // it.
+    // P93 cut 1: a sprite tile from what its material keeps (lane_tile). Off until a console has raced it.
+    sSpriteLane = plat_switch("DKR_SPRITE_LANE", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sSpriteLaneCheck = plat_switch("DKR_SPRITE_LANE_CHECK", 0); // 2: broken on purpose (lane_checked)
+    if (sSpriteLaneCheck != 0) {
+        sSpriteLane = 1;
+    }
+#endif
     sSpriteKit = plat_switch("DKR_SPRITE_KIT", 0) != 0;
 #if PLAT_DEBUG_TOOLS
     sSpriteKitCheck = plat_switch("DKR_SPRITE_KIT_CHECK", 0); // 2: broken on purpose (sprite_kit_checked)
@@ -7259,11 +7274,13 @@ static s32 same_cache_texture(const GfxTexture *a, const GfxTexture *b) {
            x->wrapS == y->wrapS && x->wrapT == y->wrapT && x->tlutType == y->tlutType;
 }
 
+static void lane_forget(u32 id);
 static COLD void nmat_capture(u32 id) {
     NMat *m = &sNMats[id & (NMAT_MAX - 1)];
     u32 decodesFailed = sDecodesFailed;
     s32 k;
     NMAT_KART_MOVED(id);
+    lane_forget(id); // (P93: what the sprite lane keeps of this material)
     if (PLAT_DEBUG_TOOLS && UNLIKELY(sNMatDropCheck == 2) && sNMatDropBreakEpoch != plat_checks_epoch()) {
         // DKR_NMAT_DROPPED_CHECK=2 (rule K6), once a race: this capture is left unrun, as one in a list the renderer
         // never got; the check must count it (the game sent it). Dropped as a gone material is, so it's made again.
@@ -8451,6 +8468,538 @@ static COLD void sprite_kit_log(void) {
     }
 }
 
+/*
+ * P93 cut 1 (DKR_SPRITE_LANE, proposals/3ds-60fps-05-plan.md item 3): a sprite tile (a particle, a banana, a balloon:
+ * about 54 a frame on Whale Bay) drawn from what its material already knows. DKR_SPRITE_BATCH (P80 E) put the tiles'
+ * textures in pinned pages and their colours in the corners so that tiles of different textures share a draw, but
+ * worked all of it out again for every tile (the state copied twice, the colour fold's combiner scan, the page's
+ * lookup, the axes moved, the general triangle routine), which cost the game core more than the shared draws saved.
+ * Here that work is done once for a material and kept (SprLane): the folded combiner, the page and the axes moved
+ * into it. A tile then costs its corners and one compare of the colours that are not in the corners; tiles after one
+ * another with the same kept state go into the batch without the batch's state compare.
+ * What a kept entry depends on, and what drops it: the material (nmat_capture: lane_forget), the page set and every
+ * texture's place in it (atlas_reset_kind, the texture cache's frees: sLaneEpoch), and the tile's triangle list.
+ * Opaque sprites (the opaque sorter's buckets join them) keep their own texture and colours: the same draw as the
+ * usual way's, from the kept state and axes.
+ * Left to the usual way (nothing done, FALSE): flat sprites (menus, the HUD), two textures, a texture with no room in
+ * a page, and everything the sprite kit leaves (audit frames, traces, mirrors).
+ * DKR_SPRITE_LANE_CHECK=1 (test builds): each tile is first drawn as DKR_SPRITE_BATCH draws it (an opaque one the
+ * usual way), its corners and state
+ * kept and taken back out of the batch, then by the lane, and the two compared ("sprite lane" chk cell). =2 (rule
+ * K6): one tile's second corner has its texture coordinate moved a texel, once in each race.
+ */
+#define LANE_SLOTS 128 // (A power of two under 255: sLaneOf)
+typedef struct SprLane {
+    GfxDrawState state;   // As the batch gets it: the page, the folded combiner, this moment's other colours
+    TexAxis au, av;       // The tile's axes, moved into the page
+    const Triangle *tris; // The tile whose coordinates were found inside the texture
+    u32 epoch;            // sLaneEpoch when made
+    u32 seq;              // Moves whenever state changes
+    u32 foldAnd, orMask;  // A corner's colour: (its own & foldAnd) | (the folded colour & orMask)
+    u32 keepMask;         // What of the folded colour stays in the state (its alpha, with fog)
+    u16 id;               // The material + 1 (0: empty)
+    u8 count;
+    u8 ok;                // 1 drawn by the lane, 2 left to the usual way
+    u8 src;               // The folded colour: 0 none, 1 primitive, 2 environment
+    u8 paged;             // Made for a kind that takes pages (lane_paged_kind)
+    // The tile's corners in the order its triangles first use them (one for each slot and texture coordinate pair,
+    // as the usual way shares them), their finished texture coordinates, and each triangle's three
+    u8 nc;                // (0: more than the tables hold: the triangle loop)
+    u8 cslot[SKIT_TRIS * 3];
+    u8 tcorner[SKIT_TRIS][3];
+    float cu[SKIT_TRIS * 3], cv[SKIT_TRIS * 3];
+} SprLane;
+static SprLane sLanes[LANE_SLOTS];
+static u8 sLaneOf[NMAT_MAX]; // A material's entry + 1 (0: none); an entry's id says whose it is still
+static u32 sLaneNext;        // The entry given out next (in turn: the oldest goes)
+static const SprLane *sLaneBatch; // The entry whose state the batch was last given, at sLaneBatchSeq and
+static u32 sLaneBatchSeq, sLaneBatchFlushes; // sCpuFlushes then
+static Viewport sLaneVp;
+static float sLaneVpKey[4];
+static unsigned long sLaneStats[6]; // Tiles by the lane, the usual way, entries made, checked, wrong, not comparable
+static u32 sLaneBreakEpoch = ~0u;
+static u32 sLaneShown;
+
+/* The kinds whose see-through tiles go in pinned pages, as DKR_SPRITE_BATCH's: objects and effects. A racer's wheels
+ * and the rest keep their own texture and colours (the same draw as the usual way's). */
+static inline s32 lane_paged_kind(void) {
+    return sDrawKind == PORT_DRAW_OBJECTS || sDrawKind == PORT_DRAW_EFFECTS;
+}
+
+static void lane_forget(u32 id) {
+    sLaneOf[id & (NMAT_MAX - 1)] = 0;
+}
+
+static inline SprLane *lane_of(u32 id) {
+    u32 at = sLaneOf[id & (NMAT_MAX - 1)];
+    SprLane *e;
+    if (at != 0 && sLanes[at - 1].id == (u16) ((id & (NMAT_MAX - 1)) + 1)) {
+        return &sLanes[at - 1];
+    }
+    at = sLaneNext++ & (LANE_SLOTS - 1);
+    e = &sLanes[at];
+    e->id = 0;
+    sLaneOf[id & (NMAT_MAX - 1)] = (u8) (at + 1);
+    return e;
+}
+
+/* A material's entry made (see above). The fold is asked with both colours white: what it leaves of the one it takes
+ * (nothing, or its alpha) and what it gives the corners do not depend on the colour. */
+static COLD void lane_corners(SprLane *e, const Triangle *tris, s32 count) {
+    u32 keys[SKIT_TRIS * 3];
+    s32 i, k, q, n = 0;
+    e->nc = 0;
+    if (count > SKIT_TRIS) {
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        const Triangle *t = &tris[i];
+        const u8 *idx = &t->verticesArray[1];
+        TexCoords uv[3];
+        uv[0] = t->uv0;
+        uv[1] = t->uv1;
+        uv[2] = t->uv2;
+        for (k = 0; k < 3; k++) {
+            for (q = 0; q < n; q++) {
+                if (e->cslot[q] == idx[k] && keys[q] == uv[k].texCoords) {
+                    break;
+                }
+            }
+            if (q == n) {
+                e->cslot[n] = idx[k];
+                keys[n] = uv[k].texCoords;
+                e->cu[n] = tex_axis_coord(&e->au, uv[k].u);
+                e->cv[n] = tex_axis_coord(&e->av, uv[k].v);
+                n++;
+            }
+            e->tcorner[i][k] = (u8) q;
+        }
+    }
+    e->nc = (u8) n;
+}
+
+static NOINLINE COLD void lane_build(SprLane *e, NMat *mat, u32 id, const Triangle *tris, s32 count) {
+    GfxDrawState st;
+    TexAxis ax[4], u, v;
+    GfxTexture *page;
+    u32 rgba = 0, white = 0xFFFFFFFFu, left;
+    s32 keepAlpha = FALSE, i, k, minU = 0x7FFF, maxU = -0x8000, minV = 0x7FFF, maxV = -0x8000;
+    e->id = (u16) ((id & (NMAT_MAX - 1)) + 1);
+    e->epoch = sLaneEpoch;
+    e->tris = tris;
+    e->count = (u8) count;
+    e->ok = 2;
+    e->seq++;
+    sLaneStats[2]++;
+    nmat_state(mat, &st, TRUE);
+    if (st.textures[0] == NULL || st.textures[1] != NULL) {
+        return;
+    }
+    nmat_axes(mat, &st, TRUE, ax);
+    if (!mat->axReady) {
+        return;
+    }
+    u = mat->axes[0];
+    v = mat->axes[1];
+    e->src = 0;
+    e->foldAnd = ~0u;
+    e->orMask = 0;
+    e->keepMask = ~0u;
+    e->paged = (u8) lane_paged_kind();
+    if (!e->paged || opaque_sortable(&st)) {
+        // The opaque sorter's (its buckets join them), or another kind's: its own texture and colours, as the usual
+        // way draws it
+        st.flat = 0;
+        st.cullMode = 0;
+        e->state = st;
+        e->au = u;
+        e->av = v;
+        e->ok = 1;
+        lane_corners(e, tris, count);
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        const TexCoords *c = &tris[i].uv0;
+        for (k = 0; k < 3; k++) {
+            minU = c[k].u < minU ? c[k].u : minU;
+            maxU = c[k].u > maxU ? c[k].u : maxU;
+            minV = c[k].v < minV ? c[k].v : minV;
+            maxV = c[k].v > maxV ? c[k].v : maxV;
+        }
+    }
+    page = atlas_page_for(st.textures[0], &u, &v, minU, maxU, minV, maxV, TRUE);
+    if (page == NULL) {
+        return;
+    }
+    __builtin_memcpy(st.prim, &white, 4);
+    __builtin_memcpy(st.env, &white, 4);
+    if (fold_colour(&st, mat->fog || st.fogEnabled, &rgba, &keepAlpha)) {
+        __builtin_memcpy(&left, st.prim, 4);
+        e->src = left != white ? 1 : 2;
+        if (e->src == 2) {
+            __builtin_memcpy(&left, st.env, 4);
+        }
+        e->keepMask = left;
+        e->orMask = rgba;
+        e->foldAnd = keepAlpha ? 0xFF000000u : 0;
+    }
+    st.textures[0] = page;
+    st.flat = 0;
+    st.cullMode = 0;
+    // (The colours, fog and scissor are this moment's at every tile: lane_tile)
+    __builtin_memset(st.prim, 0, 4);
+    __builtin_memset(st.env, 0, 4);
+    e->state = st;
+    e->au = u;
+    e->av = v;
+    e->ok = 1;
+    lane_corners(e, tris, count);
+}
+
+static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count, s32 breakIt) {
+    const RspVertex *V = sSprVerts;
+    SprLane *e;
+    GfxDrawState *st;
+    u32 keys[SKIT_TRIS * 3], all = 0x1F, prim, env, fogc, foldOr, foldAnd, changed;
+    u16 made[SKIT_TRIS * 3];
+    u8 slot[SKIT_TRIS * 3];
+    s32 i, k, n = 0, fog = mat->fog, drawn = 0;
+    u8 frontCull = g.vpScale[0] < 0.0f ? 2 : 1;
+    float keepSign;
+
+    if (count > SKIT_TRIS || !sWalkLean || (sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1)) ||
+        UNLIKELY(sAuditFrame | sGxBigOn | sGxMirrorOn) || UNLIKELY(sTracing) || REF_ACTIVE()) {
+        return FALSE;
+    }
+    e = lane_of(id);
+    if (e->id != (u16) ((id & (NMAT_MAX - 1)) + 1) || e->epoch != sLaneEpoch || e->tris != tris || e->count != count ||
+        e->paged != (u8) lane_paged_kind()) {
+        lane_build(e, mat, id, tris, count);
+    }
+    if (e->ok != 1) {
+        return FALSE;
+    }
+    for (i = 0; i < count; i++) {
+        const u8 *idx = &tris[i].verticesArray[1];
+        if (idx[0] >= MAX_VERTICES || idx[1] >= MAX_VERTICES || idx[2] >= MAX_VERTICES) {
+            return FALSE;
+        }
+        if (sSprFlat && V[idx[0]].flat && V[idx[1]].flat && V[idx[2]].flat) {
+            return FALSE; // Drawn flat on the screen (a menu's or the HUD's sprite, as draw_triangles_impl decides it)
+        }
+    }
+    // The state's colours, fog and scissor as nmat_state gives them, less what the fold put in the corners.
+    st = &e->state;
+    __builtin_memcpy(&prim, g.prim, 4);
+    __builtin_memcpy(&env, g.env, 4);
+    __builtin_memcpy(&fogc, g.fogColor, 4);
+    foldOr = 0;
+    if (e->src == 1) {
+        foldOr = prim & e->orMask;
+        prim &= e->keepMask;
+    } else if (e->src == 2) {
+        foldOr = env & e->orMask;
+        env &= e->keepMask;
+    }
+    foldAnd = e->foldAnd;
+    {
+        u32 sp, se, sf;
+        __builtin_memcpy(&sp, st->prim, 4);
+        __builtin_memcpy(&se, st->env, 4);
+        __builtin_memcpy(&sf, st->fog, 4);
+        changed = (sp ^ prim) | (se ^ env) | (sf ^ fogc) | (u32) (st->fogMul ^ g.fogMul) |
+                  (u32) (st->fogOffset ^ g.fogOffset) | (u32) (st->primLodFrac ^ g.primLodFrac) |
+                  (u32) (st->scissor[0] ^ g.scissor[0]) | (u32) (st->scissor[1] ^ g.scissor[1]) |
+                  (u32) (st->scissor[2] ^ g.scissor[2]) | (u32) (st->scissor[3] ^ g.scissor[3]);
+    }
+    if (changed) {
+        __builtin_memcpy(st->prim, &prim, 4);
+        __builtin_memcpy(st->env, &env, 4);
+        __builtin_memcpy(st->fog, &fogc, 4);
+        st->fogMul = g.fogMul;
+        st->fogOffset = g.fogOffset;
+        st->primLodFrac = g.primLodFrac;
+        __builtin_memcpy(st->scissor, g.scissor, sizeof(st->scissor));
+        e->seq++;
+    }
+    if (sLaneVpKey[0] != g.vpScale[0] || sLaneVpKey[1] != g.vpScale[1] || sLaneVpKey[2] != g.vpTrans[0] ||
+        sLaneVpKey[3] != g.vpTrans[1]) {
+        sLaneVpKey[0] = g.vpScale[0], sLaneVpKey[1] = g.vpScale[1];
+        sLaneVpKey[2] = g.vpTrans[0], sLaneVpKey[3] = g.vpTrans[1];
+        viewport_init(&sLaneVp);
+    }
+    sObjTris[sDrawObj] += count;
+    if (fog && UNLIKELY(sFogSkip) && !g.combinerShadeAlpha) {
+        fog = FALSE; // P60 C, as draw_triangles_impl
+    }
+    keepSign = (sLaneVp.scaleX * sLaneVp.scaleY < 0.0f) != (frontCull == 2) ? -1.0f : 1.0f;
+    sBatchGeneration++;
+    if (e->nc != 0 && sBatchCount + count <= MAX_BATCH_TRIANGLES && sBatchVertices + count * 3 <= MAX_BATCH_VERTICES) {
+        // The whole tile at once: each corner's place and edges worked out once, and when no triangle is past an
+        // edge or facing away (nearly every tile) the corners and indices go in as the loop below would have put
+        // them. Anything else is left to the loop, with nothing written.
+        float px[SKIT_TRIS * 3], py[SKIT_TRIS * 3];
+        u8 oc[SKIT_TRIS * 3];
+        s32 nc = e->nc, good = TRUE;
+        for (k = 0; k < nc; k++) {
+            const RspVertex *in = &V[e->cslot[k]];
+            float w = in->w, x = in->x * sLaneVp.scaleX + w * sLaneVp.transX,
+                  y = in->y * sLaneVp.scaleY + w * sLaneVp.transY;
+            px[k] = x;
+            py[k] = y;
+            oc[k] = (u8) (float_sign(w - x) | (float_sign(x + w) << 1) | (float_sign(w - y) << 2) |
+                          (float_sign(y + w) << 3) | ((float_sign(1e-3f - w) ^ 1u) << 4));
+        }
+        for (i = 0; i < count && good; i++) {
+            const u8 *tc = e->tcorner[i];
+            if ((oc[tc[0]] & oc[tc[1]] & oc[tc[2]]) != 0) {
+                good = FALSE;
+            } else if (!(tris[i].flags & BACKFACE_DRAW)) {
+                good = sCpuCull && face_test(&V[e->cslot[tc[0]]], &V[e->cslot[tc[1]]], &V[e->cslot[tc[2]]],
+                                             keepSign) == FACE_FRONT;
+            }
+        }
+        if (good) {
+            GfxVertex *v;
+            u16 base;
+            if (!(sLaneBatch == e && sLaneBatchSeq == e->seq && sLaneBatchFlushes == sCpuFlushes && sBatchCount > 0 &&
+                  (sModelCount | sMeshPartCount | sBatchPoints | sBatchTable) == 0)) {
+                batch_reserve(st, count, count * 3);
+                sLaneBatch = e;
+                sLaneBatchSeq = e->seq;
+                sLaneBatchFlushes = sCpuFlushes;
+            }
+            base = (u16) sBatchVertices;
+            v = &sBatchVerts[base];
+            for (k = 0; k < nc; k++, v++) {
+                const RspVertex *in = &V[e->cslot[k]];
+                u32 rgba = (in->rgba & foldAnd) | foldOr;
+                v->x = px[k];
+                v->y = py[k];
+                v->z = in->z;
+                v->w = in->w;
+                if (fog) {
+                    rgba = (rgba & 0x00FFFFFFu) | (in->fogFlat << 24);
+                }
+                __builtin_memcpy(&v->r, &rgba, 4);
+                v->u0 = e->cu[k];
+                v->v0 = e->cv[k];
+            }
+#if PLAT_DEBUG_TOOLS
+            if (UNLIKELY(breakIt) && nc >= 2) {
+                sBatchVerts[base + 1].u0 += 1.0f / 32.0f; // Rule K6: the check broken on purpose
+            }
+#endif
+            sBatchVertices += nc;
+            for (i = 0; i < count; i++) {
+                u16 *out = &sBatchIndices[sBatchCount++ * 3];
+                out[0] = (u16) (base + e->tcorner[i][0]);
+                out[1] = (u16) (base + e->tcorner[i][1]);
+                out[2] = (u16) (base + e->tcorner[i][2]);
+            }
+            return TRUE;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        const Triangle *t = &tris[i];
+        const u8 *idx = &t->verticesArray[1];
+        TexCoords uv[3];
+        u32 c0 = vertex_outcode(&V[idx[0]], &sLaneVp), c1 = vertex_outcode(&V[idx[1]], &sLaneVp),
+            c2 = vertex_outcode(&V[idx[2]], &sLaneVp);
+        u8 cull = (t->flags & BACKFACE_DRAW) ? 0 : frontCull;
+        u16 *out;
+        all &= c0 & c1 & c2;
+        if ((c0 & c1 & c2) != 0) {
+            sWalkRejectedTris++;
+            continue;
+        }
+        if (sCpuCull && cull != 0) {
+            s32 face = face_test(&V[idx[0]], &V[idx[1]], &V[idx[2]], keepSign);
+            if (face == FACE_AWAY) {
+                continue;
+            }
+            if (face == FACE_FRONT) {
+                cull = 0;
+            }
+        }
+        if (cull == 0) {
+            if (sLaneBatch == e && sLaneBatchSeq == e->seq && sLaneBatchFlushes == sCpuFlushes && sBatchCount > 0 &&
+                batch_has_room() && (sModelCount | sMeshPartCount | sBatchPoints | sBatchTable) == 0) {
+                out = &sBatchIndices[sBatchCount++ * 3]; // The batch's state is this entry's still
+            } else {
+                u32 generation = sBatchGeneration;
+                out = batch_triangle(st);
+                sLaneBatch = e;
+                sLaneBatchSeq = e->seq;
+                sLaneBatchFlushes = sCpuFlushes;
+                if (sBatchGeneration != generation) {
+                    n = 0; // The batch was flushed: its corners are gone
+                }
+            }
+        } else {
+            // Nearly edge on in 3D (face_test's FACE_GPU), or culling left to the GPU: its own state
+            GfxDrawState own = *st;
+            u32 generation = sBatchGeneration;
+            own.cullMode = cull;
+            out = batch_triangle(&own);
+            sLaneBatch = NULL;
+            if (sBatchGeneration != generation) {
+                n = 0;
+            }
+        }
+        drawn++;
+        uv[0] = t->uv0;
+        uv[1] = t->uv1;
+        uv[2] = t->uv2;
+        for (k = 0; k < 3; k++) {
+            u32 key = uv[k].texCoords;
+            const RspVertex *in = &V[idx[k]];
+            GfxVertex *v;
+            u32 rgba;
+            s32 q;
+            for (q = 0; q < n; q++) {
+                if (slot[q] == idx[k] && keys[q] == key) {
+                    break;
+                }
+            }
+            if (q < n) {
+                out[k] = made[q];
+                continue;
+            }
+            slot[n] = idx[k];
+            keys[n] = key;
+            made[n] = out[k] = (u16) sBatchVertices++;
+            v = &sBatchVerts[made[n]];
+            n++;
+            v->x = in->x * sLaneVp.scaleX + in->w * sLaneVp.transX;
+            v->y = in->y * sLaneVp.scaleY + in->w * sLaneVp.transY;
+            v->z = in->z;
+            v->w = in->w;
+            rgba = (in->rgba & foldAnd) | foldOr;
+            if (fog) {
+                rgba = (rgba & 0x00FFFFFFu) | (in->fogFlat << 24);
+            }
+            __builtin_memcpy(&v->r, &rgba, 4);
+            v->u0 = tex_axis_coord(&e->au, uv[k].u);
+            v->v0 = tex_axis_coord(&e->av, uv[k].v);
+#if PLAT_DEBUG_TOOLS
+            if (UNLIKELY(breakIt) && n == 2) { // (The second corner made)
+                v->u0 += 1.0f / 32.0f; // Rule K6: the check broken on purpose
+            }
+#endif
+        }
+    }
+    (void) breakIt;
+    if (drawn == 0 && all != 0 && sWalkReject && !sSprFlat) {
+        sWalkRejected++; // As command_off_screen counts a tile wholly past one edge
+    }
+    return TRUE;
+}
+
+#if PLAT_DEBUG_TOOLS
+static NOINLINE HOT void draw_record_triangles(const RspVertex *verts, s32 flatBits, const Triangle *tris, s32 count,
+                                           s32 textured);
+/* The tile as DKR_SPRITE_BATCH draws it (the lane's reference, and the usual way of a tile the lane left while its
+ * check is on). */
+static NOINLINE COLD void lane_reference(NMat *mat, const Triangle *tris, s32 count) {
+    s32 pinned;
+    nmat_state(mat, &sTriState, TRUE);
+    sTriStateValid = TRUE;
+    native_preset_axes(mat, TRUE);
+    pinned = lane_paged_kind() && !opaque_sortable(&sTriState); // (Else the usual way, which is what the lane draws)
+    if (pinned) {
+        spr_batch_begin(TRUE);
+    }
+    draw_record_triangles(sSprVerts, (s32) sSprFlat, tris, count, TRUE);
+    if (pinned) {
+        spr_batch_end();
+    }
+    sPresetAxes = NULL;
+}
+
+/* DKR_SPRITE_LANE_CHECK: the tile the reference way, taken back out of the batch, then by the lane; triangles,
+ * corners and state compared. Returns whether the lane drew it. */
+static NOINLINE COLD s32 lane_checked(NMat *mat, u32 id, const Triangle *tris, s32 count) {
+    static GfxVertex oldV[SKIT_TRIS * 3];
+    GfxDrawState oldState;
+    s32 base = sBatchCount, baseV = sBatchVertices, oldTris, i, wrong = 0, breakIt = FALSE, opaque;
+    u32 flushes = sCpuFlushes, rejTris = sWalkRejectedTris, rej = sWalkRejected, rejTrisOld, rejOld;
+    unsigned long objTris = sObjTris[sDrawObj], pinned = sAtlasPinnedStats[0];
+    nmat_state(mat, &oldState, TRUE);
+    opaque = !lane_paged_kind() || opaque_sortable(&oldState);
+    lane_reference(mat, tris, count);
+    if ((!opaque && sAtlasPinnedStats[0] == pinned) || sCpuFlushes > flushes + 1) {
+        // Not from a page, or the batch filled inside the tile: nothing to compare; it is drawn
+        sLaneStats[5]++;
+        return -1;
+    }
+    if (sCpuFlushes != flushes) {
+        base = 0; // The batch before it was drawn: the tile began a new one
+        baseV = 0;
+    }
+    oldTris = sBatchCount - base;
+    if (oldTris < 0 || oldTris > SKIT_TRIS) {
+        sLaneStats[5]++;
+        return -1;
+    }
+    for (i = 0; i < oldTris * 3; i++) {
+        oldV[i] = sBatchVerts[sBatchIndices[base * 3 + i]];
+    }
+    oldState = sBatchState;
+    rejTrisOld = sWalkRejectedTris - rejTris;
+    rejOld = sWalkRejected - rej;
+    sBatchCount = base; // The reference's corners taken back out, and its counts
+    sBatchVertices = baseV;
+    sWalkRejectedTris = rejTris;
+    sWalkRejected = rej;
+    sObjTris[sDrawObj] = objTris;
+    flushes = sCpuFlushes;
+    if (sSpriteLaneCheck == 2 && sLaneBreakEpoch != plat_checks_epoch() && oldTris > 0) {
+        breakIt = TRUE;
+    }
+    if (!lane_tile(mat, id, tris, count, breakIt)) {
+        return FALSE; // (Left to the usual way though the reference took a page: drawn by the caller, not compared)
+    }
+    if (breakIt) {
+        sLaneBreakEpoch = plat_checks_epoch();
+    }
+    if (sCpuFlushes != flushes || sBatchCount - base != oldTris || sWalkRejectedTris - rejTris != rejTrisOld ||
+        sWalkRejected - rej != rejOld ||
+        (oldTris > 0 && (!draw_states_equal(&oldState, &sBatchState) ||
+                         !draw_states_equal(&oldState, &lane_of(id)->state)))) {
+        wrong = TRUE;
+    } else {
+        for (i = 0; i < oldTris * 3 && !wrong; i++) {
+            const GfxVertex *a = &oldV[i], *b = &sBatchVerts[sBatchIndices[base * 3 + i]];
+            u32 ca, cb;
+            __builtin_memcpy(&ca, &a->r, 4);
+            __builtin_memcpy(&cb, &b->r, 4);
+            wrong = a->x != b->x || a->y != b->y || a->z != b->z || a->w != b->w || ca != cb || a->u0 != b->u0 ||
+                    a->v0 != b->v0;
+        }
+    }
+    sLaneStats[3]++;
+    sLaneStats[4] += (unsigned long) wrong;
+    plat_check_report("sprite lane", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sLaneShown < 5 && !breakIt) {
+        sLaneShown++;
+        plat_log("sprite lane check: a tile of %d triangles differs from the sprite batch's, frame %d, kind %d",
+                 (int) count, (int) sFrameCount, (int) sDrawKind);
+    }
+    return TRUE;
+}
+#endif
+
+static COLD void sprite_lane_log(void) {
+    if ((sLaneStats[0] | sLaneStats[1]) != 0) {
+        plat_log("sprite lane (DKR_SPRITE_LANE): %lu tiles by the lane, %lu the usual way, %lu entries made; check%s "
+                 "%lu compared, %lu wrong, %lu not comparable; pinned pages: %lu textures found no room (600 frames)",
+                 sLaneStats[0], sLaneStats[1], sLaneStats[2], sSpriteLaneCheck == 2 ? " (broken on purpose, K6)" : "",
+                 sLaneStats[3], sLaneStats[4], sLaneStats[5], sAtlasPinnedStats[1]);
+        __builtin_memset(sLaneStats, 0, sizeof(sLaneStats));
+    }
+}
+
 /* A sprite tile: the vertices it loads go where the frame's appending load would have put them, and the tiles after
  * it that load none (four of five) use them again. Returns FALSE (nothing done) for a tile that loads none with no
  * load of this frame's kept. */
@@ -8493,6 +9042,31 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
         g.geometryMode = mat->fog ? (geometry | G_FOG) : (geometry & ~G_FOG);
     } else {
         return FALSE;
+    }
+    if (UNLIKELY(sSpriteLane) && textured) {
+        // P93: the tile from what its material keeps (lane_tile)
+        s32 did;
+#if PLAT_DEBUG_TOOLS
+        if (UNLIKELY(sSpriteLaneCheck)) {
+            did = lane_checked(mat, (u32) (mat - sNMats), tris, count);
+            if (did < 0) {
+                sLaneStats[1]++;
+                goto kit_done; // (Drawn by the check's reference)
+            }
+            if (!did) {
+                sLaneStats[1]++;
+                lane_reference(mat, tris, count);
+                goto kit_done;
+            }
+            sLaneStats[0]++;
+            goto kit_done;
+        }
+#endif
+        did = lane_tile(mat, (u32) (mat - sNMats), tris, count, FALSE);
+        sLaneStats[did ? 0 : 1]++;
+        if (did) {
+            goto kit_done;
+        }
     }
     nmat_state(mat, &sTriState, textured);
     sTriStateValid = TRUE;
@@ -14479,6 +15053,12 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
 #endif
     if (UNLIKELY(sSpriteKit) && sFrameCount % 600 == 0) {
         sprite_kit_log();
+    }
+    if (UNLIKELY(sSpriteLane)) {
+        atlas_pinned_frame();
+        if (sFrameCount % 600 == 0) {
+            sprite_lane_log();
+        }
     }
     if (UNLIKELY(sHudBatch | sSpriteBatch)) {
         atlas_pinned_frame();
