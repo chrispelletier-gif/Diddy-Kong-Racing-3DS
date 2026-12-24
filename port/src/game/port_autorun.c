@@ -550,21 +550,29 @@ static const BenchSwitch sSwitches60[] = {
     // when core 1 was the limit: 2.0 ms of each 60 fps frame. On core 1. (Chosen for each callback went 2026-12-23:
     // flat in Bench 37, and the list stays near 20 races.)
     { "sound callback on core 1", { "DKR_NDSP_CORE=1", NULL }, -1, 1, 1, 0 },
-    // Item 4, first half: the HUD's rectangles batched (Bench 27: Whale Bay core 1 -0.72 and -1.02 ms at 30).
-    { "HUD batched", { "DKR_HUD_BATCH=1", NULL }, -1, 1, 1, 0 },
+    // The walk made smaller (2026-12-23, the owner's ask). Sprite tiles (particles, bananas, balloons, wheels: about
+    // 54 a frame on Whale Bay) from what their material keeps: 2.8% of the walk's instructions on the PC. And P79 L4's
+    // dynamic see-through, effects and shadow records on the GPU's transform, coded 2026-12-01, -0.4 to -0.6 ms of
+    // Whale Bay's game core in Bench 26 at 30 and never made a default: 6.6% of the walk on the PC. Read the game
+    // core ms and the walk's.
+    { "sprites on the lane", { "DKR_SPRITE_LANE=1", NULL }, -1, 1, 1, 0 },
+    { "water, effects and shadows on the GPU", { "DKR_GPU_LEFTOVERS=14", NULL }, -1, 1, 1, 0 },
     // Where the race HUD is (2026-12-23). A player's default is the bottom screen, and the top screen then draws
     // almost none of it; a test run otherwise has it wherever the tester's own setting puts it, so the usual race may
     // be timing a top screen HUD (about 0.8 ms of game core a frame on the PC's model) that most players don't have.
     // Read the game core ms, the hud kind's draws, and the bottom screen's cells (screen_ms_area, screen lock waits).
     { "race HUD on the bottom screen only", { "DKR_RACE_HUD_ROW=1", NULL }, -1, 1, 1, 0 },
     { "race HUD on the top screen only", { "DKR_RACE_HUD_ROW=0", NULL }, -1, 1, 1, 0 },
-    // Together: what the 60 mode's table would become if each row above wins.
-    { "third buffer + 2 queued + sound core 1 + HUD batched",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", NULL }, 1, 2, 1, 0 },
-    // The same with the bench's anti-aliasing 2x kept at 60: the GPU was 10.4 ms with it at 30 (lean run 11).
-    { "the same, anti-aliasing 2x kept",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_O3DS_60_AA=1", NULL },
+    // Together: what the 60 mode's table would become if each row above wins. (HUD batched alone and the
+    // anti-aliasing 2x row went 2026-12-23 to keep the list near 20 races: Bench 27 raced the first at 30.)
+    { "everything together",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", NULL },
       1, 2, 1, 0 },
+    // The sprite lane's check (each tile drawn as the sprite batch draws it first, corners and state compared), then
+    // broken on purpose (rule K6: it must report wrong).
+    { "sprite lane self-check (1 lap)", { "DKR_SPRITE_LANE_CHECK=1", NULL }, -1, 1, 1, 1 },
+    { "sprite lane check broken on purpose (K6, 1 lap)", { "DKR_SPRITE_LANE_CHECK=2", NULL }, -1, 1, 1, 1 },
     // The third buffer's check (each presented buffer not on screen, nor maybe, nor presented last; a race with no
     // frame on three buffers is wrong too), then broken on purpose (rule K6: it must report wrong).
     { "third buffer self-check (1 lap)", { "DKR_O3DS_60_TRIPLE=1", "DKR_O3DS_60_TRIPLE_CHECK=1", NULL }, -1, 1, 1, 1 },
@@ -783,7 +791,7 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
 static s32 bench60_row_everywhere(const char *name) {
     return __builtin_strcmp(name, "30 fps cap, same defaults") == 0 ||
            __builtin_strcmp(name, "third screen buffer") == 0 ||
-           __builtin_strcmp(name, "third buffer + 2 queued + sound core 1 + HUD batched") == 0;
+           __builtin_strcmp(name, "everything together") == 0;
 }
 
 static s32 bench60_skips(s32 t, s32 config) {
