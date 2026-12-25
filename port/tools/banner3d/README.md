@@ -23,10 +23,14 @@ pip install gltflib pillow numpy opencv-python-headless mapbox-earcut     # PC o
 git clone https://github.com/skyfloogle/pycgfx /tmp/pycgfx && git -C /tmp/pycgfx checkout 1f78850086f3a77c41e07162e842f97a5bf3c18a
 cd port/tools/banner3d
 node render.js front.svg /tmp/front_8x.png 1344 576
-python3 make_banner_gltf.py /tmp/front_8x.png /tmp/banner --width 34.5 --yc 1.0
+python3 make_banner_gltf.py /tmp/front_8x.png /tmp/banner --width 25.875 --depth 0.975 --bob 0.1875 --yc 1.0
 python3 convert_banner_cgfx.py /tmp/banner/banner.gltf ../../3ds/cia/banner.cgfx --pycgfx-root /tmp/pycgfx
 python3 check_banner_cgfx.py ../../3ds/cia/banner.cgfx
 ```
+
+HOME draws one unit as ten pixels of the 400-pixel top screen, and turns the whole model, so the ends come closer to
+the viewer than the preview shows. 34.5 units wide looked zoomed in on a console; 25.875 is 259 pixels, about as wide as
+bannertool's flat picture (26 units).
 
 ## Extended banner (banner B) is out
 
@@ -67,7 +71,8 @@ from there. Emulators draw such banners fine. HOME also keeps a title's old bann
 installing a build with another banner**, or the test shows the old one.
 
 The banner in the first 0.4 `dkr.cia` differed from banners that work on consoles in these ways. Nobody has bisected it
-on a console, so which one froze HOME is not proven; the new file has none of them.
+on a console, so which one froze HOME is not proven; the new file has none of them and
+ran without a freeze on ChrisAP's console (2026-12-25, console not named).
 
 | | First 0.4 (froze) | Now | Seen on a console by other projects |
 |---|---|---|---|
