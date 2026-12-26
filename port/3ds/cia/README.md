@@ -1,6 +1,7 @@
 # Icon, banner and .cia settings
 
 - `../icon.png` (48x48): the HOME menu / Homebrew Launcher icon, used for both `dkr.3dsx` (SMDH) and `dkr.cia`.
+  Red DKR lettering on a blue-to-green blend, in the colours of the 3D banner's logo textures.
 - `banner.cgfx`: the 3D HOME menu banner (the vector logo as a solid that rocks side to side; made by
   `../../tools/banner3d/`, see its README). The build stops if it fails `check_banner_cgfx.py`.
   `make cia BANNER3D=0` uses the flat `banner.png` instead.
