@@ -196,7 +196,7 @@ static const BenchConfig sBenchConfigs[] = {
  * is raced at its usual setting and, by itself, at its test setting; a switch can set up to five variables together,
  * and several switches can share a variable (one that the others need).
  */
-#define BENCH_SWITCH_VARS 16 // (6 until Bench 36's 3D shader row, 8 until the 60 fps bench's together row)
+#define BENCH_SWITCH_VARS 20 // (6 until Bench 36's 3D shader row, 8 until the 60 fps bench's together row)
 typedef struct BenchSwitch {
     const char *name; // For the results: what the test setting does.
     const char *env[BENCH_SWITCH_VARS];
@@ -568,7 +568,8 @@ static const BenchSwitch sSwitches60[] = {
     { "everything together",
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
         "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", NULL },
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3",
+        "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", NULL },
       1, 2, 1, 0 },
     // The track's batches (2026-12-28): each by what its material keeps, and its box test from the box's centre. PC
     // with a band, walk instructions a frame: Whale Bay -5.0%, Jungle Falls -5.5%. Read the walk's ms.
@@ -606,6 +607,20 @@ static const BenchSwitch sSwitches60[] = {
     { "kart wheels in one go", { "DKR_KART_WHEELS=1", NULL }, -1, 1, 1, 0 },
     { "wheels + kept kart looks + karts animated at N64 rate",
       { "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", NULL }, -1, 1, 1, 0 },
+    // The game's own work made smaller (P93 item 5, 2026-12-28). The seven computer karts step at 30 as on the N64,
+    // four on one frame and three on the next: read the game core ms and the racers' part. Then the shadows: a
+    // computer kart's is cut from the track every other frame, and one that sits still (a banana's) is kept.
+    { "computer karts at 30", { "DKR_KART_STEP30=1", NULL }, -1, 1, 1, 0 },
+    { "shadows kept between frames", { "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", NULL }, -1, 1, 1, 0 },
+    // Their three checks together, then each broken on purpose (rule K6: all three must report wrong).
+    { "karts at 30 and kept shadows self-check (1 lap)",
+      { "DKR_KART_STEP30=1", "DKR_KART_STEP30_CHECK=1", "DKR_KART_SHADOW_ALT=1", "DKR_KART_SHADOW_ALT_CHECK=1",
+        "DKR_SHADOW_STILL=1", "DKR_SHADOW_STILL_CHECK=1", NULL },
+      -1, 1, 1, 1 },
+    { "karts and kept shadows checks broken on purpose (K6, 1 lap)",
+      { "DKR_KART_STEP30=1", "DKR_KART_STEP30_CHECK=2", "DKR_KART_SHADOW_ALT=1", "DKR_KART_SHADOW_ALT_CHECK=2",
+        "DKR_SHADOW_STILL=1", "DKR_SHADOW_STILL_CHECK=2", NULL },
+      -1, 1, 1, 1 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 static s32 sShort; // (Defined again below: the whole game run's short variant, the shelved switches bench (New 3DS)
