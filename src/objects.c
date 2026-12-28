@@ -3038,6 +3038,7 @@ static void port_obj_gather(s32 updateRate) {
     if (gPortObjUpd.count > sPortObjKept) {
         gPortObjUpd.count = sPortObjKept;
     }
+    port_kart_anim_tick(); // (obj_tick_anims' own: DKR_KART_ANIM30's turns)
     for (i = gObjectListStart; i < gObjectCount; i++) {
         if (i < gPortObjUpd.count && !(gPortObjUpd.cls[i] & PORT_OBJ_GATHER)) {
             if (!gPortObjClsCheck || !port_obj_skip_wrong(gObjPtrList[i], PORT_OBJ_GATHER)) {
@@ -3056,7 +3057,7 @@ static void port_obj_gather(s32 updateRate) {
                 modInst = obj->modelInstances[j];
                 if (modInst != NULL) {
                     if (modInst->animUpdateTimer > 0) {
-                        modInst->animUpdateTimer &= 3;
+                        modInst->animUpdateTimer &= 7; // (up to 4: port_kart_anim_timer, as obj_tick_anims)
                         modInst->animUpdateTimer--;
                     }
                     // The main loop's (which leaves out weapons, fog changers and lights): only drawing reads it.
