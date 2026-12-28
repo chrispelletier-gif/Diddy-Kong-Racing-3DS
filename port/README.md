@@ -260,6 +260,13 @@ controls) work there, as do these renderer switches:
   are written after the block with the draw's own (2 words a stage) and patched in a copied kart, as its matrix and
   light are. PC replay of a 60 s Windmill Plains race: 608 of 3,027 karts missed their chunk, 193 with it.
   `=2` (not in release builds) leaves the colour unpatched on purpose (rule K6); `backend_replay.py kart` checks it.
+- P93, the karts (Old 3DS at 60 fps; all off by default until the 60 fps bench has raced them): `DKR_KART_WHEELS` sends
+  a car's wheels as one record each (`PORT_WHEEL_TAG`, `port_wheel_record`) and draws the run in one go
+  (`native_wheels`). `_CHECK=1` draws each wheel the usual way too and compares ("kart wheels"), and decodes each kept
+  frame again ("wheel record"); `=2` moves one wheel's texture a texel, `=3` changes one kept id (rule K6).
+  `DKR_KIT_IDS` keeps the kart kit's material ids per model (`port_kit_ids_begin`; `_CHECK=1`, `=2` broken on purpose,
+  "kart ids"). `DKR_KART_ANIM30` runs the bodies' animation and shading at the N64's rate in 60 fps half steps, karts
+  in turn: bit 0 computer karts (15 a second), bit 1 the player's (30). Position and wheels still move every frame.
 - P91 (build 13, both off by default until Bench 37 on an Old 3DS (the button went 2026-12-22); `proposals/3ds-o3ds-next-squeeze-p91.md`):
   `DKR_NDSP_CORE_3D` (Old 3DS; -1 = as `DKR_NDSP_CORE`) is the sound callback's core while frames are 3D: 0 puts it
   back on the game's core for those frames, where 3D leaves idle time, and off core 1, which 3D fills; 2 chooses for

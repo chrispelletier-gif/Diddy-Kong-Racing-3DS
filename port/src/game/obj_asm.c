@@ -194,11 +194,18 @@ static u32 sNMatFrameAny, sNMatSealed, sNMatDroppedLists, sNMatDroppedIds;
 volatile unsigned short gPortNMatSeen[NMAT_KEYS];
 static int sNMatCheck; // DKR_NMAT_DROPPED_CHECK (test builds): 1 checks, 2 also breaks the fix on purpose (rule K6)
 
+static int sWheelKit;      // P93 (DKR_KART_WHEELS): a racer's wheel as one PORT_WHEEL_TAG record
+static int sWheelKitCheck; // DKR_KART_WHEELS_CHECK's game side: a kept frame against its list (3: broken on purpose)
+static int sKitIds;        // P93 (DKR_KIT_IDS): a racer's batches' material ids kept
+static int sKitIdsCheck;   // DKR_KIT_IDS_CHECK (test builds): 1 on, 2 broken on purpose (rule K6)
+static int sWheelsNow;     // ... for the object being drawn (port_wheel_parts)
+static u32 sNMatKeysGen;   // Moves when the material keys are emptied: the ids given out before mean nothing
 static void sprite_plan_clear(void);
 
 static void nmat_level_reset(void) {
     {
         sNMatLevel = gPortLevelLoads;
+        sNMatKeysGen++;
         __builtin_memset(sNMatKeys, 0, sizeof(sNMatKeys));
         sNMatCount = 0;
         sNativeDraw = plat_switch("DKR_NATIVE_DRAW", 0) != 0 && !plat_switch("DKR_OLD_RENDERER", 0);
@@ -238,6 +245,10 @@ static void nmat_level_reset(void) {
         sNativeParticles = sNativeCamera && plat_switch("DKR_NATIVE_PARTICLES", 0) != 0;
         sSpriteRun = sNativeDraw && (plat_switch("DKR_SPRITE_RUN", 0) != 0 ||
                                      (PLAT_DEBUG_TOOLS && plat_switch("DKR_SPRITE_RUN_CHECK", 0) != 0));
+        sWheelKitCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KART_WHEELS_CHECK", 0) : 0;
+        sWheelKit = sNativeCamera && (plat_switch("DKR_KART_WHEELS", 0) != 0 || sWheelKitCheck != 0);
+        sKitIdsCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KIT_IDS_CHECK", 0) : 0;
+        sKitIds = sKartKit != 0 && (plat_switch("DKR_KIT_IDS", 0) != 0 || sKitIdsCheck != 0);
         sprite_plan_clear();
         // Fix for missing pause menu letters (2026-12-01): captures in a list the renderer never runs are made again
         sNMatDropped = sNativeDraw && plat_switch("DKR_NMAT_DROPPED", 1) != 0;
@@ -792,6 +803,7 @@ int port_nmat_key(const void *texture, int flags, int texOffset, int *capture) {
         }
     }
     // Full: start again (every key is captured afresh).
+    sNMatKeysGen++;
     __builtin_memset(sNMatKeys, 0, sizeof(sNMatKeys));
     sNMatCount = 0;
     return port_nmat_key(texture, flags, texOffset, capture);
@@ -1134,6 +1146,285 @@ int port_native_sprite(Gfx **dl, const Gfx *frame, int flags, int whitePrim) {
             break;
         }
     }
+    port_native_end();
+    return 1;
+}
+
+/*
+ * P93 (DKR_KIT_IDS, default 0): the kart kit's record names every batch's material, about 25 a kart, each found by its
+ * key (port_nmat_key) every frame though they only change when a face blinks. Kept here per model: a batch whose
+ * texture, flags and texture offset are as they were, with the material keys and the two global settings in them the
+ * same and no new capture wanted, has the id it had. DKR_KIT_IDS_CHECK (test builds): each kept id is looked up anyway
+ * and compared ("kart ids" check); 2 is broken on purpose (rule K6): once a race a kept id is taken one off.
+ */
+#define KIT_ID_MEMOS 16
+typedef struct KitIdBatch {
+    const void *tex;
+    u32 flags;
+    u16 id;
+    u8 texOffset, textureIndex;
+} KitIdBatch;
+typedef struct KitIdMemo {
+    const ObjectModel *model;
+    s32 start;
+    u32 gen, blocked, dirLight;
+    KitIdBatch batch[PORT_KART_MAX_BATCHES];
+} KitIdMemo;
+static KitIdMemo *sKitIdMemos; // KIT_ID_MEMOS of them, allocated on first use
+static KitIdMemo *sKitIdNow;   // The record's being written (NULL: none kept)
+static u32 sKitIdNext, sKitIdBreakEpoch = ~0u, sKitIdShown, sKitIdChecks[2];
+
+static __attribute__((cold, noinline)) void kit_ids_check(const TriangleBatchInfo *b, const void *tex, s32 id) {
+    int capture;
+    s32 now, wrong, broken = sKitIdsCheck == 2 && sKitIdBreakEpoch != plat_checks_epoch();
+    if (broken) {
+        sKitIdBreakEpoch = plat_checks_epoch();
+        id ^= 1;
+    }
+    now = port_nmat_key(tex, (int) (b->flags | RENDER_FOG_ACTIVE), b->textureIndex != 0xFF ? b->texOffset << 14 : 0,
+                        &capture);
+    if (capture) {
+        gPortNMatBad[now] = 1; // (asked for since the kept id was taken: the next record sees it)
+    }
+    wrong = now != id;
+    plat_check_report("kart ids", wrong); /* the race's checks_run / checks_wrong */
+    sKitIdChecks[1] += (u32) wrong;
+    if ((++sKitIdChecks[0] & 16383) == 0) {
+        plat_log("kart ids check: %u kept ids compared, %u wrong", (unsigned) sKitIdChecks[0],
+                 (unsigned) sKitIdChecks[1]);
+    }
+    if (wrong && sKitIdShown < 5) {
+        sKitIdShown++;
+        plat_log("kart ids check: a kept material id is not its key's%s",
+                 broken ? " (broken on purpose, DKR_KIT_IDS_CHECK=2)" : "");
+    }
+}
+
+void port_kit_ids_begin(const void *model, int start, int n, unsigned short *ids) {
+    const ObjectModel *mdl = (const ObjectModel *) model;
+    KitIdMemo *m = NULL;
+    s32 i;
+    sKitIdNow = NULL;
+    if (sKitIds) {
+        if (sKitIdMemos == NULL) {
+            sKitIdMemos = (KitIdMemo *) plat_malloc(KIT_ID_MEMOS * sizeof(KitIdMemo));
+            if (sKitIdMemos != NULL) {
+                __builtin_memset(sKitIdMemos, 0, KIT_ID_MEMOS * sizeof(KitIdMemo));
+            }
+        }
+        for (i = 0; sKitIdMemos != NULL && i < KIT_ID_MEMOS; i++) {
+            if (sKitIdMemos[i].model == mdl && sKitIdMemos[i].start == start) {
+                m = &sKitIdMemos[i];
+                break;
+            }
+        }
+        if (m == NULL && sKitIdMemos != NULL) {
+            m = &sKitIdMemos[sKitIdNext++ % KIT_ID_MEMOS];
+            m->model = mdl;
+            m->start = start;
+            m->gen = sNMatKeysGen - 1;
+        }
+    }
+    if (m == NULL) {
+        for (i = 0; i < n; i++) {
+            ids[i] = PORT_KIT_ID_NONE;
+        }
+        return;
+    }
+    if (m->gen != sNMatKeysGen || m->blocked != (u32) gBlockedRenderFlags ||
+        m->dirLight != (u32) gUseDirectionalLighting) {
+        m->gen = sNMatKeysGen;
+        m->blocked = (u32) gBlockedRenderFlags;
+        m->dirLight = (u32) gUseDirectionalLighting;
+        for (i = 0; i < PORT_KART_MAX_BATCHES; i++) {
+            m->batch[i].id = PORT_KIT_ID_NONE;
+        }
+    }
+    sKitIdNow = m;
+    for (i = 0; i < n; i++) {
+        const TriangleBatchInfo *b = &mdl->batches[start + i];
+        const KitIdBatch *k = &m->batch[i];
+        const void *tex = b->textureIndex != 0xFF ? mdl->textures[b->textureIndex].texture : NULL;
+        s32 id = PORT_KIT_ID_NONE;
+        if (k->id != PORT_KIT_ID_NONE && k->flags == b->flags && k->texOffset == b->texOffset &&
+            k->textureIndex == b->textureIndex && k->tex == tex && !gPortNMatBad[k->id]) {
+            id = k->id;
+            if (PLAT_DEBUG_TOOLS && sKitIdsCheck) {
+                kit_ids_check(b, tex, id);
+            }
+        }
+        ids[i] = (u16) id;
+    }
+}
+
+void port_kit_ids_keep(int batch, int id) {
+    const TriangleBatchInfo *b;
+    KitIdBatch *k;
+    if (sKitIdNow == NULL) {
+        return;
+    }
+    b = &sKitIdNow->model->batches[sKitIdNow->start + batch];
+    k = &sKitIdNow->batch[batch];
+    k->tex = b->textureIndex != 0xFF ? sKitIdNow->model->textures[b->textureIndex].texture : NULL;
+    k->flags = b->flags;
+    k->texOffset = b->texOffset;
+    k->textureIndex = b->textureIndex;
+    k->id = (u16) id;
+}
+
+/*
+ * P93 (DKR_KART_WHEELS, default 0): a car's wheels. Each was a matrix load, an anchor, a sprite
+ * record, a matrix select and a billboard off, its frame's list decoded and its material looked up every frame; on a
+ * car track the wheels in view cost the walk more than the karts' bodies. Here a wheel is one record (port_drawtag.h
+ * PORT_WHEEL_TAG). What a frame's list says and its material's id are kept per frame (WheelMemo) and used again while
+ * the list's words, the settings and the material keys are the same and the renderer wants no new capture.
+ * DKR_KART_WHEELS_CHECK (test builds): each kept frame is also decoded and looked up as ever and compared ("wheel
+ * record"); 3 is broken on purpose (rule K6): once a race a kept material id is taken one off.
+ */
+#define WHEEL_MEMOS 128
+#define WHEEL_WORDS 12
+typedef struct WheelMemo {
+    const Gfx *frame;
+    u32 words[WHEEL_WORDS]; // The frame's list, count words of it
+    u32 gen, keyFlags, blocked, dirLight;
+    u32 vtxAddr, triW1, triCount;
+    u32 info; // The record's last word, less the matrix index
+    s32 count;
+} WheelMemo;
+static WheelMemo *sWheelMemos; // WHEEL_MEMOS of them, allocated on first use
+static u32 sWheelBreakEpoch = ~0u, sWheelShown, sWheelChecks[2];
+
+/* How many wheels the car about to be drawn has (0 after it, and for anything else). One part alone (a hovercraft's
+ * fan, a plane's propeller) costs more as a run of one than the usual way does, so only a car's wheels are records. */
+void port_wheel_parts(int count) {
+    nmat_level_check();
+    sWheelsNow = sWheelKit && count >= 2;
+}
+
+int port_wheel_kit(void) {
+    return sWheelsNow;
+}
+
+/* The frame's one tile and its material, as port_native_sprite reads them. FALSE: more than a tile, a longer list than
+ * is kept, or a material that needs its capture (left marked for it). */
+static __attribute__((cold, noinline)) s32 wheel_read(WheelMemo *m, const Gfx *frame, u32 keyFlags) {
+    const Gfx *dma = NULL;
+    u32 vtxCount = 0, flag = 0;
+    s32 n, tiles = 0, id;
+    int capture;
+    m->frame = NULL;
+    for (n = 0; n < WHEEL_WORDS / 2; n++) {
+        PortCmd pc;
+        s32 kind = port_cmd(frame[n].words.w0, frame[n].words.w1, &pc);
+        m->words[n * 2] = frame[n].words.w0;
+        m->words[n * 2 + 1] = frame[n].words.w1;
+        if (kind == PCMD_CALL && pc.count != 0) {
+            dma = &frame[n];
+        } else if (kind == PCMD_VTX) {
+            m->vtxAddr = pc.addr;
+            vtxCount = pc.count;
+        } else if (kind == PCMD_TRI) {
+            m->triW1 = frame[n].words.w1;
+            m->triCount = pc.count;
+            flag = pc.flag & 1;
+            tiles++;
+        } else if (kind == PCMD_END) {
+            break;
+        }
+    }
+    if (n == WHEEL_WORDS / 2 || tiles != 1 || vtxCount == 0 || vtxCount > 0xFF) {
+        return FALSE;
+    }
+    id = port_nmat_key(dma != NULL ? (const void *) (uintptr_t) dma->words.w1 : NULL, (int) keyFlags, 0, &capture);
+    if (capture) {
+        gPortNMatBad[id] = 1; // (nothing is captured here: port_native_sprite does it, on its own lookup)
+        return FALSE;
+    }
+    m->count = (n + 1) * 2;
+    m->gen = sNMatKeysGen;
+    m->keyFlags = keyFlags;
+    m->blocked = (u32) gBlockedRenderFlags;
+    m->dirLight = (u32) gUseDirectionalLighting;
+    m->info = (u32) id | vtxCount << 16 | flag << 24;
+    m->frame = frame;
+    return TRUE;
+}
+
+static __attribute__((cold, noinline)) void wheel_check(WheelMemo *m, const Gfx *frame, u32 keyFlags) {
+    WheelMemo now;
+    s32 wrong, broken = sWheelKitCheck == 3 && sWheelBreakEpoch != plat_checks_epoch();
+    u32 info = m->info;
+    if (broken) {
+        sWheelBreakEpoch = plat_checks_epoch();
+        info ^= 1;
+    }
+    if (!wheel_read(&now, frame, keyFlags)) {
+        return; // (the renderer asked for a capture since: the next wheel of it sees that)
+    }
+    wrong = info != now.info || m->vtxAddr != now.vtxAddr || m->triW1 != now.triW1 || m->triCount != now.triCount;
+    plat_check_report("wheel record", wrong); /* the race's checks_run / checks_wrong */
+    sWheelChecks[1] += (u32) wrong;
+    if ((++sWheelChecks[0] & 4095) == 0) {
+        plat_log("wheel record check: %u kept frames compared, %u wrong", (unsigned) sWheelChecks[0],
+                 (unsigned) sWheelChecks[1]);
+    }
+    if (wrong && sWheelShown < 5) {
+        sWheelShown++;
+        plat_log("wheel record check: a kept frame differs from its list%s",
+                 broken ? " (broken on purpose, DKR_KART_WHEELS_CHECK=3)" : "");
+    }
+}
+
+/* A vehicle part's frame as one record (the caller hasn't sent its matrix and anchor yet). Returns 0, with nothing
+ * written, for one that must go the usual way. */
+int port_wheel_record(Gfx **dl, const Gfx *frame, int flags, const void *mtx, const void *anchor, int index) {
+    u32 keyFlags = 0x10000000u | ((u32) (gSpriteOpaque != 0) << 27) | (u32) flags;
+    WheelMemo *m;
+    Gfx *g;
+    s32 i;
+    if (frame == NULL) {
+        return 0;
+    }
+    if (sWheelMemos == NULL) {
+        sWheelMemos = (WheelMemo *) plat_malloc(WHEEL_MEMOS * sizeof(WheelMemo));
+        if (sWheelMemos == NULL) {
+            return 0;
+        }
+        __builtin_memset(sWheelMemos, 0, WHEEL_MEMOS * sizeof(WheelMemo));
+    }
+    m = &sWheelMemos[(u32) (((size_t) frame >> 3) * 2654435761u) >> 25]; // WHEEL_MEMOS = 128
+    if (m->frame == frame && m->gen == sNMatKeysGen && m->keyFlags == keyFlags &&
+        m->blocked == (u32) gBlockedRenderFlags && m->dirLight == (u32) gUseDirectionalLighting &&
+        !gPortNMatBad[m->info & 0xFFFF]) {
+        const u32 *now = (const u32 *) frame;
+        for (i = 0; i < m->count; i++) {
+            if (now[i] != m->words[i]) {
+                break; // (another sprite's list there by now)
+            }
+        }
+        if (i == m->count) {
+            if (PLAT_DEBUG_TOOLS && sWheelKitCheck) {
+                wheel_check(m, frame, keyFlags);
+            }
+            goto write;
+        }
+    }
+    if (!wheel_read(m, frame, keyFlags)) {
+        return 0;
+    }
+write:
+    g = *dl;
+    gDPNoOpTag(g++, PORT_WHEEL_TAG);
+    g->words.w0 = OS_K0_TO_PHYSICAL(mtx);
+    g->words.w1 = OS_K0_TO_PHYSICAL(anchor);
+    g++;
+    g->words.w0 = m->vtxAddr;
+    g->words.w1 = m->triW1;
+    g++;
+    g->words.w0 = m->info | (u32) (index != 0) << 25;
+    g->words.w1 = m->triCount;
+    g++;
+    *dl = g;
     port_native_end();
     return 1;
 }

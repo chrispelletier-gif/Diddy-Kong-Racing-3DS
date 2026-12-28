@@ -591,6 +591,20 @@ static const BenchSwitch sSwitches60[] = {
       -1, 1, 1, 1 },
     { "water kit + track checks broken on purpose (K6, 1 lap)",
       { "DKR_WATER_KIT_CHECK=2", "DKR_BOX_SCREEN_CHECK=2", NULL }, -1, 1, 1, 1 },
+    // The karts (2026-12-28), the cost that follows the pack into view: a car's wheels drawn in one go, the
+    // kart kit's kept looks and material ids, and the bodies animated at the N64's own rate in 60 fps half steps
+    // (the player's 30 times a second, computer karts' 15). Read the game core ms by racer triangles, and
+    // the frames slower than 60.
+    { "kart wheels in one go", { "DKR_KART_WHEELS=1", NULL }, -1, 1, 1, 0 },
+    { "wheels + kept kart looks + karts animated at N64 rate",
+      { "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", NULL }, -1, 1, 1, 0 },
+    // Their checks together (each wheel and wheel record, each kept look, box and material id against the old way),
+    // then broken on purpose (rule K6: each must report wrong).
+    { "kart cuts self-check (1 lap)",
+      { "DKR_KART_WHEELS_CHECK=1", "DKR_KIT_FAST_CHECK=1", "DKR_KIT_IDS_CHECK=1", "DKR_KART_ANIM30=3", NULL },
+      -1, 1, 1, 1 },
+    { "kart cuts checks broken on purpose (K6, 1 lap)",
+      { "DKR_KART_WHEELS_CHECK=2", "DKR_KIT_FAST_CHECK=2", "DKR_KIT_IDS_CHECK=2", NULL }, -1, 1, 1, 1 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 static s32 sShort; // (Defined again below: the whole game run's short variant, the shelved switches bench (New 3DS)

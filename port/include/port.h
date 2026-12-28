@@ -406,6 +406,8 @@ void port_hover_float_report(void);
    between them, so they race exactly as at 30 fps; DKR_BOSS_STEP30=0 steps them every frame like everyone else.
    Taj's carpet in his challenges is not a boss here: it always steps every frame. */
 s32 port_boss_step30(void);
+void port_kart_anim_tick(void);
+s32 port_kart_anim_timer(s32 timer, s32 racerIndex);
 
 /*
  * What the game thread is doing (src/thread3_main.c sets it at each step of the main loop), and a line describing the

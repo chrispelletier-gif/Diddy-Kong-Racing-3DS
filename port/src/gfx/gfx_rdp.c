@@ -2075,6 +2075,8 @@ static s32 sSpriteBatch;      // P80 E: DKR_SPRITE_BATCH (native_sprite_free, sp
 static s32 sSpriteBatchCheck; // DKR_SPRITE_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteKit;         // P90: DKR_SPRITE_KIT (sprite_kit_tile)
 static s32 sSpriteLane;        // P93: DKR_SPRITE_LANE (lane_tile)
+static s32 sWheelKit;          // P93: DKR_KART_WHEELS (native_wheels)
+static s32 sWheelKitCheck;     // DKR_KART_WHEELS_CHECK (test builds): 1 on, 2 broken on purpose (K6); 3: obj_asm.c's
 static s32 sSpriteLaneCheck;   // DKR_SPRITE_LANE_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sTrackKeep;         // DKR_TRACK_KEEP (P93): a track batch goes straight to its material's bucket (track_keep)
 static s32 sTrackKeepCheck;    // DKR_TRACK_KEEP_CHECK: 1 checks, 2 broken on purpose (rule K6)
@@ -3855,6 +3857,15 @@ static COLD void read_switches_now(void) {
     sBoxQuickCheck = plat_switch("DKR_BOX_QUICK_CHECK", 0); // 2: broken on purpose (track_box_check)
     if (sBoxQuickCheck != 0) {
         sBoxQuick = 1;
+    }
+#endif
+    // P93: a racer's wheels, a record each (obj_asm.c writes them with the same switch), drawn in one go. Off until a
+    // console has raced it. (Only the fast way: a record is always understood.)
+    sWheelKit = plat_switch("DKR_KART_WHEELS", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sWheelKitCheck = plat_switch("DKR_KART_WHEELS_CHECK", 0);
+    if (sWheelKitCheck != 0) {
+        sWheelKit = 1;
     }
 #endif
     sSpriteKit = plat_switch("DKR_SPRITE_KIT", 0) != 0;
@@ -8924,6 +8935,7 @@ typedef struct SprLane {
     // The tile's corners in the order its triangles first use them (one for each slot and texture coordinate pair,
     // as the usual way shares them), their finished texture coordinates, and each triangle's three
     u8 nc;                // (0: more than the tables hold: the triangle loop)
+    u8 maxSlot;           // The highest vertex slot of them
     u8 cslot[SKIT_TRIS * 3];
     u8 tcorner[SKIT_TRIS][3];
     float cu[SKIT_TRIS * 3], cv[SKIT_TRIS * 3];
@@ -8969,6 +8981,7 @@ static COLD void lane_corners(SprLane *e, const Triangle *tris, s32 count) {
     u32 keys[SKIT_TRIS * 3];
     s32 i, k, q, n = 0;
     e->nc = 0;
+    e->maxSlot = 0;
     if (count > SKIT_TRIS) {
         return;
     }
@@ -8987,6 +9000,7 @@ static COLD void lane_corners(SprLane *e, const Triangle *tris, s32 count) {
             }
             if (q == n) {
                 e->cslot[n] = idx[k];
+                e->maxSlot = idx[k] > e->maxSlot ? idx[k] : e->maxSlot;
                 keys[n] = uv[k].texCoords;
                 e->cu[n] = tex_axis_coord(&e->au, uv[k].u);
                 e->cv[n] = tex_axis_coord(&e->av, uv[k].v);
@@ -9076,11 +9090,55 @@ static NOINLINE COLD void lane_build(SprLane *e, NMat *mat, u32 id, const Triang
     lane_corners(e, tris, count);
 }
 
+/* The material's entry, made if it has none that holds. */
+static inline SprLane *lane_entry(NMat *mat, u32 id, const Triangle *tris, s32 count) {
+    SprLane *e = lane_of(id);
+    if (e->id != (u16) ((id & (NMAT_MAX - 1)) + 1) || e->epoch != sLaneEpoch || e->tris != tris || e->count != count ||
+        e->paged != (u8) lane_paged_kind()) {
+        lane_build(e, mat, id, tris, count);
+    }
+    return e;
+}
+
+/* The entry's colours, fog and scissor made this moment's, as nmat_state gives them (prim, env: less what the fold put
+ * in the corners). */
+static inline __attribute__((always_inline)) void lane_state_now(SprLane *e, u32 prim, u32 env) {
+    GfxDrawState *st = &e->state;
+    u32 sp, se, sf, fogc, changed;
+    __builtin_memcpy(&fogc, g.fogColor, 4);
+    __builtin_memcpy(&sp, st->prim, 4);
+    __builtin_memcpy(&se, st->env, 4);
+    __builtin_memcpy(&sf, st->fog, 4);
+    changed = (sp ^ prim) | (se ^ env) | (sf ^ fogc) | (u32) (st->fogMul ^ g.fogMul) |
+              (u32) (st->fogOffset ^ g.fogOffset) | (u32) (st->primLodFrac ^ g.primLodFrac) |
+              (u32) (st->scissor[0] ^ g.scissor[0]) | (u32) (st->scissor[1] ^ g.scissor[1]) |
+              (u32) (st->scissor[2] ^ g.scissor[2]) | (u32) (st->scissor[3] ^ g.scissor[3]);
+    if (changed) {
+        __builtin_memcpy(st->prim, &prim, 4);
+        __builtin_memcpy(st->env, &env, 4);
+        __builtin_memcpy(st->fog, &fogc, 4);
+        st->fogMul = g.fogMul;
+        st->fogOffset = g.fogOffset;
+        st->primLodFrac = g.primLodFrac;
+        __builtin_memcpy(st->scissor, g.scissor, sizeof(st->scissor));
+        e->seq++;
+    }
+}
+
+static inline void lane_viewport(void) {
+    if (sLaneVpKey[0] != g.vpScale[0] || sLaneVpKey[1] != g.vpScale[1] || sLaneVpKey[2] != g.vpTrans[0] ||
+        sLaneVpKey[3] != g.vpTrans[1]) {
+        sLaneVpKey[0] = g.vpScale[0], sLaneVpKey[1] = g.vpScale[1];
+        sLaneVpKey[2] = g.vpTrans[0], sLaneVpKey[3] = g.vpTrans[1];
+        viewport_init(&sLaneVp);
+    }
+}
+
 static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count, s32 breakIt) {
     const RspVertex *V = sSprVerts;
     SprLane *e;
     GfxDrawState *st;
-    u32 keys[SKIT_TRIS * 3], all = 0x1F, prim, env, fogc, foldOr, foldAnd, changed;
+    u32 keys[SKIT_TRIS * 3], all = 0x1F, prim, env, foldOr, foldAnd;
     u16 made[SKIT_TRIS * 3];
     u8 slot[SKIT_TRIS * 3];
     s32 i, k, n = 0, fog = mat->fog, drawn = 0;
@@ -9091,11 +9149,7 @@ static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count
         UNLIKELY(sAuditFrame | sGxBigOn | sGxMirrorOn) || UNLIKELY(sTracing) || REF_ACTIVE()) {
         return FALSE;
     }
-    e = lane_of(id);
-    if (e->id != (u16) ((id & (NMAT_MAX - 1)) + 1) || e->epoch != sLaneEpoch || e->tris != tris || e->count != count ||
-        e->paged != (u8) lane_paged_kind()) {
-        lane_build(e, mat, id, tris, count);
-    }
+    e = lane_entry(mat, id, tris, count);
     if (e->ok != 1) {
         return FALSE;
     }
@@ -9112,7 +9166,6 @@ static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count
     st = &e->state;
     __builtin_memcpy(&prim, g.prim, 4);
     __builtin_memcpy(&env, g.env, 4);
-    __builtin_memcpy(&fogc, g.fogColor, 4);
     foldOr = 0;
     if (e->src == 1) {
         foldOr = prim & e->orMask;
@@ -9122,32 +9175,8 @@ static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count
         env &= e->keepMask;
     }
     foldAnd = e->foldAnd;
-    {
-        u32 sp, se, sf;
-        __builtin_memcpy(&sp, st->prim, 4);
-        __builtin_memcpy(&se, st->env, 4);
-        __builtin_memcpy(&sf, st->fog, 4);
-        changed = (sp ^ prim) | (se ^ env) | (sf ^ fogc) | (u32) (st->fogMul ^ g.fogMul) |
-                  (u32) (st->fogOffset ^ g.fogOffset) | (u32) (st->primLodFrac ^ g.primLodFrac) |
-                  (u32) (st->scissor[0] ^ g.scissor[0]) | (u32) (st->scissor[1] ^ g.scissor[1]) |
-                  (u32) (st->scissor[2] ^ g.scissor[2]) | (u32) (st->scissor[3] ^ g.scissor[3]);
-    }
-    if (changed) {
-        __builtin_memcpy(st->prim, &prim, 4);
-        __builtin_memcpy(st->env, &env, 4);
-        __builtin_memcpy(st->fog, &fogc, 4);
-        st->fogMul = g.fogMul;
-        st->fogOffset = g.fogOffset;
-        st->primLodFrac = g.primLodFrac;
-        __builtin_memcpy(st->scissor, g.scissor, sizeof(st->scissor));
-        e->seq++;
-    }
-    if (sLaneVpKey[0] != g.vpScale[0] || sLaneVpKey[1] != g.vpScale[1] || sLaneVpKey[2] != g.vpTrans[0] ||
-        sLaneVpKey[3] != g.vpTrans[1]) {
-        sLaneVpKey[0] = g.vpScale[0], sLaneVpKey[1] = g.vpScale[1];
-        sLaneVpKey[2] = g.vpTrans[0], sLaneVpKey[3] = g.vpTrans[1];
-        viewport_init(&sLaneVp);
-    }
+    lane_state_now(e, prim, env);
+    lane_viewport();
     sObjTris[sDrawObj] += count;
     if (fog && UNLIKELY(sFogSkip) && !g.combinerShadeAlpha) {
         fog = FALSE; // P60 C, as draw_triangles_impl
@@ -14043,6 +14072,8 @@ static NOINLINE COLD void census_command(const Gfx *at, u32 w0, u32 w1, s32 dept
             census_add(at, depth, CENSUS_RECORD,
                        (flags & 0x40000) ? CENSUS_OP_SPRITE : ((flags & 0x20000) ? CENSUS_OP_NDRAW_DYNAMIC : CENSUS_OP_NDRAW),
                        NULL);
+        } else if ((w1 & 0xFFFF0000) == PORT_WHEEL_TAG) {
+            census_add(at, depth, CENSUS_RECORD, CENSUS_OP_SPRITE, NULL);
         } else if ((w1 & 0xFFFF0000) == PORT_NMAT_TAG) {
             census_add(at, depth, CENSUS_STATE, CENSUS_OP_NMAT, NULL);
             CENSUS_MATERIAL();
@@ -14250,6 +14281,241 @@ static inline void native_particle_end(u32 w1) {
 }
 
 /*
+ * P93 (DKR_KART_WHEELS, default 0): a racer's wheels (port_drawtag.h PORT_WHEEL_TAG, one record each, in a row) drawn
+ * in one go. The usual way ran five records and the whole sprite path for each wheel's two triangles, most of it
+ * instruction cache misses. Here each wheel is its four vertices, its corners from what the sprite lane's table keeps
+ * of its material (SprLane, lane_build; the table works with DKR_SPRITE_LANE off too) and one append to its opaque
+ * bucket: the same corners and state in the same bucket and order as the usual way. A wheel on a screen edge or with a
+ * triangle facing away, and a see-through one (a plane's propeller), goes into the batch by lane_tile; anything else
+ * unusual (another kind of object, the 60 Hz picture, a reference or trace frame) is given to the usual records
+ * (wheel_usual).
+ * DKR_KART_WHEELS_CHECK=1 (test builds): each wheel is first drawn the usual way, taken back out of the batch and
+ * compared with its corners and state here ("kart wheels" check). =2 (rule K6): once a race, one wheel's second corner
+ * has its texture coordinate moved a texel.
+ */
+static unsigned long sWheelStats[5]; // Wheels drawn here, by lane_tile, the usual way; checked, wrong
+static u32 sWheelBreakEpoch = ~0u, sWheelShown;
+
+static COLD NOINLINE void wheel_log(void) {
+    plat_log("kart wheels (DKR_KART_WHEELS): %lu wheels drawn in one go, %lu by the lane, %lu the usual way; "
+             "check%s %lu compared, %lu wrong (600 frames)",
+             sWheelStats[0], sWheelStats[1], sWheelStats[2],
+             sWheelKitCheck == 2 ? " (broken on purpose, K6)" : "", sWheelStats[3], sWheelStats[4]);
+    __builtin_memset(sWheelStats, 0, sizeof(sWheelStats));
+}
+
+/* A wheel's record as the ones it stands for (its three words at dl). */
+static COLD NOINLINE void wheel_usual(const Gfx *dl) {
+    Gfx rec[3];
+    u32 info = dl[2].words.w0;
+    sMtxGen++;
+    __builtin_memcpy(g.matrices[2], seg_addr(dl[0].words.w0), sizeof(g.matrices[2]));
+    g.curMatrix = 2;
+    if (UNLIKELY(sIkeyOn)) {
+        ikey_load(2);
+    }
+    if (sAnyPending) {
+        forget_slots(0, 1);
+    }
+    g.vertexIndex = 0;
+    load_vertices_now((const Vertex *) seg_addr(dl[0].words.w1), 1, 0, g.matrices[2], (g.geometryMode & G_FOG) != 0,
+                      g.billboard);
+    g.vertexIndex = 1;
+    BC(bc_sprite_start());
+    rec[0].words.w0 = (u32) (u8) G_NOOP << 24;
+    rec[0].words.w1 = PORT_NDRAW_TAG | (info & 0xFFFF);
+    rec[1] = dl[1];
+    rec[2].words.w0 = ((info >> 16) & 0xFF) | ((info >> 24) & 1) << 16 | (1u << 17) | (1u << 18);
+    rec[2].words.w1 = dl[2].words.w1;
+    native_record(&rec[1], 2, info & 0xFFFF);
+    native_particle_end(((info >> 25) & 1) << 1); // (the matrix index, billboards off)
+    sWheelStats[2]++;
+}
+
+/* A wheel's corners and indices from its vertices (sSprVerts), as lane_tile makes them. FALSE: a triangle is past an
+ * edge or not plainly facing; -1: the whole wheel is past one edge. */
+static inline s32 wheel_corners(const SprLane *e, const Triangle *tris, s32 count, s32 fog, float keepSign,
+                                GfxVertex *out, u16 *indices) {
+    u8 oc[SKIT_TRIS * 3], all = 0x1F;
+    s32 i, k, nc = e->nc;
+    for (k = 0; k < nc; k++, out++) {
+        const RspVertex *in = &sSprVerts[e->cslot[k]];
+        float w = in->w, x = in->x * sLaneVp.scaleX + w * sLaneVp.transX,
+              y = in->y * sLaneVp.scaleY + w * sLaneVp.transY;
+        u32 rgba = in->rgba;
+        oc[k] = (u8) (float_sign(w - x) | (float_sign(x + w) << 1) | (float_sign(w - y) << 2) |
+                      (float_sign(y + w) << 3) | ((float_sign(1e-3f - w) ^ 1u) << 4));
+        all &= oc[k];
+        out->x = x;
+        out->y = y;
+        out->z = in->z;
+        out->w = w;
+        if (fog) {
+            rgba = (rgba & 0x00FFFFFFu) | (in->fogFlat << 24);
+        }
+        __builtin_memcpy(&out->r, &rgba, 4);
+        out->u0 = e->cu[k];
+        out->v0 = e->cv[k];
+    }
+    if (all != 0) {
+        return -1;
+    }
+    for (i = 0; i < count; i++, indices += 3) {
+        const u8 *tc = e->tcorner[i];
+        if ((oc[tc[0]] & oc[tc[1]] & oc[tc[2]]) != 0 ||
+            (!(tris[i].flags & BACKFACE_DRAW) &&
+             !(sCpuCull && face_test(&sSprVerts[e->cslot[tc[0]]], &sSprVerts[e->cslot[tc[1]]],
+                                     &sSprVerts[e->cslot[tc[2]]], keepSign) == FACE_FRONT))) {
+            return FALSE;
+        }
+        indices[0] = tc[0];
+        indices[1] = tc[1];
+        indices[2] = tc[2];
+    }
+    return TRUE;
+}
+
+#if PLAT_DEBUG_TOOLS
+/* DKR_KART_WHEELS_CHECK: the wheel the usual way into the (empty) batch, compared and taken back out. */
+static NOINLINE COLD void wheel_check(NMat *mat, const SprLane *e, const Triangle *tris, s32 count,
+                                      const GfxVertex *verts, const u16 *indices) {
+    u32 flushes = sCpuFlushes, rejTris = sWalkRejectedTris, rej = sWalkRejected;
+    unsigned long objTris = sObjTris[sDrawObj];
+    s32 i, wrong;
+    lane_reference(mat, tris, count);
+    wrong = sCpuFlushes != flushes || sBatchCount != count || !draw_states_equal(&sBatchState, &e->state);
+    for (i = 0; i < count * 3 && !wrong; i++) {
+        const GfxVertex *a = &sBatchVerts[sBatchIndices[i]], *b = &verts[indices[i]];
+        u32 ca, cb;
+        __builtin_memcpy(&ca, &a->r, 4);
+        __builtin_memcpy(&cb, &b->r, 4);
+        wrong = a->x != b->x || a->y != b->y || a->z != b->z || a->w != b->w || ca != cb || a->u0 != b->u0 ||
+                a->v0 != b->v0;
+    }
+    sBatchCount = 0;
+    sBatchVertices = 0;
+    sWalkRejectedTris = rejTris;
+    sWalkRejected = rej;
+    sObjTris[sDrawObj] = objTris;
+    sTriStateValid = FALSE;
+    sWheelStats[3]++;
+    sWheelStats[4] += (unsigned long) wrong;
+    plat_check_report("kart wheels", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sWheelShown < 5) {
+        sWheelShown++;
+        plat_log("kart wheels check: a wheel differs from the usual way's, frame %d%s", (int) sFrameCount,
+                 sWheelKitCheck == 2 ? " (broken on purpose, DKR_KART_WHEELS_CHECK=2)" : "");
+    }
+}
+#endif
+
+/* The wheel records from here on, dl at the first one's data words. Returns the words used after the first tag. */
+static NOINLINE s32 native_wheels(const Gfx *dl, s32 remaining) {
+    const Gfx *start = dl, *last = NULL;
+    // What the usual way tests for each tile, the same for all of these
+    s32 fast = sWheelKit && sNativeRecords && sWalkLean && !lane_paged_kind() && sOpaqueSortSwitch && !sRemote &&
+               sDrawKind != PORT_DRAW_SKY && !g.billboard && !(sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1)) &&
+               !UNLIKELY(sAuditFrame | sGxBigOn | sGxMirrorOn | sGxWater | sLightOn | sIkeyOn) && !UNLIKELY(sTracing) &&
+               !REF_ACTIVE();
+    u8 shadeAlpha = g.combinerShadeAlpha;
+    float keepSign = 1.0f;
+    if (fast) {
+        lane_viewport();
+        keepSign = (sLaneVp.scaleX * sLaneVp.scaleY < 0.0f) != (g.vpScale[0] < 0.0f) ? -1.0f : 1.0f;
+    }
+    while (remaining >= 3) {
+        u32 info = dl[2].words.w0, id = info & (NMAT_MAX - 1), flat;
+        s32 count = (s32) dl[2].words.w1, numVerts = (s32) ((info >> 16) & 0xFF), fog, shown, done = FALSE;
+        const Triangle *tris = (const Triangle *) seg_addr(dl[1].words.w1);
+        NMat *mat = &sNMats[id];
+        if (fast && mat->valid && ((info >> 24) & 1) && count > 0 && count <= SKIT_TRIS && numVerts <= 8 &&
+            nmat_textures_ok(mat)) {
+            SprLane *e = lane_entry(mat, id, tris, count);
+            float(*m)[4] = (float(*)[4]) seg_addr(dl[0].words.w0);
+            if (e->ok == 1 && e->nc != 0 && e->src == 0 && e->maxSlot <= numVerts &&
+                (e->state.textures[0] == NULL || !e->state.textures[0]->atlas)) {
+                GfxVertex verts[SKIT_TRIS * 3];
+                u16 indices[SKIT_TRIS * 3];
+                if (sFogMat) {
+                    g.combinerShadeAlpha = mat->shadeAlpha;
+                }
+                load_vertices_core(sSprVerts, &sSprVerts[0], (const Vertex *) seg_addr(dl[1].words.w0), numVerts, 1, m,
+                                   mat->fog, FALSE, &flat);
+                if (!flat) {
+                    u32 now[2];
+                    __builtin_memcpy(&now[0], g.prim, 4);
+                    __builtin_memcpy(&now[1], g.env, 4);
+                    lane_state_now(e, now[0], now[1]);
+                    fog = mat->fog && !(UNLIKELY(sFogSkip) && !g.combinerShadeAlpha); // P60 C, as draw_triangles_impl
+                    // (A propeller or a fading kart's wheel is see-through: its order counts, so into the batch)
+                    shown = opaque_sortable(&e->state)
+                                ? wheel_corners(e, tris, count, fog, keepSign, verts, indices)
+                                : FALSE;
+                    if (shown < 0) {
+                        // Nothing to draw (lane_tile's counts for a tile wholly past one edge)
+                        sObjTris[sDrawObj] += count;
+                        sWalkRejectedTris += (u32) count;
+                        sWalkRejected += sWalkReject != 0;
+                        sWheelStats[0]++;
+                        done = TRUE;
+                    } else if (shown) {
+                        flush_batch(); // (what came before it, in order; almost always empty)
+#if PLAT_DEBUG_TOOLS
+                        if (UNLIKELY(sWheelKitCheck)) {
+                            if (sWheelKitCheck == 2 && sWheelBreakEpoch != plat_checks_epoch()) {
+                                sWheelBreakEpoch = plat_checks_epoch();
+                                verts[1].u0 += 1.0f / 32.0f; // Rule K6: the check broken on purpose
+                            }
+                            wheel_check(mat, e, tris, count, verts, indices);
+                        }
+#endif
+                        opaque_append(&e->state, verts, e->nc, indices, count);
+                        sOpaquePending = TRUE;
+                        sOpaqueStats[0]++;
+                        prof_count(PROF_TRIANGLES, count);
+                        sMix.kinds[sDrawKind].tris += count;
+                        sObjTris[sDrawObj] += count;
+                        sWheelStats[0]++;
+                        done = TRUE;
+                    } else {
+                        sSprFlat = 0;
+                        done = lane_tile(mat, id, tris, count, FALSE);
+                        sWheelStats[1] += (unsigned long) done;
+                    }
+                    sNDrawStats[0] += (unsigned long) done;
+                }
+                g.combinerShadeAlpha = shadeAlpha;
+            }
+        }
+        if (done) {
+            last = dl;
+        } else {
+            wheel_usual(dl);
+            last = NULL;
+        }
+        dl += 3;
+        remaining -= 3;
+        if (remaining < 4 || dl->words.w1 != PORT_WHEEL_TAG || (dl->words.w0 >> 24) != (u32) (u8) G_NOOP) {
+            break;
+        }
+        dl++;
+        remaining--;
+    }
+    if (last != NULL) {
+        // What the usual records leave behind them
+        sMtxGen++;
+        __builtin_memcpy(g.matrices[2], seg_addr(last[0].words.w0), sizeof(g.matrices[2]));
+        g.curMatrix = (last[2].words.w0 >> 25) & 1;
+        g.vertexIndex = 0;
+        if (sAnyPending) {
+            forget_slots(0, 1);
+        }
+    }
+    sTriStateValid = FALSE;
+    return (s32) (dl - start);
+}
+
+/*
  * The port's tags in a frame (a no-op whose second word is a tag): draw kinds, the native records and the words they
  * own. dl is the word after the tag, remaining the words left in the list from there. Returns the words the tag used
  * after itself. Shared by the walk (run_command_list) and the record dispatcher (nframe.c, through gfx_frame_tag).
@@ -14373,6 +14639,9 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         dl += used;
     } else if (UNLIKELY((w1 & 0xFFFF0000) == PORT_KART_TAG)) { // (a few a frame: kept out of the walk's hot code)
         s32 used = kart_kit_record(dl, remaining, w1 & 0xFFFF, flat);
+        dl += used;
+    } else if (UNLIKELY((w1 & 0xFFFF0000) == PORT_WHEEL_TAG)) { // (a racer's wheels, all of them)
+        s32 used = native_wheels(dl, remaining);
         dl += used;
     } else if ((w1 & 0xFFFF0000) == PORT_NTEX_TAG && remaining >= 1) {
         native_texture(dl->words.w1, (s32) (w1 & 0xFF), dl - 1, depth);
@@ -15489,6 +15758,9 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
     }
     if (UNLIKELY(sTrackKeep | sBoxQuick) && sFrameCount % 600 == 0) {
         track_keep_log();
+    }
+    if (UNLIKELY(sWheelKit) && sFrameCount % 600 == 0) {
+        wheel_log();
     }
     if (UNLIKELY(sHudBatch | sSpriteBatch)) {
         atlas_pinned_frame();

@@ -267,6 +267,22 @@ int port_native_particles(void);
  * w0 its material | vertex count << 16 | textured << 24, w1 its triangle count. Written only when no tile captures
  * its material that frame; the renderer draws the tiles as one, or one by one as their PORT_NDRAW_TAG records. */
 #define PORT_SPRITE_TAG 0x50530000 /* "PS" */
+/*
+ * A racer's wheel or propeller (P93, DKR_KART_WHEELS; camera.c render_sprite_billboard, obj_asm.c port_wheel_record,
+ * gfx_rdp.c native_wheels): PORT_WHEEL_TAG, then three words in place of its matrix load, empty anchor, draw record,
+ * matrix select and billboard off: w0 its MtxF, w1 the anchor (one Vertex); w0 its vertices, w1 its triangles; w0 its
+ * material | vertex count << 16 | textured << 24 | the matrix index afterwards << 25, w1 its triangle count. Written
+ * only for a frame of one tile whose material needs no capture. A racer's wheels follow one another in the list, and
+ * the renderer draws them in one go.
+ */
+#define PORT_WHEEL_TAG 0x50560000 /* "PV" */
+int port_wheel_kit(void);
+void port_wheel_parts(int count);
+/* P93 (DKR_KIT_IDS, obj_asm.c): a racer's batches' material ids kept from its last record (render_mesh_kit). begin
+ * fills in the ids that still hold and PORT_KIT_ID_NONE for the rest, which the caller looks up and gives to keep. */
+#define PORT_KIT_ID_NONE 0xFFFE
+void port_kit_ids_begin(const void *model, int start, int n, unsigned short *ids);
+void port_kit_ids_keep(int batch, int id);
 /* A texture by handle (roadmap R3, DKR_NATIVE_TEXHANDLE): PORT_NTEX_TAG | its load list's command count,
  * then a word whose w1 is the load list (TextureHeader.cmd), in place of a list call to it. The renderer sets the
  * tiles and TMEM state the list would have left from its table of the textures decoded at load (gfx_rdp.c
@@ -395,6 +411,7 @@ int port_native_batch(Gfx **dl, void *texture, int flags, int texOffset, const v
 void port_native_end(void);
 void port_nmat_texture_freed(const void *start, const void *end);
 int port_native_sprite(Gfx **dl, const Gfx *frame, int flags, int whitePrim);
+int port_wheel_record(Gfx **dl, const Gfx *frame, int flags, const void *mtx, const void *anchor, int index);
 void port_native_record(Gfx **dl, int id, const void *verts, int numVerts, const void *tris, int numTris, int textured,
                         int dynamic);
 int port_native_material_here(Gfx **dl, const void *key, int keyFlags);

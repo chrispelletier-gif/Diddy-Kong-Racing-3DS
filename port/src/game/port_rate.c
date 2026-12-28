@@ -7,6 +7,7 @@
 
 #include "plat/plat.h"
 #include "port.h"
+#include "port_drawtag.h"
 #include "structs.h"
 
 s32 gPortHalfStep;
@@ -53,6 +54,34 @@ s32 port_car_settle(void) {
  */
 s32 port_boss_step30(void) {
     return plat_switch("DKR_BOSS_STEP30", 1) != 0;
+}
+
+/*
+ * P93 (DKR_KART_ANIM30, default 0): the karts' bodies at the rate the N64 made them, with 60 fps half steps. A
+ * computer kart's vertices are animated and shaded every other logic frame (15 times a second on the N64, 30 at 60 fps
+ * here), each time a new set of vertices for the renderer to write. Bit 0 gives a half step frame's karts twice the
+ * wait, bit 1 the player's kart too (every other frame instead of every one). The karts take turns by their racer
+ * number, so their writes spread over the frames instead of all landing in one. Position, turning and wheels still
+ * move every frame.
+ * timer: the wait render_3d_model is about to set (1 player, 2 computer); returns the one to set.
+ */
+static s32 sKartAnim30;
+static u32 sAnimTick, sKartAnim30Level = ~0u;
+
+void port_kart_anim_tick(void) {
+    sAnimTick++;
+    if (sKartAnim30Level != gPortLevelLoads) {
+        sKartAnim30Level = gPortLevelLoads;
+        sKartAnim30 = plat_switch("DKR_KART_ANIM30", 0);
+    }
+}
+
+s32 port_kart_anim_timer(s32 timer, s32 racerIndex) {
+    s32 period = timer * 2;
+    if (!gPortHalfStep || !(sKartAnim30 & (timer == 2 ? 1 : 2))) {
+        return timer;
+    }
+    return period - (s32) ((sAnimTick + (u32) racerIndex) & (u32) (period - 1));
 }
 
 /* For the host 60 fps step check: each object's address, behaviour and behaviour data, three words apiece. */

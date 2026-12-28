@@ -1239,6 +1239,9 @@ s32 render_sprite_billboard(Gfx **dList, Mtx **mtx, Vertex **vtx, Object *obj, S
     s32 result;
     s32 frameID;
     s32 particle = sPartPending; // A particle's record (cam_particle_next)
+#ifdef TARGET_PORT
+    Mtx *wheelMtx = NULL; // DKR_KART_WHEELS: the matrix of a vehicle part to be sent as one record
+#endif
 
     sPartPending = FALSE;
     if (obj == NULL) {
@@ -1316,11 +1319,19 @@ s32 render_sprite_billboard(Gfx **dList, Mtx **mtx, Vertex **vtx, Object *obj, S
         mtxf_mul(gModelMatrixF[gModelMatrixStackPos], &gViewProjMatrixF, &gCurrentModelMatrixF);
         CAM_MTX_STORE(&gCurrentModelMatrixF, *mtx);
         gModelMatrix[gModelMatrixStackPos] = *mtx;
+#ifdef TARGET_PORT
+        if (!particle && (flags & RENDER_Z_UPDATE) && port_wheel_kit()) {
+            wheelMtx = (*mtx)++; // Its load and anchor go in the wheel's record, below
+        } else {
+#endif
         CAM_MTX_LOAD(dList, (*mtx)++, G_MTX_DKR_INDEX_2);
         // Push an empty vertex because sprite vertices are hardcoded to start from index 1,
         // and billboard mode is not enabled for vehicle parts.
         if (!cam_anchor(dList, &gVehiclePartVertex))
         gSPVertexDKR((*dList)++, OS_K0_TO_PHYSICAL(&gVehiclePartVertex), 1, 0);
+#ifdef TARGET_PORT
+        }
+#endif
     } else {
         // For non-vehicle parts, set up a standard billboard.
 
@@ -1381,6 +1392,22 @@ s32 render_sprite_billboard(Gfx **dList, Mtx **mtx, Vertex **vtx, Object *obj, S
         flags |= RENDER_ANTI_ALIASING;
     }
 
+#ifdef TARGET_PORT
+    if (wheelMtx != NULL) {
+        if (port_wheel_record(dList, sprite->frames[frameID],
+                              sprite->drawFlags | (flags & (RENDER_FOG_ACTIVE | RENDER_SEMI_TRANSPARENT |
+                                                            RENDER_Z_COMPARE | RENDER_ANTI_ALIASING)),
+                              wheelMtx, &gVehiclePartVertex, gModelMatrixStackPos > 1)) {
+            gModelMatrixStackPos--;
+            return result;
+        }
+        // Not this time (its material needs its capture): the usual commands
+        CAM_MTX_LOAD(dList, wheelMtx, G_MTX_DKR_INDEX_2);
+        if (!cam_anchor(dList, &gVehiclePartVertex)) {
+            gSPVertexDKR((*dList)++, OS_K0_TO_PHYSICAL(&gVehiclePartVertex), 1, 0);
+        }
+    }
+#endif
     if (port_native_draw()) {
         port_native_sprite(dList, sprite->frames[frameID],
                            sprite->drawFlags | (flags & (RENDER_FOG_ACTIVE | RENDER_SEMI_TRANSPARENT |

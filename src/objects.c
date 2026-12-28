@@ -3605,6 +3605,11 @@ void render_3d_model(Object *obj) {
             } else {
                 modInst->animUpdateTimer = 1;
             }
+#ifdef TARGET_PORT
+            if (racerObj != NULL && racerObj->vehicleID < VEHICLE_BOSSES) {
+                modInst->animUpdateTimer = port_kart_anim_timer(modInst->animUpdateTimer, racerObj->racerIndex);
+            }
+#endif
         }
         obj->curVertData = modInst->vertices[modInst->animationTaskNum];
         if (obj->behaviorId == BHV_DOOR) {
@@ -3681,6 +3686,10 @@ void render_3d_model(Object *obj) {
             if (racerObj != NULL && racerObj->vehicleID == VEHICLE_FLYING_CAR) {
                 attachPointCount = 0;
             }
+#ifdef TARGET_PORT
+            // DKR_KART_WHEELS: a car's wheels, a run of records
+            port_wheel_parts(racerObj != NULL && racerObj->vehicleID == VEHICLE_CAR ? attachPointCount : 0);
+#endif
             for (i = 0; i < attachPointCount; i++) {
                 loopObj = obj->attachPoints->obj[i];
                 if (!(loopObj->trans.flags & OBJ_FLAGS_INVISIBLE)) {
@@ -3736,6 +3745,9 @@ void render_3d_model(Object *obj) {
                     }
                 }
             }
+#ifdef TARGET_PORT
+            port_wheel_parts(0);
+#endif
         }
         // This section draws the egg sprite being held by a racer.
         if (racerObj != NULL) {
@@ -4595,6 +4607,9 @@ void obj_tick_anims(void) {
     Object *currObj;
     ModelInstance *modInst;
 
+#ifdef TARGET_PORT
+    port_kart_anim_tick();
+#endif
     for (; i < gObjectCount; i++) {
         currObj = gObjPtrList[i];
         PORT_PREFETCH_OBJS(gObjPtrList, i, gObjectCount);
@@ -4602,7 +4617,11 @@ void obj_tick_anims(void) {
             for (j = 0; j < currObj->header->numberOfModelIds; j++) {
                 modInst = currObj->modelInstances[j];
                 if (modInst != NULL && modInst->animUpdateTimer > 0) {
+#ifdef TARGET_PORT
+                    modInst->animUpdateTimer &= 7; // (up to 4: port_kart_anim_timer)
+#else
                     modInst->animUpdateTimer &= 3;
+#endif
                     modInst->animUpdateTimer--;
                 }
             }
@@ -4638,6 +4657,7 @@ static s32 render_mesh_kit(ObjectModel *objModel, Object *obj, s32 startIndex, s
     if (n > PORT_KART_MAX_BATCHES || inst == NULL) {
         return -2;
     }
+    port_kit_ids_begin(objModel, startIndex, n, ids); // P93 (DKR_KIT_IDS): the ids that hold from the last record
     for (i = 0; i < n; i++) {
         TriangleBatchInfo *b = &objModel->batches[startIndex + i];
         TextureHeader *tex = NULL;
@@ -4645,6 +4665,10 @@ static s32 render_mesh_kit(ObjectModel *objModel, Object *obj, s32 startIndex, s
         int capture;
         if (b->flags & RENDER_HIDDEN) {
             ids[i] = 0xFFFF;
+            continue;
+        }
+        if (ids[i] != PORT_KIT_ID_NONE) {
+            any = TRUE;
             continue;
         }
         if (b->textureIndex != 0xFF) {
@@ -4660,6 +4684,7 @@ static s32 render_mesh_kit(ObjectModel *objModel, Object *obj, s32 startIndex, s
             gDPNoOpTag(dList++, PORT_NMAT_TAG | id);
         }
         ids[i] = (u16) id;
+        port_kit_ids_keep(i, id);
         any = TRUE;
     }
     ids[n] = ids[n + 1] = ids[n + 2] = 0xFFFF;
