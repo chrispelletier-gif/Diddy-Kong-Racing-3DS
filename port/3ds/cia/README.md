@@ -13,4 +13,6 @@ Build with `make -C port TARGET=3ds cia` (needs `makerom` and `bannertool` on th
 CI builds `dkr.cia` next to `dkr.3dsx`.
 
 The art is original: red and yellow lettering set in the open-licence Lilita One font (SIL OFL) on a plain gradient,
-and a calypso jingle synthesized from scratch, kept above ~450 Hz so the 3DS speakers carry it. No Nintendo or Rare artwork, logos or audio are used.
+and no Nintendo or Rare artwork, logos or recordings are used. The jingle is the first 9 notes of the game's main theme
+(the tune itself is Rare's), arranged for this project and played on the free FluidR3 GM instruments (MIT). It stops at
+2.4 s; the rest of the file is silent. HOME takes at most 3 seconds.
