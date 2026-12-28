@@ -569,22 +569,23 @@ static const BenchSwitch sSwitches60[] = {
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
         "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
         "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3",
-        "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", NULL },
+        "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
       1, 2, 1, 0 },
     // The track's batches (2026-12-28): each by what its material keeps, and its box test from the box's centre. PC
     // with a band, walk instructions a frame: Whale Bay -5.0%, Jungle Falls -5.5%. Read the walk's ms.
     { "track by kept states + quick box test", { "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", NULL }, -1, 1, 1, 0 },
     // Every new path's self-check in one race (sprite lane, track keep, box quick, water kit, track off the screen,
-    // kart wheels, kept kart looks, kit ids: each compares its result with the old way's), then each broken on
+    // kart wheels, kept kart looks, kit ids, object lists: each compares its result with the old way's), then each broken on
     // purpose (rule K6: every one must report wrong).
     { "all walk cuts self-check (1 lap)",
       { "DKR_SPRITE_LANE_CHECK=1", "DKR_TRACK_KEEP_CHECK=1", "DKR_BOX_QUICK_CHECK=1", "DKR_WATER_KIT_CHECK=1",
         "DKR_BOX_SCREEN_CHECK=1", "DKR_KART_WHEELS_CHECK=1", "DKR_KIT_FAST_CHECK=1", "DKR_KIT_IDS_CHECK=1",
-        "DKR_KART_ANIM30=3", NULL },
+        "DKR_KART_ANIM30=3", "DKR_OBJ_LISTS=3", "DKR_OBJ_LISTS_CHECK=1", NULL },
       -1, 1, 1, 1 },
     { "all walk cuts checks broken on purpose (K6, 1 lap)",
       { "DKR_SPRITE_LANE_CHECK=2", "DKR_TRACK_KEEP_CHECK=2", "DKR_BOX_QUICK_CHECK=2", "DKR_WATER_KIT_CHECK=2",
-        "DKR_BOX_SCREEN_CHECK=2", "DKR_KART_WHEELS_CHECK=2", "DKR_KIT_FAST_CHECK=2", "DKR_KIT_IDS_CHECK=2", NULL },
+        "DKR_BOX_SCREEN_CHECK=2", "DKR_KART_WHEELS_CHECK=2", "DKR_KIT_FAST_CHECK=2", "DKR_KIT_IDS_CHECK=2",
+        "DKR_OBJ_LISTS=3", "DKR_OBJ_LISTS_CHECK=2", NULL },
       -1, 1, 1, 1 },
     // The third buffer's check (each presented buffer not on screen, nor maybe, nor presented last; a race with no
     // frame on three buffers is wrong too), then broken on purpose (rule K6: it must report wrong).

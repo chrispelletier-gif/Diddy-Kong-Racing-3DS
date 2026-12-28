@@ -9449,6 +9449,31 @@ static COLD void sprite_lane_log(void) {
     }
 }
 
+/* DKR_SPRITE_LANE: the tile by the lane (or, with its check on, by the check); FALSE: the usual way draws it. Out of
+ * native_sprite_free's hot code: only the switch's test stays there. */
+static NOINLINE s32 lane_try(NMat *mat, const Triangle *tris, s32 count) {
+    s32 did;
+#if PLAT_DEBUG_TOOLS
+    if (UNLIKELY(sSpriteLaneCheck)) {
+        did = lane_checked(mat, (u32) (mat - sNMats), tris, count);
+        if (did < 0) {
+            sLaneStats[1]++;
+            return TRUE; // (Drawn by the check's reference)
+        }
+        if (!did) {
+            sLaneStats[1]++;
+            lane_reference(mat, tris, count);
+            return TRUE;
+        }
+        sLaneStats[0]++;
+        return TRUE;
+    }
+#endif
+    did = lane_tile(mat, (u32) (mat - sNMats), tris, count, FALSE);
+    sLaneStats[did ? 0 : 1]++;
+    return did;
+}
+
 /* A sprite tile: the vertices it loads go where the frame's appending load would have put them, and the tiles after
  * it that load none (four of five) use them again. Returns FALSE (nothing done) for a tile that loads none with no
  * load of this frame's kept. */
@@ -9492,30 +9517,8 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
     } else {
         return FALSE;
     }
-    if (UNLIKELY(sSpriteLane) && textured) {
-        // P93: the tile from what its material keeps (lane_tile)
-        s32 did;
-#if PLAT_DEBUG_TOOLS
-        if (UNLIKELY(sSpriteLaneCheck)) {
-            did = lane_checked(mat, (u32) (mat - sNMats), tris, count);
-            if (did < 0) {
-                sLaneStats[1]++;
-                goto kit_done; // (Drawn by the check's reference)
-            }
-            if (!did) {
-                sLaneStats[1]++;
-                lane_reference(mat, tris, count);
-                goto kit_done;
-            }
-            sLaneStats[0]++;
-            goto kit_done;
-        }
-#endif
-        did = lane_tile(mat, (u32) (mat - sNMats), tris, count, FALSE);
-        sLaneStats[did ? 0 : 1]++;
-        if (did) {
-            goto kit_done;
-        }
+    if (UNLIKELY(sSpriteLane) && textured && lane_try(mat, tris, count)) {
+        goto kit_done; // P93: the tile from what its material keeps (lane_tile)
     }
     nmat_state(mat, &sTriState, textured);
     sTriStateValid = TRUE;
@@ -14586,6 +14589,18 @@ static COLD void flat_frame_end(void) {
     }
 }
 
+/* The tags a frame has few of (P93: the water kit's one, a racer's wheels), kept out of run_tag's copies in the walk's
+ * hot code: run_tag comes here with any tag it doesn't know. Returns the commands used. */
+static NOINLINE s32 rare_tag(const Gfx *dl, u32 w1, s32 remaining) {
+    if (w1 == PORT_WATER_TAG) {
+        return native_water_kit(dl, remaining);
+    }
+    if ((w1 & 0xFFFF0000) == PORT_WHEEL_TAG) {
+        return native_wheels(dl, remaining);
+    }
+    return 0;
+}
+
 static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, s32 remaining, s32 depth,
                                                          const s32 flat) {
     const Gfx *start = dl;
@@ -14626,9 +14641,6 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
     } else if (w1 == PORT_WAVE_TAG) {
         s32 used = native_wave(dl, remaining);
         dl += used;
-    } else if (UNLIKELY(w1 == PORT_WATER_TAG)) { // (one a frame)
-        s32 used = native_water_kit(dl, remaining);
-        dl += used;
     } else if ((w1 & 0xFFFF0000) == PORT_NDRAW_TAG) {
         s32 used = native_record(dl, remaining, w1 & 0xFFFF);
         dl += used;
@@ -14639,9 +14651,6 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         dl += used;
     } else if (UNLIKELY((w1 & 0xFFFF0000) == PORT_KART_TAG)) { // (a few a frame: kept out of the walk's hot code)
         s32 used = kart_kit_record(dl, remaining, w1 & 0xFFFF, flat);
-        dl += used;
-    } else if (UNLIKELY((w1 & 0xFFFF0000) == PORT_WHEEL_TAG)) { // (a racer's wheels, all of them)
-        s32 used = native_wheels(dl, remaining);
         dl += used;
     } else if ((w1 & 0xFFFF0000) == PORT_NTEX_TAG && remaining >= 1) {
         native_texture(dl->words.w1, (s32) (w1 & 0xFF), dl - 1, depth);
@@ -14693,6 +14702,8 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         dl += 4;
     } else if (w1 == PORT_LIGHT_TAG) {
         sLightOn = FALSE;
+    } else {
+        dl += rare_tag(dl, w1, remaining); // (the water kit's and the wheels' records)
     }
     return (s32) (dl - start);
 }
