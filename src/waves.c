@@ -3337,7 +3337,10 @@ int port_wave_tile_mesh(const PortWaveTile *t, void *out, unsigned short *indice
  */
 #define WATER_KIT_RECS 8 // Used in turn: one a frame, two in a hub, at most three frames on their way
 static PortWaterKit sWaterRecs[WATER_KIT_RECS];
+static u32 sWaterRecFrame[WATER_KIT_RECS]; // The display list each was last written for, as the renderer counts them
 static s32 sWaterRecNext;
+// A tile this far from its record's origin starts another record (its place is kept in 16 bits)
+#define WATER_KIT_FAR(v) ((v) < -20000 || (v) > 20000)
 
 /* The table ready for the level (start), or as it was allocated, to be freed. */
 static void water_kit_table(s32 start) {
@@ -3371,6 +3374,45 @@ static void wave_tris_fresh(void) {
     }
 }
 
+/*
+ * Whether the records the sheet takes are free. The renderer reads a record on its own thread, up to two frames after
+ * the game wrote it (three with two frames queued), so a record is free once the display list it was written for is
+ * done. Counted as water_kit_draw's loop takes them: a view over more water than usual takes more records a frame
+ * than the ring was sized for, and the next in turn would then be one a frame on its way still reads.
+ * FALSE: the old way draws this frame's sheet.
+ */
+static s32 water_kit_room(s32 dd) {
+    static u32 sRefused;
+    u32 done = gPlatCounters[PLAT_COUNTER_GFX_DONE];
+    s32 i, q, x, y, z, need = 0, count = 0, baseX = 0, baseY = 0, baseZ = 0;
+    for (i = 0; i < gVisibleWaveTiles; i++) {
+        LevelModel_Alternate *model = &gWaveModel[gWaveBlockIDs[i]];
+        for (q = 0; q < (dd ? 4 : 1); q++) {
+            x = ((model->originX - baseX) << dd) + (q & 1) * gWaveBoundingBoxDiffX;
+            y = (model->originY - baseY) << dd;
+            z = ((model->originZ - baseZ) << dd) + (q >> 1) * gWaveBoundingBoxDiffZ;
+            if (need == 0 || count == PORT_WATER_TILES || WATER_KIT_FAR(x) || WATER_KIT_FAR(y) || WATER_KIT_FAR(z)) {
+                if (need == WATER_KIT_RECS ||
+                    (s32) (done - sWaterRecFrame[(sWaterRecNext + need) % WATER_KIT_RECS]) < 0) {
+                    if ((sRefused & (sRefused + 1)) == 0) { // (the 1st, 2nd, 4th, 8th...)
+                        plat_log("water kit: no free record for a sheet's record %d, the old way draws it (%u times)",
+                                 (int) need + 1, (unsigned) sRefused + 1);
+                    }
+                    sRefused++;
+                    return FALSE;
+                }
+                need++;
+                count = 0;
+                baseX = model->originX;
+                baseY = model->originY;
+                baseZ = model->originZ;
+            }
+            count++;
+        }
+    }
+    return TRUE;
+}
+
 /* The frame's sheet into the list. FALSE: not water the kit draws, nothing written. */
 static s32 water_kit_draw(s32 waveMat, s32 viewportID) {
     PortWaterKit *w = NULL;
@@ -3387,7 +3429,7 @@ static s32 water_kit_draw(s32 waveMat, s32 viewportID) {
     f = (unk44 < 0.0f ? -unk44 : unk44) + (unk44 > 1.0f ? unk44 - 1.0f : 1.0f - unk44);
     bound *= 2.0f * (gWaveController.magnitude < 0.0f ? -gWaveController.magnitude : gWaveController.magnitude) *
              (f > 1.0f ? f : 1.0f);
-    if (!(bound < 8000.0f)) {
+    if (!(bound < 8000.0f) || !water_kit_room(dd)) {
         return FALSE;
     }
     transform.rotation.x = transform.rotation.y = transform.rotation.z = 0;
@@ -3402,8 +3444,7 @@ static s32 water_kit_draw(s32 waveMat, s32 viewportID) {
             x = ((model->originX - baseX) << dd) + (q & 1) * gWaveBoundingBoxDiffX;
             y = (model->originY - baseY) << dd;
             z = ((model->originZ - baseZ) << dd) + (q >> 1) * gWaveBoundingBoxDiffZ;
-            if (w == NULL || w->count == PORT_WATER_TILES || x < -20000 || x > 20000 || y < -20000 || y > 20000 ||
-                z < -20000 || z > 20000) {
+            if (w == NULL || w->count == PORT_WATER_TILES || WATER_KIT_FAR(x) || WATER_KIT_FAR(y) || WATER_KIT_FAR(z)) {
                 if (w != NULL) {
                     mtx_pop(&gWaveDL);
                 }
@@ -3418,6 +3459,8 @@ static s32 water_kit_draw(s32 waveMat, s32 viewportID) {
                 transform.z_position = baseZ;
                 mtx_cam_push(&gWaveDL, &gWaveMtx, &transform, 1.0f, 0.0f);
                 w = &sWaterRecs[sWaterRecNext];
+                // (This frame's list is the next one handed over: done when the renderer has counted that many)
+                sWaterRecFrame[sWaterRecNext] = gPlatCounters[PLAT_COUNTER_GFX_QUEUED] + 1;
                 sWaterRecNext = (sWaterRecNext + 1) % WATER_KIT_RECS;
                 w->mat = waveMat;
                 w->count = 0;
