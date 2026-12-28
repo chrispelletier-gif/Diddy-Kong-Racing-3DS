@@ -9453,6 +9453,9 @@ static COLD void sprite_lane_log(void) {
  * native_sprite_free's hot code: only the switch's test stays there. */
 static NOINLINE s32 lane_try(NMat *mat, const Triangle *tris, s32 count) {
     s32 did;
+    if (sTabLoadNoted) {
+        return FALSE; // DKR_SPRITE_TABLE: the load was only noted, sSprVerts holds an earlier sprite's corners
+    }
 #if PLAT_DEBUG_TOOLS
     if (UNLIKELY(sSpriteLaneCheck)) {
         did = lane_checked(mat, (u32) (mat - sNMats), tris, count);
