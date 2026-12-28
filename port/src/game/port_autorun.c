@@ -582,7 +582,7 @@ static const BenchSwitch sSwitches60[] = {
         "DKR_BOX_SCREEN_CHECK=1", "DKR_KART_WHEELS_CHECK=1", "DKR_KIT_FAST_CHECK=1", "DKR_KIT_IDS_CHECK=1",
         "DKR_KART_ANIM30=3", "DKR_OBJ_LISTS=3", "DKR_OBJ_LISTS_CHECK=1", NULL },
       -1, 1, 1, 1 },
-    { "all walk cuts checks broken on purpose (K6, 1 lap)",
+    { "all walk cuts checks broken (K6, 1 lap)",
       { "DKR_SPRITE_LANE_CHECK=2", "DKR_TRACK_KEEP_CHECK=2", "DKR_BOX_QUICK_CHECK=2", "DKR_WATER_KIT_CHECK=2",
         "DKR_BOX_SCREEN_CHECK=2", "DKR_KART_WHEELS_CHECK=2", "DKR_KIT_FAST_CHECK=2", "DKR_KIT_IDS_CHECK=2",
         "DKR_OBJ_LISTS=3", "DKR_OBJ_LISTS_CHECK=2", NULL },
@@ -590,11 +590,11 @@ static const BenchSwitch sSwitches60[] = {
     // The third buffer's check (each presented buffer not on screen, nor maybe, nor presented last; a race with no
     // frame on three buffers is wrong too), then broken on purpose (rule K6: it must report wrong).
     { "third buffer self-check (1 lap)", { "DKR_O3DS_60_TRIPLE=1", "DKR_O3DS_60_TRIPLE_CHECK=1", NULL }, -1, 1, 1, 1 },
-    { "third buffer check broken on purpose (K6, 1 lap)",
+    { "third buffer check broken (K6, 1 lap)",
       { "DKR_O3DS_60_TRIPLE=1", "DKR_O3DS_60_TRIPLE_CHECK=2", NULL }, -1, 1, 1, 1 },
     // The 3D slider up drops the mode to 30 (DKR_STEREO3D=2: 3D whatever the slider says), and the half-size buffers
     // can't hold two eyes, so those frames must go back to two buffers. Check: 30 fps, clean 3D.
-    { "3D forced on with the third buffer: must run at 30 (1 lap)", { "DKR_STEREO3D", "DKR_O3DS_60_TRIPLE=1", NULL },
+    { "3D + third buffer: must be 30 (1 lap)", { "DKR_STEREO3D", "DKR_O3DS_60_TRIPLE=1", NULL },
       0, 2, 1, 1 },
     // Item 6 (2026-12-28): the see-through water as one record the renderer draws in one go, tiles off the screen left
     // out, no height grid or texture coordinates moved each frame (DKR_WATER_KIT), and track batches off the screen left
@@ -606,7 +606,7 @@ static const BenchSwitch sSwitches60[] = {
     // (the player's 30 times a second, computer karts' 15). Read the game core ms by racer triangles, and
     // the frames slower than 60.
     { "kart wheels in one go", { "DKR_KART_WHEELS=1", NULL }, -1, 1, 1, 0 },
-    { "wheels + kept kart looks + karts animated at N64 rate",
+    { "wheels, kept looks, N64-rate kart anim",
       { "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", NULL }, -1, 1, 1, 0 },
     // The game's own work made smaller (P93 item 5, 2026-12-28). The seven computer karts step at 30 as on the N64,
     // four on one frame and three on the next: read the game core ms and the racers' part. Then the shadows: a
@@ -614,11 +614,11 @@ static const BenchSwitch sSwitches60[] = {
     { "computer karts at 30", { "DKR_KART_STEP30=1", NULL }, -1, 1, 1, 0 },
     { "shadows kept between frames", { "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", NULL }, -1, 1, 1, 0 },
     // Their three checks together, then each broken on purpose (rule K6: all three must report wrong).
-    { "karts at 30 and kept shadows self-check (1 lap)",
+    { "karts at 30 + shadows self-check (1 lap)",
       { "DKR_KART_STEP30=1", "DKR_KART_STEP30_CHECK=1", "DKR_KART_SHADOW_ALT=1", "DKR_KART_SHADOW_ALT_CHECK=1",
         "DKR_SHADOW_STILL=1", "DKR_SHADOW_STILL_CHECK=1", NULL },
       -1, 1, 1, 1 },
-    { "karts and kept shadows checks broken on purpose (K6, 1 lap)",
+    { "karts + shadows checks broken (K6, 1 lap)",
       { "DKR_KART_STEP30=1", "DKR_KART_STEP30_CHECK=2", "DKR_KART_SHADOW_ALT=1", "DKR_KART_SHADOW_ALT_CHECK=2",
         "DKR_SHADOW_STILL=1", "DKR_SHADOW_STILL_CHECK=2", NULL },
       -1, 1, 1, 1 },
