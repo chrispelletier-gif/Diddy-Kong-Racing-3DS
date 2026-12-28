@@ -2076,6 +2076,10 @@ static s32 sSpriteBatchCheck; // DKR_SPRITE_BATCH_CHECK: 1 checks, 2 broken on p
 static s32 sSpriteKit;         // P90: DKR_SPRITE_KIT (sprite_kit_tile)
 static s32 sSpriteLane;        // P93: DKR_SPRITE_LANE (lane_tile)
 static s32 sSpriteLaneCheck;   // DKR_SPRITE_LANE_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sTrackKeep;         // DKR_TRACK_KEEP (P93): a track batch goes straight to its material's bucket (track_keep)
+static s32 sTrackKeepCheck;    // DKR_TRACK_KEEP_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sBoxQuick;          // DKR_BOX_QUICK (P93): a track batch's box test from its centre and extents (box_quick)
+static s32 sBoxQuickCheck;     // DKR_BOX_QUICK_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteKitCheck;    // DKR_SPRITE_KIT_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteRunOn;       // P80 S: DKR_SPRITE_RUN (or its check): the walk draws a sprite's run as one
 static s32 sSpriteRunCheck;    // DKR_SPRITE_RUN_CHECK: 1 checks, 2 broken on purpose (rule K6)
@@ -3834,10 +3838,20 @@ static COLD void read_switches_now(void) {
     // it.
     // P93 cut 1: a sprite tile from what its material keeps (lane_tile). Off until a console has raced it.
     sSpriteLane = plat_switch("DKR_SPRITE_LANE", 0) != 0;
+    sTrackKeep = plat_switch("DKR_TRACK_KEEP", 0) != 0;
+    sBoxQuick = plat_switch("DKR_BOX_QUICK", 0) != 0;
 #if PLAT_DEBUG_TOOLS
     sSpriteLaneCheck = plat_switch("DKR_SPRITE_LANE_CHECK", 0); // 2: broken on purpose (lane_checked)
+    sTrackKeepCheck = plat_switch("DKR_TRACK_KEEP_CHECK", 0);   // 2: broken on purpose (track_keep_hit)
     if (sSpriteLaneCheck != 0) {
         sSpriteLane = 1;
+    }
+    if (sTrackKeepCheck != 0) {
+        sTrackKeep = 1;
+    }
+    sBoxQuickCheck = plat_switch("DKR_BOX_QUICK_CHECK", 0); // 2: broken on purpose (track_box_check)
+    if (sBoxQuickCheck != 0) {
+        sBoxQuick = 1;
     }
 #endif
     sSpriteKit = plat_switch("DKR_SPRITE_KIT", 0) != 0;
@@ -5190,6 +5204,7 @@ typedef struct TrackBucket {
     GfxDrawState state;
     GfxModelParams params;
     s32 numParts, numTriangles;
+    u32 tkOwner, tkSerial, tkMtx, tkHash; // DKR_TRACK_KEEP: the kept state that made it (0: none), and its hash
     GfxMeshPart parts[GFX_MAX_MESH_PARTS];
 } TrackBucket;
 
@@ -5282,6 +5297,234 @@ static void track_draw_bucket(TrackBucket *b) {
     b->numTriangles = 0;
 }
 
+/*
+ * P93 (DKR_TRACK_KEEP, default 0; the owner's ask of 2026-12-23 to make the walk smaller). A track batch cost the
+ * walk about 1,000 instructions on the PC's model, 102 times a frame on Whale Bay: its material's state copied with
+ * this moment's colours, its texture factors worked out from the tiles, and that state compared with each bucket's
+ * until one matched. A material's state only changes with what it takes from the moment (colours, fog, scissor), so
+ * each track material keeps it built (TkKeep: the state, the factors, a hash of both), made again when that moment
+ * (sTkStateMoment), the texture cache's epoch (sLaneEpoch), the textured bit or the material itself changes. A bucket
+ * remembers which kept state made it (tkOwner, tkSerial) and under which matrix (tkMtx), so a batch finds its bucket
+ * by comparing those numbers. If none is its own, it looks for one with the same hash and compares that one in full
+ * (another material with an equal state: the usual way would share its bucket, and so must this), and else makes a
+ * bucket from the kept state. The buckets come out the same, in the same order, with the same parts.
+ * DKR_TRACK_KEEP_CHECK=1 (not in release builds; turns the switch on): for each run the state is built the usual way
+ * too, and the bucket chosen must be the first whose state equals it, or a new one exactly when none does, made with
+ * an equal state ("track keep"). 2 breaks it on purpose (rule K6), once a race: the run is sent to the bucket after
+ * its own, which the check must report (the run is then drawn the usual way).
+ */
+#define TK_SLOTS 128
+typedef struct TkKeep {
+    GfxDrawState state; // cullMode 0
+    GfxModelParams params; // mtx not used
+    u32 hash, serial, stateMoment, epoch;
+    u16 id; // The material's index + 1; 0: unused
+    u8 textured, sortable;
+} TkKeep;
+static TkKeep sTkKeeps[TK_SLOTS];
+static u32 sTkNext, sTkSerial;
+static u32 sTkStateMoment = 1, sTkMtxMoment = 1;
+static struct TkAmbient {
+    u32 prim, env, fog, mtxIndex, mtxGen;
+    s16 fogMul, fogOffset, scissor[4];
+    u8 lod;
+} sTkAmbient;
+static u32 sTkStats[5]; // Runs sent by the kept state, the usual way, states made, compared, wrong
+static u32 sTkBreakEpoch = ~0u;
+
+/* Moves the moments if what a track batch's state takes from this moment differs from the batch before. */
+static inline void track_keep_moment(void) {
+    struct TkAmbient *a = &sTkAmbient;
+    u32 prim, env, fog;
+    __builtin_memcpy(&prim, g.prim, 4);
+    __builtin_memcpy(&env, g.env, 4);
+    __builtin_memcpy(&fog, g.fogColor, 4);
+    if (UNLIKELY(a->mtxIndex != (u32) g.curMatrix || a->mtxGen != sMtxGen)) {
+        a->mtxIndex = (u32) g.curMatrix;
+        a->mtxGen = sMtxGen;
+        sTkMtxMoment++;
+    }
+    if (UNLIKELY(prim != a->prim || env != a->env || fog != a->fog || a->fogMul != g.fogMul ||
+                 a->fogOffset != g.fogOffset || a->lod != g.primLodFrac ||
+                 __builtin_memcmp(a->scissor, g.scissor, sizeof(a->scissor)) != 0)) {
+        a->prim = prim;
+        a->env = env;
+        a->fog = fog;
+        a->fogMul = g.fogMul;
+        a->fogOffset = g.fogOffset;
+        a->lod = g.primLodFrac;
+        __builtin_memcpy(a->scissor, g.scissor, sizeof(a->scissor));
+        sTkStateMoment++;
+    }
+}
+
+/* A hash of a state (its cull mode left out) and a draw's parameters after the matrix. */
+static NOINLINE u32 track_keep_hash(const GfxDrawState *state, const GfxModelParams *params) {
+    GfxDrawState st = *state;
+    const u32 *w = (const u32 *) &st;
+    const u8 *p = (const u8 *) params->texScale;
+    u32 h = 2166136261u, i;
+    st.cullMode = 0;
+    for (i = 0; i < sizeof(st) / 4; i++) {
+        h = (h ^ w[i]) * 16777619u;
+    }
+    for (i = 0; i < sizeof(*params) - __builtin_offsetof(GfxModelParams, texScale); i++) {
+        h = (h ^ p[i]) * 16777619u;
+    }
+    return h;
+}
+#define TK_CULL_HASH(cull) ((u32) (cull) * 0x9E3779B1u)
+
+/*
+ * P93 (DKR_BOX_QUICK, default 0). The box test of a track batch (gfxb_model_check) carries its box's eight corners
+ * through the matrix and tests each against the band's four sides and the camera's plane: 88 multiplications, 102
+ * times a frame on Whale Bay, with one matrix for all of them. The same answer from the box's centre and extents: on
+ * each plane the corners' distances lie between A - R and A + R (A the centre's distance, R the extents against the
+ * plane's absolute normal), and the planes of a matrix are kept (sBoxPlanes, made again when the matrix or the band
+ * differs). 35 multiplications. Rounding differs from the corners' own sums, so a distance within a margin of 0
+ * (BOX_QUICK_EPS of the largest sum it could be made of) decides nothing: that box gets the corners' test.
+ * DKR_BOX_QUICK_CHECK=1 (not in release builds; turns the switch on): every box gets the corners' test as well and the
+ * two verdicts must be equal ("box quick"). 2 breaks it on purpose (rule K6), once a race: a box inside the band is
+ * called left to the CPU, which the check must report. The corners' verdict is the one used in both.
+ */
+#define BOX_QUICK_EPS 1.0e-4f
+static struct BoxPlanes {
+    float mtx[4][4];
+    float bandX, bandY, nearW;
+    float a[5][3], d[5], absA[5][3], sumA[5];
+    s32 mode; // gfxb_model_band's; -1: none kept
+} sBoxPlanes = { .mode = -1 };
+static u32 sBoxStats[4]; // Decided quickly, left to the corners, compared, wrong
+static u32 sBoxBreakEpoch = ~0u;
+
+static NOINLINE void box_planes_make(const float mtx[4][4]) {
+    struct BoxPlanes *p = &sBoxPlanes;
+    s32 k, i;
+    __builtin_memcpy(p->mtx, mtx, sizeof(p->mtx));
+    p->mode = gfxb_model_band(&p->bandX, &p->bandY, &p->nearW);
+    for (i = 0; i < 3; i++) {
+        p->a[0][i] = mtx[i][0] - p->bandX * mtx[i][3];
+        p->a[1][i] = -mtx[i][0] - p->bandX * mtx[i][3];
+        p->a[2][i] = mtx[i][1] - p->bandY * mtx[i][3];
+        p->a[3][i] = -mtx[i][1] - p->bandY * mtx[i][3];
+        p->a[4][i] = mtx[i][3];
+    }
+    p->d[0] = mtx[3][0] - p->bandX * mtx[3][3];
+    p->d[1] = -mtx[3][0] - p->bandX * mtx[3][3];
+    p->d[2] = mtx[3][1] - p->bandY * mtx[3][3];
+    p->d[3] = -mtx[3][1] - p->bandY * mtx[3][3];
+    p->d[4] = mtx[3][3] - p->nearW;
+    for (k = 0; k < 5; k++) {
+        // The margin's scale: every product a corner's sum could hold, band times w and x apart
+        float wide = k < 2 ? p->bandX + 1.0f : k < 4 ? p->bandY + 1.0f : 1.0f;
+        p->sumA[k] = 0.0f;
+        for (i = 0; i < 3; i++) {
+            p->absA[k][i] = __builtin_fabsf(p->a[k][i]);
+            p->sumA[k] += (k < 4 ? __builtin_fabsf(mtx[i][k >> 1]) : 0.0f) + wide * __builtin_fabsf(mtx[i][3]);
+        }
+        p->sumA[k] *= BOX_QUICK_EPS;
+    }
+}
+
+/* gfxb_model_check's verdict for the box, or -1 if a plane is too close to say. */
+static inline s32 box_quick(const float mtx[4][4], const short boxMin[3], const short boxMax[3]) {
+    struct BoxPlanes *p = &sBoxPlanes;
+    float bx, by, nw, c[3], e[3], big, far;
+    s32 mode = gfxb_model_band(&bx, &by, &nw), k, any = 0, mx;
+    if (mode != 2) {
+        return mode == 0 ? GFX_MODEL_CPU : GFX_MODEL_GPU;
+    }
+    if (UNLIKELY(p->mode != 2 || bx != p->bandX || by != p->bandY || nw != p->nearW ||
+                 __builtin_memcmp(p->mtx, mtx, sizeof(p->mtx)) != 0)) {
+        box_planes_make(mtx);
+    }
+    mx = 1;
+    for (k = 0; k < 3; k++) {
+        s32 lo = boxMin[k], hi = boxMax[k], al = lo < 0 ? -lo : lo, ah = hi < 0 ? -hi : hi;
+        c[k] = (float) (lo + hi) * 0.5f;
+        e[k] = (float) (hi - lo) * 0.5f;
+        mx = al > mx ? al : mx;
+        mx = ah > mx ? ah : mx;
+    }
+    big = (float) mx;
+    far = __builtin_fabsf(p->mtx[3][0]) + __builtin_fabsf(p->mtx[3][1]) + (bx + by + 2.0f) * __builtin_fabsf(p->mtx[3][3]);
+    for (k = 0; k < 4; k++) {
+        float A = p->a[k][0] * c[0] + p->a[k][1] * c[1] + p->a[k][2] * c[2] + p->d[k];
+        float R = p->absA[k][0] * e[0] + p->absA[k][1] * e[1] + p->absA[k][2] * e[2];
+        float T = p->sumA[k] * big + BOX_QUICK_EPS * far;
+        float lo = A - R, hi = A + R;
+        if (lo > T) {
+            return GFX_MODEL_HIDDEN; // Every corner beyond this side
+        }
+        if (lo > -T) {
+            return -1;
+        }
+        if (hi > T) {
+            any = 1;
+        } else if (hi > -T) {
+            return -1;
+        }
+    }
+    {
+        float A = p->a[4][0] * c[0] + p->a[4][1] * c[1] + p->a[4][2] * c[2] + p->d[4];
+        float R = p->absA[4][0] * e[0] + p->absA[4][1] * e[1] + p->absA[4][2] * e[2];
+        float T = p->sumA[4] * big + BOX_QUICK_EPS * (far + nw);
+        if (A - R < -T) {
+            any = 1; // A corner behind
+        } else if (A - R <= T) {
+            return -1;
+        }
+    }
+    return any ? GFX_MODEL_CPU : GFX_MODEL_GPU;
+}
+
+/* A track batch's box test (DKR_BOX_QUICK). */
+static inline s32 track_box_check(const float mtx[4][4], const short boxMin[3], const short boxMax[3]) {
+    s32 quick = box_quick(mtx, boxMin, boxMax);
+#if PLAT_DEBUG_TOOLS
+    if (UNLIKELY(sBoxQuickCheck)) {
+        s32 exact = gfxb_model_check(mtx, boxMin, boxMax);
+        if (quick >= 0) {
+            if (sBoxQuickCheck == 2 && quick == GFX_MODEL_GPU && sBoxBreakEpoch != plat_checks_epoch()) {
+                sBoxBreakEpoch = plat_checks_epoch();
+                quick = GFX_MODEL_CPU; // Rule K6
+            }
+            sBoxStats[2]++;
+            sBoxStats[3] += quick != exact;
+            plat_check_report("box quick", quick != exact);
+            sBoxStats[0]++;
+        } else {
+            sBoxStats[1]++;
+        }
+        return exact;
+    }
+#endif
+    if (quick >= 0) {
+        sBoxStats[0]++;
+        return quick;
+    }
+    sBoxStats[1]++;
+    return gfxb_model_check(mtx, boxMin, boxMax);
+}
+
+static COLD void track_keep_log(void) {
+    if (sBoxQuick) {
+        plat_log("box quick (DKR_BOX_QUICK): %lu boxes decided from the centre, %lu left to the corners; check %lu "
+                 "compared, %lu wrong (600 frames)",
+                 (unsigned long) sBoxStats[0], (unsigned long) sBoxStats[1], (unsigned long) sBoxStats[2],
+                 (unsigned long) sBoxStats[3]);
+        __builtin_memset(sBoxStats, 0, sizeof(sBoxStats));
+    }
+    if (!sTrackKeep) {
+        return;
+    }
+    plat_log("track keep (DKR_TRACK_KEEP): %lu runs by the kept state, %lu the usual way, %lu states made; check %lu "
+             "compared, %lu wrong (600 frames)",
+             (unsigned long) sTkStats[0], (unsigned long) sTkStats[1], (unsigned long) sTkStats[2],
+             (unsigned long) sTkStats[3], (unsigned long) sTkStats[4]);
+    __builtin_memset(sTkStats, 0, sizeof(sTkStats));
+}
+
 /* Draws what the sorted track holds back: the buckets, then the late parts in their order. */
 static NOINLINE void track_flush(void) {
     s32 i;
@@ -5356,6 +5599,10 @@ static void track_part(const GfxDrawState *state, const GfxModelParams *params, 
             }
             b->state = *state;
             b->params = *params;
+            if (UNLIKELY(sTrackKeep)) {
+                b->tkOwner = 0;
+                b->tkHash = track_keep_hash(state, params) ^ TK_CULL_HASH(state->cullMode);
+            }
         }
     } else {
         if (sTrackLateCount > 0 && bucket_is(&sTrackLate[sTrackLateCount - 1], state, params)) {
@@ -5673,6 +5920,8 @@ void port_ttc_walk_kept(int seeThrough, int numTris);
 #define TTC_WALK_KEPT(...) ((void) 0)
 #endif
 struct NMat;
+static s32 track_keep_hit(struct NMat *mat, s32 textured, u8 cull, const GfxModelParams *params, void *mesh,
+                          s32 firstIndex, s32 numTriangles);
 static s32 native_track_mat_ok(struct NMat *mat, u32 id);
 static s32 native_track_records(const Gfx *dl, s32 remaining, struct NMat *mat);
 static void native_track_state(struct NMat *mat, s32 textured, GfxDrawState *state, GfxModelParams *params);
@@ -5686,6 +5935,7 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat)
     GfxModelParams params;
     float(*m)[4];
     u8 frontCull = g.vpScale[0] < 0.0f ? 2 : 1;
+    s32 keep, built = FALSE;
 
     if (!sNativeTrack || remaining < 2 || g.billboard || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame | sGxBigOn) ||
         UNLIKELY(gGfxSweep) || REF_ACTIVE()) {
@@ -5723,12 +5973,13 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat)
         }
         return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
     }
-    if (sFlatNow && sFlatRes) {
-        res_params_matrix(m, &params); // P55 S4 stage 2
+    if ((sFlatNow && sFlatRes) || (sTrackKeep && !sFlatResCheck)) {
+        res_params_matrix(m, &params); // P55 S4 stage 2; P93: the track's matrix is one for the whole frame
     } else {
         model_params_matrix(m, &params);
     }
-    verdict = gfxb_model_check(params.mtx, e->boxMin, e->boxMax);
+    verdict = sBoxQuick ? track_box_check(params.mtx, e->boxMin, e->boxMax)
+                        : gfxb_model_check(params.mtx, e->boxMin, e->boxMax);
     if (sDrawKind == PORT_DRAW_TRACK || sDrawKind == PORT_DRAW_SEE_THROUGH) {
         TTC_BATCH(sDrawKind == PORT_DRAW_SEE_THROUGH, tris, count, src, numVerts, params.mtx, e->boxMin, e->boxMax);
     }
@@ -5752,28 +6003,44 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat)
         sTrackStats[1]++;
         return 2;
     }
-    if (mat != NULL) {
-        // P79 L1: the material's state, tiles and fog bit (the lists that would have set them didn't run)
-        native_track_state(mat, textured, &state, &params);
-        sTrackNmatStats[0]++;
-    } else {
-        if (!sTriStateValid) {
-            build_draw_state(&sTriState, FALSE);
-            sTriStateValid = TRUE;
-        }
-        state = sTriState;
-        if (!textured) {
-            state.textures[0] = NULL;
-            state.textures[1] = NULL;
-        }
-        state.flat = 0;
-        model_params_rest(&state, g.fogMul, g.fogOffset, &params);
+    keep = sTrackKeep && mat != NULL && sDrawKind == PORT_DRAW_TRACK;
+    if (keep) {
+        track_keep_moment();
     }
-    params.pad[1] = GFX_MODEL_PROG_TRACK; // P65 5b: the backend may draw it with the slim track shader (DKR_TRACK_SLIM)
+    if (mat != NULL) {
+        sTrackNmatStats[0]++;
+    }
     for (i = 0; i < e->numRuns; i++) {
-        state.cullMode = e->runs[i].doubleSided ? 0 : frontCull;
+        u8 cull = e->runs[i].doubleSided ? 0 : frontCull;
+        if (keep && track_keep_hit(mat, textured, cull, &params, e->mesh, e->runs[i].firstIndex,
+                                   e->runs[i].numTriangles)) {
+            continue;
+        }
+        if (!built) {
+            built = TRUE;
+            if (mat != NULL) {
+                // P79 L1: the material's state, tiles and fog bit (the lists that would have set them didn't run)
+                native_track_state(mat, textured, &state, &params);
+            } else {
+                if (!sTriStateValid) {
+                    build_draw_state(&sTriState, FALSE);
+                    sTriStateValid = TRUE;
+                }
+                state = sTriState;
+                if (!textured) {
+                    state.textures[0] = NULL;
+                    state.textures[1] = NULL;
+                }
+                state.flat = 0;
+                model_params_rest(&state, g.fogMul, g.fogOffset, &params);
+            }
+            // P65 5b: the backend may draw it with the slim track shader (DKR_TRACK_SLIM)
+            params.pad[1] = GFX_MODEL_PROG_TRACK;
+        }
+        state.cullMode = cull;
         if (sDrawKind == PORT_DRAW_TRACK) {
             track_part(&state, &params, e->mesh, e->runs[i].firstIndex, e->runs[i].numTriangles);
+            sTkStats[1] += keep;
         } else {
             mesh_part(&state, &params, e->mesh, e->runs[i].firstIndex, e->runs[i].numTriangles);
         }
@@ -7222,6 +7489,7 @@ static NOINLINE HOT_WALK s32 native_mesh(const Gfx *dl, s32 remaining) {
  * time (gPortNMatBad).
  */
 #define NMAT_MAX 1024
+static u8 sTkOf[NMAT_MAX]; // DKR_TRACK_KEEP: a material's kept state + 1 (sTkKeeps)
 typedef struct NMat {
     GfxDrawState state;
     Tile tiles[2];
@@ -7529,6 +7797,138 @@ static void native_track_state(NMat *mat, s32 textured, GfxDrawState *state, Gfx
     nmat_state(mat, state, textured);
     state->flat = 0;
     model_params_tiles(state, mat->tiles, mat->fog, g.fogMul, g.fogOffset, params);
+}
+
+/* Makes (again) what a track material keeps. */
+static NOINLINE void track_keep_build(TkKeep *e, NMat *mat, s32 textured) {
+    native_track_state(mat, textured, &e->state, &e->params);
+    e->params.pad[1] = GFX_MODEL_PROG_TRACK;
+    e->state.cullMode = 0;
+    e->sortable = (u8) track_sortable(&e->state);
+    e->hash = track_keep_hash(&e->state, &e->params);
+    e->id = (u16) ((mat - sNMats) + 1);
+    e->textured = (u8) textured;
+    e->stateMoment = sTkStateMoment;
+    e->epoch = sLaneEpoch;
+    e->serial = ++sTkSerial;
+    sTkStats[2]++;
+}
+
+/* Whether bucket b's state and parameters equal the kept ones with this cull mode and matrix. */
+static NOINLINE s32 track_keep_same(const TrackBucket *b, const TkKeep *e, u8 cull, const GfxModelParams *params) {
+    GfxDrawState st = e->state;
+    st.cullMode = cull;
+    return draw_states_equal(&st, &b->state) &&
+           __builtin_memcmp(b->params.mtx, params->mtx, sizeof(params->mtx)) == 0 &&
+           __builtin_memcmp(b->params.texScale, e->params.texScale,
+                            sizeof(*params) - __builtin_offsetof(GfxModelParams, texScale)) == 0;
+}
+
+/* DKR_TRACK_KEEP_CHECK: whether bucket at (-1: a new one) is what the usual way would pick for this run, and a new
+ * one would get the state the usual way builds. */
+static NOINLINE COLD s32 track_keep_right(NMat *mat, s32 textured, u8 cull, const GfxModelParams *params,
+                                          const TkKeep *e, s32 at) {
+    GfxDrawState state, kept = e->state;
+    GfxModelParams p = *params, kp = e->params;
+    s32 i;
+    native_track_state(mat, textured, &state, &p);
+    p.pad[1] = GFX_MODEL_PROG_TRACK;
+    state.cullMode = cull;
+    kept.cullMode = cull;
+    __builtin_memcpy(kp.mtx, params->mtx, sizeof(kp.mtx));
+    if (!track_sortable(&state) || !draw_states_equal(&state, &kept) || __builtin_memcmp(&p, &kp, sizeof(p)) != 0) {
+        return FALSE;
+    }
+    for (i = 0; i < sTrackBucketCount; i++) {
+        if (bucket_is(&sTrackBuckets[i], &state, &p)) {
+            return i == at;
+        }
+    }
+    return at < 0;
+}
+
+/* DKR_TRACK_KEEP: the run added to its material's bucket by what the material keeps (see TkKeep). FALSE: not this
+ * way (not sortable, or the buckets are full: track_part knows what to do). */
+static inline s32 track_keep_hit(NMat *mat, s32 textured, u8 cull, const GfxModelParams *params, void *mesh,
+                                 s32 firstIndex, s32 numTriangles) {
+    u32 id = (u32) (mat - sNMats), slot = sTkOf[id], key, hash;
+    TkKeep *e;
+    TrackBucket *b;
+    s32 i, at = -1;
+    if (sBatchCount > 0 || sModelCount > 0 || sMeshPartCount > 0) {
+        flush_batch(); // (as track_part: the CPU path's waiting triangles came first)
+    }
+    if (slot == 0 || sTkKeeps[slot - 1].id != (u16) (id + 1)) {
+        slot = (sTkNext++ & (TK_SLOTS - 1)) + 1;
+        sTkKeeps[slot - 1].id = 0;
+        sTkOf[id] = (u8) slot;
+    }
+    e = &sTkKeeps[slot - 1];
+    if (UNLIKELY(e->id == 0 || e->stateMoment != sTkStateMoment || e->epoch != sLaneEpoch ||
+                 e->textured != (u8) textured)) {
+        track_keep_build(e, mat, textured);
+    }
+    if (!e->sortable) {
+        return FALSE;
+    }
+    key = (slot << 2) | cull;
+    for (i = 0; i < sTrackBucketCount; i++) {
+        b = &sTrackBuckets[i];
+        if (b->tkOwner == key && b->tkSerial == e->serial && b->tkMtx == sTkMtxMoment) {
+            at = i;
+            break;
+        }
+    }
+    hash = e->hash ^ TK_CULL_HASH(cull);
+    if (at < 0) {
+        for (i = 0; i < sTrackBucketCount; i++) {
+            if (sTrackBuckets[i].tkHash == hash && track_keep_same(&sTrackBuckets[i], e, cull, params)) {
+                at = i;
+                break;
+            }
+        }
+        if (at < 0 && sTrackBucketCount == TRACK_BUCKETS) {
+            return FALSE;
+        }
+    }
+#if PLAT_DEBUG_TOOLS
+    if (UNLIKELY(sTrackKeepCheck)) {
+        s32 wrong;
+        if (sTrackKeepCheck == 2 && sTkBreakEpoch != plat_checks_epoch() && at >= 0 && at + 1 < sTrackBucketCount) {
+            sTkBreakEpoch = plat_checks_epoch();
+            at++; // Rule K6: the bucket after its own
+        }
+        wrong = !track_keep_right(mat, textured, cull, params, e, at);
+        sTkStats[3]++;
+        sTkStats[4] += wrong;
+        plat_check_report("track keep", wrong);
+        if (wrong) {
+            return FALSE;
+        }
+    }
+#endif
+    if (at < 0) {
+        b = &sTrackBuckets[sTrackBucketCount++];
+        b->numParts = 0;
+        b->numTriangles = 0;
+        b->state = e->state;
+        b->state.cullMode = cull;
+        b->params = e->params;
+        __builtin_memcpy(b->params.mtx, params->mtx, sizeof(params->mtx));
+        b->tkOwner = key;
+        b->tkSerial = e->serial;
+        b->tkMtx = sTkMtxMoment;
+        b->tkHash = hash;
+    } else {
+        b = &sTrackBuckets[at];
+        if (b->numParts == GFX_MAX_MESH_PARTS || b->numTriangles + numTriangles > MESH_BATCH_TRIANGLES) {
+            track_draw_bucket(b);
+        }
+    }
+    bucket_add(b, mesh, firstIndex, numTriangles);
+    sTrackPending = TRUE;
+    sTkStats[0]++;
+    return TRUE;
 }
 
 static NOINLINE s32 native_track_records(const Gfx *dl, s32 remaining, NMat *mat) {
@@ -8528,6 +8928,7 @@ static inline s32 lane_paged_kind(void) {
 
 static void lane_forget(u32 id) {
     sLaneOf[id & (NMAT_MAX - 1)] = 0;
+    sTkOf[id & (NMAT_MAX - 1)] = 0; // (DKR_TRACK_KEEP: the material's state is another now)
 }
 
 static inline SprLane *lane_of(u32 id) {
@@ -15059,6 +15460,9 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
         if (sFrameCount % 600 == 0) {
             sprite_lane_log();
         }
+    }
+    if (UNLIKELY(sTrackKeep | sBoxQuick) && sFrameCount % 600 == 0) {
+        track_keep_log();
     }
     if (UNLIKELY(sHudBatch | sSpriteBatch)) {
         atlas_pinned_frame();

@@ -11231,6 +11231,13 @@ int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short b
     return (all & OUTSIDE_PLANES) ? GFX_MODEL_HIDDEN : any ? GFX_MODEL_CPU : GFX_MODEL_GPU;
 }
 
+int gfxb_model_band(float *bandX, float *bandY, float *nearW) {
+    *bandX = sCheckBandX;
+    *bandY = sCheckBandY;
+    *nearW = 0.0f;
+    return !sTransformOn ? 0 : !sGuardBandFrame ? 1 : 2;
+}
+
 /*
  * A model draw that reaches a frame without GPU vertex maths: with the two-core renderer the walk decides on a frame's
  * model draws from the backend's last frame, so the frame GPU vertex maths turns off (the setting, or a hang) may

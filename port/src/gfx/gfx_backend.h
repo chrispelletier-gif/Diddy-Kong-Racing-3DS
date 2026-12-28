@@ -434,6 +434,9 @@ int gfxb_cpu_cull_ok(void);
  * in both eyes, and leaves the GPU's culling on one that faces away in one. 0: no 3D, the plain test. */
 float gfxb_cpu_cull_margin(void);
 int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short boxMax[3]);
+/* What gfxb_model_check tests with this frame (P93, DKR_BOX_QUICK): 0 every box is GFX_MODEL_CPU, 1 every box is
+ * GFX_MODEL_GPU, 2 a corner is outside when |x| > bandX w or |y| > bandY w, and behind when w <= nearW. */
+int gfxb_model_band(float *bandX, float *bandY, float *nearW);
 
 /*
  * The GPU timeline's draw kinds (3DS gpu_cuts.inc): whether the walk is to say, in this frame, what kind of draws
