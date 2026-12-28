@@ -582,6 +582,15 @@ static const BenchSwitch sSwitches60[] = {
     // can't hold two eyes, so those frames must go back to two buffers. Check: 30 fps, clean 3D.
     { "3D forced on with the third buffer: must run at 30 (1 lap)", { "DKR_STEREO3D", "DKR_O3DS_60_TRIPLE=1", NULL },
       0, 2, 1, 1 },
+    // Item 6 (2026-12-28): the see-through water as one record the renderer draws in one go, tiles off the screen left
+    // out, no height grid or texture coordinates moved each frame (DKR_WATER_KIT), and track batches off the screen left
+    // out before their vertices are transformed (DKR_BOX_SCREEN). PC, Whale Bay: 36,000 instructions a frame less in the
+    // game and 24,000 in the walk. Read the game core ms. Then both self-checks, and both broken on purpose (rule K6).
+    { "water kit + track off the screen", { "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", NULL }, -1, 1, 1, 0 },
+    { "water kit + track off the screen self-check (1 lap)", { "DKR_WATER_KIT_CHECK=1", "DKR_BOX_SCREEN_CHECK=1", NULL },
+      -1, 1, 1, 1 },
+    { "water kit + track checks broken on purpose (K6, 1 lap)",
+      { "DKR_WATER_KIT_CHECK=2", "DKR_BOX_SCREEN_CHECK=2", NULL }, -1, 1, 1, 1 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 static s32 sShort; // (Defined again below: the whole game run's short variant, the shelved switches bench (New 3DS)

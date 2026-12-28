@@ -436,7 +436,9 @@ float gfxb_cpu_cull_margin(void);
 int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short boxMax[3]);
 /* What gfxb_model_check tests with this frame (P93, DKR_BOX_QUICK): 0 every box is GFX_MODEL_CPU, 1 every box is
  * GFX_MODEL_GPU, 2 a corner is outside when |x| > bandX w or |y| > bandY w, and behind when w <= nearW. */
-int gfxb_model_band(float *bandX, float *bandY, float *nearW);
+int gfxb_box_test_band(float *bandX, float *bandY, float *nearW);
+/* The guard band gfxb_model_check tests against, in w (huge without one); 0: no GPU vertex maths this frame. */
+int gfxb_model_band(float *bandX, float *bandY);
 
 /*
  * The GPU timeline's draw kinds (3DS gpu_cuts.inc): whether the walk is to say, in this frame, what kind of draws

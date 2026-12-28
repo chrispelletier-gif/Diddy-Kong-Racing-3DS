@@ -1420,13 +1420,24 @@ int gfxb_gpu_transform(void) {
 
 /* No guard band to keep to here; DKR_HOST_BAND (a band in screen widths, e.g. 1.5) makes one up the way the 3DS's
  * check works, so the PC frames also cover model draws left to the CPU path or left out. */
-int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short boxMax[3]) {
+static float host_band(void) {
     static float band = -1.0f;
-    int all = 31, any = 0, i;
     if (band < 0.0f) {
         const char *env = plat_getenv("DKR_HOST_BAND");
         band = env != NULL ? (float) atof(env) : 0.0f;
     }
+    return band;
+}
+
+int gfxb_model_band(float *bandX, float *bandY) {
+    float band = host_band();
+    *bandX = *bandY = band > 0.0f ? band : 1e6f;
+    return 1;
+}
+
+int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short boxMax[3]) {
+    float band = host_band();
+    int all = 31, any = 0, i;
     if (band <= 0.0f) {
         return GFX_MODEL_GPU;
     }
@@ -1441,6 +1452,13 @@ int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short b
         any |= out;
     }
     return (all & 15) ? GFX_MODEL_HIDDEN : any ? GFX_MODEL_CPU : GFX_MODEL_GPU;
+}
+
+int gfxb_box_test_band(float *bandX, float *bandY, float *nearW) {
+    float band = host_band();
+    *bandX = *bandY = band;
+    *nearW = 1.0f;
+    return band <= 0.0f ? 1 : 2;
 }
 
 volatile int gGfxbModelSplitOn; // P61 M3: the 3DS backend's split; this one has none

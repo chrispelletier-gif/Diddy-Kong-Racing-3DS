@@ -3673,6 +3673,9 @@ static s32 sNativeTrackSwitch; // DKR_NATIVE_TRACK (NR4), see native_track
 static s32 sTrackNmatCheck;    // DKR_TRACK_NMAT_CHECK (P79 L1, test builds): 1 the self-check, 2 broken on purpose (K6)
 static u32 sTrackNmatStats[5]; // L1: drawn by material, drawn as records (not from the GPU copy), dropped, checked, wrong
 static s32 sWaveSwitch;        // DKR_WAVE_SHADER (P65 rank 3), see native_wave
+static s32 sWaterCheck;        // DKR_WATER_KIT_CHECK (gfx_water_kit.inc)
+static s32 sBoxScreen;         // DKR_BOX_SCREEN: 1 opaque track, 2 see-through (track_box_off_screen)
+static s32 sBoxScreenCheck;    // DKR_BOX_SCREEN_CHECK
 static s32 sWaveCheck;         // DKR_WAVE_SHADER_CHECK: 1 compares the wave meshes with the game's sums, 2 breaks it (K6)
 static s32 sTrackBakeSwitch;  // DKR_TRACK_BAKE (P55 S1), see track_bake
 static s32 sTrackBakeCheck;   // DKR_TRACK_BAKE_CHECK: 1 the self-check, 2 the check broken on purpose (rule K6)
@@ -4051,6 +4054,14 @@ static COLD void read_switches_now(void) {
     // P65 rank 3: wave tiles drawn by waves.v.pica (native_wave); like the native track, GPU vertex maths for itself.
     sWaveSwitch = plat_switch("DKR_WAVE_SHADER", 0) != 0;
     sWaveCheck = plat_switch("DKR_WAVE_SHADER_CHECK", 0);
+    sBoxScreen = plat_switch("DKR_BOX_SCREEN", 0); // P93 item 6 (gfx_water_kit.inc)
+#if PLAT_DEBUG_TOOLS
+    sWaterCheck = plat_switch("DKR_WATER_KIT_CHECK", 0);
+    sBoxScreenCheck = plat_switch("DKR_BOX_SCREEN_CHECK", 0);
+    if (sBoxScreenCheck != 0 && sBoxScreen == 0) {
+        sBoxScreen = 3;
+    }
+#endif
     if (!plat_switch("DKR_GPU_TRANSFORM", plat_gpu_maths_setting() >= 1)) {
         sGpuKinds = 0;
     }
@@ -5392,7 +5403,7 @@ static struct BoxPlanes {
     float mtx[4][4];
     float bandX, bandY, nearW;
     float a[5][3], d[5], absA[5][3], sumA[5];
-    s32 mode; // gfxb_model_band's; -1: none kept
+    s32 mode; // gfxb_box_test_band's; -1: none kept
 } sBoxPlanes = { .mode = -1 };
 static u32 sBoxStats[4]; // Decided quickly, left to the corners, compared, wrong
 static u32 sBoxBreakEpoch = ~0u;
@@ -5401,7 +5412,7 @@ static NOINLINE void box_planes_make(const float mtx[4][4]) {
     struct BoxPlanes *p = &sBoxPlanes;
     s32 k, i;
     __builtin_memcpy(p->mtx, mtx, sizeof(p->mtx));
-    p->mode = gfxb_model_band(&p->bandX, &p->bandY, &p->nearW);
+    p->mode = gfxb_box_test_band(&p->bandX, &p->bandY, &p->nearW);
     for (i = 0; i < 3; i++) {
         p->a[0][i] = mtx[i][0] - p->bandX * mtx[i][3];
         p->a[1][i] = -mtx[i][0] - p->bandX * mtx[i][3];
@@ -5430,7 +5441,7 @@ static NOINLINE void box_planes_make(const float mtx[4][4]) {
 static inline s32 box_quick(const float mtx[4][4], const short boxMin[3], const short boxMax[3]) {
     struct BoxPlanes *p = &sBoxPlanes;
     float bx, by, nw, c[3], e[3], big, far;
-    s32 mode = gfxb_model_band(&bx, &by, &nw), k, any = 0, mx;
+    s32 mode = gfxb_box_test_band(&bx, &by, &nw), k, any = 0, mx;
     if (mode != 2) {
         return mode == 0 ? GFX_MODEL_CPU : GFX_MODEL_GPU;
     }
@@ -5925,6 +5936,8 @@ static s32 track_keep_hit(struct NMat *mat, s32 textured, u8 cull, const GfxMode
 static s32 native_track_mat_ok(struct NMat *mat, u32 id);
 static s32 native_track_records(const Gfx *dl, s32 remaining, struct NMat *mat);
 static void native_track_state(struct NMat *mat, s32 textured, GfxDrawState *state, GfxModelParams *params);
+static NOINLINE s32 track_box_off_screen(const GfxModelParams *params, const s16 *bmin, const s16 *bmax,
+                                         const Vertex *vtx, s32 numVerts);
 static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat) {
     u32 w0, w1;
     s32 numVerts, count, textured, verdict, i;
@@ -5982,6 +5995,10 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat)
                         : gfxb_model_check(params.mtx, e->boxMin, e->boxMax);
     if (sDrawKind == PORT_DRAW_TRACK || sDrawKind == PORT_DRAW_SEE_THROUGH) {
         TTC_BATCH(sDrawKind == PORT_DRAW_SEE_THROUGH, tris, count, src, numVerts, params.mtx, e->boxMin, e->boxMax);
+    }
+    if (verdict == GFX_MODEL_CPU && UNLIKELY(sBoxScreen & (sDrawKind == PORT_DRAW_TRACK ? 1 : 2)) &&
+        track_box_off_screen(&params, e->boxMin, e->boxMax, src, numVerts)) {
+        verdict = GFX_MODEL_HIDDEN;
     }
     if (verdict == GFX_MODEL_CPU) {
         sTrackStats[2]++;
@@ -6071,6 +6088,7 @@ static u32 sNopStaticCount, sNopStaticWords;
 #endif
 /* The renderer's logs every 600 frames (track_frame_start). Cold (P57 D): one frame in 600 runs it. */
 static void wave_log_600(void);
+static void water_log_600(void);
 static COLD void frame_logs_600(void) {
 #ifdef PORT_NATIVE_OPS
     if (sNopStats[0] > 0) {
@@ -6099,6 +6117,7 @@ static COLD void frame_logs_600(void) {
         census_log();
     }
     wave_log_600();
+    water_log_600();
     if (sOpCountOn && sFrameCount > 0) {
         char line[1024];
         s32 n = 0, i;
@@ -12704,6 +12723,8 @@ static NOINLINE s32 native_record_flat(const Gfx *dl, s32 remaining, u32 id) {
 
 #include "gfx_kart_kit.inc" // P77 kart kit (DKR_KART_KIT): a racer's opaque pass as one record (PORT_KART_TAG)
 
+#include "gfx_water_kit.inc" // P93 item 6: the water kit (PORT_WATER_TAG), track boxes off the screen
+
 /******************************** RDP rectangles ********************************/
 
 static void screen_to_clip(GfxVertex *v, float sx, float sy) {
@@ -14015,6 +14036,8 @@ static NOINLINE COLD void census_command(const Gfx *at, u32 w0, u32 w1, s32 dept
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL);
         } else if (w1 == PORT_WAVE_TAG) {
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL); // P65 rank 3: a wave tile
+        } else if (w1 == PORT_WATER_TAG) {
+            census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL); // P93 item 6: the water's sheet
         } else if ((w1 & 0xFFFF0000) == PORT_NDRAW_TAG) {
             u32 flags = at[2].words.w0; /* The record's second data word (written with the tag) */
             census_add(at, depth, CENSUS_RECORD,
@@ -14336,6 +14359,9 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         dl += used;
     } else if (w1 == PORT_WAVE_TAG) {
         s32 used = native_wave(dl, remaining);
+        dl += used;
+    } else if (UNLIKELY(w1 == PORT_WATER_TAG)) { // (one a frame)
+        s32 used = native_water_kit(dl, remaining);
         dl += used;
     } else if ((w1 & 0xFFFF0000) == PORT_NDRAW_TAG) {
         s32 used = native_record(dl, remaining, w1 & 0xFFFF);

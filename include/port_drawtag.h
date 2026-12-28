@@ -439,6 +439,36 @@ int port_wave_tile_mesh(const PortWaveTile *t, void *verts, unsigned short *indi
 /* The level's height table (count entries, at most 188) and scale table (12 entries), and its version. */
 unsigned int port_wave_tables(const float **heights, int *count, const float **scales);
 
+/*
+ * The water kit (P93 item 6, DKR_WATER_KIT, default 0). waves_render writes PORT_WATER_TAG, then a no-op whose second
+ * word is a PortWaterKit: the see-through water's tiles that share the matrix just pushed, all values as the frame had
+ * them. The renderer (gfx_water_kit.inc) works out the vertices of the tiles on the screen and draws them together.
+ */
+#define PORT_WATER_TAG 0x505A0000 /* "PZ" */
+#define PORT_WATER_TILES 26
+#define PORT_WATER_MAX_SUB 8
+typedef struct PortWaterTile {
+    short x, y, z;       // The tile's corner in the matrix's units
+    short gridX, gridZ;  // Its first column and row in the height index grid
+    short shade;
+    int colour;          // Its first colour table entry
+    const float *scales; // Its row of the edges' scale table, an entry a vertex; NULL: a flat quarter, one square
+    const void *check;   // DKR_WATER_KIT_CHECK: the game's own vertices for it, else NULL
+} PortWaterTile;
+typedef struct PortWaterKit {
+    short mat, count;              // The native material; tiles
+    short sub, tileCount;          // Squares along a tile's side; the height index grid's side
+    short colourStride, boxY;      // Colour entries a row; heights lie within -boxY..boxY
+    int u, v, stepU, stepV;        // Texture coordinates: the first corner's, a square's
+    float stepX, stepZ;            // A square's size
+    float magnitude, unk44, unk48; // gWaveController's
+    const float *heights;          // The height table from this frame's step on
+    const short *indices;          // The grid: two height table entries a point
+    const unsigned char *colours;
+    const void *checkTris;         // DKR_WATER_KIT_CHECK: the game's own triangles (texture coordinates), else NULL
+    PortWaterTile tiles[PORT_WATER_TILES];
+} PortWaterKit;
+
 /* Host builds with the walk census (PORT_CENSUS_SITES): the records obj_asm.c writes are named by the line that
  * called its functions (port/host/census_sites.c). obj_asm.c undefines these before defining the functions. */
 #ifdef PORT_CENSUS_SITES

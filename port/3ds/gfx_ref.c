@@ -18,6 +18,7 @@
 #define gfxb_cpu_cull_margin refb_cpu_cull_margin
 #define gfxb_model_check refb_model_check
 #define gfxb_model_band refb_model_band
+#define gfxb_box_test_band refb_box_test_band
 #define gfxb_draw_model refb_draw_model
 #define gfxb_mesh_create refb_mesh_create
 #define gfxb_mesh_free refb_mesh_free

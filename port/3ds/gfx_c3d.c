@@ -11231,11 +11231,17 @@ int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short b
     return (all & OUTSIDE_PLANES) ? GFX_MODEL_HIDDEN : any ? GFX_MODEL_CPU : GFX_MODEL_GPU;
 }
 
-int gfxb_model_band(float *bandX, float *bandY, float *nearW) {
+int gfxb_box_test_band(float *bandX, float *bandY, float *nearW) {
     *bandX = sCheckBandX;
     *bandY = sCheckBandY;
     *nearW = 0.0f;
     return !sTransformOn ? 0 : !sGuardBandFrame ? 1 : 2;
+}
+
+int gfxb_model_band(float *bandX, float *bandY) {
+    *bandX = sGuardBandFrame ? sCheckBandX : 1e6f;
+    *bandY = sGuardBandFrame ? sCheckBandY : 1e6f;
+    return sTransformOn != 0;
 }
 
 /*
