@@ -889,6 +889,7 @@ void free_all_objects(void) {
     s32 i, len;
 #ifdef TARGET_PORT
     port_boss_step_forget(NULL);
+    port_kart_step_forget(NULL);
 #endif
     timetrial_free_staff_ghost();
     gIsP2LeadPlayer = FALSE;
@@ -2565,6 +2566,7 @@ Object *obj_spawn_attachment(s32 objID) {
 void free_object(Object *object) {
 #ifdef TARGET_PORT
     port_boss_step_forget(object);
+    port_kart_step_forget(object);
 #endif
     func_800245B4(object->objectID | OBJ_FLAGS_PARTICLE);
     gParticlePtrList[gFreeListCount] = object;
@@ -2967,7 +2969,7 @@ void obj_update(s32 updateRate) {
     for (i = 0; i < gNumRacers; i++) {
 #ifdef TARGET_PORT
         unsigned long long portStart = prof_object_logic_begin();
-        update_player_racer((*gRacers)[i], updateRate);
+        port_racer_update((*gRacers)[i], i, updateRate);
         prof_object_logic_end(BHV_RACER, portStart);
 #else
         update_player_racer((*gRacers)[i], updateRate);

@@ -156,3 +156,154 @@ void port_hover_float_report(void) {
     }
     port_hover_float_start();
 }
+
+/*
+ * P93 item 5 (proposals/3ds-60fps-05-plan.md): at 60 fps the seven computer karts ran their whole logic twice as often
+ * as on the N64, for a picture nobody steers. DKR_KART_STEP30=1 (default 0) runs each in whole 30 fps steps, four on
+ * one frame and three on the next, and draws it one retrace further along its last step in between (src/racer.c
+ * port_racer_update). Only with the 60 fps cap; at 30 fps nothing changes.
+ * The bosses go the same way while it is on, and =2 is the bosses alone. Their own switch above steps on every second
+ * half step and starts its count over at each frame of two retraces, so a boss loses a retrace each time the rate dips:
+ * with frames of one and two retraces taking turns, Bluey got 41 checkpoints far in 80 seconds instead of 60 (PC).
+ *
+ * DKR_KART_STEP30_CHECK=1: each kart starts its step exactly where the last one left it, and has stepped every retrace
+ * that went by. =2 is broken on purpose (rule K6): once a race a kart is left where it was drawn.
+ */
+s32 port_kart_step30(s32 boss) {
+    s32 mode = plat_switch("DKR_KART_STEP30", 0);
+    return (mode == 1 || (mode == 2 && boss)) && sRateFix > 0 && plat_frame_retraces() == 1;
+}
+
+/*
+ * DKR_KART_SHADOW_ALT=1 (default 0): a computer kart's shadow is cut from the ground every other frame at the 60 fps
+ * cap, and its last polygons are drawn again with new texture coordinates in between (src/tracks.c kart_shadow_again).
+ * DKR_KART_SHADOW_ALT_CHECK=1 cuts those too, and compares the ground's height and the picture's place at five points
+ * under the kart. The two cuts are made for karts a frame apart, so where a ledge comes into the shadow's height range
+ * between them one is right to have ground the other lacks: 4 of some 47,000 on eleven tracks on the PC. More than one
+ * in a thousand is wrong. =2 is broken on purpose (rule K6): the shadows drawn again are left where they were cut.
+ */
+s32 port_kart_shadow_alt(void) {
+    return plat_frame_retraces() == 1 && plat_switch("DKR_KART_SHADOW_ALT", 0) != 0;
+}
+
+/*
+ * DKR_SHADOW_STILL=1 (default 0), at any frame rate: the shadow of an object that hasn't moved since the last frame is
+ * copied from that frame instead of cut again (src/tracks.c shadow_generate_still). DKR_SHADOW_STILL_CHECK=1 cuts it as
+ * well and compares every corner and triangle. =2 is broken on purpose (rule K6): each copy has one corner moved a
+ * unit.
+ */
+s32 port_shadow_still(void) {
+    return plat_switch("DKR_SHADOW_STILL", 0) != 0;
+}
+
+#ifndef PORT_RELEASE
+typedef struct {
+    s32 run, wrong, broken;
+} KartCheck;
+static KartCheck sStepCheck, sShadowCheck, sStillCheck;
+#define KART_CHECK_BREAK_AT 200 // The K6 break comes after this many checks, with the race under way.
+
+static void kart_check_note(KartCheck *check, s32 wrong) {
+    check->run++;
+    check->wrong += wrong != 0;
+}
+
+s32 port_kart_step30_check(void) {
+    return plat_switch("DKR_KART_STEP30_CHECK", 0) != 0;
+}
+
+s32 port_kart_step30_skip_undo(void) {
+    if (plat_switch("DKR_KART_STEP30_CHECK", 0) != 2 || sStepCheck.broken || sStepCheck.run < KART_CHECK_BREAK_AT) {
+        return FALSE;
+    }
+    sStepCheck.broken = TRUE;
+    return TRUE;
+}
+
+void port_kart_step30_checked(s32 wrong) {
+    kart_check_note(&sStepCheck, wrong);
+}
+
+s32 port_kart_shadow_alt_check(void) {
+    return plat_switch("DKR_KART_SHADOW_ALT_CHECK", 0) != 0;
+}
+
+s32 port_kart_shadow_alt_break(void) {
+    return plat_switch("DKR_KART_SHADOW_ALT_CHECK", 0) == 2;
+}
+
+void port_kart_shadow_alt_checked(s32 wrong) {
+    kart_check_note(&sShadowCheck, wrong);
+}
+
+s32 port_shadow_still_check(void) {
+    return plat_switch("DKR_SHADOW_STILL_CHECK", 0) != 0;
+}
+
+s32 port_shadow_still_break(void) {
+    return plat_switch("DKR_SHADOW_STILL_CHECK", 0) == 2;
+}
+
+void port_shadow_still_checked(s32 wrong) {
+    kart_check_note(&sStillCheck, wrong);
+}
+
+void port_kart_checks_start(void) {
+    static const KartCheck sNone;
+    sStepCheck = sNone;
+    sShadowCheck = sNone;
+    sStillCheck = sNone;
+}
+
+/* A check that never ran is wrong too: its row would otherwise read as passed. */
+static void kart_check_report(const char *name, const KartCheck *check, s32 allowed) {
+    s32 wrong = check->run == 0 || check->wrong > allowed;
+    port_log("%s check: %d compared, %d wrong%s\n", name, (int) check->run, (int) check->wrong, wrong ? ", WRONG" : "");
+    plat_check_report(name, wrong);
+}
+
+void port_kart_checks_report(void) {
+    if (port_kart_step30_check()) {
+        kart_check_report("kart step 30", &sStepCheck, 0);
+    }
+    if (port_kart_shadow_alt_check()) {
+        kart_check_report("kart shadow", &sShadowCheck, sShadowCheck.run / 1000);
+    }
+    if (port_shadow_still_check()) {
+        kart_check_report("still shadow", &sStillCheck, 0);
+    }
+    port_kart_checks_start();
+}
+#else
+s32 port_kart_step30_check(void) {
+    return FALSE;
+}
+s32 port_kart_step30_skip_undo(void) {
+    return FALSE;
+}
+void port_kart_step30_checked(s32 wrong) {
+    (void) wrong;
+}
+s32 port_kart_shadow_alt_check(void) {
+    return FALSE;
+}
+s32 port_kart_shadow_alt_break(void) {
+    return FALSE;
+}
+void port_kart_shadow_alt_checked(s32 wrong) {
+    (void) wrong;
+}
+s32 port_shadow_still_check(void) {
+    return FALSE;
+}
+s32 port_shadow_still_break(void) {
+    return FALSE;
+}
+void port_shadow_still_checked(s32 wrong) {
+    (void) wrong;
+}
+void port_kart_checks_start(void) {
+}
+void port_kart_checks_report(void) {
+}
+#endif

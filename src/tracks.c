@@ -164,6 +164,9 @@ Vertex *gCurrShadowVerts;
 UNUSED s32 D_8011D34C;
 ShadowHeapProperties *gShadowHeapData[FRAME_BUFFERS * 2]; // General data for shadows. Texture and geometry size.
 ShadowHeapProperties *gCurrShadowHeapData;
+#ifdef TARGET_PORT
+static void shadow_keeps_forget(void);
+#endif
 s32 gShadowTail;           // Position in the heap the shadow data ends at.
 s32 gNewShadowTriCount;    // xOffset?
 s32 gNewShadowVtxCount;    // yOffset?
@@ -282,6 +285,9 @@ void init_track(u32 geometry, u32 skybox, s32 numberOfPlayers, Vehicle vehicle, 
 
     numberOfPlayers = gScenePlayerViewports;
     gAntiAliasing = FALSE;
+#ifdef TARGET_PORT
+    shadow_keeps_forget();
+#endif
     // All shadow groups are double buffered. Environment shadows never change, so they could've single buffered them.
     for (i = 0; i < ARRAY_COUNT(gShadowHeapData); i++) {
         gShadowHeapData[i] =
@@ -4164,6 +4170,499 @@ void watereffect_render(Object *obj, WaterEffect *effect) {
     }
 }
 
+#ifdef TARGET_PORT
+static void shadow_generate_inner(Object *obj, s32 isWater);
+
+/*
+ * DKR_KART_SHADOW_ALT (port_kart_shadow_alt in port_rate.c): at 60 fps a computer kart's shadow is cut from the ground
+ * every other frame, half of the karts on each. The cut covers the shadow's picture where the kart is and where it will
+ * be a frame later (the N64 clips the ground to a square big enough for the picture at any angle, 1.4 times its side;
+ * this one follows the kart's heading, so it is about as big). On the frame between, those polygons are drawn again:
+ * they are the ground's own triangles, so they still lie exactly on the ground, and only the texture coordinates are
+ * worked out again, for where the kart is now. The shadow moves with its kart every frame. A kart that went somewhere
+ * else (a jolt, a slow frame) has its shadow cut as usual. The polygons are copied from last frame's buffers, as the
+ * renderer may still be reading those.
+ */
+#define KART_SHADOW_KEEPS 10
+#define KART_SHADOW_EDGE 1.0f         // Ground kept around the picture, for the corners' rounding
+#define KART_SHADOW_AHEAD 1.2f        // Of the last frame's move: how far ahead the cut reaches
+#define KART_SHADOW_NO_GROUND -0x8000 // D_8011D0D0 with no ground right under the kart
+#define KART_SHADOW_LEDGE 12.0f       // The check: the ground under the kart rises or falls less than this in a frame
+#define KART_SHADOW_FAR 30.0f         // A longer move than this in a frame is not driving
+typedef struct {
+    Object *obj;
+    s32 frame;        // sKartShadowFrame at the cut
+    s32 heap;         // The buffers it was cut into (gShadowIndex)
+    s32 start, end;   // Its batches there
+    f32 x, y, z;      // Where the kart was at the cut
+    f32 width;        // gNewShadowWidth
+    f32 ground;       // D_8011D0D0, the ground's height for the fade
+    f32 box[4];       // The ground cut: x from, z from, x to, z to
+    f32 lastX, lastZ; // Where the kart was at the last frame drawn (lastFrame)
+    s32 lastFrame;
+} KartShadowKeep;
+static KartShadowKeep sKartShadowKeeps[KART_SHADOW_KEEPS];
+static s32 sKartShadowFrame; // Counts shadow_update's frames
+static s32 sKartShadowAlt;   // port_kart_shadow_alt(), read at each shadow_update
+/* The ground the shadow being made is clipped to (x from, z from, x to, z to), when it isn't the N64's square. */
+static const f32 *sShadowBox;
+static s32 sShadowBoxFull; // Its polygons didn't fit func_8002E904's lists: cut the N64's square instead.
+
+static KartShadowKeep *kart_shadow_keep(Object *obj) {
+    s32 index;
+    if (!sKartShadowAlt || obj->behaviorId != BHV_RACER || obj->racer->playerIndex != PLAYER_COMPUTER) {
+        return NULL;
+    }
+    index = obj->racer->racerIndex;
+    return index >= 0 && index < KART_SHADOW_KEEPS ? &sKartShadowKeeps[index] : NULL;
+}
+
+/* Notes a shadow just cut (shadow_generate_inner's globals are still its own). */
+static void kart_shadow_note(KartShadowKeep *keep, Object *obj) {
+    keep->obj = obj;
+    keep->frame = sKartShadowFrame;
+    keep->heap = gShadowIndex;
+    keep->start = obj->shadow->meshStart;
+    keep->end = obj->shadow->meshEnd;
+    keep->x = obj->trans.x_position;
+    keep->y = obj->trans.y_position;
+    keep->z = obj->trans.z_position;
+    keep->width = gNewShadowWidth;
+    keep->ground = D_8011D0D0;
+}
+
+/* Whether one more triangle may overrun the lists the shadow's polygons are gathered in (the game doesn't check). */
+static s32 shadow_lists_full(void) {
+    s32 i;
+    if (D_8011C230 >= ARRAY_COUNT(D_8011C238) || D_8011B118 > ARRAY_COUNT(D_8011B120) - 3) {
+        return TRUE;
+    }
+    for (i = 0; i < ARRAY_COUNT(D_8011B320); i++) {
+        // (A list's points start at 32 times its number, func_8002F2AC, and the last ends with the array.)
+        if (D_8011B320[i] > ARRAY_COUNT(D_8011B330) - 3 * (s32) sizeof(unk8011B330) - 2) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* The ground obj's shadow picture covers at any point of the frame it is drawn in. */
+static void kart_shadow_picture(Object *obj, f32 width, f32 box[4]) {
+    f32 yRotSin = sins_f(obj->trans.rotation.y_rotation), yRotCos = coss_f(obj->trans.rotation.y_rotation);
+    f32 half = width * 0.7072f * (ABSF(yRotSin) + ABSF(yRotCos)) + KART_SHADOW_EDGE;
+    box[0] = obj->trans.x_position - half;
+    box[1] = obj->trans.z_position - half;
+    box[2] = obj->trans.x_position + half;
+    box[3] = obj->trans.z_position + half;
+}
+
+/* The ground to cut for this frame and the next. */
+static void kart_shadow_box(KartShadowKeep *keep, Object *obj, f32 width) {
+    f32 dx = 0.0f, dz = 0.0f;
+    if (keep->obj == obj && keep->lastFrame == sKartShadowFrame - 1) {
+        dx = (obj->trans.x_position - keep->lastX) * KART_SHADOW_AHEAD;
+        dz = (obj->trans.z_position - keep->lastZ) * KART_SHADOW_AHEAD;
+        if (dx > KART_SHADOW_FAR || dx < -KART_SHADOW_FAR || dz > KART_SHADOW_FAR || dz < -KART_SHADOW_FAR) {
+            dx = dz = 0.0f;
+        }
+    }
+    kart_shadow_picture(obj, width, keep->box);
+    keep->box[dx < 0.0f ? 0 : 2] += dx + (dx < 0.0f ? -KART_SHADOW_EDGE : KART_SHADOW_EDGE);
+    keep->box[dz < 0.0f ? 1 : 3] += dz + (dz < 0.0f ? -KART_SHADOW_EDGE : KART_SHADOW_EDGE);
+}
+
+/* The texture scale and opacity func_8002F440 gives obj's shadow, from the height of the ground under it. */
+static s32 kart_shadow_fade(Object *obj, const KartShadowKeep *keep, f32 *scale) {
+    s32 alpha = 255;
+    f32 fade = obj->header->unk42 * 0.125f;
+    f32 height = obj->trans.y_position - keep->ground;
+    *scale = ((obj->shadow->texture->width * 16) / keep->width) * 1.4142f;
+    if (fade < 0.0f) {
+        fade = -fade;
+    }
+    if (fade > 0.0f) {
+        if (fade < height) {
+            alpha -= (s32) ((255 * (height - fade)) / (7.0f * fade));
+            if (alpha < 0) {
+                alpha = 0;
+            }
+        }
+        if (height > 0.0f) {
+            *scale *= 1.0f + (0.005f * height);
+        }
+    }
+    return alpha * gShadowOpacity;
+}
+
+/* Draws last frame's polygons again under where the kart is now. FALSE: they don't fit, cut it. */
+static s32 kart_shadow_again(KartShadowKeep *keep, Object *obj) {
+    const ShadowHeapProperties *data;
+    const Triangle *tris;
+    const Vertex *verts;
+    f32 box[4], dx, dy, dz, scale, yRotCos, yRotSin, mid, x, z;
+    s16 u[32], v[32];
+    s32 alpha, i, j, numVerts, numTris;
+
+    if (keep->obj != obj || keep->frame != sKartShadowFrame - 1 || keep->start >= keep->end ||
+        keep->heap == gShadowIndex || keep->ground == KART_SHADOW_NO_GROUND ||
+        gShadowHeapData[keep->heap][keep->start].texture != obj->shadow->texture) {
+        return FALSE;
+    }
+    dy = obj->trans.y_position - keep->y;
+    kart_shadow_picture(obj, keep->width, box);
+    if (box[0] < keep->box[0] || box[1] < keep->box[1] || box[2] > keep->box[2] || box[3] > keep->box[3] ||
+        dy > KART_SHADOW_FAR || dy < -KART_SHADOW_FAR) {
+        return FALSE;
+    }
+    data = gShadowHeapData[keep->heap];
+    tris = gShadowHeapTris[keep->heap];
+    verts = gShadowHeapVerts[keep->heap];
+    alpha = kart_shadow_fade(obj, keep, &scale);
+    yRotSin = sins_f(obj->trans.rotation.y_rotation);
+    yRotCos = coss_f(obj->trans.rotation.y_rotation);
+    mid = obj->shadow->texture->width * 16;
+    x = obj->trans.x_position;
+    z = obj->trans.z_position;
+    if (port_kart_shadow_alt_break()) {
+        x = keep->x; // (Rule K6: the check, broken on purpose: the picture left where it was cut.)
+        z = keep->z;
+    }
+    obj->shadow->meshStart = gShadowTail;
+    for (i = keep->start; i < keep->end; i++) {
+        const Vertex *src = &verts[data[i].vtxCount];
+        const Triangle *srcTri = &tris[data[i].triCount];
+        Vertex *dst = &gCurrShadowVerts[gNewShadowVtxCount];
+        Triangle *dstTri = &gCurrShadowTris[gNewShadowTriCount];
+        numVerts = data[i + 1].vtxCount - data[i].vtxCount;
+        numTris = data[i + 1].triCount - data[i].triCount;
+        gCurrShadowHeapData[gShadowTail].texture = obj->shadow->texture;
+        gCurrShadowHeapData[gShadowTail].triCount = gNewShadowTriCount;
+        gCurrShadowHeapData[gShadowTail].vtxCount = gNewShadowVtxCount;
+        gShadowTail++;
+        for (j = 0; j < numVerts; j++) {
+            dx = src[j].x - x;
+            dz = src[j].z - z;
+            dst[j] = src[j];
+            dst[j].a = alpha;
+            u[j] = F2S16((((dx * yRotCos) - (dz * yRotSin)) * scale) + mid);
+            v[j] = F2S16((((dz * yRotCos) + (dx * yRotSin)) * scale) + mid);
+        }
+        for (j = 0; j < numTris; j++) {
+            dstTri[j] = srcTri[j];
+            dstTri[j].uv0.u = u[srcTri[j].vi0];
+            dstTri[j].uv0.v = v[srcTri[j].vi0];
+            dstTri[j].uv1.u = u[srcTri[j].vi1];
+            dstTri[j].uv1.v = v[srcTri[j].vi1];
+            dstTri[j].uv2.u = u[srcTri[j].vi2];
+            dstTri[j].uv2.v = v[srcTri[j].vi2];
+        }
+        gNewShadowVtxCount += numVerts;
+        gNewShadowTriCount += numTris;
+    }
+    obj->shadow->meshEnd = gShadowTail;
+    return TRUE;
+}
+
+/* DKR_KART_SHADOW_ALT_CHECK: the shadow at (x, z) in this frame's batches start..end-1: height and texture
+ * coordinates, of the triangle nearest nearY. 0: none there; -1: only slivers or walls, where the corners' rounding to
+ * whole units says too little about the inside. edge: how far inside a triangle counts (the rounding leaves hairlines
+ * between them, so the one compared with is looked for a little outside its triangles, from a point well inside). */
+static s32 kart_shadow_sample(s32 start, s32 end, f32 x, f32 z, f32 nearY, f32 edge, f32 out[3]) {
+    f32 best = 1.0e9f;
+    s32 i, j, found = 0;
+    for (i = start; i < end; i++) {
+        const Vertex *v = &gCurrShadowVerts[gCurrShadowHeapData[i].vtxCount];
+        for (j = gCurrShadowHeapData[i].triCount; j < gCurrShadowHeapData[i + 1].triCount; j++) {
+            const Triangle *t = &gCurrShadowTris[j];
+            const Vertex *a = &v[t->vi0], *b = &v[t->vi1], *c = &v[t->vi2];
+            f32 area = (f32) (b->x - a->x) * (c->z - a->z) - (f32) (c->x - a->x) * (b->z - a->z);
+            f32 wb, wc, wa, y, slopeX, slopeZ;
+            if (area == 0.0f) {
+                continue;
+            }
+            wb = ((x - a->x) * (c->z - a->z) - (c->x - a->x) * (z - a->z)) / area;
+            wc = ((b->x - a->x) * (z - a->z) - (x - a->x) * (b->z - a->z)) / area;
+            wa = 1.0f - wb - wc;
+            if (wa < edge || wb < edge || wc < edge) {
+                continue;
+            }
+            slopeX = ((f32) (b->y - a->y) * (c->z - a->z) - (f32) (c->y - a->y) * (b->z - a->z)) / area;
+            slopeZ = ((f32) (b->x - a->x) * (c->y - a->y) - (f32) (c->x - a->x) * (b->y - a->y)) / area;
+            if (ABSF(area) < 40.0f || ABSF(slopeX) > 1.5f || ABSF(slopeZ) > 1.5f) {
+                found = found == 0 ? -1 : found;
+                continue;
+            }
+            found = 1;
+            y = wa * a->y + wb * b->y + wc * c->y;
+            if (ABSF(y - nearY) < best) {
+                best = ABSF(y - nearY);
+                out[0] = y;
+                out[1] = wa * t->uv0.u + wb * t->uv1.u + wc * t->uv2.u;
+                out[2] = wa * t->uv0.v + wb * t->uv1.v + wc * t->uv2.v;
+            }
+        }
+    }
+    return found;
+}
+
+/* Cuts the shadow just drawn again as well, compares the two at five points under the kart, then drops the cut one. */
+static void kart_shadow_check(Object *obj, f32 ground) {
+    static const f32 sPoints[5][2] = { { 0, 0 }, { 0.4f, 0 }, { -0.4f, 0 }, { 0, 0.4f }, { 0, -0.4f } };
+    s32 start = obj->shadow->meshStart, end = obj->shadow->meshEnd;
+    s32 tail = gShadowTail, triCount = gNewShadowTriCount, vtxCount = gNewShadowVtxCount;
+    f32 light = obj->shading != NULL ? obj->shading->unk0 : 0.0f;
+    f32 again[3], cut[3], unit, x, z;
+    s32 i, seen, found, wrong = FALSE;
+
+    gCurrShadowHeapData[gShadowTail].triCount = gNewShadowTriCount; // (Where the last batch ends)
+    gCurrShadowHeapData[gShadowTail].vtxCount = gNewShadowVtxCount;
+    shadow_generate_inner(obj, FALSE);
+    gCurrShadowHeapData[gShadowTail].triCount = gNewShadowTriCount;
+    gCurrShadowHeapData[gShadowTail].vtxCount = gNewShadowVtxCount;
+    // Texture units in one unit of ground (func_8002F440: the picture shrinks as the kart leaves the ground).
+    unit = obj->shadow->texture->width * 16 * 1.4142f / gNewShadowWidth;
+    if (obj->trans.y_position > D_8011D0D0) {
+        unit *= 1.0f + 0.005f * (obj->trans.y_position - D_8011D0D0);
+    }
+    // (A kart too high for a shadow, or with no ground under it, has one of no opacity, which shadow_render leaves
+    // out.) Over a crack between two triangles the N64 drops the shadow for a frame, and this one stays; over a ledge
+    // the picture's size follows the ground's height a frame late. Neither is wrong.
+    seen = ABSF(D_8011D0D0 - ground) < KART_SHADOW_LEDGE &&
+           (gCurrShadowVerts[vtxCount].a != 0 || gCurrShadowVerts[gCurrShadowHeapData[start].vtxCount].a != 0);
+    for (i = 0; seen && i < 5; i++) {
+        x = obj->trans.x_position + sPoints[i][0] * gNewShadowWidth;
+        z = obj->trans.z_position + sPoints[i][1] * gNewShadowWidth;
+        if (kart_shadow_sample(tail, gShadowTail, x, z, obj->trans.y_position, 0.05f, cut) != 1) {
+            continue;
+        }
+        found = kart_shadow_sample(start, end, x, z, cut[0], -0.05f, again);
+        if (found == 0 || (found == 1 && (ABSF(again[0] - cut[0]) > 3.0f || ABSF(again[1] - cut[1]) > 3.0f * unit ||
+                                          ABSF(again[2] - cut[2]) > 3.0f * unit))) {
+            wrong = TRUE;
+        }
+    }
+    port_kart_shadow_alt_checked(wrong);
+    if (obj->shading != NULL) {
+        obj->shading->unk0 = light;
+    }
+    obj->shadow->meshStart = start;
+    obj->shadow->meshEnd = end;
+    gShadowTail = tail;
+    gNewShadowTriCount = triCount;
+    gNewShadowVtxCount = vtxCount;
+}
+
+/*
+ * DKR_SHADOW_STILL (port_shadow_still in port_rate.c): an object that hasn't moved since the last frame (the bananas on
+ * the track, about a third of the shadows' cost in a race) has its shadow's polygons and texture coordinates copied
+ * from that frame's buffers instead of cut from the ground again. Only the opacity (it fades with the distance) is new.
+ * The N64 also lifts a shadow a little off the ground with the distance: it is cut again once that is half a unit off,
+ * and every SHADOW_STILL_FRAMES frames, in case the track under it changed.
+ */
+#define SHADOW_STILL_KEEPS 16
+#define SHADOW_STILL_FRAMES 32
+typedef struct {
+    Object *obj;
+    TextureHeader *texture;
+    s32 frame;      // sKartShadowFrame when last drawn
+    s32 cutFrame;   // And when cut
+    s32 heap;       // The buffers it was drawn from last (gShadowIndex)
+    s32 start, end; // Its batches there
+    f32 x, y, z;
+    f32 scale;  // ShadowData.scale
+    f32 lift;   // D_8011D0C8
+    f32 ground; // D_8011D0D0
+    s16 angle;
+} ShadowStillKeep;
+static ShadowStillKeep sShadowStillKeeps[SHADOW_STILL_KEEPS];
+static s32 sShadowStill; // port_shadow_still(), read at each shadow_update
+
+/* The shadows' buffers are new: nothing in them can be drawn again. */
+static void shadow_keeps_forget(void) {
+    s32 i;
+    for (i = 0; i < KART_SHADOW_KEEPS; i++) {
+        sKartShadowKeeps[i].obj = NULL;
+    }
+    for (i = 0; i < SHADOW_STILL_KEEPS; i++) {
+        sShadowStillKeeps[i].obj = NULL;
+    }
+}
+
+/* obj's keep, or the one longest unused. */
+static ShadowStillKeep *shadow_still_keep(Object *obj) {
+    ShadowStillKeep *oldest = &sShadowStillKeeps[0];
+    s32 i;
+    for (i = 0; i < SHADOW_STILL_KEEPS; i++) {
+        ShadowStillKeep *keep = &sShadowStillKeeps[i];
+        if (keep->obj == obj) {
+            return keep;
+        }
+        if (keep->obj == NULL || (oldest->obj != NULL && keep->frame < oldest->frame)) {
+            oldest = keep;
+        }
+    }
+    return oldest;
+}
+
+/* How far off the ground shadow_generate_inner draws obj's shadow (no racer's). */
+static f32 shadow_lift(Object *obj) {
+    f32 dist = ABSF(obj->distanceToCamera) - 512.0f;
+    return 2.0f + (dist < 0.0f ? 0.0f : dist > 1024.0f ? 1024.0f : dist) * 0.005f;
+}
+
+static s32 shadow_still_fits(const ShadowStillKeep *keep, Object *obj) {
+    f32 lift;
+    if (keep->obj != obj || keep->frame != sKartShadowFrame - 1 || keep->heap == gShadowIndex ||
+        keep->texture != obj->shadow->texture || sKartShadowFrame - keep->cutFrame >= SHADOW_STILL_FRAMES ||
+        keep->x != obj->trans.x_position || keep->y != obj->trans.y_position || keep->z != obj->trans.z_position ||
+        keep->scale != obj->shadow->scale || keep->angle != obj->trans.rotation.y_rotation) {
+        return FALSE;
+    }
+    lift = shadow_lift(obj) - keep->lift;
+    return lift < 0.5f && lift > -0.5f;
+}
+
+/* The opacity func_8002F440 gives obj's shadow. */
+static s32 shadow_still_alpha(const ShadowStillKeep *keep, Object *obj) {
+    s32 alpha = 255;
+    f32 fade = ABSF(obj->header->unk42 * 0.125f);
+    f32 height = obj->trans.y_position - keep->ground;
+    if (fade > 0.0f && fade < height) {
+        alpha -= (s32) ((255 * (height - fade)) / (7.0f * fade));
+        if (alpha < 0) {
+            alpha = 0;
+        }
+    }
+    return alpha * gShadowOpacity;
+}
+
+static void shadow_still_again(ShadowStillKeep *keep, Object *obj) {
+    const ShadowHeapProperties *data = gShadowHeapData[keep->heap];
+    s32 vtxFrom = data[keep->start].vtxCount, triFrom = data[keep->start].triCount;
+    s32 numVerts = data[keep->end].vtxCount - vtxFrom, numTris = data[keep->end].triCount - triFrom;
+    Vertex *verts = &gCurrShadowVerts[gNewShadowVtxCount];
+    s32 alpha = shadow_still_alpha(keep, obj);
+    s32 i;
+
+    obj->shadow->meshStart = gShadowTail;
+    for (i = keep->start; i < keep->end; i++) {
+        gCurrShadowHeapData[gShadowTail].texture = data[i].texture;
+        gCurrShadowHeapData[gShadowTail].triCount = data[i].triCount - triFrom + gNewShadowTriCount;
+        gCurrShadowHeapData[gShadowTail].vtxCount = data[i].vtxCount - vtxFrom + gNewShadowVtxCount;
+        gShadowTail++;
+    }
+    __builtin_memcpy(verts, &gShadowHeapVerts[keep->heap][vtxFrom], numVerts * sizeof(Vertex));
+    __builtin_memcpy(&gCurrShadowTris[gNewShadowTriCount], &gShadowHeapTris[keep->heap][triFrom],
+                     numTris * sizeof(Triangle));
+    for (i = 0; i < numVerts; i++) {
+        verts[i].a = alpha;
+    }
+    if (numVerts > 0 && port_shadow_still_break()) {
+        verts[0].x++; // (Rule K6: the check, broken on purpose.)
+    }
+    gNewShadowVtxCount += numVerts;
+    gNewShadowTriCount += numTris;
+    obj->shadow->meshEnd = gShadowTail;
+}
+
+/* DKR_SHADOW_STILL_CHECK: cuts the shadow just copied as well, compares the two whole, then drops the cut one. Only the
+ * heights may differ, by the unit the lift is rounded to. */
+static void shadow_still_check(Object *obj) {
+    s32 start = obj->shadow->meshStart, end = obj->shadow->meshEnd, tail = gShadowTail;
+    s32 triEnd = gNewShadowTriCount, vtxEnd = gNewShadowVtxCount, triFrom, vtxFrom, i;
+    f32 light = obj->shading != NULL ? obj->shading->unk0 : 0.0f;
+    s32 wrong;
+
+    gCurrShadowHeapData[tail].triCount = triEnd; // (Where the last batch ends)
+    gCurrShadowHeapData[tail].vtxCount = vtxEnd;
+    triFrom = gCurrShadowHeapData[start].triCount;
+    vtxFrom = gCurrShadowHeapData[start].vtxCount;
+    shadow_generate_inner(obj, FALSE);
+    wrong = gShadowTail - tail != end - start || gNewShadowTriCount - triEnd != triEnd - triFrom ||
+            gNewShadowVtxCount - vtxEnd != vtxEnd - vtxFrom || (obj->shading != NULL && obj->shading->unk0 != light);
+    for (i = 0; !wrong && i < end - start; i++) {
+        wrong = gCurrShadowHeapData[tail + i].texture != gCurrShadowHeapData[start + i].texture ||
+                gCurrShadowHeapData[tail + i].triCount - triEnd != gCurrShadowHeapData[start + i].triCount - triFrom ||
+                gCurrShadowHeapData[tail + i].vtxCount - vtxEnd != gCurrShadowHeapData[start + i].vtxCount - vtxFrom;
+    }
+    for (i = 0; !wrong && i < vtxEnd - vtxFrom; i++) {
+        const Vertex *a = &gCurrShadowVerts[vtxFrom + i], *b = &gCurrShadowVerts[vtxEnd + i];
+        wrong = a->x != b->x || a->z != b->z || a->a != b->a || a->y - b->y > 1 || b->y - a->y > 1;
+    }
+    wrong = wrong || __builtin_memcmp(&gCurrShadowTris[triFrom], &gCurrShadowTris[triEnd],
+                                      (triEnd - triFrom) * sizeof(Triangle)) != 0;
+    port_shadow_still_checked(wrong);
+    if (obj->shading != NULL) {
+        obj->shading->unk0 = light;
+    }
+    obj->shadow->meshStart = start;
+    obj->shadow->meshEnd = end;
+    gShadowTail = tail;
+    gNewShadowTriCount = triEnd;
+    gNewShadowVtxCount = vtxEnd;
+}
+
+/* The shadow of an object that is no racer. */
+static void shadow_generate_still(Object *obj) {
+    ShadowStillKeep *keep = shadow_still_keep(obj);
+    if (shadow_still_fits(keep, obj)) {
+        shadow_still_again(keep, obj);
+        if (port_shadow_still_check()) {
+            shadow_still_check(obj);
+        }
+    } else {
+        shadow_generate_inner(obj, FALSE);
+        keep->obj = obj;
+        keep->texture = obj->shadow->texture;
+        keep->cutFrame = sKartShadowFrame;
+        keep->x = obj->trans.x_position;
+        keep->y = obj->trans.y_position;
+        keep->z = obj->trans.z_position;
+        keep->scale = obj->shadow->scale;
+        keep->lift = D_8011D0C8;
+        keep->ground = D_8011D0D0;
+        keep->angle = obj->trans.rotation.y_rotation;
+    }
+    keep->frame = sKartShadowFrame;
+    keep->heap = gShadowIndex;
+    keep->start = obj->shadow->meshStart;
+    keep->end = obj->shadow->meshEnd;
+}
+
+/* A shadow for this frame: a computer kart's cut or drawn again (DKR_KART_SHADOW_ALT), every other one cut. */
+static void shadow_generate_kept(Object *obj, s32 isWater) {
+    KartShadowKeep *keep = isWater ? NULL : kart_shadow_keep(obj);
+    s32 again;
+    if (keep == NULL) {
+        if (sShadowStill && !isWater && obj->behaviorId != BHV_RACER) {
+            shadow_generate_still(obj);
+        } else {
+            shadow_generate_inner(obj, isWater);
+        }
+        return;
+    }
+    again = ((sKartShadowFrame + obj->racer->racerIndex) & 1) && kart_shadow_again(keep, obj);
+    if (!again) {
+        kart_shadow_box(keep, obj, obj->shadow->scale * 10.0f);
+        sShadowBox = keep->box;
+        sShadowBoxFull = FALSE;
+        shadow_generate_inner(obj, FALSE);
+        sShadowBox = NULL;
+        keep->obj = NULL;
+        if (sShadowBoxFull) {
+            shadow_generate_inner(obj, FALSE);
+        } else {
+            kart_shadow_note(keep, obj);
+        }
+    } else if (port_kart_shadow_alt_check()) {
+        kart_shadow_check(obj, keep->ground);
+    }
+    keep->lastX = obj->trans.x_position;
+    keep->lastZ = obj->trans.z_position;
+    keep->lastFrame = sKartShadowFrame;
+}
+#endif
+
 /**
  * Updates shadow and water effect properties for each relevant object in the scene.
  * The first argument decides whether to update shadows for static objects or moving objects.
@@ -4201,6 +4700,11 @@ void shadow_update(s32 group, s32 waterGroup, s32 updateRate) {
     // header are read (nothing below touches it then: most objects in a race), instead of after.
     s32 portQuick = plat_switch("DKR_SHADOW_QUICK", 1) != 0;
     sPortClipOnce = plat_switch("DKR_SHADOW_CLIP_ONCE", 1) != 0;
+    if (group == SHADOW_ACTORS) {
+        sKartShadowAlt = port_kart_shadow_alt();
+        sKartShadowFrame++;
+    }
+    sShadowStill = group == SHADOW_ACTORS && port_shadow_still(); // (The scenery's are cut once, at the level's start)
     sPortShc = group == SHADOW_ACTORS && port_shadow_count_begin(); // (The scenery's group: at a level's start only)
     unsigned long long portShcStart = sPortShc ? port_shadow_clock() : 0;
 #endif
@@ -4395,16 +4899,15 @@ void func_8002DE30(Object *obj) {
  * Handles water effects too, isWater is true.
  */
 #ifdef TARGET_PORT
-static void shadow_generate_inner(Object *obj, s32 isWater);
 /* P74 DKR_SHADOW_COUNT: each shadow or water effect generated, counted and timed whole. */
 void shadow_generate(Object *obj, s32 isWater) {
     unsigned long long portT;
     if (!sPortShc) {
-        shadow_generate_inner(obj, isWater);
+        shadow_generate_kept(obj, isWater);
         return;
     }
     portT = port_shadow_clock();
-    shadow_generate_inner(obj, isWater);
+    shadow_generate_kept(obj, isWater);
     port_shadow_add(isWater ? PORT_SHC_WATER : PORT_SHC_SHADOWS, 1);
     port_shadow_time(PORT_SHC_T_GENERATE, port_shadow_clock() - portT);
 }
@@ -4474,6 +4977,11 @@ void shadow_generate(Object *obj, s32 isWater) {
         gNewShadowWidth = gNewShadowScale * 10.0f;
         gNewShadowLength = gNewShadowScale * 10.0f;
         D_8011D0E4 = 4.0f * gNewShadowWidth * gNewShadowLength;
+#ifdef TARGET_PORT
+        if (sShadowBox != NULL) {
+            D_8011D0E4 = (sShadowBox[2] - sShadowBox[0]) * (sShadowBox[3] - sShadowBox[1]);
+        }
+#endif
         D_8011D0F0 = (obj->header->unk42 * 0.125f);
         if (D_8011D0F0 < 0.0f) {
             D_8011D0F0 = -D_8011D0F0;
@@ -4484,8 +4992,14 @@ void shadow_generate(Object *obj, s32 isWater) {
     gNewShadowScale = 144.0f / gNewShadowScale;
     xPos = gNewShadowObj->trans.x_position;
     zPos = gNewShadowObj->trans.z_position;
-    segs = get_inside_segment_count_xyz(inSegs, (xPos - gNewShadowWidth), gNewShadowY1, (zPos - gNewShadowLength),
-                                        (xPos + gNewShadowWidth), gNewShadowY2, (zPos + gNewShadowLength));
+#ifdef TARGET_PORT
+    if (sShadowBox != NULL) {
+        segs = get_inside_segment_count_xyz(inSegs, sShadowBox[0], gNewShadowY1, sShadowBox[1], sShadowBox[2],
+                                            gNewShadowY2, sShadowBox[3]);
+    } else
+#endif
+        segs = get_inside_segment_count_xyz(inSegs, (xPos - gNewShadowWidth), gNewShadowY1, (zPos - gNewShadowLength),
+                                            (xPos + gNewShadowWidth), gNewShadowY2, (zPos + gNewShadowLength));
     D_8011C230 = 0;
     D_8011B118 = 0;
     for (i = 0; i < ARRAY_COUNT(D_8011B320); i++) {
@@ -4506,12 +5020,18 @@ void shadow_generate(Object *obj, s32 isWater) {
 #endif
                 func_8002EEEC(inSegs[i]);
             } else {
-                test = compute_grid_overlap_mask(&gCurrentLevelModel->segmentsBoundingBoxes[inSegs[i]],
-                                                 (obj->trans.x_position - gNewShadowWidth),  // x1
-                                                 (obj->trans.z_position - gNewShadowLength), // z1
-                                                 (obj->trans.x_position + gNewShadowWidth),  // x2
-                                                 (obj->trans.z_position + gNewShadowLength)  // z2
-                );
+#ifdef TARGET_PORT
+                if (sShadowBox != NULL) {
+                    test = compute_grid_overlap_mask(&gCurrentLevelModel->segmentsBoundingBoxes[inSegs[i]],
+                                                     sShadowBox[0], sShadowBox[1], sShadowBox[2], sShadowBox[3]);
+                } else
+#endif
+                    test = compute_grid_overlap_mask(&gCurrentLevelModel->segmentsBoundingBoxes[inSegs[i]],
+                                                     (obj->trans.x_position - gNewShadowWidth),  // x1
+                                                     (obj->trans.z_position - gNewShadowLength), // z1
+                                                     (obj->trans.x_position + gNewShadowWidth),  // x2
+                                                     (obj->trans.z_position + gNewShadowLength)  // z2
+                    );
 #ifdef TARGET_PORT
                 if (sPortShc) {
                     port_shadow_add(PORT_SHC_SEGS, 1);
@@ -4569,6 +5089,14 @@ void func_8002E904(LevelModelSegment *arg0, s32 arg1, s32 arg2) {
     spD0[2].y = gNewShadowObj->trans.z_position - gNewShadowLength;
     spD0[3].x = gNewShadowObj->trans.x_position + gNewShadowWidth;
     spD0[3].y = gNewShadowObj->trans.z_position - gNewShadowLength;
+#ifdef TARGET_PORT
+    if (sShadowBox != NULL) {
+        spD0[0].x = spD0[3].x = sShadowBox[2];
+        spD0[0].y = spD0[1].y = sShadowBox[3];
+        spD0[1].x = spD0[2].x = sShadowBox[0];
+        spD0[2].y = spD0[3].y = sShadowBox[1];
+    }
+#endif
 
 #ifdef TARGET_PORT
     const u64 *portCells = port_cells_segment_maps(gCurrentLevelModel, arg0);
@@ -4641,6 +5169,12 @@ void func_8002E904(LevelModelSegment *arg0, s32 arg1, s32 arg2) {
                                     if (D_8011D0F0 > 0.0f) {
                                         func_800304C8(sp100);
                                     }
+#ifdef TARGET_PORT
+                                    if (sShadowBox != NULL && shadow_lists_full()) {
+                                        sShadowBoxFull = TRUE;
+                                        return;
+                                    }
+#endif
                                     someCount = func_8002FF6C(3, sp100, 4, spD0);
                                     if (someCount >= 3) {
                                         D_8011C238[D_8011C230].unk1 = 0;

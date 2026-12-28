@@ -9314,6 +9314,189 @@ void port_boss_step(Object *obj, Object_Racer *racer, s32 updateRate, f32 update
         }
     }
 }
+
+/*
+ * DKR_KART_STEP30 (port_kart_step30 in port_rate.c): the computer's karts, and the bosses, step in whole 30 fps steps
+ * while the race runs at 60. Each keeps the retraces it has been owed since its last step: with two or more it steps
+ * two of them (the N64's own step), and with one left it is drawn that far along its last step instead. Counting what
+ * is owed, not whole frames, keeps its speed right when frames of one and two retraces take turns. Karts in odd places
+ * of the racer list start one retrace ahead, so four step on one frame and three on the next.
+ */
+#define KART_STEP_MAX 10
+#define KART_STEP_JUMP 120.0f // Further than any kart drives in a step (100): it was put there, so no nudge.
+typedef struct {
+    Object *obj;                      // NULL: free
+    s32 owed;                         // Retraces since its last step, 0 or 1 after each frame
+    s32 nudged;                       // Drawn ahead: the pose below is the one its next step starts from
+    f32 pos[3], drawnPos[3], move[3]; // move: a retrace's worth of the last step
+    s16 turn[3], drawnTurn[3], turnMove[3];
+    s16 gap, drawnGap, gapMove; // unk1A8, how far to the next checkpoint (the race order compares it each frame)
+    s32 world, stepped;         // DKR_KART_STEP30_CHECK: retraces gone by, and retraces stepped
+    s32 touched;                // DKR_KART_STEP30_CHECK: moved by something else while drawn ahead (a push)
+} KartStep;
+static KartStep sKartSteps[KART_STEP_MAX];
+
+/* Forgets a kart whose object is freed (NULL: all). */
+void port_kart_step_forget(Object *obj) {
+    s32 i;
+    for (i = 0; i < KART_STEP_MAX; i++) {
+        if (obj == NULL || sKartSteps[i].obj == obj) {
+            sKartSteps[i].obj = NULL;
+        }
+    }
+}
+
+static void kart_pose_read(Object *obj, f32 *pos, s16 *turn) {
+    pos[0] = obj->trans.x_position;
+    pos[1] = obj->trans.y_position;
+    pos[2] = obj->trans.z_position;
+    turn[0] = obj->trans.rotation.y_rotation;
+    turn[1] = obj->trans.rotation.x_rotation;
+    turn[2] = obj->trans.rotation.z_rotation;
+}
+
+static void kart_pose_write(Object *obj, const f32 *pos, const s16 *turn) {
+    obj->trans.x_position = pos[0];
+    obj->trans.y_position = pos[1];
+    obj->trans.z_position = pos[2];
+    obj->trans.rotation.y_rotation = turn[0];
+    obj->trans.rotation.x_rotation = turn[1];
+    obj->trans.rotation.z_rotation = turn[2];
+}
+
+/* Draws the kart a retrace further along its last step. */
+static void kart_step_nudge(KartStep *k, Object *obj, Object_Racer *racer) {
+    s32 i;
+    kart_pose_read(obj, k->pos, k->turn);
+    for (i = 0; i < 3; i++) {
+        k->drawnPos[i] = k->pos[i] + k->move[i];
+        k->drawnTurn[i] = k->turn[i] + k->turnMove[i];
+    }
+    kart_pose_write(obj, k->drawnPos, k->drawnTurn);
+    k->gap = racer->unk1A8;
+    k->drawnGap = k->gap + k->gapMove;
+    racer->unk1A8 = k->drawnGap;
+    k->nudged = TRUE;
+}
+
+/* Puts the kart back where its last step left it, bit for bit, plus whatever pushed it since. */
+static void kart_step_undo(KartStep *k, Object *obj, Object_Racer *racer) {
+    f32 pos[3];
+    s16 turn[3];
+    s32 i;
+    if (!k->nudged) {
+        return;
+    }
+    k->nudged = FALSE;
+    k->touched = FALSE;
+    kart_pose_read(obj, pos, turn);
+    for (i = 0; i < 3; i++) {
+        if (pos[i] == k->drawnPos[i]) {
+            pos[i] = k->pos[i];
+        } else {
+            pos[i] = k->pos[i] + (pos[i] - k->drawnPos[i]);
+            k->touched = TRUE;
+        }
+        if (turn[i] != k->drawnTurn[i]) {
+            k->touched = TRUE;
+        }
+        turn[i] = k->turn[i] + (s16) (turn[i] - k->drawnTurn[i]);
+    }
+    if (port_kart_step30_skip_undo()) {
+        return; // (Rule K6: the check, broken on purpose.)
+    }
+    kart_pose_write(obj, pos, turn);
+    if (racer->unk1A8 == k->drawnGap) {
+        racer->unk1A8 = k->gap;
+    }
+}
+
+/* DKR_KART_STEP30_CHECK: the kart is where its last step left it, and has stepped as many retraces as went by. */
+static void kart_step_check(KartStep *k, Object *obj, s32 wasNudged) {
+    f32 pos[3];
+    s16 turn[3];
+    s32 i, wrong = k->world != k->stepped + k->owed || k->owed < 0 || k->owed > 1;
+    if (wasNudged && !k->touched) {
+        kart_pose_read(obj, pos, turn);
+        for (i = 0; i < 3; i++) {
+            wrong |= pos[i] != k->pos[i] || turn[i] != k->turn[i];
+        }
+    }
+    port_kart_step30_checked(wrong);
+}
+
+/* update_player_racer for a racer of the frame (its place in the racer list: slot), whole 30 fps steps as above. */
+void port_racer_update(Object *obj, s32 slot, s32 updateRate) {
+    Object_Racer *racer = obj->racer;
+    KartStep *k;
+    f32 before[3], after[3];
+    s16 turnBefore[3], turnAfter[3];
+    s32 steps, halfStep, skipTick, gapBefore, checkpointBefore, wasNudged, check, i;
+
+    if (slot >= KART_STEP_MAX) {
+        update_player_racer(obj, updateRate);
+        return;
+    }
+    k = &sKartSteps[slot];
+    // (A player's kart after the finish keeps its player's number and its camera, so it steps every frame. So does
+    // Taj's carpet, as with the bosses' own steps below.)
+    if (racer->playerIndex != PLAYER_COMPUTER || racer->vehicleID == VEHICLE_CARPET ||
+        !port_kart_step30(racer->vehicleID >= VEHICLE_BOSSES)) {
+        if (k->obj == obj) {
+            // (The rate went back to 30, say for 3D: from where its last step left it, with what it was owed.)
+            kart_step_undo(k, obj, racer);
+            updateRate += k->owed;
+        }
+        k->obj = NULL;
+        update_player_racer(obj, updateRate);
+        return;
+    }
+    if (k->obj != obj) {
+        bzero(k, sizeof(*k));
+        k->obj = obj;
+        k->owed = slot & 1;
+        k->world = k->owed;
+    }
+    check = port_kart_step30_check();
+    wasNudged = k->nudged;
+    kart_step_undo(k, obj, racer);
+    k->owed += updateRate;
+    k->world += updateRate;
+    steps = k->owed & ~1;
+    k->owed -= steps;
+    k->stepped += steps;
+    if (check) {
+        kart_step_check(k, obj, wasNudged);
+    }
+    if (steps > 0) {
+        kart_pose_read(obj, before, turnBefore);
+        gapBefore = racer->unk1A8;
+        checkpointBefore = racer->courseCheckpoint;
+        halfStep = gPortHalfStep;
+        skipTick = gPortSkipTick;
+        gPortHalfStep = FALSE;
+        gPortSkipTick = FALSE;
+        update_player_racer(obj, steps);
+        gPortHalfStep = halfStep;
+        gPortSkipTick = skipTick;
+        kart_pose_read(obj, after, turnAfter);
+        for (i = 0; i < 3; i++) {
+            k->move[i] = (after[i] - before[i]) / steps;
+            k->turnMove[i] = (s16) (turnAfter[i] - turnBefore[i]) / steps;
+        }
+        if (ABSF(after[0] - before[0]) + ABSF(after[1] - before[1]) + ABSF(after[2] - before[2]) >
+            KART_STEP_JUMP * steps * 0.5f) {
+            bzero(k->move, sizeof(k->move));
+            bzero(k->turnMove, sizeof(k->turnMove));
+        }
+        // (unk1A8 is 10000 on the step that passes a checkpoint, and starts over at the next.)
+        i = racer->unk1A8 - gapBefore;
+        k->gapMove = racer->courseCheckpoint == checkpointBefore && i > -100 && i < 100 ? i / steps : 0;
+    }
+    if (k->owed > 0) {
+        kart_step_nudge(k, obj, racer);
+    }
+}
 #endif
 
 void update_AI_racer(Object *obj, Object_Racer *racer, s32 updateRate, f32 updateRateF) {

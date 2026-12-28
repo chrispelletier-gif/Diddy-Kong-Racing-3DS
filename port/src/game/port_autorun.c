@@ -4588,6 +4588,7 @@ static void end_race(const char *outcome, s32 position) {
     outcome = page_race_problem(outcome);
     outcome = texture_race_problem(outcome);
     port_hover_float_report(); /* (its check goes in this race's chk cells) */
+    port_kart_checks_report(); /* (and these) */
     sOutcome = outcome;
     record_result(outcome, position, sPhase == PHASE_RACING ? &sRaceStats : NULL);
     record_hitches(outcome);
@@ -4862,6 +4863,7 @@ void port_autorun_frame(s32 updateRate) {
                     }
                 }
                 port_hover_float_start();
+                port_kart_checks_start();
                 {
                     char none[8];
                     rec_slow_take(none, sizeof(none)); // The slowest frames are listed from here, as worst_frame_ms

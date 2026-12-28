@@ -408,6 +408,24 @@ void port_hover_float_report(void);
 s32 port_boss_step30(void);
 void port_kart_anim_tick(void);
 s32 port_kart_anim_timer(s32 timer, s32 racerIndex);
+/* The 60 fps mode's cuts to the game logic (port_rate.c): computer karts in whole 30 fps steps (src/racer.c
+   port_racer_update, DKR_KART_STEP30), and their shadows cut every other frame (src/tracks.c, DKR_KART_SHADOW_ALT).
+   Shadows of objects that sit still are kept at any rate (DKR_SHADOW_STILL). The test run starts and reports each
+   race's checks. */
+s32 port_kart_step30(s32 boss);
+s32 port_kart_step30_check(void);
+s32 port_kart_step30_skip_undo(void);
+void port_kart_step30_checked(s32 wrong);
+s32 port_kart_shadow_alt(void);
+s32 port_kart_shadow_alt_check(void);
+s32 port_kart_shadow_alt_break(void);
+void port_kart_shadow_alt_checked(s32 wrong);
+s32 port_shadow_still(void);
+s32 port_shadow_still_check(void);
+s32 port_shadow_still_break(void);
+void port_shadow_still_checked(s32 wrong);
+void port_kart_checks_start(void);
+void port_kart_checks_report(void);
 
 /*
  * What the game thread is doing (src/thread3_main.c sets it at each step of the main loop), and a line describing the
