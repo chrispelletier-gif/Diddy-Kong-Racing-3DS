@@ -196,7 +196,7 @@ static const BenchConfig sBenchConfigs[] = {
  * is raced at its usual setting and, by itself, at its test setting; a switch can set up to five variables together,
  * and several switches can share a variable (one that the others need).
  */
-#define BENCH_SWITCH_VARS 8 // (6 until Bench 36's 3D shader row)
+#define BENCH_SWITCH_VARS 16 // (6 until Bench 36's 3D shader row, 8 until the 60 fps bench's together row)
 typedef struct BenchSwitch {
     const char *name; // For the results: what the test setting does.
     const char *env[BENCH_SWITCH_VARS];
@@ -567,12 +567,24 @@ static const BenchSwitch sSwitches60[] = {
     // anti-aliasing 2x row went 2026-12-23 to keep the list near 20 races: Bench 27 raced the first at 30.)
     { "everything together",
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", NULL },
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", NULL },
       1, 2, 1, 0 },
-    // The sprite lane's check (each tile drawn as the sprite batch draws it first, corners and state compared), then
-    // broken on purpose (rule K6: it must report wrong).
-    { "sprite lane self-check (1 lap)", { "DKR_SPRITE_LANE_CHECK=1", NULL }, -1, 1, 1, 1 },
-    { "sprite lane check broken on purpose (K6, 1 lap)", { "DKR_SPRITE_LANE_CHECK=2", NULL }, -1, 1, 1, 1 },
+    // The track's batches (2026-12-28): each by what its material keeps, and its box test from the box's centre. PC
+    // with a band, walk instructions a frame: Whale Bay -5.0%, Jungle Falls -5.5%. Read the walk's ms.
+    { "track by kept states + quick box test", { "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", NULL }, -1, 1, 1, 0 },
+    // Every new path's self-check in one race (sprite lane, track keep, box quick, water kit, track off the screen,
+    // kart wheels, kept kart looks, kit ids: each compares its result with the old way's), then each broken on
+    // purpose (rule K6: every one must report wrong).
+    { "all walk cuts self-check (1 lap)",
+      { "DKR_SPRITE_LANE_CHECK=1", "DKR_TRACK_KEEP_CHECK=1", "DKR_BOX_QUICK_CHECK=1", "DKR_WATER_KIT_CHECK=1",
+        "DKR_BOX_SCREEN_CHECK=1", "DKR_KART_WHEELS_CHECK=1", "DKR_KIT_FAST_CHECK=1", "DKR_KIT_IDS_CHECK=1",
+        "DKR_KART_ANIM30=3", NULL },
+      -1, 1, 1, 1 },
+    { "all walk cuts checks broken on purpose (K6, 1 lap)",
+      { "DKR_SPRITE_LANE_CHECK=2", "DKR_TRACK_KEEP_CHECK=2", "DKR_BOX_QUICK_CHECK=2", "DKR_WATER_KIT_CHECK=2",
+        "DKR_BOX_SCREEN_CHECK=2", "DKR_KART_WHEELS_CHECK=2", "DKR_KIT_FAST_CHECK=2", "DKR_KIT_IDS_CHECK=2", NULL },
+      -1, 1, 1, 1 },
     // The third buffer's check (each presented buffer not on screen, nor maybe, nor presented last; a race with no
     // frame on three buffers is wrong too), then broken on purpose (rule K6: it must report wrong).
     { "third buffer self-check (1 lap)", { "DKR_O3DS_60_TRIPLE=1", "DKR_O3DS_60_TRIPLE_CHECK=1", NULL }, -1, 1, 1, 1 },
@@ -585,12 +597,8 @@ static const BenchSwitch sSwitches60[] = {
     // Item 6 (2026-12-28): the see-through water as one record the renderer draws in one go, tiles off the screen left
     // out, no height grid or texture coordinates moved each frame (DKR_WATER_KIT), and track batches off the screen left
     // out before their vertices are transformed (DKR_BOX_SCREEN). PC, Whale Bay: 36,000 instructions a frame less in the
-    // game and 24,000 in the walk. Read the game core ms. Then both self-checks, and both broken on purpose (rule K6).
+    // game and 24,000 in the walk. Read the game core ms. (Its checks run in the all walk cuts rows.)
     { "water kit + track off the screen", { "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", NULL }, -1, 1, 1, 0 },
-    { "water kit + track off the screen self-check (1 lap)", { "DKR_WATER_KIT_CHECK=1", "DKR_BOX_SCREEN_CHECK=1", NULL },
-      -1, 1, 1, 1 },
-    { "water kit + track checks broken on purpose (K6, 1 lap)",
-      { "DKR_WATER_KIT_CHECK=2", "DKR_BOX_SCREEN_CHECK=2", NULL }, -1, 1, 1, 1 },
     // The karts (2026-12-28), the cost that follows the pack into view: a car's wheels drawn in one go, the
     // kart kit's kept looks and material ids, and the bodies animated at the N64's own rate in 60 fps half steps
     // (the player's 30 times a second, computer karts' 15). Read the game core ms by racer triangles, and
@@ -598,13 +606,6 @@ static const BenchSwitch sSwitches60[] = {
     { "kart wheels in one go", { "DKR_KART_WHEELS=1", NULL }, -1, 1, 1, 0 },
     { "wheels + kept kart looks + karts animated at N64 rate",
       { "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", NULL }, -1, 1, 1, 0 },
-    // Their checks together (each wheel and wheel record, each kept look, box and material id against the old way),
-    // then broken on purpose (rule K6: each must report wrong).
-    { "kart cuts self-check (1 lap)",
-      { "DKR_KART_WHEELS_CHECK=1", "DKR_KIT_FAST_CHECK=1", "DKR_KIT_IDS_CHECK=1", "DKR_KART_ANIM30=3", NULL },
-      -1, 1, 1, 1 },
-    { "kart cuts checks broken on purpose (K6, 1 lap)",
-      { "DKR_KART_WHEELS_CHECK=2", "DKR_KIT_FAST_CHECK=2", "DKR_KIT_IDS_CHECK=2", NULL }, -1, 1, 1, 1 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 static s32 sShort; // (Defined again below: the whole game run's short variant, the shelved switches bench (New 3DS)
@@ -814,7 +815,9 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
 static s32 bench60_row_everywhere(const char *name) {
     return __builtin_strcmp(name, "30 fps cap, same defaults") == 0 ||
            __builtin_strcmp(name, "third screen buffer") == 0 ||
-           __builtin_strcmp(name, "everything together") == 0;
+           __builtin_strcmp(name, "everything together") == 0 ||
+           // (Whale Bay races hovercraft: the kart wheels' check needs the other tracks' cars)
+           __builtin_strcmp(name, "all walk cuts self-check (1 lap)") == 0;
 }
 
 static s32 bench60_skips(s32 t, s32 config) {
