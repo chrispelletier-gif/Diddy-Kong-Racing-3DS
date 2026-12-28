@@ -172,6 +172,55 @@ extern int gPortObjPrefetch;
         }                                                                                                             \
     } while (0)
 /*
+ * P93 (DKR_OBJ_LISTS, default 0; bit 0 the updates, bit 1 the draw passes): what each object is good for, one byte an
+ * object, in the object list's order. The game's loops over every object read the bytes first and leave out, without
+ * touching the object, those the loop's own tests would pass over anyway. The tests themselves stay as they were, so a
+ * byte may say "maybe" too often but never too seldom (DKR_OBJ_LISTS_CHECK looks at every object left out). Objects
+ * from count on (added since the bytes were written) are always looked at; count 0 = no bytes, every loop as before.
+ * gPortObjUpd is written by port_obj_gather at each obj_update, gPortObjDraw by the draw's distance sort.
+ */
+#define PORT_OBJ_MAIN 0x01   /* updates: the main loop has something to do */
+#define PORT_OBJ_WEAPON 0x02 /* a weapon or a fog changer */
+#define PORT_OBJ_PARTICLE 0x04
+#define PORT_OBJ_SHADING 0x08  /* has a shading block (light_update_shading) */
+#define PORT_OBJ_GROUND 0x10   /* has a shadow or a water effect (shadow_update) */
+#define PORT_OBJ_GATHER 0x20   /* port_obj_gather itself has to look at it again at the next update */
+#define PORT_OBJ_MODELS 0x40   /* port_obj_gather did the main loop's work on its models */
+#define PORT_OBJ_D_SHADOW 0x01 /* draw: the shadows-first pass */
+#define PORT_OBJ_D_SOLID 0x02  /* the solid pass */
+#define PORT_OBJ_D_FLAG100 0x04
+#define PORT_OBJ_D_LATE 0x08   /* the last pass (see-through, particles, racers' shields) */
+#define PORT_OBJ_D_TESTED 0x10 /* check_if_in_draw_range already ran in this scene, */
+#define PORT_OBJ_D_INSIDE 0x20 /* and said yes */
+typedef struct {
+    int count;
+    unsigned char cls[512]; /* OBJECT_SLOT_COUNT */
+} PortObjBytes;
+extern PortObjBytes gPortObjUpd, gPortObjDraw;
+extern int gPortObjClsCheck; /* DKR_OBJ_LISTS_CHECK */
+/* The first object from i up (before end) that a pass has to look at, or end. */
+static inline int port_obj_up(const PortObjBytes *b, int i, int end, int bits) {
+    int lim = b->count < end ? b->count : end;
+    while (i < lim && !(b->cls[i] & bits)) {
+        i++;
+    }
+    return i;
+}
+/* The first from i down (not below start), or start - 1. */
+static inline int port_obj_down(const PortObjBytes *b, int i, int start, int bits) {
+    while (i >= start && i < b->count && !(b->cls[i] & bits)) {
+        i--;
+    }
+    return i;
+}
+/* Starts loading the next object of the pass: its first line and the one at 0x40, as PORT_PREFETCH_OBJS does. */
+#define PORT_PREFETCH_ONE(list, n)                     \
+    do {                                               \
+        const char *pfObj_ = (const char *) (list)[n]; \
+        __builtin_prefetch(pfObj_);                    \
+        __builtin_prefetch(pfObj_ + 0x40);             \
+    } while (0)
+/*
  * Native model meshes (roadmap NR1, DKR_NATIVE_MESH, a bitmask: 1 the racers, 2 other objects' 3D models): render_mesh
  * puts this tag before each batch's vertex loads and triangles. The renderer then draws the batch from its own tables
  * (gfx_rdp.c native_mesh: each model's corners and indices worked out once, every vertex transformed once) instead of

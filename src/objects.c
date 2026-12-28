@@ -2587,6 +2587,10 @@ UNUSED s32 obj_id_valid(s32 arg0) {
     return (gAssetsLvlObjTranslationTable[arg0] < gAssetsObjectHeadersTableLength);
 }
 
+#ifdef TARGET_PORT
+static s32 sPortObjKept; // DKR_OBJ_LISTS: objects before it keep their byte from update to update (port_obj_gather)
+#endif
+
 /*
  * Clears all existing particles from the object list
  */
@@ -2625,6 +2629,15 @@ void gParticlePtrList_flush(void) {
             for (j = search_indx; j < gObjectCount; j++) {
                 gObjPtrList[j] = gObjPtrList[j + 1];
             }
+#ifdef TARGET_PORT
+            if (search_indx < gPortObjUpd.count) { // DKR_OBJ_LISTS: the bytes keep the list's order
+                gPortObjUpd.count--;
+                sPortObjKept -= search_indx < sPortObjKept;
+                for (j = search_indx; j < gPortObjUpd.count; j++) {
+                    gPortObjUpd.cls[j] = gPortObjUpd.cls[j + 1];
+                }
+            }
+#endif
         }
         obj_destroy(searchObj, 0);
     }
@@ -2885,6 +2898,208 @@ void obj_destroy(Object *obj, s32 arg1) {
  */
 #ifdef TARGET_PORT
 int gPortObjPrefetch; // v31 DKR_OBJ_PREFETCH (port_drawtag.h PORT_PREFETCH_OBJS), read at each obj_update
+PortObjBytes gPortObjUpd, gPortObjDraw; // P93 DKR_OBJ_LISTS (port_drawtag.h)
+int gPortObjClsCheck;
+static Object *sPortInteractive[257];  // process_object_interactions' own list, filled by port_obj_gather
+static s32 sPortInteractiveCount = -1; // -1: not filled, process_object_interactions makes it
+static s32 sPortObjSkips, sPortObjWrong, sPortObjSteps;
+
+static s32 port_native_interact(void);
+
+s32 port_obj_lists(void) {
+    static s32 sEpoch = -1, sOn;
+    if (sEpoch != gPlatSwitchEpoch) {
+        sEpoch = gPlatSwitchEpoch;
+        sOn = plat_switch("DKR_OBJ_LISTS", 0);
+        gPortObjClsCheck = sOn ? plat_switch("DKR_OBJ_LISTS_CHECK", 0) : 0;
+    }
+    return sOn;
+}
+
+/*
+ * True for an object the main update loop calls for nothing: a behaviour whose loop function is empty or that has none
+ * (run_object_loop_func), and no 3D model. About half of a race track's objects.
+ */
+static s32 port_obj_idle(Object *obj) {
+    switch (obj->behaviorId) {
+        case BHV_ANIMATION:
+        case BHV_CHECKPOINT:
+        case BHV_SETUP_POINT:
+        case BHV_CAMERA_CONTROL:
+        case BHV_AINODE:
+            return obj->header->modelType != OBJECT_MODEL_TYPE_3D_MODEL;
+    }
+    return FALSE;
+}
+
+static s32 port_obj_update_class(Object *obj) {
+    s32 cls;
+    s32 idle;
+    if (obj->trans.flags & OBJ_FLAGS_PARTICLE) {
+        // (The weapon loop tests a fog changer's behaviour without the particle flag.)
+        return PORT_OBJ_GATHER | PORT_OBJ_PARTICLE | (obj->behaviorId == BHV_FOG_CHANGER ? PORT_OBJ_WEAPON : 0);
+    }
+    cls = 0;
+    idle = FALSE;
+    if (obj->behaviorId == BHV_WEAPON || obj->behaviorId == BHV_FOG_CHANGER) {
+        cls |= PORT_OBJ_WEAPON;
+    } else if (obj->behaviorId != BHV_LIGHT_RGBA) {
+        idle = port_obj_idle(obj);
+        cls |= idle ? 0 : PORT_OBJ_MAIN;
+    }
+    if (obj->shading != NULL) {
+        cls |= PORT_OBJ_SHADING;
+    }
+    if (!idle || obj->interactObj != NULL) {
+        cls |= PORT_OBJ_GATHER;
+    }
+    if (idle) { // (These carry a shadow block of size 0, which shadow_update passes over)
+        if ((obj->shadow != NULL && obj->shadow->scale > 0.0f) ||
+            (obj->waterEffect != NULL && obj->waterEffect->scale > 0.0f)) {
+            cls |= PORT_OBJ_GROUND;
+        }
+    } else if (obj->shadow != NULL || obj->waterEffect != NULL) {
+        cls |= PORT_OBJ_GROUND;
+    }
+    return cls;
+}
+
+/*
+ * DKR_OBJ_LISTS_CHECK: an object a loop is about to leave out, looked at as the loop would have. TRUE = it had work
+ * after all (counted wrong, and the loop then does it). 2 breaks the lists on purpose (K6): every 256th step one
+ * object of each kind loses its byte.
+ */
+s32 port_obj_skip_wrong(Object *obj, s32 bits) {
+    s32 wrong = (port_obj_update_class(obj) & bits) != 0;
+    sPortObjSkips++;
+    sPortObjWrong += wrong;
+    return wrong;
+}
+
+void port_obj_skip_count(s32 wrong) { // (The draw's loops test for themselves, src/tracks.c)
+    sPortObjSkips++;
+    sPortObjWrong += wrong != 0;
+}
+
+/* The update loops' next object from i on (before end), with the one after it started loading. */
+static s32 port_obj_step(s32 i, s32 end, s32 bits) {
+    s32 n = port_obj_up(&gPortObjUpd, i, end, bits);
+    s32 after;
+    if (gPortObjClsCheck) {
+        for (; i < n; i++) {
+            if (port_obj_skip_wrong(gObjPtrList[i], bits)) {
+                return i;
+            }
+        }
+    }
+    if (n < end && gPortObjPrefetch) {
+        after = port_obj_up(&gPortObjUpd, n + 1, end, bits);
+        if (after < end) {
+            PORT_PREFETCH_ONE(gObjPtrList, after);
+        }
+    }
+    return n;
+}
+
+/* The same for the models port_obj_gather did (PORT_OBJ_MODELS): nothing may be left for the main loop. */
+static void port_obj_models_check(Object *obj, s32 updateRate) {
+    s32 i;
+    s32 wrong = FALSE;
+    if (obj->header->modelType == OBJECT_MODEL_TYPE_3D_MODEL) {
+        wrong = obj->header->unk72 != 0xFF;
+        for (i = 0; i < obj->header->numberOfModelIds; i++) {
+            if (obj->modelInstances[i] != NULL && obj->modelInstances[i]->objModel->texOffsetUpdateRate != updateRate) {
+                wrong = TRUE;
+            }
+        }
+    }
+    port_obj_skip_count(wrong);
+}
+
+s32 port_obj_lists_break(void) {
+    return gPortObjClsCheck == 2 && (sPortObjSteps & 255) == 128;
+}
+
+/*
+ * One pass in place of obj_tick_anims and the list process_object_interactions makes, writing the objects' bytes on
+ * the way. The two don't touch each other's data, so object by object is the same as one after the other.
+ * The objects before sPortObjKept are the never drawn ones (markers, camera and animation points, about half of the
+ * list), which get_first_active_object puts first and nothing moves after that: an idle one's byte from the last
+ * update still holds, and the object isn't read at all.
+ */
+static void port_obj_gather(s32 updateRate) {
+    s32 i, j;
+    s32 count = 0;
+    s32 cls;
+    Object *obj;
+    ModelInstance *modInst;
+    ObjectInteraction *objInteract;
+
+    if (gPortObjUpd.count > sPortObjKept) {
+        gPortObjUpd.count = sPortObjKept;
+    }
+    for (i = gObjectListStart; i < gObjectCount; i++) {
+        if (i < gPortObjUpd.count && !(gPortObjUpd.cls[i] & PORT_OBJ_GATHER)) {
+            if (!gPortObjClsCheck || !port_obj_skip_wrong(gObjPtrList[i], PORT_OBJ_GATHER)) {
+                continue;
+            }
+        }
+        obj = gObjPtrList[i];
+        PORT_PREFETCH_OBJS(gObjPtrList, i, gObjectCount);
+        cls = port_obj_update_class(obj);
+        gPortObjUpd.cls[i] = cls;
+        if (obj->trans.flags & OBJ_FLAGS_PARTICLE) {
+            continue;
+        }
+        if (obj->header->modelType == OBJECT_MODEL_TYPE_3D_MODEL) {
+            for (j = 0; j < obj->header->numberOfModelIds; j++) {
+                modInst = obj->modelInstances[j];
+                if (modInst != NULL) {
+                    if (modInst->animUpdateTimer > 0) {
+                        modInst->animUpdateTimer &= 3;
+                        modInst->animUpdateTimer--;
+                    }
+                    // The main loop's (which leaves out weapons, fog changers and lights): only drawing reads it.
+                    if ((cls & PORT_OBJ_MAIN) && modInst->objModel->texOffsetUpdateRate != updateRate) {
+                        modInst->objModel->texOffsetUpdateRate = updateRate;
+                    }
+                }
+            }
+        }
+        if ((cls & PORT_OBJ_MAIN) &&
+            (obj->header->modelType != OBJECT_MODEL_TYPE_3D_MODEL || obj->header->unk72 == 0xFF)) {
+            gPortObjUpd.cls[i] = cls | PORT_OBJ_MODELS;
+        }
+        objInteract = obj->interactObj;
+        if (objInteract != NULL) {
+            sPortInteractive[count++] = obj;
+            if (objInteract->unk11 != 2) {
+                objInteract->obj = NULL;
+                objInteract->flags &= ~(INTERACT_FLAGS_COLLIDED | INTERACT_FLAGS_PUSHING);
+                objInteract->distance = 255;
+            }
+        }
+    }
+    for (i = 0; i < gObjectListStart; i++) {
+        gPortObjUpd.cls[i] = 0xFF; // (Not looked at by the updates; "maybe" for anything else)
+    }
+    sPortInteractiveCount = count;
+    gPortObjUpd.count = gObjectCount;
+    sPortObjKept = gFirstActiveObjectId;
+}
+
+static void port_obj_lists_report(void) {
+    static s32 sWindow;
+    sPortObjSteps++;
+    if (++sWindow < 300) {
+        return;
+    }
+    sWindow = 0;
+    plat_log("object lists check: %d left out, %d wrong", (int) sPortObjSkips, (int) sPortObjWrong);
+    plat_check_report("object lists", sPortObjWrong != 0);
+    sPortObjSkips = sPortObjWrong = 0;
+}
+
 #endif
 void obj_update(s32 updateRate) {
     s32 i;
@@ -2918,7 +3133,22 @@ void obj_update(s32 updateRate) {
         racer->prev_y_position = (*gRacers)[j]->trans.y_position;
         racer->prev_z_position = (*gRacers)[j]->trans.z_position;
     }
-    obj_tick_anims();
+#ifdef TARGET_PORT
+    if (!(port_obj_lists() & 1) || !port_native_interact()) {
+        gPortObjUpd.count = 0;
+    } else {
+        port_obj_gather(updateRate);
+        if (port_obj_lists_break()) {
+            for (i = gObjectListStart, sp54 = 0; i < gPortObjUpd.count; i++) {
+                s32 cls = gPortObjUpd.cls[i] & ~sp54;
+                sp54 |= cls;
+                gPortObjUpd.cls[i] &= ~cls;
+            }
+        }
+    }
+    if (sPortInteractiveCount < 0)
+#endif
+        obj_tick_anims();
     process_object_interactions();
     func_8001E89C();
     // Update collidable objects first.
@@ -2932,8 +3162,17 @@ void obj_update(s32 updateRate) {
     // Update nonspecific objects
     j = gObjectCount;
     for (i = gObjectListStart; i < j; i++) {
+#ifdef TARGET_PORT
+        if (gPortObjUpd.count) { // DKR_OBJ_LISTS
+            i = port_obj_step(i, j, PORT_OBJ_MAIN);
+            if (i >= j) {
+                break;
+            }
+        } else {
+            PORT_PREFETCH_OBJS(gObjPtrList, i, j);
+        }
+#endif
         obj = gObjPtrList[i];
-        PORT_PREFETCH_OBJS(gObjPtrList, i, j);
         if (!(obj->trans.flags & OBJ_FLAGS_PARTICLE)) {
             if ((obj->behaviorId != BHV_LIGHT_RGBA) && (obj->behaviorId != BHV_WEAPON) &&
                 (obj->behaviorId != BHV_FOG_CHANGER)) {
@@ -2944,6 +3183,14 @@ void obj_update(s32 updateRate) {
                 } else {
                     run_object_loop_func(obj, updateRate);
                 }
+#ifdef TARGET_PORT
+                if (i < gPortObjUpd.count && (gPortObjUpd.cls[i] & PORT_OBJ_MODELS)) {
+                    if (gPortObjClsCheck) {
+                        port_obj_models_check(obj, updateRate);
+                    }
+                    continue;
+                }
+#endif
                 if (obj->header->modelType == OBJECT_MODEL_TYPE_3D_MODEL) {
                     for (sp54 = 0; sp54 < obj->header->numberOfModelIds; sp54++) {
                         modInst = obj->modelInstances[sp54];
@@ -2986,8 +3233,17 @@ void obj_update(s32 updateRate) {
     }
     racerfx_update(updateRate);
     for (i = gObjectListStart; i < j; i++) {
+#ifdef TARGET_PORT
+        if (gPortObjUpd.count) { // DKR_OBJ_LISTS
+            i = port_obj_step(i, j, PORT_OBJ_WEAPON);
+            if (i >= j) {
+                break;
+            }
+        } else {
+            PORT_PREFETCH_OBJS(gObjPtrList, i, j);
+        }
+#endif
         obj = gObjPtrList[i];
-        PORT_PREFETCH_OBJS(gObjPtrList, i, j);
 #ifdef TARGET_PORT
         if (portLean) {
             // v31 (DKR_OBJ_LEAN): the behaviour first, so the flags' line is only read for weapons (the same test).
@@ -3006,8 +3262,17 @@ void obj_update(s32 updateRate) {
     // Update particles
     if (gParticleCount > 0) {
         for (i = gObjectListStart; i < j; i++) {
+#ifdef TARGET_PORT
+            if (gPortObjUpd.count) { // DKR_OBJ_LISTS
+                i = port_obj_step(i, j, PORT_OBJ_PARTICLE);
+                if (i >= j) {
+                    break;
+                }
+            } else {
+                PORT_PREFETCH_OBJS(gObjPtrList, i, j);
+            }
+#endif
             obj = gObjPtrList[i];
-            PORT_PREFETCH_OBJS(gObjPtrList, i, j);
             if (obj->trans.flags & OBJ_FLAGS_PARTICLE) {
 #ifdef TARGET_PORT
                 unsigned long long portStart = prof_object_logic_begin();
@@ -3024,13 +3289,27 @@ void obj_update(s32 updateRate) {
     light_update_all(updateRate);
     if (light_count() > 0) {
         for (i = gObjectListStart; i < gObjectCount; i++) {
+#ifdef TARGET_PORT
+            if (gPortObjUpd.count) { // DKR_OBJ_LISTS
+                i = port_obj_step(i, gObjectCount, PORT_OBJ_SHADING);
+                if (i >= gObjectCount) {
+                    break;
+                }
+            } else {
+                PORT_PREFETCH_OBJS(gObjPtrList, i, gObjectCount);
+            }
+#endif
             obj = gObjPtrList[i];
-            PORT_PREFETCH_OBJS(gObjPtrList, i, gObjectCount);
             if (!(obj->trans.flags & OBJ_FLAGS_PARTICLE) && (obj->shading != NULL)) {
                 light_update_shading(obj);
             }
         }
     }
+#ifdef TARGET_PORT
+    if (gPortObjClsCheck) {
+        port_obj_lists_report();
+    }
+#endif
     func_8001E6EC(FALSE);
     if (gTajRaceInit) {
         mode_init_taj_race();
@@ -4910,6 +5189,9 @@ s32 get_first_active_object(s32 *retObjCount) {
         return gFirstActiveObjectId;
     }
 
+#ifdef TARGET_PORT
+    gPortObjUpd.count = sPortObjKept = 0; // DKR_OBJ_LISTS: the list is put in another order below
+#endif
     i = gObjectListStart;
     j = gObjectCount - 1;
     minIndex = i;
@@ -5107,6 +5389,23 @@ static s32 port_sort_objects_fast(s32 startIndex, s32 lastIndex) {
         }
         sKeys[i] = d;
     }
+    if (gPortObjDraw.count) { // DKR_OBJ_LISTS: the bytes move with their objects
+        unsigned char *cls = &gPortObjDraw.cls[startIndex];
+        for (i = 1; i < n; i++) {
+            f32 key = sKeys[i];
+            Object *obj = list[i];
+            unsigned char c = cls[i];
+            for (j = i; j > 0 && sKeys[j - 1] < key; j--) {
+                sKeys[j] = sKeys[j - 1];
+                list[j] = list[j - 1];
+                cls[j] = cls[j - 1];
+            }
+            sKeys[j] = key;
+            list[j] = obj;
+            cls[j] = c;
+        }
+        return TRUE;
+    }
     for (i = 1; i < n; i++) {
         f32 key = sKeys[i];
         Object *obj = list[i];
@@ -5121,6 +5420,31 @@ static s32 port_sort_objects_fast(s32 startIndex, s32 lastIndex) {
 }
 #endif
 
+#ifdef TARGET_PORT
+/*
+ * DKR_OBJ_LISTS: which of render_level_geometry_and_objects' loops may draw an object, from what doesn't change while
+ * a scene is drawn. (Opacity does: the loops test it themselves, and the solid pass takes objects out of the last one.)
+ */
+static s32 port_obj_draw_class(Object *obj) {
+    s32 flags = obj->trans.flags;
+    s32 cls = 0;
+    if (!(flags & OBJ_FLAGS_UNK_0080)) {
+        cls |= PORT_OBJ_D_SOLID;
+        if (!(flags & OBJ_FLAGS_PARTICLE) && obj->shadow != NULL) {
+            cls |= PORT_OBJ_D_SHADOW;
+        }
+    }
+    if (flags & OBJ_FLAGS_UNK_0100) {
+        cls |= PORT_OBJ_D_FLAG100;
+    }
+    if (!(flags & OBJ_FLAGS_PARTICLE) || obj->behaviorId == BHV_RACER ||
+        (flags & (OBJ_FLAGS_UNK_0080 | OBJ_FLAGS_INVIS_PLAYER1 | OBJ_FLAGS_INVIS_PLAYER2))) {
+        cls |= PORT_OBJ_D_LATE;
+    }
+    return cls;
+}
+#endif
+
 /**
  * Takes every object and sorts the main object list by distance to the camera.
  */
@@ -5129,6 +5453,13 @@ void sort_objects_by_dist(s32 startIndex, s32 lastIndex) {
     s32 didNotSwap;
     Object *obj;
 
+#ifdef TARGET_PORT
+    s32 portLists = (port_obj_lists() & 2) != 0;
+    gPortObjDraw.count = 0;
+    if (gPortObjUpd.count > startIndex) {
+        gPortObjUpd.count = startIndex; // (Only the objects from here on change places)
+    }
+#endif
     if (lastIndex < startIndex) {
         return;
     }
@@ -5136,6 +5467,11 @@ void sort_objects_by_dist(s32 startIndex, s32 lastIndex) {
     for (i = startIndex; i <= lastIndex; i++) {
         obj = gObjPtrList[i];
         PORT_PREFETCH_OBJS(gObjPtrList, i, lastIndex + 1);
+#ifdef TARGET_PORT
+        if (portLists) {
+            gPortObjDraw.cls[i] = port_obj_draw_class(obj);
+        }
+#endif
         if (obj != NULL) {
             if (obj->trans.flags & OBJ_FLAGS_PARTICLE) {
                 // get_distance_to_camera calculates the distance to the camera from a XYZ location.
@@ -5158,9 +5494,13 @@ void sort_objects_by_dist(s32 startIndex, s32 lastIndex) {
     // Same order as the bubble sort below (both are stable sorts with the same strict comparison), in one pass over
     // cached keys instead of up to n passes over the objects. Falls back to the bubble sort if any distance is NaN,
     // where the two would not agree.
+    if (portLists) {
+        gPortObjDraw.count = lastIndex + 1;
+    }
     if (port_sort_objects_fast(startIndex, lastIndex)) {
         return;
     }
+    gPortObjDraw.count = 0; // (The bubble sort leaves the bytes behind)
 #endif
     // Keep swapping until all objects are sorted by the distance to the camera.
     do {
@@ -5282,6 +5622,20 @@ void process_object_interactions(void) {
     s32 objsWithInteractives;
     Object *objList[257]; // 257 seems random, but it works for now.
 
+#ifdef TARGET_PORT
+    if (sPortInteractiveCount >= 0) { // DKR_OBJ_LISTS: port_obj_gather made the list
+        process_object_interactions_native(sPortInteractive, sPortInteractiveCount);
+        for (i = 0; i < sPortInteractiveCount; i++) {
+            obj = sPortInteractive[i];
+            objInteract = obj->interactObj;
+            objInteract->x_position = obj->trans.x_position;
+            objInteract->y_position = obj->trans.y_position;
+            objInteract->z_position = obj->trans.z_position;
+        }
+        sPortInteractiveCount = -1;
+        return;
+    }
+#endif
     objsWithInteractives = 0;
     for (i = gObjectListStart; i < gObjectCount; i++) {
         obj = gObjPtrList[i];
@@ -9022,6 +9376,9 @@ void func_8001E4C4(void) {
     s32 j;
     LevelObjectEntry_Animation *entryAnimation;
 
+#ifdef TARGET_PORT
+    gPortObjUpd.count = sPortObjKept = 0; // DKR_OBJ_LISTS: the list is put in another order below
+#endif
     for (i = 0; i < gObjectCount; i++) {
         gObjPtrList[i]->trans.flags &= ~OBJ_FLAGS_UNK_2000;
     }

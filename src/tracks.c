@@ -1953,6 +1953,94 @@ extern Object *gSkydomeSegment;
 #define OVC_END()
 #endif
 
+#ifdef TARGET_PORT
+/*
+ * DKR_OBJ_LISTS (port_drawtag.h): the next object from i on, up or down, that a pass has something to do with (the
+ * end, or one below the start, when there is none), with the one after it started loading. With DKR_OBJ_LISTS_CHECK
+ * each object left out is looked at with the pass's own first tests; one with work after all counts as wrong and is
+ * drawn.
+ */
+extern s32 port_obj_skip_wrong(Object *obj, s32 bits);
+extern void port_obj_skip_count(s32 wrong);
+extern s32 port_obj_lists_break(void);
+
+static s32 port_obj_pass_wrong(Object *obj, s32 bits, s32 visibleFlags) {
+    s32 flags = obj->trans.flags;
+    s32 visible = (flags & OBJ_FLAGS_PARTICLE) ? 255 : obj->opacity;
+    s32 wrong;
+
+    if (bits == PORT_OBJ_D_SHADOW) {
+        wrong = obj->shadow != NULL && !(flags & (OBJ_FLAGS_PARTICLE | OBJ_FLAGS_UNK_0080 | visibleFlags)) &&
+                visible == 255;
+    } else if (bits == PORT_OBJ_D_SOLID) {
+        wrong = !(flags & (OBJ_FLAGS_UNK_0080 | visibleFlags)) && visible == 255;
+    } else if (bits == PORT_OBJ_D_FLAG100) {
+        wrong = !(flags & visibleFlags) && (flags & OBJ_FLAGS_UNK_0100);
+    } else {
+        wrong = (flags & (OBJ_FLAGS_UNK_0080 | visibleFlags)) || visible < 255 || obj->behaviorId == BHV_RACER;
+    }
+    port_obj_skip_count(wrong);
+    return wrong;
+}
+
+static s32 port_obj_pass_up(Object **list, s32 i, s32 end, s32 bits, s32 visibleFlags) {
+    s32 n = port_obj_up(&gPortObjDraw, i, end, bits);
+    s32 after;
+    if (gPortObjClsCheck) {
+        for (; i < n; i++) {
+            if (port_obj_pass_wrong(list[i], bits, visibleFlags)) {
+                return i;
+            }
+        }
+    }
+    if (n < end && gPortObjPrefetch) {
+        after = port_obj_up(&gPortObjDraw, n + 1, end, bits);
+        if (after < end) {
+            PORT_PREFETCH_ONE(list, after);
+        }
+    }
+    return n;
+}
+
+static s32 port_obj_pass_down(Object **list, s32 i, s32 start, s32 bits, s32 visibleFlags) {
+    s32 n = port_obj_down(&gPortObjDraw, i, start, bits);
+    s32 after;
+    if (gPortObjClsCheck) {
+        for (; i > n; i--) {
+            if (port_obj_pass_wrong(list[i], bits, visibleFlags)) {
+                return i;
+            }
+        }
+    }
+    if (n >= start && gPortObjPrefetch) {
+        after = port_obj_down(&gPortObjDraw, n - 1, start, bits);
+        if (after >= start) {
+            PORT_PREFETCH_ONE(list, after);
+        }
+    }
+    return n;
+}
+
+/* The solid pass's range test: the shadows-first pass's answer where it asked (nothing it reads changes between). */
+static s32 port_obj_in_range(Object *obj, s32 i) {
+    s32 known, opacity, inside;
+
+    if (i >= gPortObjDraw.count || !(gPortObjDraw.cls[i] & PORT_OBJ_D_TESTED)) {
+        return check_if_in_draw_range(obj);
+    }
+    known = (gPortObjDraw.cls[i] & PORT_OBJ_D_INSIDE) != 0;
+    if (gPortObjClsCheck) {
+        opacity = obj->opacity;
+        inside = check_if_in_draw_range(obj);
+        port_obj_skip_count(inside != known || opacity != obj->opacity);
+        return inside;
+    }
+    return known;
+}
+#else
+#define port_obj_in_range(obj, i) check_if_in_draw_range(obj)
+#endif
+
 void render_level_geometry_and_objects(void) {
     s32 objCount;
     s32 numberOfSegments;
@@ -2048,16 +2136,34 @@ void render_level_geometry_and_objects(void) {
      * shadows don't write depth and lie on the ground under their objects, so the picture only changes where a
      * shadow is seen in front of a farther object.
      */
+    if (port_obj_lists_break()) { // DKR_OBJ_LISTS_CHECK=2 (K6): one object of each pass loses its byte
+        s32 seen = 0;
+        for (i = sp160; i < gPortObjDraw.count; i++) {
+            s32 cls = gPortObjDraw.cls[i] & ~seen;
+            seen |= cls;
+            gPortObjDraw.cls[i] &= ~cls;
+        }
+    }
     portShadowsFirst = port_shadows_first();
     if (portShadowsFirst) {
         for (i = sp160; i < objCount; i++) {
+            if (gPortObjDraw.count) { // DKR_OBJ_LISTS
+                i = port_obj_pass_up(portObjs, i, objCount, PORT_OBJ_D_SHADOW, visibleFlags);
+                if (i >= objCount) {
+                    break;
+                }
+            }
             obj = get_object(i);
             objFlags = obj->trans.flags;
             if (obj->shadow == NULL || (objFlags & (OBJ_FLAGS_PARTICLE | OBJ_FLAGS_UNK_0080 | visibleFlags)) ||
                 obj->opacity != 255) {
                 continue;
             }
-            if (check_if_in_draw_range(obj) && (objectsVisible[obj->segmentID + 1] || obj->unk34 > 1000.0)) {
+            s32 portInside = check_if_in_draw_range(obj);
+            if (i < gPortObjDraw.count) {
+                gPortObjDraw.cls[i] |= PORT_OBJ_D_TESTED | (portInside ? PORT_OBJ_D_INSIDE : 0);
+            }
+            if (portInside && (objectsVisible[obj->segmentID + 1] || obj->unk34 > 1000.0)) {
                 OVC_TAG(obj, OVC_SHADOW);
                 port_draw_tag(gTrackDL++, PORT_DRAW_SHADOWS);
                 shadow_render(obj, obj->shadow);
@@ -2068,8 +2174,17 @@ void render_level_geometry_and_objects(void) {
 #endif
 
     for (i = sp160; i < objCount; i++) {
+#ifdef TARGET_PORT
+        if (gPortObjDraw.count) { // DKR_OBJ_LISTS
+            i = port_obj_pass_up(portObjs, i, objCount, PORT_OBJ_D_SOLID, visibleFlags);
+            if (i >= objCount) {
+                break;
+            }
+        } else {
+            PORT_PREFETCH_OBJS(portObjs, i, objCount);
+        }
+#endif
         obj = get_object(i);
-        PORT_PREFETCH_OBJS(portObjs, i, objCount);
         visible = 255;
         objFlags = obj->trans.flags;
         if (objFlags & OBJ_FLAGS_UNK_0080) {
@@ -2080,7 +2195,7 @@ void render_level_geometry_and_objects(void) {
         if (objFlags & visibleFlags) {
             visible = 0;
         }
-        if (obj != NULL && visible == 255 && check_if_in_draw_range(obj) &&
+        if (obj != NULL && visible == 255 && port_obj_in_range(obj, i) &&
             (objectsVisible[obj->segmentID + 1] || obj->unk34 > 1000.0)) {
             if (obj->trans.flags & OBJ_FLAGS_PARTICLE) {
                 OVC_TAG(obj, OVC_EFFECT);
@@ -2100,11 +2215,27 @@ void render_level_geometry_and_objects(void) {
                 watereffect_render(obj, obj->waterEffect);
             }
         }
+#ifdef TARGET_PORT
+        // DKR_OBJ_LISTS: still fully solid after its range test and its drawing: the last pass passes it over.
+        if (i < gPortObjDraw.count && !(objFlags & (OBJ_FLAGS_PARTICLE | OBJ_FLAGS_UNK_0100 | visibleFlags)) &&
+            obj->opacity == 255 && obj->behaviorId != BHV_RACER) {
+            gPortObjDraw.cls[i] &= ~PORT_OBJ_D_LATE;
+        }
+#endif
     }
 
     for (i = objCount - 1; i >= sp160; i--) {
+#ifdef TARGET_PORT
+        if (gPortObjDraw.count) { // DKR_OBJ_LISTS
+            i = port_obj_pass_down(portObjs, i, sp160, PORT_OBJ_D_FLAG100, visibleFlags);
+            if (i < sp160) {
+                break;
+            }
+        } else {
+            PORT_PREFETCH_OBJS_DOWN(portObjs, i, sp160);
+        }
+#endif
         obj = get_object(i);
-        PORT_PREFETCH_OBJS_DOWN(portObjs, i, sp160);
         objFlags = obj->trans.flags;
         if (objFlags & visibleFlags) {
             visible = FALSE;
@@ -2167,8 +2298,17 @@ void render_level_geometry_and_objects(void) {
     PORT_LATE_PART(portLate, PORT_LATE_LOOP);
     // Particles and FX
     for (i = objCount - 1; i >= sp160; i--) {
+#ifdef TARGET_PORT
+        if (gPortObjDraw.count) { // DKR_OBJ_LISTS
+            i = port_obj_pass_down(portObjs, i, sp160, PORT_OBJ_D_LATE, visibleFlags);
+            if (i < sp160) {
+                break;
+            }
+        } else {
+            PORT_PREFETCH_OBJS_DOWN(portObjs, i, sp160);
+        }
+#endif
         obj = get_object(i);
-        PORT_PREFETCH_OBJS_DOWN(portObjs, i, sp160);
         visible = 255;
         objFlags = obj->trans.flags;
         if (objFlags & OBJ_FLAGS_UNK_0080) {
@@ -2227,6 +2367,7 @@ void render_level_geometry_and_objects(void) {
     PORT_LATE_PART(portLate, PORT_LATE_END);
 #ifdef TARGET_PORT
     port_ovcull_scene_end();
+    gPortObjDraw.count = 0;
 #endif
     port_draw_tag(gTrackDL++, PORT_DRAW_OTHER);
     if (gVoidData != NULL && func_80027568()) {
@@ -4711,7 +4852,25 @@ void shadow_update(s32 group, s32 waterGroup, s32 updateRate) {
     while (objIndex < objectCount) {
         obj = objects[objIndex];
 #ifdef TARGET_PORT
-        PORT_PREFETCH_OBJS(objects, objIndex, objectCount);
+        // DKR_OBJ_LISTS: neither when the updates looked (port_obj_gather): passed over without reading the object.
+        if (gPortObjUpd.count) {
+            s32 next = port_obj_up(&gPortObjUpd, objIndex, objectCount, PORT_OBJ_GROUND);
+            if (gPortObjClsCheck && objIndex < next && port_obj_skip_wrong(obj, PORT_OBJ_GROUND)) {
+                next = objIndex;
+            } else if (gPortObjClsCheck && objIndex < next) {
+                next = objIndex + 1; // (One at a time, each one looked at)
+            }
+            if (next != objIndex) {
+                objIndex = next;
+                continue;
+            }
+            next = port_obj_up(&gPortObjUpd, objIndex + 1, objectCount, PORT_OBJ_GROUND);
+            if (gPortObjPrefetch && next < objectCount) {
+                PORT_PREFETCH_ONE(objects, next);
+            }
+        } else {
+            PORT_PREFETCH_OBJS(objects, objIndex, objectCount);
+        }
         if (portQuick && obj->shadow == NULL && obj->waterEffect == NULL) {
             objIndex += 1;
             continue;
