@@ -194,6 +194,7 @@ static unsigned long sTabStats[10];
 /* The batch of model triangles (GPU vertex maths, P30), see sModelVerts, and the batch of mesh parts (P31, P34),
  * see mesh_part, which share the state and parameters: only one of the three batches holds triangles at a time. */
 static s32 sModelCount;
+static s32 sFxJoinOpen; // P93 (DKR_FX_JOIN): the waiting model batch holds joined effect records (native_fx_join)
 static GfxDrawState sModelState;
 static s32 sMeshPartCount;
 /* Changes whenever the batch's vertices become invalid (a flush, or a new triangle command): entries of the
@@ -2819,6 +2820,9 @@ static inline void kind_switch(u32 tag) {
         flush_batch(); // The batch so far is the last kind's (it would carry on across the tag)
         gpu_kind_send(tag & (PROF_KINDS - 1));
     }
+    if (UNLIKELY(sFxJoinOpen) && (tag & (PROF_KINDS - 1)) != sDrawKind) {
+        flush_model_batch(); // P93 (DKR_FX_JOIN): the joined effects are counted as effects
+    }
     sDrawKind = (u8) (tag & (PROF_KINDS - 1));
     sDrawObj = (u8) (obj < PROF_OBJ_BUCKETS ? obj : PROF_OBJ_NONE);
 }
@@ -3687,6 +3691,9 @@ static s32 sGpuLeftovers;      // DKR_GPU_LEFTOVERS (P79 L4, bits): 1 sky, 2 dyn
 static s32 sGpuLeftoversCheck; // DKR_GPU_LEFTOVERS_CHECK (test builds): 1 the corner check, 2 broken on purpose (K6)
 static u32 sGpuLeftStats[4][3]; // L4 by bit: drawn by the GPU, left out, left to the CPU
 static u32 sGpuLeftChecks[2];  // L4 check: draws compared, wrong
+static s32 sFxJoin;            // DKR_FX_JOIN (P93): effect records the GPU draws join their neighbours' draw
+static s32 sFxJoinCheck;       // DKR_FX_JOIN_CHECK (test builds): 1 the record check, 2 broken on purpose (K6)
+static u32 sFxJoinStats[6];    // records joined, draws started, records with their alpha folded, checked, wrong
 static s32 sKartCounts;        // DKR_KART_COUNTS (P65 rank 2): the native kart batches counted (kart_count)
 static s32 sKartBatch;         // DKR_KART_BATCH (P68): 1 same-material runs as one draw, 2 slim records (native_gpu_run)
 static s32 sKartBatchCheck;    // DKR_KART_BATCH_CHECK (test builds): 1 the check, 2-4 broken on purpose (rule K6)
@@ -3952,6 +3959,16 @@ static COLD void read_switches_now(void) {
     sGpuLeftoversCheck = plat_switch("DKR_GPU_LEFTOVERS_CHECK", 0); // 2: broken on purpose (gpu_leftover_check)
     if (sGpuLeftoversCheck != 0 && sGpuLeftovers == 0) {
         sGpuLeftovers = 15;
+    }
+#endif
+    // P93: the effect records among those leftovers (line and point particles: one small draw each) share a draw
+    // with the records next to them (native_fx_join). Needs DKR_GPU_LEFTOVERS bit 2.
+    sFxJoin = plat_switch("DKR_FX_JOIN", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sFxJoinCheck = plat_switch("DKR_FX_JOIN_CHECK", 0); // 2: broken on purpose (fx_join_check)
+    if (sFxJoinCheck != 0) {
+        sFxJoin = TRUE;
+        sGpuLeftovers |= 4;
     }
 #endif
     // P68 step 5: kart batches of two vertex loads (two matrices) drawn by transform2.v.pica instead of the CPU path.
@@ -4651,6 +4668,7 @@ static COLD void flush_model_batch(void) {
     walk_switch(part);
     sModelCount = 0;
     sModelVertices = 0;
+    sFxJoinOpen = FALSE;
     sBatchGeneration++;
 }
 
@@ -6230,6 +6248,15 @@ static COLD void frame_logs_600(void) {
         }
         __builtin_memset(sGpuLeftStats, 0, sizeof(sGpuLeftStats));
         __builtin_memset(sGpuLeftChecks, 0, sizeof(sGpuLeftChecks));
+    }
+    if (sFxJoin) {
+        plat_log("fx join (DKR_FX_JOIN): %u effect records in %u draws, %u with their alpha folded",
+                 (unsigned) sFxJoinStats[0], (unsigned) sFxJoinStats[1], (unsigned) sFxJoinStats[2]);
+        if (sFxJoinCheck) {
+            plat_log("fx join check: %u records compared, %u wrong%s", (unsigned) sFxJoinStats[3],
+                     (unsigned) sFxJoinStats[4], sFxJoinStats[4] ? " (WRONG)" : "");
+        }
+        __builtin_memset(sFxJoinStats, 0, sizeof(sFxJoinStats));
     }
     if (sNativeGpuSwitch) {
         plat_log("native GPU maths: %u draws by the GPU, %u left out, %u left to the CPU (GPU maths %s)",
@@ -10522,6 +10549,9 @@ static inline s32 gpu_leftover_bit(s32 dynamic) {
     return (b >= 0 && ((sGpuLeftovers >> b) & 1)) ? b : -1;
 }
 
+static NOINLINE s32 native_fx_join(NMat *mat, s32 textured, const Vertex *vtx, s32 total, s32 count,
+                                   const NativeMesh *mesh, s32 matrix, u8 frontCull);
+
 static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, s32 total, s32 count,
                                     const NativeMesh *mesh, s32 matrix, u8 frontCull) {
     GfxDrawState state;
@@ -10530,6 +10560,11 @@ static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, 
     s32 i, k, verdict, n[2] = { 0, 0 };
     u32 numCorners = mesh->numCorners, ws;
 
+    if (UNLIKELY(sFxJoin) && sDrawKind == PORT_DRAW_EFFECTS) {
+        // P93 (DKR_FX_JOIN): an effects record reaches here only as a leftover (DKR_GPU_LEFTOVERS bit 2). Asked here,
+        // not by the caller: that is one of the hot stretch's functions (hot_size).
+        return native_fx_join(mat, textured, vtx, total, count, mesh, matrix, frontCull);
+    }
     if (numCorners > NATIVE_MAX_CORNERS || count > MAX_BATCH_TRIANGLES || total <= 0) {
         return FALSE;
     }
@@ -10601,6 +10636,231 @@ static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, 
         }
     }
     sNGpuStats[0]++;
+    sTriStateValid = FALSE;
+    walk_step(ws);
+    return TRUE;
+}
+
+/*
+ * P93 (DKR_FX_JOIN, default 0; needs DKR_GPU_LEFTOVERS bit 2): the effect records the GPU draws (line and point
+ * particles, about 13 a frame on Whale Bay, each a draw of its own of 6 triangles) go into the walk's waiting model
+ * batch instead, which the next record of the same state and matrix joins: neighbours share one draw. Anything else
+ * drawn flushes the batch first, as it does for the model path's, so the order is the game's.
+ * Two records of one texture mostly differ in the prim colour alone (a line's fading alpha, a point's brightness).
+ * Where the material's alpha is texel0 * shade * prim and nothing else reads prim or the shade's alpha (fx_fold_ok),
+ * prim's alpha is multiplied into each corner's and prim goes in as white, so such records join too. The product is
+ * rounded once here and once by the combiner instead of twice by the combiner: a pixel's alpha can be 1 off (only where
+ * prim's alpha is not 255).
+ * DKR_FX_JOIN_CHECK (test builds): each record's triangles as they stand in the batch are compared with the corners
+ * native_gpu_draw would have sent, the batch's state and matrix with native_gpu_params', and a folded corner's alpha
+ * with the unfolded one times prim's (within 1). Rule K6: =2 leaves one corner's alpha unfolded once in each race,
+ * which must be reported.
+ */
+static u32 sFxJoinBreakEpoch = ~0u;
+static u32 sFxJoinShown;
+
+static inline s32 fx_fold_ok(const GfxDrawState *st, const NMat *mat) {
+    const GfxCombiner *c = &st->combiner;
+    s32 i;
+    if (c->numCycles != 2 || mat->fog || st->fogEnabled || st->alphaTest) {
+        return FALSE; // (fog: the shade's alpha is the fog factor, not the corner's)
+    }
+    if (c->alpha[0].a != GFX_CC_TEXEL0 || c->alpha[0].b != GFX_CC_ZERO || c->alpha[0].c != GFX_CC_SHADE ||
+        c->alpha[0].d != GFX_CC_ZERO || c->alpha[1].a != GFX_CC_COMBINED || c->alpha[1].b != GFX_CC_ZERO ||
+        c->alpha[1].c != GFX_CC_PRIM || c->alpha[1].d != GFX_CC_ZERO) {
+        return FALSE;
+    }
+    for (i = 0; i < 2; i++) {
+        const unsigned char in[4] = { c->rgb[i].a, c->rgb[i].b, c->rgb[i].c, c->rgb[i].d };
+        s32 k;
+        for (k = 0; k < 4; k++) {
+            if (in[k] == GFX_CC_PRIM || in[k] == GFX_CC_PRIM_ALPHA || in[k] == GFX_CC_SHADE_ALPHA ||
+                in[k] == GFX_CC_COMBINED_ALPHA) {
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
+static inline u8 fx_fold_alpha(u32 a, u32 primA) {
+    return (u8) ((a * primA * 2 + 255) / 510);
+}
+
+static NOINLINE COLD void fx_join_check(NMat *mat, s32 textured, const Vertex *vtx, const NativeMesh *mesh, s32 count,
+                                        s32 matrix, s32 group, s32 base, s32 first, u8 frontCull) {
+    GfxDrawState refState;
+    GfxModelParams refParams;
+    s32 t, c, at = 0, wrong = 0, fold;
+    u32 primA;
+    const char *what = NULL;
+    model_params_matrix(g.matrices[matrix], &refParams);
+    native_gpu_params(mat, textured, &refState, &refParams);
+    fold = fx_fold_ok(&refState, mat);
+    primA = refState.prim[3];
+    if (fold) {
+        refState.prim[0] = refState.prim[1] = refState.prim[2] = refState.prim[3] = 255;
+    }
+    refState.cullMode = group == 0 ? 0 : frontCull;
+    if (__builtin_memcmp(&refState, &sModelState, sizeof(refState)) != 0 ||
+        __builtin_memcmp(&refParams, &sModelParams, sizeof(refParams)) != 0) {
+        wrong = 1, what = "state";
+    }
+    for (t = 0; t < count; t++) {
+        const u16 *idx;
+        if ((mesh->backface[t] ? 0 : 1) != group) {
+            continue;
+        }
+        idx = &sModelIndices[(first + at) * 3];
+        at++;
+        for (c = 0; c < 3; c++) {
+            u32 corner = mesh->triCorners[t * 3 + c];
+            GfxModelVertex ref;
+            const GfxModelVertex *got = &sModelVerts[idx[c]];
+            native_gpu_corner(&ref, &vtx[mesh->cornerVertex[corner]], mesh->cornerUv[corner]);
+            if ((s32) idx[c] != base + (s32) corner || (s32) idx[c] >= sModelVertices) {
+                wrong = 1, what = "index";
+                break;
+            }
+            if (fold) {
+                // The corner's alpha times prim's, against the folded corner's (times white): within 1
+                s32 was = ((s32) ref.a * (s32) primA + 127) / 255, is = got->a;
+                if (is - was > 1 || was - is > 1) {
+                    wrong = 1, what = "folded alpha";
+                }
+                ref.a = got->a;
+            }
+            if (__builtin_memcmp(&ref, got, sizeof(ref)) != 0) {
+                wrong = 1, what = what != NULL ? what : "corner";
+            }
+        }
+    }
+    if (first + at != sModelCount) {
+        wrong = 1, what = "count";
+    }
+    sFxJoinStats[3]++;
+    sFxJoinStats[4] += (u32) wrong;
+    plat_check_report("fx join", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sFxJoinShown < 5) {
+        sFxJoinShown++;
+        plat_log("fx join check: a joined record's triangles (group %d of %d) differ from the ones drawn by themselves "
+                 "(%s), frame %d", (int) group, (int) count, what, (int) sFrameCount);
+    }
+}
+
+static NOINLINE s32 native_fx_join(NMat *mat, s32 textured, const Vertex *vtx, s32 total, s32 count,
+                                   const NativeMesh *mesh, s32 matrix, u8 frontCull) {
+    GfxDrawState state;
+    GfxModelParams params;
+    s16 boxMin[3], boxMax[3];
+    s32 i, k, verdict, n[2] = { 0, 0 }, first, base = -1, fold;
+    u32 numCorners = mesh->numCorners, ws, primA;
+
+    if (numCorners > NATIVE_MAX_CORNERS || count > MAX_BATCH_TRIANGLES || (s32) numCorners > MAX_BATCH_VERTICES ||
+        total <= 0) {
+        return FALSE;
+    }
+    ws = walk_step(WS_KART_SETUP);
+    boxMin[0] = boxMax[0] = vtx[0].x;
+    boxMin[1] = boxMax[1] = vtx[0].y;
+    boxMin[2] = boxMax[2] = vtx[0].z;
+    for (i = 1; i < total; i++) {
+        s16 c[3] = { vtx[i].x, vtx[i].y, vtx[i].z };
+        for (k = 0; k < 3; k++) {
+            boxMin[k] = c[k] < boxMin[k] ? c[k] : boxMin[k];
+            boxMax[k] = c[k] > boxMax[k] ? c[k] : boxMax[k];
+        }
+    }
+    model_params_matrix(g.matrices[matrix], &params);
+    verdict = gfxb_model_check(params.mtx, boxMin, boxMax);
+    if (verdict == GFX_MODEL_HIDDEN) {
+        sNGpuStats[1]++;
+        walk_step(ws);
+        return TRUE;
+    }
+    if (verdict != GFX_MODEL_GPU) {
+        sNGpuStats[2]++;
+        walk_step(ws);
+        return FALSE;
+    }
+    native_gpu_params(mat, textured, &state, &params);
+    fold = fx_fold_ok(&state, mat);
+    primA = state.prim[3];
+    if (fold) {
+        state.prim[0] = state.prim[1] = state.prim[2] = state.prim[3] = 255;
+        sFxJoinStats[2]++;
+    }
+    walk_step(WS_KART_LOOPS);
+    for (i = 0; i < (s32) numCorners; i++) {
+        native_gpu_corner(&sNGpuVerts[i], &vtx[mesh->cornerVertex[i]], mesh->cornerUv[i]);
+    }
+    for (i = 0; i < count; i++) {
+        n[mesh->backface[i] ? 0 : 1]++;
+    }
+    walk_step(WS_KART_QUEUE);
+    if (sBatchCount > 0 || sMeshPartCount > 0) {
+        flush_batch(); // What the CPU path left waiting came first
+    }
+    if (UNLIKELY(sGpuLeftoversCheck)) {
+        gpu_leftover_check(&params, vtx, mesh, matrix);
+    }
+    for (k = 0; k < 2; k++) {
+        // The uncull group, then the culled one, as native_gpu_draw sends them: each joins the waiting batch when
+        // that is of its state and matrix and has the room, and starts one otherwise.
+        u16 *out;
+        if (n[k] == 0) {
+            continue;
+        }
+        state.cullMode = k == 0 ? 0 : frontCull;
+        if (sModelCount > 0 &&
+            (sModelCount + n[k] > MAX_BATCH_TRIANGLES || sModelVertices + (s32) numCorners > MAX_BATCH_VERTICES ||
+             !draw_states_equal(&state, &sModelState) ||
+             __builtin_memcmp(&params, &sModelParams, sizeof(params)) != 0)) {
+            flush_model_batch();
+            base = -1;
+        }
+        if (sModelCount == 0) {
+            sModelState = state;
+            sModelParams = params;
+            sFxJoinStats[1]++;
+            base = -1;
+        }
+        if (base < 0) {
+            // The record's corners, once for each batch it has triangles in
+            GfxModelVertex *v = &sModelVerts[sModelVertices];
+            base = sModelVertices;
+            __builtin_memcpy(v, sNGpuVerts, numCorners * sizeof(GfxModelVertex));
+            if (fold && primA != 255) {
+                for (i = 0; i < (s32) numCorners; i++) {
+                    v[i].a = fx_fold_alpha(v[i].a, primA);
+                }
+                if (PLAT_DEBUG_TOOLS && sFxJoinCheck == 2 && sFxJoinBreakEpoch != plat_checks_epoch() &&
+                    sNGpuVerts[0].a >= 8 && primA < 224) {
+                    sFxJoinBreakEpoch = plat_checks_epoch();
+                    v[0].a = sNGpuVerts[0].a; // Rule K6's break: one corner's alpha left unfolded, once a race
+                }
+            }
+            sModelVertices += (s32) numCorners;
+        }
+        first = sModelCount;
+        out = &sModelIndices[sModelCount * 3];
+        for (i = 0; i < count; i++) {
+            if ((mesh->backface[i] ? 0 : 1) == k) {
+                out[0] = (u16) (base + mesh->triCorners[i * 3]);
+                out[1] = (u16) (base + mesh->triCorners[i * 3 + 1]);
+                out[2] = (u16) (base + mesh->triCorners[i * 3 + 2]);
+                out += 3;
+            }
+        }
+        sModelCount += n[k];
+        sFxJoinOpen = TRUE;
+        if (UNLIKELY(sFxJoinCheck)) {
+            fx_join_check(mat, textured, vtx, mesh, count, matrix, k, base, first, frontCull);
+        }
+    }
+    sFxJoinStats[0]++;
+    sNGpuStats[0]++;
+    sBatchGeneration++;
     sTriStateValid = FALSE;
     walk_step(ws);
     return TRUE;
