@@ -604,6 +604,139 @@ static unsigned long long sSecPmu[PORT_SEC_COUNT][3], sSecPmuRun[PORT_SEC_COUNT]
 static u32 sSecPmuFrames, sSecPmuRunFrames;
 static s32 sSecPmuHave, sSecPmuKind;
 static PlatPmuSample sSecPmuLast;
+static s32 prof_lean_now(void);
+
+/*
+ * P93 (DKR_PMU_SECTIONS=1, default 0, debug builds): the cache misses of every game core section in one race, to decide
+ * whether laying the hot code out again is worth it. DKR_PMU counts one kind of event a race, and two Whale Bay races
+ * differ too much (300 to 850 racer triangles a frame) to set one's instruction misses beside another's data misses;
+ * and its frames are the ones the draw mix also times, whose hundreds of clock reads (system calls) use the caches
+ * themselves. Here one frame in 3 is counted and the kinds take turns (sTurnKinds), so each kind gets every 15th
+ * frame: no common factor with the 2, 4 and 8 frame patterns (karts at 30, shadows in turns), so no kind sees only one
+ * half of them. While it is on, neither the game nor the walk times its draw kinds (gPortPmuTurns): those columns of
+ * the race's draw mix read 0. The cost of a reading itself is measured beside it (a second one straight after the
+ * frame's first). The self-check is part of it (chk "cpu counters"): each frame's sections must add up to its first
+ * and last readings, for all three counters. DKR_PMU_SECTIONS=2 leaves one section out a frame (rule K6).
+ */
+#define TURN_EVERY 3
+#define TURN_KINDS 5
+static const u8 sTurnKinds[TURN_KINDS] = { 1, 2, 3, 4, 6 };
+static unsigned long long sTurnSum[TURN_KINDS][PORT_SEC_COUNT][3], sTurnCost[TURN_KINDS][3], sTurnFrameSum[3];
+static u32 sTurnFrames[TURN_KINDS], sTurnReads[TURN_KINDS], sTurnWrong, sTurnFrame;
+static s32 sTurn = -1; // This frame's place in sTurnKinds (-1: not a counted frame)
+static PlatPmuSample sTurnFirst;
+volatile int gPortPmuTurns; // (profile.h)
+
+/* A section's end on a counted frame (d: what the core counted in it). */
+static PLAT_COLD void turn_section(const unsigned long long *d) {
+    s32 i;
+    sTurnReads[sTurn]++;
+    if (gPortPmuTurns == 2 && sSecNow == PORT_SEC_LOGIC) {
+        return; // Broken on purpose
+    }
+    for (i = 0; i < 3; i++) {
+        sTurnSum[sTurn][sSecNow][i] += d[i];
+        sTurnFrameSum[i] += d[i];
+    }
+}
+
+/* A counted frame's end (its last section is in): the check. */
+static PLAT_COLD void turn_frame_done(void) {
+    s32 wrong = sSecPmuLast.cycles - sTurnFirst.cycles != sTurnFrameSum[0] ||
+                sSecPmuLast.pmn0 - sTurnFirst.pmn0 != sTurnFrameSum[1] ||
+                sSecPmuLast.pmn1 - sTurnFirst.pmn1 != sTurnFrameSum[2];
+    sTurnWrong += wrong;
+    plat_check_report("cpu counters", wrong);
+    sTurn = -1;
+    sSecPmuHave = FALSE;
+}
+
+/* A frame's start with DKR_PMU_SECTIONS on: whether it is counted, and as which kind. */
+static PLAT_COLD void turn_frame_start(void) {
+    PlatPmuSample second;
+    s32 turn;
+    if (++sTurnFrame % TURN_EVERY != 0 || !prof_enabled() || prof_lean_now()) {
+        return;
+    }
+    turn = sTurnFrame / TURN_EVERY % TURN_KINDS;
+    if (!plat_pmu_turn(sTurnKinds[turn])) {
+        return;
+    }
+    plat_pmu_sample(&sTurnFirst);
+    plat_pmu_sample(&second);
+    sTurnCost[turn][0] += second.cycles - sTurnFirst.cycles;
+    sTurnCost[turn][1] += second.pmn0 - sTurnFirst.pmn0;
+    sTurnCost[turn][2] += second.pmn1 - sTurnFirst.pmn1;
+    sTurnFrames[turn]++;
+    sTurnFirst = sSecPmuLast = second;
+    __builtin_memset(sTurnFrameSum, 0, sizeof(sTurnFrameSum));
+    sTurn = turn;
+    sSecPmuHave = TRUE;
+}
+
+/* A race's start (prof_core_window_start). */
+static void turn_window_start(void) {
+    __builtin_memset(sTurnSum, 0, sizeof(sTurnSum));
+    __builtin_memset(sTurnCost, 0, sizeof(sTurnCost));
+    __builtin_memset(sTurnFrames, 0, sizeof(sTurnFrames));
+    __builtin_memset(sTurnReads, 0, sizeof(sTurnReads));
+    sTurnWrong = 0;
+}
+
+/* One value of a section's row: counter i of the kind at turn, a frame, in units of div. */
+static double turn_value(s32 turn, s32 sec, s32 i, double div) {
+    return sTurnFrames[turn] ? sTurnSum[turn][sec][i] / div / sTurnFrames[turn] : 0.0;
+}
+
+int prof_pmu_sections(char *out, int size) {
+    static const char *const sKinds[TURN_KINDS] = { "I-cache", "D-cache reads", "data waits", "load/store full",
+                                                    "I page lookups" };
+    s32 k, t, i, at = 0;
+    out[0] = '\0';
+    for (t = 0; t < TURN_KINDS; t++) {
+        if (sTurnFrames[t] == 0) {
+            return 0;
+        }
+    }
+    at += plat_snprintf(
+        out, size,
+        "cache misses by section, a frame (%lu frames counted, %lu wrong): section | M cycles "
+        "| I-cache misses k | fetch stall M cycles | D-cache read misses k | D-cache write misses k | "
+        "data stall M cycles | load/store full M cycles | M instructions | I micro TLB misses k | main "
+        "TLB misses k\n",
+        (unsigned long) (sTurnFrames[0] + sTurnFrames[1] + sTurnFrames[2] + sTurnFrames[3] + sTurnFrames[4]),
+        (unsigned long) sTurnWrong);
+    for (k = 0; k < PORT_SEC_COUNT && at < size; k++) {
+        double cycles = 0.0;
+        for (t = 0; t < TURN_KINDS; t++) {
+            cycles += turn_value(t, k, 0, 1e6) / TURN_KINDS;
+        }
+        if (cycles < 0.01) {
+            continue;
+        }
+        // (The fetch stall is counted by both kinds 1 and 2; the first's goes with its misses.)
+        at += plat_snprintf(out + at, size - at,
+                            "  %s | %.3f | %.2f | %.3f | %.2f | %.2f | %.3f | %.3f | %.3f | %.2f | "
+                            "%.2f\n",
+                            sSecNames[k], cycles, turn_value(0, k, 2, 1e3), turn_value(0, k, 1, 1e6),
+                            turn_value(1, k, 2, 1e3), turn_value(3, k, 2, 1e3), turn_value(2, k, 1, 1e6),
+                            turn_value(3, k, 1, 1e6), turn_value(2, k, 2, 1e6), turn_value(4, k, 1, 1e3),
+                            turn_value(4, k, 2, 1e3));
+    }
+    for (t = 0; t < TURN_KINDS && at < size; t++) {
+        unsigned long long cycles = 0;
+        for (i = 0; i < PORT_SEC_COUNT; i++) {
+            cycles += sTurnSum[t][i][0];
+        }
+        at += plat_snprintf(out + at, size - at,
+                            "  turn %s: %lu frames, %.3f M cycles a frame, %.1f readings a frame at "
+                            "%.0f cycles, %.0f and %.1f events each (inside the sections above)\n",
+                            sKinds[t], (unsigned long) sTurnFrames[t], cycles / 1e6 / sTurnFrames[t],
+                            (double) sTurnReads[t] / sTurnFrames[t], (double) sTurnCost[t][0] / sTurnFrames[t],
+                            (double) sTurnCost[t][1] / sTurnFrames[t], (double) sTurnCost[t][2] / sTurnFrames[t]);
+    }
+    return at < size ? at : size - 1;
+}
 
 static PLAT_COLD void sec_pmu_sample(void) {
     PlatPmuSample now;
@@ -613,6 +746,11 @@ static PLAT_COLD void sec_pmu_sample(void) {
         unsigned long long d[3] = {now.cycles - sSecPmuLast.cycles, now.pmn0 - sSecPmuLast.pmn0,
                                    now.pmn1 - sSecPmuLast.pmn1};
         s32 i;
+        if (sTurn >= 0) {
+            turn_section(d);
+            sSecPmuLast = now;
+            return;
+        }
         for (i = 0; i < 3; i++) {
             sSecPmu[sSecNow][i] += d[i];
             sSecPmuRun[sSecNow][i] += d[i];
@@ -3020,6 +3158,7 @@ void prof_core_window_start(void) {
     sCoreSecFramesStart = sSecRunFrames;
     __builtin_memcpy(sCoreSecPmuStart, sSecPmuRun, sizeof(sCoreSecPmuStart));
     sCoreSecPmuFramesStart = sSecPmuRunFrames;
+    turn_window_start();
     gfx_walk_steps(1, NULL, 0); // P61 M2 (from here)
     gfx_walk_by8(1, NULL, 0); // P87
     sCoreRenderedStart = sRenderedFrames;
@@ -4185,7 +4324,8 @@ void prof_game_mark(int mark, int updateRate) {
             sKindNow = PORT_DRAW_OTHER;
             sObjNow = PROF_OBJ_NONE;
             sGameFrameCount++;
-            sGameTimed = prof_enabled() && (!plat_old_3ds() || sGameFrameCount % 8 == 0);
+            gPortPmuTurns = plat_switch("DKR_PMU_SECTIONS", 0);
+            sGameTimed = prof_enabled() && !gPortPmuTurns && (!plat_old_3ds() || sGameFrameCount % 8 == 0);
             sGameTimedFrames += sGameTimed;
             sKindStartNs = sGameTimed ? now : 0;
             sKindCores = sGameTimed && sSharedOn && port_prof_cores();
@@ -4194,6 +4334,9 @@ void prof_game_mark(int mark, int updateRate) {
                 port_game_section(PORT_SEC_TOP); // The last frame's code after its end
                 sec_frame_done();
             }
+            if (__builtin_expect(sTurn >= 0, 0)) {
+                turn_frame_done();
+            }
             // P61 M1: this frame's sections counted too (timed frames with DKR_PMU on).
             sSecPmuKind = sGameTimed && !prof_lean_now() ? plat_pmu_on() : 0;
             sSecPmuHave = sSecPmuKind != 0;
@@ -4201,6 +4344,8 @@ void prof_game_mark(int mark, int updateRate) {
                 plat_pmu_sample(&sSecPmuLast);
                 sSecPmuFrames++;
                 sSecPmuRunFrames++;
+            } else if (__builtin_expect(gPortPmuTurns, 0)) {
+                turn_frame_start();
             }
             sSecStartNs = prof_enabled() && !prof_lean_now() ? now : 0;
             sSecOtherLast = sec_other_now(now);

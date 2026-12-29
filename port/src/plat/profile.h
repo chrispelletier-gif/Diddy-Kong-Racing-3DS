@@ -184,6 +184,11 @@ void prof_core_window_read(ProfCoreStats *out);
 /* The window's breakdown for cutting core time, as one line: the game core's sections (and the walk and sound inside
  * each), the walk's parts and the draws' parts (each only when timed: DKR_WALK_PARTS, DKR_DRAW_PARTS). */
 int prof_core_breakdown(char *out, int size);
+/* P93 (DKR_PMU_SECTIONS): the race's cache misses by game core section, a table of lines; 0 when it wasn't on. */
+int prof_pmu_sections(char *out, int size);
+/* DKR_PMU_SECTIONS, read at each game frame's start: nonzero, no draw kind is timed (those clock reads use the
+ * caches too). */
+extern volatile int gPortPmuTurns;
 /* P75 U1 (DKR_UNISON_MAP, 1 by default in builds with the debug tools): the idle map of the core window so far, for the
  * race that just ended. Reports its self-check (DKR_UNISON_MAP_CHECK) to plat_check_report, so call it before the
  * race's checks are taken; writes the results line's cells (",umap,..." with "-" when off, no newline) into cells and

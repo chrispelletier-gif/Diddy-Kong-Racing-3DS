@@ -725,6 +725,17 @@ backend mix's timed frames (`DKR_BACKEND_MIX`) the backend's model and mesh draw
 the native track) are also split into their parts (`backend model/mesh draws: N a frame, drain, state, settings
 twice, uniforms, copies, indices, draw, other`), after the `backend records` line.
 
+Cache misses by game core section in one race (roadmap P93, 2026-12-29). `DKR_PMU_SECTIONS=1` (debug builds, default
+0; not with `DKR_PMU`, which wins) counts one game frame in 3, and the counter kinds (1, 2, 3, 4 and 6 above) take
+turns, so one race gives every section its instruction and data cache misses, fetch and data stalls, instructions and
+page lookups. Each kind gets every 15th frame, which has no common factor with the 2, 4 and 8 frame patterns. The draw
+kinds are not timed while it is on (their clock reads use the caches too), so that race's draw mix reads 0 ms. The
+table ("cache misses by section") is under the race's line in `autorun_cores.txt`, `top` holding the walk; its `turn`
+lines give the frames a kind got and what one reading of the counters costs. The self-check (chk `cpu counters`) is
+always on: a frame's sections must add up to its first and last readings; `=2` leaves one out (rule K6). Its two rows
+are in the Old 3DS 60 fps bench. On a PC the counters are made up from the clock (`DKR_HOST_PMU=0`: none), to test the
+table.
+
 What the data side costs (roadmap P60 A, 2026-11-22). `DKR_PMU=3` counts, in the stall column, the cycles the core
 stalled on a data hazard (a load's or the VFP's result not ready yet) and, in place of the misses, the instructions
 executed, so the summary line gives the cycles per instruction; `DKR_PMU=4` the cycles the load/store unit was full

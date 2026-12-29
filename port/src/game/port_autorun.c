@@ -196,7 +196,7 @@ static const BenchConfig sBenchConfigs[] = {
  * is raced at its usual setting and, by itself, at its test setting; a switch can set up to five variables together,
  * and several switches can share a variable (one that the others need).
  */
-#define BENCH_SWITCH_VARS 21 // (6 until Bench 36's 3D shader row, 8 until the 60 fps bench's together row)
+#define BENCH_SWITCH_VARS 22 // (6 until Bench 36's 3D shader row, 8 until the 60 fps bench's together row)
 typedef struct BenchSwitch {
     const char *name; // For the results: what the test setting does.
     const char *env[BENCH_SWITCH_VARS];
@@ -646,6 +646,19 @@ static const BenchSwitch sSwitches60[] = {
         "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
         "DKR_WALK_STEPS=1", NULL },
       1, 2, 1, 0 },
+    // P93, 2026-12-29: the game core's cache misses by section, on Whale Bay with everything on (DKR_PMU_SECTIONS;
+    // port_profile.c): is laying the hot code out again worth it (82 KB of it, a 16 KB instruction cache)? Read the
+    // table "cache misses by section" under the race in autorun_cores.txt: "fetch stall" is the most a layout can win
+    // back, "data stall" and "load/store full" are what it can't touch. chk 0 wrong, or the counters can't be trusted.
+    // A measurement: the draw mix of these races reads 0 ms (its clock reads are off) and their fps is no result.
+    // Twice, a few races apart, as one Whale Bay race differs from the next.
+    { "everything together, cache misses",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1", "DKR_PMU_SECTIONS=1",
+        NULL },
+      1, 2, 1, 0 },
     // The pair again, last, so the two races of a row sit a whole list apart (race luck and warm-up show).
     { "third screen buffer, again", { "DKR_O3DS_60_TRIPLE=1", NULL }, -1, 1, 1, 0 },
     { "everything together, again",
@@ -653,6 +666,13 @@ static const BenchSwitch sSwitches60[] = {
         "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
         "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
         "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1", NULL },
+      1, 2, 1, 0 },
+    { "everything together, cache misses again",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1", "DKR_PMU_SECTIONS=1",
+        NULL },
       1, 2, 1, 0 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
@@ -2253,6 +2273,12 @@ static void record_cores(const char *outcome, const ProfCoreStats *c, const Prof
                   c->ms[PROF_CORE_GPU], c->limitPct[PROF_CORE_GAME], c->limitPct[PROF_CORE_RENDER],
                   c->limitPct[PROF_CORE_GPU], c->ceilingFps, c->ceilingLow1Fps, c->ceilingPct60, breakdown);
     append_file(CORES_FILE, text, NULL);
+    if (prof_pmu_sections(breakdown, sizeof(breakdown)) > 0) { // P93: on lines of its own (the race's line is full)
+        plat_snprintf(text, sizeof(text), "run %d race %d, %s, %s, %s", (int) sRun, (int) sNext + 1, stop_name(race),
+                      config >= 0 ? config_name(config) : "-", breakdown);
+        append_file(CORES_FILE, text, NULL);
+        port_log("%s", "autorun: cache misses by section written to " CORES_FILE);
+    }
     if ((config == 0 || config_uncapped(config)) && sCoreLineCount < CORE_LINES) {
         s32 parts = config_uncapped(config) && sSwitches[config - 1].env[1] != NULL &&
                     str_equal(sSwitches[config - 1].env[1], "DKR_WALK_PARTS");

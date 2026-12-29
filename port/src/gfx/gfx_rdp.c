@@ -2948,7 +2948,8 @@ static void kind_frame_start(u32 frame) {
     sDrawKind = PORT_DRAW_OTHER;
     sDrawObj = PROF_OBJ_NONE;
     sMix.frames++;
-    sKindTimed = profiling && (!plat_old_3ds() || frame % 8 == 0);
+    // (P93: no kind timing while the cache misses are counted by section: its clock reads use the caches too)
+    sKindTimed = profiling && !gPortPmuTurns && (!plat_old_3ds() || frame % 8 == 0);
     sGpuKindMarks = gfxb_gpu_kinds_frame((int) frame);
     sAuditFrame = profiling && sWalkAudit && frame % 8 == 4;
     if (PLAT_DEBUG_TOOLS && UNLIKELY(sWalkBy8) && profiling) {

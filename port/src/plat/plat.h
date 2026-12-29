@@ -556,6 +556,11 @@ typedef struct PlatPmuSample {
 enum { PLAT_PMU_GAME, PLAT_PMU_RENDER, PLAT_PMU_SLOTS };
 int plat_pmu_on(void);
 void plat_pmu_thread_start(void); /* Sets the calling core's events (plat_pmu_frame does on a thread's first use). */
+/*
+ * P93 (DKR_PMU_SECTIONS, port_profile.c): sets the calling core's counters to a kind (1 to 6) for one frame, whatever
+ * DKR_PMU says; 0 when they are not available or DKR_PMU is counting. On a PC: made-up counters, for the PC's test.
+ */
+int plat_pmu_turn(int kind);
 void plat_pmu_sample(PlatPmuSample *s);
 void plat_pmu_frame(int slot);
 void plat_pmu_totals(int slot, PlatPmuSample *sum, unsigned int *frames);

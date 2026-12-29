@@ -351,8 +351,17 @@ int plat_pmu_on(void) {
 }
 void plat_pmu_thread_start(void) {
 }
+/* P93: made-up counters, so the PC can test which kind's reading lands where (DKR_PMU_SECTIONS): the clock's time at
+ * 268 MHz, kind x 5% of it stalled and kind misses every 1,000 cycles. DKR_HOST_PMU=0: none, as a console without. */
+static int sPmuTurn;
+int plat_pmu_turn(int kind) {
+    sPmuTurn = plat_switch("DKR_HOST_PMU", 1) ? kind : 0;
+    return sPmuTurn != 0;
+}
 void plat_pmu_sample(PlatPmuSample *s) {
-    s->cycles = s->pmn0 = s->pmn1 = 0;
+    s->cycles = sPmuTurn ? monotonic_ns() * 268 / 1000 : 0;
+    s->pmn0 = s->cycles * sPmuTurn / 20;
+    s->pmn1 = s->cycles * sPmuTurn / 1000;
     s->kind = 0;
 }
 void plat_pmu_frame(int slot) {
