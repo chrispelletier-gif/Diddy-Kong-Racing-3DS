@@ -645,6 +645,30 @@ void host_bottom_preview(const char *dir) {
         save(dir, "4_screen_dim");
     }
 
+    {
+        /* An Old 3DS's last Test run page (menu_3ds.c: the 3 bench batches and 12 rows, 4 a page), the Smoothed 60 row
+           (DKR_INTERP60) picked at each of its values, as a tap on its arrows leaves it. */
+        static const char *const sSmooth[4] = { "Off", "On", "Ahead", "With check" };
+        static const char *const sMenuButtons[3] = { "Close", "Prev", "-Next" };
+        int v;
+        for (v = 0; v < 4; v++) {
+            char name[32];
+            memset(&menu, 0, sizeof(menu));
+            tabs(&menu, 8, 10);
+            snprintf(menu.title, sizeof(menu.title), "Test run");
+            snprintf(menu.pages, sizeof(menu.pages), "4/4");
+            row(&menu, "60 fps mode (Old 3DS)", port_text("Off"), "Old 3DS: 60 fps in 2D, AA off; 3D stays 30");
+            row(&menu, "Smoothed 60 (Old 3DS)", port_text(sSmooth[v]), "Game at 30, picture at 60; 2D only");
+            row(&menu, "Crash report check", "", "Closes the game; restart for the result");
+            menu.picked = 1;
+            snprintf(menu.note, sizeof(menu.note), "Starts at the title; saves not written");
+            bs_show_menu(&menu);
+            bs_set_buttons(sMenuButtons, 3);
+            snprintf(name, sizeof(name), "4_testrun_smooth_%d", v);
+            save(dir, name);
+        }
+    }
+
     memset(&menu, 0, sizeof(menu));
     tabs(&menu, 9, 10);
     snprintf(menu.title, sizeof(menu.title), "Tools");

@@ -665,7 +665,7 @@ static int test_interp60_value(void) {
 }
 
 static void test_value_row(int i, char *out, int size) {
-    static const char *const sInterp[4] = { "Off", "On", "Ahead", "On + check" };
+    static const char *const sInterp[4] = { "Off", "On", "Ahead", "With check" };
     if (i == TEST_INTERP60 && !port_autorun_enabled()) {
         snprintf(out, size, "%s", port_text(sInterp[test_interp60_value()]));
         return;
@@ -722,7 +722,7 @@ static const char *test_hint_row(int i) {
 
 static void test_change_row(int i, int step) {
     if (i == TEST_INTERP60 && !port_autorun_enabled()) {
-        // Off, On, Ahead, On + check (the self-check's counts go to log.txt every 10 s).
+        // Off, On, Ahead, With check (the self-check's counts go to log.txt every 10 s).
         int v = (test_interp60_value() + (step < 0 ? 3 : 1)) % 4;
         plat_override_switch("DKR_INTERP60", v == 3 ? 1 : v);
         plat_override_switch("DKR_INTERP60_CHECK", v == 3 ? 1 : -1);
