@@ -1038,6 +1038,16 @@ void obj_trigger_emitter(Object *obj, ParticleEmitter *emitter) {
         while (emitter->timeFromLastSpawn >= behaviour->spawnInterval) {
             emitter->timeFromLastSpawn -= behaviour->spawnInterval;
             for (i = 0; i < behaviour->burstCount; i++) {
+#ifdef TARGET_PORT
+                if (port_particle_thin() & 1) {
+                    // P93 (DKR_PARTICLE_THIN): every other one of these is not made
+                    static u32 sThinTurn;
+                    if (sThinTurn++ & 1) {
+                        emitter->flags &= ~PARTICLE_EMITTER_AWAITING_SPAWN;
+                        continue;
+                    }
+                }
+#endif
                 Particle *particle = create_general_particle(obj, emitter);
                 if (particle != NULL) {
                     add_particle_to_entity_list((Object *) particle);
@@ -1226,6 +1236,11 @@ PointParticle *create_point_particle(Object *obj, ParticleEmitter *emitter) {
     particle->base.trans.scale = descriptor->scale * behaviour->scale;
     particle->base.scaleVelocity = descriptor->scale * behaviour->scaleVelocity;
     particle->base.destroyTimer = descriptor->lifeTime;
+#ifdef TARGET_PORT
+    if (port_particle_thin() & 2) {
+        particle->base.destroyTimer = (particle->base.destroyTimer + 1) >> 1; // P93 (DKR_PARTICLE_THIN)
+    }
+#endif
     particle->base.unk34 = 0.0f;
     particle->base.unk38 = 0;
     particle->base.colour.r = descriptor->colour.r;
@@ -1357,6 +1372,11 @@ Particle *create_line_particle(Object *obj, ParticleEmitter *emitter) {
     particle->trans.scale = descriptor->scale * behaviour->scale;
     particle->scaleVelocity = descriptor->scale * behaviour->scaleVelocity;
     particle->destroyTimer = descriptor->lifeTime;
+#ifdef TARGET_PORT
+    if (port_particle_thin() & 2) {
+        particle->destroyTimer = (particle->destroyTimer + 1) >> 1; // P93 (DKR_PARTICLE_THIN)
+    }
+#endif
 
     particle->unk34 = 0.0f;
     particle->unk38 = 0;

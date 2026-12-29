@@ -308,6 +308,7 @@ int port_native_camera(void);
  */
 #define PORT_PART_TAG 0x50500000 /* "PP" */
 int port_native_particles(void);
+int port_particle_thin(void); /* P93 (DKR_PARTICLE_THIN): bit 0 half the burst particles, bit 1 trails half as long */
 /* A texture rectangle without its texture load (native draws): PORT_NRECT_TAG | material, then the game's
  * G_TEXRECT and its two G_RDPHALF words. */
 #define PORT_NRECT_TAG 0x50520000 /* "PR" */

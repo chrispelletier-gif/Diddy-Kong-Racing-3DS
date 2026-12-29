@@ -196,7 +196,7 @@ static const BenchConfig sBenchConfigs[] = {
  * is raced at its usual setting and, by itself, at its test setting; a switch can set up to five variables together,
  * and several switches can share a variable (one that the others need).
  */
-#define BENCH_SWITCH_VARS 20 // (6 until Bench 36's 3D shader row, 8 until the 60 fps bench's together row)
+#define BENCH_SWITCH_VARS 21 // (6 until Bench 36's 3D shader row, 8 until the 60 fps bench's together row)
 typedef struct BenchSwitch {
     const char *name; // For the results: what the test setting does.
     const char *env[BENCH_SWITCH_VARS];
@@ -628,6 +628,24 @@ static const BenchSwitch sSwitches60[] = {
       1, 2, 1, 0 },
     { "particle join self-check (1 lap)", { "DKR_GPU_LEFTOVERS=14", "DKR_FX_JOIN_CHECK=1", NULL }, -1, 1, 1, 1 },
     { "particle join check broken (K6, 1 lap)", { "DKR_GPU_LEFTOVERS=14", "DKR_FX_JOIN_CHECK=2", NULL }, -1, 1, 1, 1 },
+    // Fewer particles made (DKR_PARTICLE_THIN=3: every other burst particle, trails half as long), on top of everything
+    // together. A test row for the owner to look at: it changes the picture, and no console's default.
+    { "everything + fewer particles",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
+        "DKR_PARTICLE_THIN=3", NULL },
+      1, 2, 1, 0 },
+    // A measurement: the walk's time step by step and kind by kind (DKR_WALK_STEPS, in autorun_cores.txt), with
+    // everything together. Run 127 showed PC instruction counts do not predict the console's ms.
+    { "everything + walk step times",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
+        "DKR_WALK_STEPS=1", NULL },
+      1, 2, 1, 0 },
     // The pair again, last, so the two races of a row sit a whole list apart (race luck and warm-up show).
     { "third screen buffer, again", { "DKR_O3DS_60_TRIPLE=1", NULL }, -1, 1, 1, 0 },
     { "everything together, again",

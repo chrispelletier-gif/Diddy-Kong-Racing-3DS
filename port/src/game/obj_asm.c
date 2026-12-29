@@ -184,6 +184,7 @@ static int sKartKit;      // P77 (DKR_KART_KIT): 1 a racer's opaque pass as one 
 static int sKartKitCheck; // DKR_KART_KIT_CHECK's game side: K5's skips checked (3: one broken on purpose, rule K6)
 static int sNativeCamera; // DKR_NATIVE_CAMERA (G3)
 static int sNativeParticles; // DKR_NATIVE_PARTICLES (P54 2b-D)
+static s32 sParticleThin;
 static int sSpriteRun; // P80 S (DKR_SPRITE_RUN, or its renderer check): a sprite's tiles as one PORT_SPRITE_TAG record
 volatile unsigned char gPortNMatBad[NMAT_KEYS];
 /* DKR_NMAT_DROPPED (port_drawtag.h port_nmat_frame_end): the ids captured in the list being built (a bit each) */
@@ -243,6 +244,7 @@ static void nmat_level_reset(void) {
         sTexHandle = sNativeDraw && plat_switch("DKR_NATIVE_TEXHANDLE", plat_old_3ds()) != 0;
         sNativeCamera = sNativeDraw && plat_switch("DKR_NATIVE_CAMERA", plat_old_3ds()) != 0;
         sNativeParticles = sNativeCamera && plat_switch("DKR_NATIVE_PARTICLES", 0) != 0;
+        sParticleThin = plat_switch("DKR_PARTICLE_THIN", 0) & 3; // P93: a test row (the owner judges the look)
         sSpriteRun = sNativeDraw && (plat_switch("DKR_SPRITE_RUN", 0) != 0 ||
                                      (PLAT_DEBUG_TOOLS && plat_switch("DKR_SPRITE_RUN_CHECK", 0) != 0));
         sWheelKitCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KART_WHEELS_CHECK", 0) : 0;
@@ -612,6 +614,14 @@ int port_native_camera(void) {
 int port_native_particles(void) {
     nmat_level_check();
     return sNativeParticles;
+}
+
+/* P93 (DKR_PARTICLE_THIN, default 0; a test row for the owner to judge on the console, no console's default): fewer
+ * particles made. Bit 0: every other sprite or mesh particle of an emitter's burst is not made. Bit 1: line and point
+ * particles (trails) live half as long. Run 127: 38 particles a frame cost Whale Bay about 2.4 ms on the Old 3DS. */
+int port_particle_thin(void) {
+    nmat_level_check();
+    return sParticleThin;
 }
 
 int port_snow_pack(void) {
