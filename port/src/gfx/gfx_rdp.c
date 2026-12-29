@@ -3683,6 +3683,7 @@ static s32 sWaveSwitch;        // DKR_WAVE_SHADER (P65 rank 3), see native_wave
 static s32 sWaterCheck;        // DKR_WATER_KIT_CHECK (gfx_water_kit.inc)
 static s32 sBoxScreen;         // DKR_BOX_SCREEN: 1 opaque track, 2 see-through (track_box_off_screen)
 static s32 sBoxScreenCheck;    // DKR_BOX_SCREEN_CHECK
+static s32 sTrackKitCheck;     // DKR_TRACK_KIT_CHECK (gfx_track_kit.inc)
 static s32 sWaveCheck;         // DKR_WAVE_SHADER_CHECK: 1 compares the wave meshes with the game's sums, 2 breaks it (K6)
 static s32 sTrackBakeSwitch;  // DKR_TRACK_BAKE (P55 S1), see track_bake
 static s32 sTrackBakeCheck;   // DKR_TRACK_BAKE_CHECK: 1 the self-check, 2 the check broken on purpose (rule K6)
@@ -4087,6 +4088,7 @@ static COLD void read_switches_now(void) {
 #if PLAT_DEBUG_TOOLS
     sWaterCheck = plat_switch("DKR_WATER_KIT_CHECK", 0);
     sBoxScreenCheck = plat_switch("DKR_BOX_SCREEN_CHECK", 0);
+    sTrackKitCheck = plat_switch("DKR_TRACK_KIT_CHECK", 0);
     if (sBoxScreenCheck != 0 && sBoxScreen == 0) {
         sBoxScreen = 3;
     }
@@ -5251,6 +5253,7 @@ typedef struct TrackBucket {
 
 static TrackMesh sTrackMeshes[TRACK_TABLE_SIZE];
 static u32 sTrackMeshCount, sTrackBytes, sTrackLoads;
+static u32 sTrackGen = 1; // Moves when a GPU copy goes (the track kit keeps their addresses)
 static s32 sNativeTrack; // This frame's DKR_NATIVE_TRACK (with GPU vertex maths)
 static TrackBucket sTrackBuckets[TRACK_BUCKETS];
 static s32 sTrackBucketCount;
@@ -5291,6 +5294,7 @@ static COLD void track_drop_all(void) {
     __builtin_memset(sTrackMeshes, 0, sizeof(sTrackMeshes));
     sTrackMeshCount = 0;
     sTrackBytes = 0;
+    sTrackGen++;
 }
 
 /* At a frame's start (native_tris_take): the game changed these triangles in place (a texture scroll). Their mesh is
@@ -5306,6 +5310,7 @@ static void track_tris_mark(const void *tris) {
             if (c->mesh != NULL) {
                 gfx_split_mesh_free(c->mesh);
                 c->mesh = NULL;
+                sTrackGen++;
             }
             c->changed = TRUE;
             c->failed = TRUE;
@@ -5701,6 +5706,7 @@ static NOINLINE TrackMesh *track_find(const Triangle *tris, s32 count, const Ver
             if (e->mesh != NULL) {
                 gfx_split_mesh_free(e->mesh);
                 e->mesh = NULL;
+                sTrackGen++;
             }
             break;
         }
@@ -6119,6 +6125,7 @@ static u32 sNopStaticCount, sNopStaticWords;
 /* The renderer's logs every 600 frames (track_frame_start). Cold (P57 D): one frame in 600 runs it. */
 static void wave_log_600(void);
 static void water_log_600(void);
+static void track_kit_log_600(void);
 static COLD void frame_logs_600(void) {
 #ifdef PORT_NATIVE_OPS
     if (sNopStats[0] > 0) {
@@ -6148,6 +6155,7 @@ static COLD void frame_logs_600(void) {
     }
     wave_log_600();
     water_log_600();
+    track_kit_log_600();
     if (sOpCountOn && sFrameCount > 0) {
         char line[1024];
         s32 n = 0, i;
@@ -13021,6 +13029,8 @@ static NOINLINE s32 native_record_flat(const Gfx *dl, s32 remaining, u32 id) {
 
 #include "gfx_water_kit.inc" // P93 item 6: the water kit (PORT_WATER_TAG), track boxes off the screen
 
+#include "gfx_track_kit.inc" // P93 item 8: the track kit (PORT_TRACK_KIT_TAG)
+
 /******************************** RDP rectangles ********************************/
 
 static void screen_to_clip(GfxVertex *v, float sx, float sy) {
@@ -14858,6 +14868,9 @@ static COLD void flat_frame_end(void) {
 static NOINLINE s32 rare_tag(const Gfx *dl, u32 w1, s32 remaining) {
     if (w1 == PORT_WATER_TAG) {
         return native_water_kit(dl, remaining);
+    }
+    if (w1 == PORT_TRACK_KIT_TAG) {
+        return native_track_kit(dl, remaining);
     }
     if ((w1 & 0xFFFF0000) == PORT_WHEEL_TAG) {
         return native_wheels(dl, remaining);

@@ -639,6 +639,11 @@ int port_track_nmat(void) {
     return sTrackNmat;
 }
 
+unsigned int port_nmat_keys_gen(void) {
+    nmat_level_check();
+    return sNMatKeysGen;
+}
+
 int port_native_leftovers(void) {
     nmat_level_check();
     return sNativeLeftovers;

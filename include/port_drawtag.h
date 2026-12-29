@@ -252,6 +252,59 @@ int port_native_track(void);
  */
 #define PORT_NTRACK_TAG 0x50510000 /* "PQ" */
 int port_track_nmat(void);
+/*
+ * P93 item 8, the track kit (DKR_TRACK_KIT, default 0: 1 the opaque track, 2 the see-through track, 3 both; needs
+ * DKR_TRACK_NMAT; port/src/game/track_kit.c, port/src/gfx/gfx_track_kit.inc): a pass over the track is one record,
+ * PORT_TRACK_KIT_TAG and a no-op with the address of a PortTrackRec, instead of a tag, a vertex load and a triangle
+ * command a batch. What never changes in a level (each batch's box, material and GPU copy) is worked out once, in a
+ * PortTrackKit; a frame's record only lists the segments in view and their materials' ids.
+ */
+#define PORT_TRACK_KIT_TAG 0x544B0000 /* "TK" */
+#define PORT_TRACK_KIT_MATS 192       /* Materials a level may have (more: the old way) */
+#define PORT_TRACK_KIT_ANIMS 96       /* Batches in view with an animated texture */
+#define PORT_TRACK_KIT_SEGS 128       /* tracks.c LEVEL_SEGMENT_MAX */
+/* PortTrackBatch.info */
+#define PORT_TKB_TRIS(info) ((info) & 0x3FF)
+#define PORT_TKB_VERTS(info) ((((info) >> 10) & 0x3F) + 1)
+#define PORT_TKB_MAT(info) (((info) >> 16) & 0xFF)
+#define PORT_TKB_TEXTURED (1u << 24)
+#define PORT_TKB_WATER (1u << 25)
+#define PORT_TKB_ANIM (1u << 26)    /* Its material's id is the record's next anims entry */
+#define PORT_TKB_READY (1u << 27)   /* The renderer's: mesh is its GPU copy, all of it of one cull mode, */
+#define PORT_TKB_DOUBLE (1u << 28)  /* double sided */
+typedef struct PortTrackBatch {
+    float c[3], e[3]; // Its box: centre and half sizes
+    void *mesh;       // The renderer's
+    unsigned int info;
+} PortTrackBatch;
+typedef struct PortTrackRun { // A segment's batches of one pass
+    float c[3], e[3];
+    unsigned short first, count, animFirst, anims;
+} PortTrackRun;
+struct LevelModelSegment;
+typedef struct PortTrackKit {
+    unsigned int level; // gPortLevelLoads
+    unsigned int walkGen; // The renderer's: the mesh table's generation its mesh entries are of
+    float maxAbs;         // The largest coordinate
+    const struct LevelModelSegment *segments;
+    PortTrackRun *runs;      // Two a segment: opaque, see-through
+    PortTrackBatch *batches;
+    unsigned short *place;   // Each batch's number in its segment
+} PortTrackKit;
+#define PORT_TKM_TEXTURED 0x2000
+typedef struct PortTrackRec {
+    PortTrackKit *kit;
+    unsigned char through, numSegs;
+    unsigned char segs[PORT_TRACK_KIT_SEGS];     // In drawing order; 0x80: its water batches are left out (waves)
+    unsigned char env[8][4];                     // Environment colours (the level header's)
+    unsigned short ids[PORT_TRACK_KIT_MATS];     // The materials in view: id | env << 10 | PORT_TKM_TEXTURED
+    unsigned short anims[PORT_TRACK_KIT_ANIMS];  // The animated batches', in drawing order
+} PortTrackRec;
+struct LevelModel;
+/* The pass as one record. 0: not this way, nothing written. */
+int port_track_kit_draw(Gfx **dl, const unsigned char *segs, int numSegs, int through);
+int port_track_kit_pulse(void); // render_level_segment draws only the pulsing lights (the record has the rest)
+unsigned int port_nmat_keys_gen(void); // Moves when every material id given out before means nothing
 /* P79 L2 (DKR_SNOW_PACK, default 0, needs native draws): snow_render draws 16 snowflakes a record instead of one (the
  * same vertices, triangles and order). */
 int port_snow_pack(void);

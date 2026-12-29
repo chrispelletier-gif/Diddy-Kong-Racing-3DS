@@ -2106,7 +2106,14 @@ void render_level_geometry_and_objects(void) {
     objectsVisible[0] = TRUE;
 
     if (gDrawLevelSegments) {
+#ifdef TARGET_PORT
+        // P93 item 8 (DKR_TRACK_KIT, port_drawtag.h PORT_TRACK_KIT_TAG): the pass as one record
+        s32 kit = port_track_kit_draw(&gTrackDL, segmentIds, numberOfSegments, FALSE);
+#endif
         for (i = 0; i < numberOfSegments; i++) {
+#ifdef TARGET_PORT
+            if (kit != 1) // (2: the pulsing lights are still to draw)
+#endif
             render_level_segment(segmentIds[i], FALSE); // Render opaque segments
             objectsVisible[segmentIds[i] + 1] = TRUE;
         }
@@ -2269,6 +2276,9 @@ void render_level_geometry_and_objects(void) {
     portLate = port_late_begin(); // P74 DKR_LATE_PARTS: the late section's parts (starts the see-through track's)
 #endif
     if (gDrawLevelSegments) {
+#ifdef TARGET_PORT
+        if (!port_track_kit_draw(&gTrackDL, segmentIds, numberOfSegments, TRUE))
+#endif
         for (i = numberOfSegments - 1; i >= 0; i--) {
             render_level_segment(segmentIds[i], TRUE); // Render transparent segments
         }
@@ -2469,6 +2479,9 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
             continue;
         }
 #ifdef TARGET_PORT
+        if (!(batchFlags & RENDER_PULSING_LIGHTS) && port_track_kit_pulse()) {
+            continue; // P93 item 8 (DKR_TRACK_KIT): the record before has it
+        }
         if (nonOpaque && (s32) ((batchFlags & RENDER_WATER) != 0) != portWater) {
             // Graphics upgrades (port_drawtag.h PORT_DRAW_WATER): the water batches are marked for the renderer.
             portWater = (batchFlags & RENDER_WATER) != 0;
