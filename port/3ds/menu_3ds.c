@@ -538,8 +538,9 @@ static const MenuPage sScreenPage = {
 
 /* The test run (port_autorun.c): stop the one running, or start one of its kinds. On an Old 3DS the Shelved switches row
  * (a New 3DS bench) is the 60 fps bench, and the 60 fps mode row turns the Old 3DS 60 fps mode on or off (P55,
- * plat.h plat_o3ds_60_mode; saved, used from the next frame). The 60 Hz picture row
- * (DKR_INTERP60, S8 / P39, gpu_interp.inc) is a setting tried in play (left / right), never an env.txt line. Removed
+ * plat.h plat_o3ds_60_mode; saved, used from the next frame). The Smoothed 60 row
+ * (DKR_INTERP60, S8 / P39, gpu_interp.inc: the game at 30, two pictures a frame) is a setting tried in play (left /
+ * right), never an env.txt line. It needs the 30 cap, so it and the 60 fps mode turn each other off. Removed
  * 2026-12-22 (owner: "a massive list of already tested stuff"): the GS freeze test, the slim track shader row, Send
  * test 6x, Long send test, Broken heap send test, Memory saver test and HOME banner test, and 2026-12-23 60 fps: far
  * karts simpler and Blue box finder (cause found: DKR_BACKING_EDGE). Their switches and the code behind them stay. */
@@ -560,7 +561,7 @@ static int test_batches(void) {
 }
 
 /* Rows with nothing to do on this console (2026-12-22): the Switch bench and Lean switch bench race only rows the batch
- * buttons have on an Old 3DS; the 60 fps mode and 60 Hz picture rows are Old 3DS settings. */
+ * buttons have on an Old 3DS; the 60 fps mode and Smoothed 60 rows are Old 3DS settings. */
 static int test_row_hidden(int r) {
     if (plat_old_3ds()) {
         return r == 4 || r == 8; /* Switch bench and Lean switch bench: the Old 3DS list is Bench 31's rows again */
@@ -646,7 +647,7 @@ static const char *test_label_row(int i) {
                                                    "Switch bench", "Whole game", "Whole game (short)",
                                                    "Shelved switches", "Lean switch bench", "Lean quick test",
                                                    "Lean full test",
-                                                   "60 fps mode (Old 3DS)", "60 Hz picture",
+                                                   "60 fps mode (Old 3DS)", "Smoothed 60 (Old 3DS)",
                                                    "Crash report check" };
     if (port_autorun_enabled()) {
         return "Stop the test run";
@@ -654,7 +655,7 @@ static const char *test_label_row(int i) {
     return i == TEST_SHELVED && plat_old_3ds() ? "60 fps bench" : sStart[i];
 }
 
-/* The 60 Hz picture row's value: DKR_INTERP60 (0 off, 1 interpolated, 2 extrapolated), with DKR_INTERP60_CHECK. */
+/* The Smoothed 60 row's value: DKR_INTERP60 (0 off, 1 interpolated, 2 extrapolated), with DKR_INTERP60_CHECK. */
 static int test_interp60_value(void) {
     int mode = plat_switch("DKR_INTERP60", 0);
     if (mode == 1 && plat_switch("DKR_INTERP60_CHECK", 0) == 1) {
@@ -664,7 +665,7 @@ static int test_interp60_value(void) {
 }
 
 static void test_value_row(int i, char *out, int size) {
-    static const char *const sInterp[4] = { "Off", "Smooth", "Ahead", "Smooth + check" };
+    static const char *const sInterp[4] = { "Off", "On", "Ahead", "On + check" };
     if (i == TEST_INTERP60 && !port_autorun_enabled()) {
         snprintf(out, size, "%s", port_text(sInterp[test_interp60_value()]));
         return;
@@ -686,7 +687,7 @@ static const char *test_hint_row(int i) {
         "Quick test without the profiler",
         "Full test without the profiler",
         "Old 3DS: 60 fps in 2D, AA off; 3D stays 30",
-        "Old 3DS in 2D at 30: 60 pictures a second",
+        "Game at 30, picture at 60; 2D only",
         "Closes the game; restart for the result" };
     static char sSwitchHint[64];
     if (port_autorun_enabled()) {
@@ -721,15 +722,22 @@ static const char *test_hint_row(int i) {
 
 static void test_change_row(int i, int step) {
     if (i == TEST_INTERP60 && !port_autorun_enabled()) {
-        // Off, Smooth, Ahead, Smooth + check (the self-check's counts go to log.txt every 10 s).
+        // Off, On, Ahead, On + check (the self-check's counts go to log.txt every 10 s).
         int v = (test_interp60_value() + (step < 0 ? 3 : 1)) % 4;
         plat_override_switch("DKR_INTERP60", v == 3 ? 1 : v);
         plat_override_switch("DKR_INTERP60_CHECK", v == 3 ? 1 : -1);
+        if (v != 0 && plat_o3ds_60_setting()) {
+            plat_set_o3ds_60_setting(0); // It draws two pictures of a 30 fps frame
+        }
         return; // A setting: the menu stays open
     }
     (void) step;
     if (!port_autorun_enabled() && i == TEST_60_MODE) {
         plat_set_o3ds_60_setting(!plat_o3ds_60_setting());
+        if (plat_o3ds_60_setting()) {
+            plat_override_switch("DKR_INTERP60", -1); // Every frame is a new one: no smoothed 60
+            plat_override_switch("DKR_INTERP60_CHECK", -1);
+        }
         return; // A setting, not a run: the page stays open
     }
     if (port_autorun_enabled()) {

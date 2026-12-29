@@ -729,6 +729,30 @@ static const BenchSwitch sSwitches60[] = {
         "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
         "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
       1, 2, 1, 0 },
+    // P39, 2026-12-29: the smoothed 60 (DKR_INTERP60): the game at 30 and each frame shown as two pictures, a 60 fps
+    // mode of its own (owner). Against the same settings at the 30 cap: fps must stay at 30, and autorun_cores.txt must
+    // say nearly every frame was shown as two pictures. The GPU draws twice, so read its ms: a frame has 33.3. Then the
+    // self-check (chk: 0 wrong) and one matrix row a frame lost on purpose (rule K6: 1 wrong or more).
+    { "30 cap, everything on",
+      { "DKR_FPS_PIN", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1", "DKR_GPU_LEFTOVERS=14",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
+        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
+      0, 30, 1, 0 },
+    { "smoothed 60",
+      { "DKR_FPS_PIN", "DKR_INTERP60=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
+      0, 30, 1, 0 },
+    { "smoothed 60 self-check (1 lap)",
+      { "DKR_FPS_PIN", "DKR_INTERP60=1", "DKR_INTERP60_CHECK=1", "DKR_WATER_KIT=1", "DKR_TRACK_KIT=3", NULL },
+      0, 30, 1, 1 },
+    { "smoothed 60 check broken (K6, 1 lap)",
+      { "DKR_FPS_PIN", "DKR_INTERP60=1", "DKR_INTERP60_CHECK=4", "DKR_WATER_KIT=1", "DKR_TRACK_KIT=3", NULL },
+      0, 30, 1, 1 },
     // The pair again, last, so the two races of a row sit a whole list apart (race luck and warm-up show).
     { "third screen buffer, again", { "DKR_O3DS_60_TRIPLE=1", NULL }, -1, 1, 1, 0 },
     { "everything together, again",
@@ -952,11 +976,12 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
 #define BENCH_60 (plat_old_3ds() && sShort)
 
 /* The 60 fps bench (P93): Whale Bay, its first track, races every row. The tracks after it race only the usual
- * settings, the third screen buffer and everything together, each of the two twice. */
+ * settings, the third screen buffer and everything together, each of the two twice, and the smoothed 60 pair. */
 static s32 bench60_row_everywhere(const char *name) {
     return __builtin_strcmp(name, "third screen buffer") == 0 || __builtin_strcmp(name, "everything together") == 0 ||
            __builtin_strcmp(name, "third screen buffer, again") == 0 ||
-           __builtin_strcmp(name, "everything together, again") == 0;
+           __builtin_strcmp(name, "everything together, again") == 0 ||
+           __builtin_strcmp(name, "30 cap, everything on") == 0 || __builtin_strcmp(name, "smoothed 60") == 0;
 }
 
 static s32 bench60_skips(s32 t, s32 config) {
@@ -2352,6 +2377,18 @@ static void record_cores(const char *outcome, const ProfCoreStats *c, const Prof
         append_file(CORES_FILE, text, NULL);
         port_log("%s", "autorun: cache misses by section written to " CORES_FILE);
     }
+    if (plat_switch("DKR_INTERP60", 0) != 0) { // P39: whether the race was shown at 60 (frames since the last such line)
+        static unsigned int last[2];
+        unsigned int now[5];
+        gfxb_interp_stats(now);
+        plat_snprintf(text, sizeof(text),
+                      "run %d race %d, %s, %s, smoothed 60: %u frames shown as two pictures, %u as one\n", (int) sRun,
+                      (int) sNext + 1, stop_name(race), config >= 0 ? config_name(config) : "-", now[0] - last[0],
+                      now[1] - last[1]);
+        last[0] = now[0];
+        last[1] = now[1];
+        append_file(CORES_FILE, text, NULL);
+    }
     if ((config == 0 || config_uncapped(config)) && sCoreLineCount < CORE_LINES) {
         s32 parts = config_uncapped(config) && sSwitches[config - 1].env[1] != NULL &&
                     str_equal(sSwitches[config - 1].env[1], "DKR_WALK_PARTS");
@@ -2954,8 +2991,8 @@ s32 port_autorun_switch_count(void) {
 }
 
 /* The shelved switches bench's switches on a New 3DS; on an Old 3DS, the same button's 60 fps bench's rows. */
-/* The Old 3DS 60 fps bench's races (its menu row's hint): every row and the usual settings on its first track, four
- * races on each of the other two (bench60_skips). */
+/* The Old 3DS 60 fps bench's races (its menu row's hint): every row and the usual settings on its first track, the
+ * few of bench60_row_everywhere on each of the other two (bench60_skips). */
 s32 port_autorun_bench60_races(void) {
     s32 i, everywhere = 1;
     for (i = 0; sSwitches60[i].name != NULL; i++) {

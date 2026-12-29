@@ -606,7 +606,7 @@ int gfxb_interp_rows(void) {
     return sInterpWanted && interp_rows_can();
 }
 
-/* For the backend replay: frames as two pictures, as one, and DKR_INTERP60_ROWS's most rows, frames checked, wrong. */
+/* For the bench and the backend replay (gfx_backend.h). */
 void gfxb_interp_stats(unsigned int out[5]) {
     out[0] = sInterpStats[0];
     out[1] = sInterpStats[1] + sInterpStats[2];

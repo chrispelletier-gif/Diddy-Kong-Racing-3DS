@@ -477,6 +477,9 @@ int gfxb_interp_frame(void);
 int gfxb_interp_rows(void);
 void gfxb_interp_call(void *payload);
 void gfxb_interp_check_counts(unsigned int *checked, unsigned int *wrong);
+/* Since the start: frames shown as two pictures, as one, the most matrix rows in a frame, frames whose rows were
+ * checked, and wrong. */
+void gfxb_interp_stats(unsigned int out[5]);
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
                      const unsigned short *indices, int numTriangles);
 /*

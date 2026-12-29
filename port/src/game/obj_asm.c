@@ -1982,7 +1982,7 @@ void calc_dynamic_lighting_for_object_2(Object *obj, ObjectModel *model, s16 use
 }
 
 /* DKR_INTERP60 (S8 / P39): whether the game tags whose matrices come next (port_drawtag.h PORT_IKEY_TAG). Read again
- * when a switch changes (the Test run page's "60 Hz picture" row). */
+ * when a switch changes (the Test run page's Smoothed 60 row). */
 int port_interp_tags(void) {
     static int sEpoch = -1, sOn;
     if (sEpoch != gPlatSwitchEpoch) {
