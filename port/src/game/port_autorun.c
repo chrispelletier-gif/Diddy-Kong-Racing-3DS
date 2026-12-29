@@ -536,92 +536,95 @@ static const BenchSwitch sSwitchesShelved[] = {
  * row here. Performance rows race full laps, checks one.
  */
 static const BenchSwitch sSwitches60[] = {
-    // P93 (2026-12-22, proposals/3ds-60fps-05-plan.md step A; the rows of P55's gates went: far karts simpler is ruled
-    // out by the owner, sprite table lost Bench 36, REWRITE / state cache / depth fill were read in runs 95-97, and the
-    // 60 Hz picture is not 60 fps). Each row is the 60 fps mode plus what it names; read the frames shown at 60 / 30 /
-    // slower, each core's ms, and the idle map's screen wait and GPU wait in autorun_cores.txt.
-    // The same build at the Old 3DS's 30 fps, mode defaults kept: what 60 costs, frame for frame.
-    { "30 fps cap, same defaults", { "DKR_FPS_PIN", NULL }, -1, 30, 1, 0 },
-    // Item 1: the wait for the screen (5.4-5.8 ms a frame on core 1 in run 97) against a third screen buffer, and
-    // against a second queued frame on top (a frame more lag at 60 is the lag 30 fps has now).
+    // P93, second bench (2026-12-29). Run 127 (#764, build 24) read the first list: everything together took Whale Bay
+    // from 33.4 to 42.0 fps (58% of frames at 60, game core 17.33 to 16.04 ms), EverFrost Peak 35.0 to 46.3 and Jungle
+    // Falls 49.5 to 57.5; every self-check read 0 wrong on the console and every break was reported, so the check
+    // rows went. The single-cut rows went too: Whale Bay's game core sits just over 16.7 ms, a race with one cut stays
+    // at the 30 pace, and a frame at that pace carries more work, so they could not be ranked (all 30.1 to 32.9 fps).
+    // Now each cut is left out of everything together instead: read how far a row falls below "everything together"
+    // (fps, frames at 60, each core's ms in autorun_cores.txt). The HUD place rows and the 30 cap row were read too.
+    // The third buffer alone and everything together race every track, twice: on EverFrost Peak the buffer alone beat
+    // everything together by 2.5 fps in run 127 with core 1 3.3 ms lower, one race each.
     { "third screen buffer", { "DKR_O3DS_60_TRIPLE=1", NULL }, -1, 1, 1, 0 },
-    { "third buffer + 2 queued frames", { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", NULL }, 1, 2, 1, 0 },
-    // Item 2: the sound callback's core. The mode's table (plat_common.c s60Defaults) puts it on the game core, from
-    // when core 1 was the limit: 2.0 ms of each 60 fps frame. On core 1. (Chosen for each callback went 2026-12-23:
-    // flat in Bench 37, and the list stays near 20 races.)
-    { "sound callback on core 1", { "DKR_NDSP_CORE=1", NULL }, -1, 1, 1, 0 },
-    // The walk made smaller (2026-12-23, the owner's ask). Sprite tiles (particles, bananas, balloons, wheels: about
-    // 54 a frame on Whale Bay) from what their material keeps: 2.8% of the walk's instructions on the PC. And P79 L4's
-    // dynamic see-through, effects and shadow records on the GPU's transform, coded 2026-12-01, -0.4 to -0.6 ms of
-    // Whale Bay's game core in Bench 26 at 30 and never made a default: 6.6% of the walk on the PC. Read the game
-    // core ms and the walk's.
-    { "sprites on the lane", { "DKR_SPRITE_LANE=1", NULL }, -1, 1, 1, 0 },
-    { "water, effects and shadows on the GPU", { "DKR_GPU_LEFTOVERS=14", NULL }, -1, 1, 1, 0 },
-    // Where the race HUD is (2026-12-23). A player's default is the bottom screen, and the top screen then draws
-    // almost none of it; a test run otherwise has it wherever the tester's own setting puts it, so the usual race may
-    // be timing a top screen HUD (about 0.8 ms of game core a frame on the PC's model) that most players don't have.
-    // Read the game core ms, the hud kind's draws, and the bottom screen's cells (screen_ms_area, screen lock waits).
-    { "race HUD on the bottom screen only", { "DKR_RACE_HUD_ROW=1", NULL }, -1, 1, 1, 0 },
-    { "race HUD on the top screen only", { "DKR_RACE_HUD_ROW=0", NULL }, -1, 1, 1, 0 },
-    // Together: what the 60 mode's table would become if each row above wins. (HUD batched alone and the
-    // anti-aliasing 2x row went 2026-12-23 to keep the list near 20 races: Bench 27 raced the first at 30.)
     { "everything together",
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
         "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
+    { "all but the third buffer",
+      { "BENCH_RENDER_AHEAD", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1", "DKR_GPU_LEFTOVERS=14",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
+        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
+        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
+    { "all but 2 queued frames",
+      { "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1", "DKR_GPU_LEFTOVERS=14",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
+        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
+        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
+      -1, 1, 1, 0 },
+    { "all but sound on core 1",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1", "DKR_GPU_LEFTOVERS=14",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
+        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
+        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
+    { "all but the sprite lane",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_GPU_LEFTOVERS=14",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
+        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
+        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
+    { "all but leftovers on the GPU",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
+        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
+        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
+    { "all but the track cuts",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3",
+        "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1",
+        "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
+    { "all but the water kit",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3",
+        "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1",
+        "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
+    { "all but the kart drawing cuts",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
         "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
       1, 2, 1, 0 },
-    // The track's batches (2026-12-28): each by what its material keeps, and its box test from the box's centre. PC
-    // with a band, walk instructions a frame: Whale Bay -5.0%, Jungle Falls -5.5%. Read the walk's ms.
-    { "track by kept states + quick box test", { "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", NULL }, -1, 1, 1, 0 },
-    // Every new path's self-check in one race (sprite lane, track keep, box quick, water kit, track off the screen,
-    // kart wheels, kept kart looks, kit ids, object lists: each compares its result with the old way's), then each broken on
-    // purpose (rule K6: every one must report wrong).
-    { "all walk cuts self-check (1 lap)",
-      { "DKR_SPRITE_LANE_CHECK=1", "DKR_TRACK_KEEP_CHECK=1", "DKR_BOX_QUICK_CHECK=1", "DKR_WATER_KIT_CHECK=1",
-        "DKR_BOX_SCREEN_CHECK=1", "DKR_KART_WHEELS_CHECK=1", "DKR_KIT_FAST_CHECK=1", "DKR_KIT_IDS_CHECK=1",
-        "DKR_KART_ANIM30=3", "DKR_OBJ_LISTS=3", "DKR_OBJ_LISTS_CHECK=1", NULL },
-      -1, 1, 1, 1 },
-    { "all walk cuts checks broken (K6, 1 lap)",
-      { "DKR_SPRITE_LANE_CHECK=2", "DKR_TRACK_KEEP_CHECK=2", "DKR_BOX_QUICK_CHECK=2", "DKR_WATER_KIT_CHECK=2",
-        "DKR_BOX_SCREEN_CHECK=2", "DKR_KART_WHEELS_CHECK=2", "DKR_KIT_FAST_CHECK=2", "DKR_KIT_IDS_CHECK=2",
-        "DKR_OBJ_LISTS=3", "DKR_OBJ_LISTS_CHECK=2", NULL },
-      -1, 1, 1, 1 },
-    // The third buffer's check (each presented buffer not on screen, nor maybe, nor presented last; a race with no
-    // frame on three buffers is wrong too), then broken on purpose (rule K6: it must report wrong).
-    { "third buffer self-check (1 lap)", { "DKR_O3DS_60_TRIPLE=1", "DKR_O3DS_60_TRIPLE_CHECK=1", NULL }, -1, 1, 1, 1 },
-    { "third buffer check broken (K6, 1 lap)",
-      { "DKR_O3DS_60_TRIPLE=1", "DKR_O3DS_60_TRIPLE_CHECK=2", NULL }, -1, 1, 1, 1 },
-    // The 3D slider up drops the mode to 30 (DKR_STEREO3D=2: 3D whatever the slider says), and the half-size buffers
-    // can't hold two eyes, so those frames must go back to two buffers. Check: 30 fps, clean 3D.
-    { "3D + third buffer: must be 30 (1 lap)", { "DKR_STEREO3D", "DKR_O3DS_60_TRIPLE=1", NULL },
-      0, 2, 1, 1 },
-    // Item 6 (2026-12-28): the see-through water as one record the renderer draws in one go, tiles off the screen left
-    // out, no height grid or texture coordinates moved each frame (DKR_WATER_KIT), and track batches off the screen left
-    // out before their vertices are transformed (DKR_BOX_SCREEN). PC, Whale Bay: 36,000 instructions a frame less in the
-    // game and 24,000 in the walk. Read the game core ms. (Its checks run in the all walk cuts rows.)
-    { "water kit + track off the screen", { "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", NULL }, -1, 1, 1, 0 },
-    // The karts (2026-12-28), the cost that follows the pack into view: a car's wheels drawn in one go, the
-    // kart kit's kept looks and material ids, and the bodies animated at the N64's own rate in 60 fps half steps
-    // (the player's 30 times a second, computer karts' 15). Read the game core ms by racer triangles, and
-    // the frames slower than 60.
-    { "kart wheels in one go", { "DKR_KART_WHEELS=1", NULL }, -1, 1, 1, 0 },
-    { "wheels, kept looks, N64-rate kart anim",
-      { "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", NULL }, -1, 1, 1, 0 },
-    // The game's own work made smaller (P93 item 5, 2026-12-28). The seven computer karts step at 30 as on the N64,
-    // four on one frame and three on the next: read the game core ms and the racers' part. Then the shadows: a
-    // computer kart's is cut from the track every other frame, and one that sits still (a banana's) is kept.
-    { "computer karts at 30", { "DKR_KART_STEP30=1", NULL }, -1, 1, 1, 0 },
-    { "shadows kept between frames", { "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", NULL }, -1, 1, 1, 0 },
-    // Their three checks together, then each broken on purpose (rule K6: all three must report wrong).
-    { "karts at 30 + shadows self-check (1 lap)",
-      { "DKR_KART_STEP30=1", "DKR_KART_STEP30_CHECK=1", "DKR_KART_SHADOW_ALT=1", "DKR_KART_SHADOW_ALT_CHECK=1",
-        "DKR_SHADOW_STILL=1", "DKR_SHADOW_STILL_CHECK=1", NULL },
-      -1, 1, 1, 1 },
-    { "karts + shadows checks broken (K6, 1 lap)",
-      { "DKR_KART_STEP30=1", "DKR_KART_STEP30_CHECK=2", "DKR_KART_SHADOW_ALT=1", "DKR_KART_SHADOW_ALT_CHECK=2",
-        "DKR_SHADOW_STILL=1", "DKR_SHADOW_STILL_CHECK=2", NULL },
-      -1, 1, 1, 1 },
+    { "all but computer karts at 30",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_SHADOW_ALT=1",
+        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
+    { "all but kept shadows",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
+    { "all but object lists",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", NULL },
+      1, 2, 1, 0 },
+    // The pair again, last, so the two races of a row sit a whole list apart (race luck and warm-up show).
+    { "third screen buffer, again", { "DKR_O3DS_60_TRIPLE=1", NULL }, -1, 1, 1, 0 },
+    { "everything together, again",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", NULL },
+      1, 2, 1, 0 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 static s32 sShort; // (Defined again below: the whole game run's short variant, the shelved switches bench (New 3DS)
@@ -827,13 +830,11 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
 #define BENCH_60 (plat_old_3ds() && sShort)
 
 /* The 60 fps bench (P93): Whale Bay, its first track, races every row. The tracks after it race only the usual
- * settings, the 30 cap, the third screen buffer (the best single row expected) and everything together. */
+ * settings, the third screen buffer and everything together, each of the two twice. */
 static s32 bench60_row_everywhere(const char *name) {
-    return __builtin_strcmp(name, "30 fps cap, same defaults") == 0 ||
-           __builtin_strcmp(name, "third screen buffer") == 0 ||
-           __builtin_strcmp(name, "everything together") == 0 ||
-           // (Whale Bay races hovercraft: the kart wheels' check needs the other tracks' cars)
-           __builtin_strcmp(name, "all walk cuts self-check (1 lap)") == 0;
+    return __builtin_strcmp(name, "third screen buffer") == 0 || __builtin_strcmp(name, "everything together") == 0 ||
+           __builtin_strcmp(name, "third screen buffer, again") == 0 ||
+           __builtin_strcmp(name, "everything together, again") == 0;
 }
 
 static s32 bench60_skips(s32 t, s32 config) {
