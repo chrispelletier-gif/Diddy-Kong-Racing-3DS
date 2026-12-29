@@ -291,6 +291,10 @@ static NOINLINE s32 water_split_tile(const GfxDrawState *state, const GfxModelPa
     return n;
 }
 
+static s32 core1_on(s32 bit); // gfx_core1_kit.inc
+static s32 water_job_queue(const PortWaterKit *w, const GfxDrawState *state, const GfxModelParams *params, float bandX,
+                           float bandY);
+
 /* The PORT_WATER_TAG at dl[-1], its record's no-op at dl[0]; returns the words used. */
 static NOINLINE s32 native_water_kit(const Gfx *dl, s32 remaining) {
     const PortWaterKit *w;
@@ -326,6 +330,12 @@ static NOINLINE s32 native_water_kit(const Gfx *dl, s32 remaining) {
     g.vertexIndex = 0;
     g.flatVerts &= ~((1ULL << ((w->sub + 1) * 2)) - 1);
     sWaterStats[5]++;
+    if (UNLIKELY(sKitCore1 & 1) && gpu && w->checkTris == NULL && core1_on(1) &&
+        water_job_queue(w, &state, &params, bandX, bandY)) {
+        sNDrawStats[0]++; // P93 (DKR_KIT_CORE1): the backend's thread makes and draws the sheet
+        sTriStateValid = FALSE;
+        return 1;
+    }
     for (i = 0; i < w->count; i++) {
         const PortWaterTile *t = &w->tiles[i];
         const s32 sub = t->scales != NULL ? w->sub : 1, side = sub + 1, n = side * side;

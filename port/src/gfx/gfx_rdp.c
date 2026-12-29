@@ -3684,6 +3684,7 @@ static s32 sWaterCheck;        // DKR_WATER_KIT_CHECK (gfx_water_kit.inc)
 static s32 sBoxScreen;         // DKR_BOX_SCREEN: 1 opaque track, 2 see-through (track_box_off_screen)
 static s32 sBoxScreenCheck;    // DKR_BOX_SCREEN_CHECK
 static s32 sTrackKitCheck;     // DKR_TRACK_KIT_CHECK (gfx_track_kit.inc)
+static s32 sKitCore1, sKitCore1Check; // DKR_KIT_CORE1 (bits: 1 water, 2 track) and its _CHECK (gfx_core1_kit.inc)
 static s32 sWaveCheck;         // DKR_WAVE_SHADER_CHECK: 1 compares the wave meshes with the game's sums, 2 breaks it (K6)
 static s32 sTrackBakeSwitch;  // DKR_TRACK_BAKE (P55 S1), see track_bake
 static s32 sTrackBakeCheck;   // DKR_TRACK_BAKE_CHECK: 1 the self-check, 2 the check broken on purpose (rule K6)
@@ -4085,10 +4086,15 @@ static COLD void read_switches_now(void) {
     sWaveSwitch = plat_switch("DKR_WAVE_SHADER", 0) != 0;
     sWaveCheck = plat_switch("DKR_WAVE_SHADER_CHECK", 0);
     sBoxScreen = plat_switch("DKR_BOX_SCREEN", 0); // P93 item 6 (gfx_water_kit.inc)
+    sKitCore1 = plat_switch("DKR_KIT_CORE1", 0) & 3; // P93 (gfx_core1_kit.inc)
 #if PLAT_DEBUG_TOOLS
     sWaterCheck = plat_switch("DKR_WATER_KIT_CHECK", 0);
     sBoxScreenCheck = plat_switch("DKR_BOX_SCREEN_CHECK", 0);
     sTrackKitCheck = plat_switch("DKR_TRACK_KIT_CHECK", 0);
+    sKitCore1Check = plat_switch("DKR_KIT_CORE1_CHECK", 0);
+    if (sKitCore1Check != 0 && sKitCore1 == 0) {
+        sKitCore1 = 3;
+    }
     if (sBoxScreenCheck != 0 && sBoxScreen == 0) {
         sBoxScreen = 3;
     }
@@ -6126,6 +6132,7 @@ static u32 sNopStaticCount, sNopStaticWords;
 static void wave_log_600(void);
 static void water_log_600(void);
 static void track_kit_log_600(void);
+static void core1_log_600(void);
 static COLD void frame_logs_600(void) {
 #ifdef PORT_NATIVE_OPS
     if (sNopStats[0] > 0) {
@@ -6156,6 +6163,7 @@ static COLD void frame_logs_600(void) {
     wave_log_600();
     water_log_600();
     track_kit_log_600();
+    core1_log_600();
     if (sOpCountOn && sFrameCount > 0) {
         char line[1024];
         s32 n = 0, i;
@@ -13028,6 +13036,8 @@ static NOINLINE s32 native_record_flat(const Gfx *dl, s32 remaining, u32 id) {
 #include "gfx_kart_kit.inc" // P77 kart kit (DKR_KART_KIT): a racer's opaque pass as one record (PORT_KART_TAG)
 
 #include "gfx_water_kit.inc" // P93 item 6: the water kit (PORT_WATER_TAG), track boxes off the screen
+
+#include "gfx_core1_kit.inc" // P93: parts of both kits on the backend's thread (DKR_KIT_CORE1)
 
 #include "gfx_track_kit.inc" // P93 item 8: the track kit (PORT_TRACK_KIT_TAG)
 

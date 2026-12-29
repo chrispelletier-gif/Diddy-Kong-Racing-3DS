@@ -44,6 +44,9 @@ static s32 sTkitNumItems, sTkitNumGroups;
 static u16 sTkitLateHead, sTkitLateTail;
 static GfxMeshPart sTkitParts[GFX_MAX_MESH_PARTS];
 static s32 sTkitNumParts, sTkitPartTris;
+#define TKIT_SPLITS 32
+static TrackSplit sTkitSplits[TKIT_SPLITS]; // The material's batches to split on the backend's thread
+static s32 sTkitNumSplits;
 static u32 sTkitStats[8]; // Passes; segments left out; batches left out, whole, split, records; triangles split: GPU, CPU
 static u32 sTkitCheckStats[2], sTkitBreakEpoch = ~0u, sTkitShown;
 /* The pass being drawn */
@@ -53,8 +56,8 @@ static struct TkitPass {
     GfxModelParams params;
     GfxDrawState state;
     float bandX, bandY;
-    float keepSign;
-    s32 gpu, through;
+    TrackSplitView view;
+    s32 gpu, through, core1; // core1: the sorted batches past the band are split on the backend's thread
     u8 frontCull;
     u32 stateMat; // Whose state it is (material | sidedness << 16), ~0: none
     float a[4][3], d[4], absA[4][3], eps[4];     // The edges of the screen (or, in 3D, of the band)
@@ -138,10 +141,18 @@ static NOINLINE void tkit_state(u16 matEnv, u8 cull) {
 
 static NOINLINE void tkit_parts_flush(void) {
     u32 part;
-    if (sTkitNumParts == 0) {
+    if (sTkitNumParts == 0 && sTkitNumSplits == 0) {
         return;
     }
     part = walk_switch(WALK_DRAWS);
+    if (sTkitNumSplits > 0) {
+        track_job_queue(&sTkitPass.state, &sTkitPass.params, &sTkitPass.view, sTkitParts, sTkitNumParts, sTkitPartTris,
+                        sTkitSplits, sTkitNumSplits);
+        sTrackStats[4]++;
+        walk_switch(part);
+        sTkitNumParts = sTkitPartTris = sTkitNumSplits = 0;
+        return;
+    }
     gfx_split_draw_meshes(&sTkitPass.state, &sTkitPass.params, sTkitParts, sTkitNumParts);
     prof_count(PROF_TRIANGLES, sTkitPartTris);
     prof_count(PROF_DRAWS, 1);
@@ -174,63 +185,30 @@ static inline void tkit_part(void *mesh, s32 first, s32 tris, s32 sorted) {
 static NOINLINE void tkit_split(const TkitItem *it, s32 sorted) {
     const struct TkitPass *p = &sTkitPass;
     const PortTrackBatch *b = &p->kit->batches[it->batch];
-    const s32 numVerts = PORT_TKB_VERTS(b->info), numTris = PORT_TKB_TRIS(b->info);
-    const float *mx = p->params.mtx[0], *my = p->params.mtx[1], *mz = p->params.mtx[2], *mo = p->params.mtx[3];
-    const s32 oneSided = !(it->flags & TKIT_DOUBLE);
-    struct { float x, y, w; } at[MAX_VERTICES];
-    u8 past[MAX_VERTICES], code[MAX_VERTICES];
+    TrackSplit split;
+    TrackRunOut runs[MAX_BATCH_TRIANGLES / 2 + 1];
     u8 cross[MAX_BATCH_TRIANGLES];
     u16 placed[MAX_VERTICES];
     TexCoords placedUv[MAX_VERTICES];
-    const Vertex *src;
-    const Triangle *tris;
     u32 generation;
-    s32 i, k, numCross = 0, open = -1, gpuTris = 0;
-    tkit_source(it->seg, it->batch, &src, &tris);
-    for (i = 0; i < numVerts; i++) {
-        const float x = src[i].x, y = src[i].y, z = src[i].z;
-        const float cx = x * mx[0] + y * my[0] + z * mz[0] + mo[0], cy = x * mx[1] + y * my[1] + z * mz[1] + mo[1];
-        const float cw = x * mx[3] + y * my[3] + z * mz[3] + mo[3];
-        at[i].x = cx;
-        at[i].y = cy;
-        at[i].w = cw;
-        past[i] = (u8) (float_sign(p->bandX * cw - __builtin_fabsf(cx)) | float_sign(p->bandY * cw - __builtin_fabsf(cy)) |
-                        float_sign(cw - 1e-3f));
-        code[i] = (u8) clip_outcode(cx, cy, cw);
-    }
-    for (i = 0; i < numTris; i++) {
-        const Triangle *t = &tris[i];
-        const s32 v0 = t->vi0, v1 = t->vi1, v2 = t->vi2;
-        s32 in = FALSE;
-        if (((t->flags & BACKFACE_DRAW) == 0) == oneSided) {
-            if ((past[v0] | past[v1] | past[v2]) == 0) {
-                in = TRUE;
-            } else if ((code[v0] & code[v1] & code[v2]) == 0) {
-                if (oneSided && sCpuCull && sCullMargin == 0.0f) {
-                    const float det = at[v0].x * (at[v1].y * at[v2].w - at[v2].y * at[v1].w) -
-                                      at[v0].y * (at[v1].x * at[v2].w - at[v2].x * at[v1].w) +
-                                      at[v0].w * (at[v1].x * at[v2].y - at[v2].x * at[v1].y);
-                    if (!(det * p->keepSign > 0.0f)) {
-                        goto next;
-                    }
-                }
-                cross[numCross++] = (u8) i;
-            }
+    s32 i, k, numRuns, numCross;
+    split.mesh = it->mesh;
+    split.numTris = (u16) PORT_TKB_TRIS(b->info);
+    split.numVerts = (u8) PORT_TKB_VERTS(b->info);
+    split.oneSided = !(it->flags & TKIT_DOUBLE);
+    tkit_source(it->seg, it->batch, &split.src, &split.tris);
+    if (sorted && p->core1) {
+        if (sTkitNumSplits == TKIT_SPLITS) {
+            tkit_parts_flush();
         }
-    next:
-        if (in && open < 0) {
-            open = i;
-        } else if (!in && open >= 0) {
-            tkit_part(it->mesh, open * 3, i - open, sorted);
-            gpuTris += i - open;
-            open = -1;
-        }
+        sTkitSplits[sTkitNumSplits++] = split;
+        return;
     }
-    if (open >= 0) {
-        tkit_part(it->mesh, open * 3, numTris - open, sorted);
-        gpuTris += numTris - open;
+    numRuns = track_split_sort(&split, &p->view, &p->params, runs, cross, &numCross);
+    for (i = 0; i < numRuns; i++) {
+        tkit_part(it->mesh, runs[i].first * 3, runs[i].count, sorted);
+        sTkitStats[6] += runs[i].count;
     }
-    sTkitStats[6] += (u32) gpuTris;
     sTkitStats[7] += (u32) numCross;
     if (numCross == 0) {
         return;
@@ -239,7 +217,7 @@ static NOINLINE void tkit_split(const TkitItem *it, s32 sorted) {
     batch_reserve(&p->state, 1, 3);
     generation = sBatchGeneration;
     for (i = 0; i < numCross; i++) {
-        const Triangle *t = &tris[cross[i]];
+        const Triangle *t = &split.tris[cross[i]];
         const u8 idx[3] = { t->vi0, t->vi1, t->vi2 };
         const TexCoords uv[3] = { t->uv0, t->uv1, t->uv2 };
         u16 *out = batch_triangle(&p->state);
@@ -250,21 +228,10 @@ static NOINLINE void tkit_split(const TkitItem *it, s32 sorted) {
         for (k = 0; k < 3; k++) {
             const s32 v = idx[k];
             if (placed[v] == 0xFFFF || placedUv[v].u != uv[k].u || placedUv[v].v != uv[k].v) {
-                GfxModelVertex mv;
                 GfxVertex *gv;
-                mv.x = src[v].x;
-                mv.y = src[v].y;
-                mv.z = src[v].z;
-                mv.one = 1;
-                mv.u = uv[k].u;
-                mv.v = uv[k].v;
-                mv.r = src[v].r;
-                mv.g = src[v].g;
-                mv.b = src[v].b;
-                mv.a = src[v].a;
                 placed[v] = batch_vertex(&gv);
                 placedUv[v] = uv[k];
-                gfx_model_to_vertex(gv, &mv, &p->params);
+                track_split_corner(gv, &split.src[v], uv[k], &p->params);
             }
             out[k] = placed[v];
         }
@@ -493,12 +460,16 @@ static NOINLINE s32 native_track_kit(const Gfx *dl, s32 remaining) {
         }
     }
     bands = gpu && p->bandX < 1.0e5f;
+    p->core1 = bands && !rec->through && core1_on(2);
     if (gpu) {
         // In 3D the eyes see past the screen's edges: only what is past the band is left out
         const s32 flat = sCpuCull && sCullMargin == 0.0f;
         Viewport vp;
         viewport_init(&vp);
-        p->keepSign = (vp.scaleX * vp.scaleY < 0.0f) != (p->frontCull == 2) ? -1.0f : 1.0f;
+        p->view.bandX = p->bandX;
+        p->view.bandY = p->bandY;
+        p->view.cull = flat;
+        p->view.keepSign = (vp.scaleX * vp.scaleY < 0.0f) != (p->frontCull == 2) ? -1.0f : 1.0f;
         model_params_matrix(m, &p->params);
         tkit_planes(flat ? 1.0f : p->bandX, flat ? 1.0f : p->bandY, p->a, p->d, p->absA, p->eps, kit->maxAbs);
         if (bands) {
