@@ -42,6 +42,7 @@ DEBUG_ONLY = {
     "DKR_SKIP_GAME_KINDS": "switch bench cost rows, default 0; the stub returns 0",
     "DKR_SHADOW_COUNT": "profiler count, default 0; the stub returns 0",
     "DKR_LATE_PARTS": "profiler timing, default 0; the stub returns 0",
+    "DKR_PMU_SECTIONS": "profiler count (cache misses by section, P93), default 0; port_profile.c only",
     "DKR_PROF_SHARED_CORE": "profiler display only",
     "DKR_PROF_CORE_PAGE": "profiler display only",
     "DKR_PROF_CORES": "profiler: per-core timing",

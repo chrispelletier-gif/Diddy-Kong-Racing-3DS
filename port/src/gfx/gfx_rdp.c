@@ -12194,6 +12194,24 @@ static inline __attribute__((always_inline)) NativeMesh *res_find(u32 id, const 
     return res_find_miss(h, tris, count);
 }
 
+/*
+ * A record that is not drawn: its material was never captured, or one of its textures has gone (textureGone, P61 W2).
+ * Out of native_record_body since P93's track kit: rare, and the record's hot stretch had no room left (hot_size.py).
+ */
+static COLD NOINLINE s32 native_record_drop(const Gfx *dl, u32 id, NMat *mat, s32 flat, s32 textureGone) {
+    if (textureGone) {
+        mat->valid = FALSE;
+        NMAT_KART_MOVED(id);
+    }
+    gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
+    sNDrawStats[2]++;
+    NR_CENSUS(dl - 1, CENSUS_RECORD_DROP, textureGone ? CENSUS_OP_DROP_TEXTURE : CENSUS_OP_DROP_MATERIAL);
+    if (UNLIKELY(sTracing)) {
+        plat_log("NDRAW %03lX dropped: %s", (unsigned long) id, textureGone ? "texture gone" : "not captured");
+    }
+    return 2;
+}
+
 static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *dl, s32 remaining, u32 id, const s32 flat) {
     struct {
         const Vertex *src;
@@ -12254,24 +12272,10 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
         start = numVerts; // (Bad data: the first load would have run past the vertex slots, sNativeVerts.)
     }
     if (!mat->valid) {
-        gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
-        sNDrawStats[2]++;
-        NR_CENSUS(dl - 1, CENSUS_RECORD_DROP, CENSUS_OP_DROP_MATERIAL);
-        if (UNLIKELY(sTracing)) {
-            plat_log("NDRAW %03lX dropped: not captured", (unsigned long) id);
-        }
-        return 2;
+        return native_record_drop(dl, id, mat, flat, FALSE);
     }
     if (!nmat_textures_ok(mat)) { // P61 W2
-        mat->valid = FALSE;
-        NMAT_KART_MOVED(id);
-        gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
-        sNDrawStats[2]++;
-        NR_CENSUS(dl - 1, CENSUS_RECORD_DROP, CENSUS_OP_DROP_TEXTURE);
-        if (UNLIKELY(sTracing)) {
-            plat_log("NDRAW %03lX dropped: texture gone", (unsigned long) id);
-        }
-        return 2;
+        return native_record_drop(dl, id, mat, flat, TRUE);
     }
     if (dl[1].words.w0 & 0x40000) {
         if (!sNativeRecords) {
