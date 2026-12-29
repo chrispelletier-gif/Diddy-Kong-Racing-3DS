@@ -225,6 +225,7 @@ static unsigned interp_rows_changed(unsigned changed);
 static void interp_note_uniforms(unsigned changed);
 static void interp_note_mtx2(u32 *p);
 static int interp_mtx2_same(void);
+static int sInterpWanted, sInterpCheck; // DKR_INTERP60, DKR_INTERP60_CHECK (gpu_interp.inc)
 static volatile int sInterpChain; // gpu_interp.inc: 0 idle, 1 and 2 its runs on the GPU, 3 its second picture waits
 static shaderProgram_s sProgramI; // interp.v.pica (gpu_interp.inc)
 static int sEyeUniformI;
@@ -2255,7 +2256,7 @@ static u64 sLastSwapTick;
  */
 #define TRIPLE_BYTES (GSP_SCREEN_WIDTH * GSP_SCREEN_HEIGHT_TOP_2X * 3) // 800 pixels across or two eyes, 24-bit
 #define TRIPLE_TEXTURE_RESERVE (8 * 1024 * 1024) // Linear memory that must stay free for textures (Old 3DS)
-static int sTripleWanted;
+static int sTripleWanted, sTripleInterp; // sTripleInterp: only for the 60 Hz picture, in libctru's two (sTriple60)
 static volatile int sTripleFrame, sTripleGet;
 static volatile unsigned int sTripleQueued, sTripleSwaps;
 static u8 *sTriple[3];
@@ -2298,6 +2299,9 @@ static void home_check_shown(const void *a, const void *b, u32 mode);
  * waits until that one is on screen, when both first halves are free whichever libctru had shown. Out: before a frame
  * of libctru's, which may write all of its back buffer, the picture on screen is moved out of that buffer if it is in
  * it (triple_borrow_leave).
+ * The 60 Hz picture (DKR_INTERP60) uses the same three on an Old 3DS (DKR_INTERP60_BORROW, default 1; 0: buffers of its
+ * own, 1.7 MB): it is only drawn for 400 pixel 2D frames. Its first two frames after libctru's go the way in as one
+ * picture each (interp_pick_buffers).
  * DKR_O3DS_60_TRIPLE_CHECK=1 (not in release builds): each buffer presented must be neither on screen, nor one that
  * may be, nor the one presented last ("third buffer"), and a race where no frame used three reports wrong, so an
  * empty check can't pass. 2 breaks it on purpose (K6): triple_free may pick the buffer on screen.
@@ -2349,7 +2353,7 @@ static void triple_present_buf(int buf, bool hasStereo) {
     if (__builtin_expect(sTripleCheck, 0) && sStereo) {
         plat_check_report("triple stereo", buf == sTripleShown || buf == sTripleMaybe || buf == sTriplePresented);
     }
-    if (__builtin_expect(sTriple60Check, 0) && sTriple60Now && !sStereo) {
+    if (__builtin_expect(sTriple60Check | sInterpCheck, 0) && (sTriple60Now || sInterpWanted) && !sStereo) {
         plat_check_report("third buffer", triple_pick_wrong(buf, sTripleShown, sTripleMaybe, sTriplePresented));
     }
 #endif
@@ -2427,6 +2431,10 @@ static int triple_swapped(void) {
 
 static int triple_shown(void) {
     return !gspIsPresentPending(GSP_SCREEN_TOP);
+}
+
+static int triple_interp_shown(void) {
+    return sInterpChain == 0;
 }
 
 /* Picks a buffer that is neither on screen, nor may be, nor waiting to be; -1 if there is none. */
@@ -2522,9 +2530,8 @@ static int triple_alloc(void) {
         if (!(fb_vram_wanted() && triple_use_set(1))) {
             // Textures come first: an Old 3DS has about 5 MB of linear memory for them, and taking 1.7 MB of it here
             // left 35 textures without a GPU copy (bug report #252).
-            if (sTripleSets[0][0] == NULL && plat_old_3ds() && sTriple60Now && !sTripleWanted) {
-                // P93: the 60 fps mode's three, in libctru's two buffers (see sTriple60). Not for the 60 Hz picture,
-                // which runs at any size the mode allows and keeps buffers of its own.
+            if (sTripleSets[0][0] == NULL && plat_old_3ds() && (sTripleInterp || (sTriple60Now && !sTripleWanted))) {
+                // P93: the 60 fps mode's three, or the 60 Hz picture's, in libctru's two buffers (see sTriple60)
                 if (!triple_borrow()) {
                     return 0;
                 }
@@ -2554,6 +2561,9 @@ static int triple_choose(void) {
         sTripleFail = 1;
     }
     sTripleFrame = 0;
+    if (sInterpChain != 0) {
+        (void) triple_poll(triple_interp_shown); // The 60 Hz picture's last real one is still to be presented
+    }
     if (sTripleStereo && sStereo != sTripleWasStereo) {
         sTripleWasStereo = sStereo; // Into or out of 3D: this frame on libctru's buffers (see sTripleStereo)
         return 0;
@@ -5946,7 +5956,9 @@ static void read_switches(void) {
     sIboAlign = plat_switch("DKR_IBO_ALIGN", 0) != 0;
     sFastClip = plat_switch("DKR_FAST_CLIP", 1) != 0;
     interp_read_switches(); // DKR_INTERP60 (gpu_interp.inc): needs the third top screen buffer and GPU vertex maths
-    sTripleWanted = plat_switch("DKR_TRIPLE_BUFFER", !plat_old_3ds()) != 0 || sInterpWanted;
+    sTripleWanted = plat_switch("DKR_TRIPLE_BUFFER", !plat_old_3ds()) != 0;
+    sTripleInterp = sInterpWanted && !sTripleWanted && plat_switch("DKR_INTERP60_BORROW", 1) != 0;
+    sTripleWanted |= sInterpWanted;
     // P93: an Old 3DS's third buffer while frames are at the 60 cap (the mode live, or a bench row's pin).
     sTriple60 = plat_old_3ds() && plat_switch("DKR_O3DS_60_TRIPLE", 0) != 0;
 #ifndef PORT_RELEASE

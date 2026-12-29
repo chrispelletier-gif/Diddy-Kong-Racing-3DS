@@ -19,6 +19,20 @@ static inline int triple_pick(int shown, int maybe, int presented, int broken) {
     return -1;
 }
 
+/* The 60 Hz picture (DKR_INTERP60): the buffers of a frame's two pictures. Both are written before the second is
+ * presented, so neither may be the one on screen, one that may be, or the one presented last. 0: wait. */
+static inline int triple_pick_pair(int shown, int maybe, int presented, int broken, int *a, int *b) {
+    int i, n = 0, got[2] = { 0, 0 };
+    for (i = 0; i < 3 && n < 2; i++) {
+        if (broken || (i != shown && i != maybe && i != presented)) {
+            got[n++] = i;
+        }
+    }
+    *a = got[0];
+    *b = got[1];
+    return n == 2;
+}
+
 /* A presented buffer the screen had, may have had, or was about to take: a tear. */
 static inline int triple_pick_wrong(int buf, int shown, int maybe, int presented) {
     return buf == shown || buf == maybe || buf == presented;
@@ -48,6 +62,12 @@ static inline int triple_pick_fits(int half, int wide, int stereo) {
  * still be on screen uses a second half, and the first frame of ours goes into buffer 2. */
 static inline int triple_pick_enter_ok(int libFitsInARow) {
     return libFitsInARow >= 2;
+}
+
+/* Whether a frame may be two pictures of ours (DKR_INTERP60): with borrowed buffers, once a frame of ours is known to
+ * be on screen, as until then the buffer libctru showed last may be. */
+static inline int triple_pick_pair_ok(int borrowed, int ours, int entering) {
+    return !borrowed || (ours && !entering);
 }
 
 /* Before a frame of libctru's into its back buffer (0 its first, 1 its second): whether the picture on screen (shown,

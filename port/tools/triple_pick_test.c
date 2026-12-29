@@ -3,6 +3,8 @@
  * presentation patterns, a frame must never be drawn into a buffer that is on screen, may be on screen, or was
  * presented last; and with an Old 3DS's three inside libctru's two buffers, no frame of either kind may be written
  * over the picture on screen as frames go between libctru's way (3D) and ours.
+ * The 60 Hz picture's frames (DKR_INTERP60, two pictures each, gpu_interp.inc) are mixed in: neither picture may be
+ * written over the one on screen or waiting to be.
  *   gcc -Wall -Werror -std=gnu99 -Iport/src -o /tmp/triple_pick_test port/tools/triple_pick_test.c
  *   /tmp/triple_pick_test            "N compared, 0 wrong", exit 0
  *   /tmp/triple_pick_test --break    (rule K6) the pick broken on purpose, and the picture on screen left in libctru's back
@@ -51,7 +53,7 @@ int main(int argc, char **argv) {
     {
         static const int region[3] = { 1, 2, 4 };
         int screen = 0, pend = 0;                  // The truth: regions on screen, and of the present not yet taken
-        int libBack = 0, ours = 0, entering = 0, libFits = 0, stereo = 0, written;
+        int libBack = 0, ours = 0, entering = 0, libFits = 0, stereo = 0, interp = 0, pairs = 0, written;
         compared += 3;
         wrong += !triple_pick_fits(1, 0, 0);
         wrong += triple_pick_fits(1, 1, 0) || triple_pick_fits(1, 0, 1);
@@ -68,7 +70,33 @@ int main(int argc, char **argv) {
             if ((seed >> 20) % 3 != 0) {
                 LAND(); // A VBlank passed since the last frame's present
             }
+            if ((seed >> 12) % 70 == 0) {
+                interp = !interp; // (a camera cut, or the mode turned on or off)
+            }
             fits = triple_pick_fits(1, 0, stereo);
+            if (fits && interp && triple_pick_pair_ok(1, ours, entering)) { // interp_hand_over
+                int a, b;
+                if (presented >= 0 && !pend) {
+                    shown = presented;
+                    maybe = -1;
+                }
+                if (!triple_pick_pair(shown, maybe, presented, broken, &a, &b)) { // interp_pick_buffers waits
+                    LAND();
+                    shown = presented;
+                    maybe = -1;
+                    wrong += !triple_pick_pair(shown, maybe, presented, broken, &a, &b);
+                }
+                compared += 2;
+                pairs++;
+                wrong += a == b || (region[a] & (screen | pend)) != 0;
+                triple_pick_present(a, pend != 0, &shown, &maybe, &presented);
+                PRESENT(region[a]); // The in-between picture, and the real one drawn before or after it is shown
+                wrong += (region[b] & (screen | pend)) != 0;
+                LAND(); // interp_vblank: the real one is presented once the in-between one is on screen
+                triple_pick_present(b, 0, &shown, &maybe, &presented);
+                PRESENT(region[b]);
+                continue;
+            }
             if (fits && entering) {
                 LAND(); // triple_poll(triple_shown)
                 shown = presented = 2;
@@ -126,6 +154,7 @@ int main(int argc, char **argv) {
             PRESENT(written);
             libBack ^= 1;
         }
+        wrong += pairs < 1000; // (never empty)
     }
     printf("third buffer rules: %u compared, %u wrong (%u frames waited for the screen)%s\n", compared, wrong, waited,
            broken ? " (broken on purpose)" : "");

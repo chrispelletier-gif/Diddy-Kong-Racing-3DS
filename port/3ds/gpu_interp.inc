@@ -42,7 +42,6 @@ static int sProgramIUsable;
 static int sUnifLocT[UNIF_COUNT], sUnifLocI[UNIF_COUNT]; // Each program's uniform registers (sUnifLoc is the bound one's)
 static int sEyeUniformI = -1;
 static int sIpkLoc = -1;
-static int sInterpCheck;    // DKR_INTERP60_CHECK
 static u32 *sInterpLists[2]; // Per frame slot: INTERP_LIST_WORDS of linear memory
 static int sInterpNoLists;
 static int sInterpValid;    // The walk's word for this frame: its deltas are good (gfxb_interp_call, GFX_INTERP_END)
@@ -490,35 +489,26 @@ static void interp_vblank(void *unused) {
 
 /* Two free top screen buffers for the pictures, waiting up to a retrace for the last real picture to be shown. */
 static int interp_pick_buffers(int *a, int *b) {
-    int i, k, n = 0, got[2] = { -1, -1 };
+    int k;
     for (k = 0; k < 40 && sInterpChain != 0; k++) {
         svcSleepThread(500 * 1000); // The last real picture still waits for its retrace
     }
-    if (sInterpChain != 0 || !triple_alloc()) {
-        return 0;
+    if (sInterpChain != 0 || (sTripleFrame && !triple_poll(triple_swapped)) || !triple_alloc() ||
+        !triple_pick_pair_ok(sTripleBorrowed, sTripleOurs, sTripleEntering)) {
+        return 0; // (triple_choose takes the frame, and its way into the borrowed buffers)
     }
     for (k = 0; k < 40; k++) {
         if (sTriplePresented >= 0 && !gspIsPresentPending(GSP_SCREEN_TOP)) {
             sTripleShown = sTriplePresented;
             sTripleMaybe = -1;
         }
-        n = 0;
-        for (i = 0; i < 3 && n < 2; i++) {
-            if (i != sTripleShown && i != sTripleMaybe && i != sTriplePresented) {
-                got[n++] = i;
-            }
-        }
-        if (n == 2) {
-            break;
+        // DKR_INTERP60_CHECK=6: broken on purpose (rule K6), the buffer on screen may be picked
+        if (triple_pick_pair(sTripleShown, sTripleMaybe, sTriplePresented, sInterpCheck == 6, a, b)) {
+            return 1;
         }
         svcSleepThread(500 * 1000);
     }
-    if (n < 2) {
-        return 0;
-    }
-    *a = got[0];
-    *b = got[1];
-    return 1;
+    return 0;
 }
 
 /*
