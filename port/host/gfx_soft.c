@@ -1829,6 +1829,11 @@ int gfxb_interp_frame(void) {
     return sIpMode;
 }
 
+/* (Every draw here is triangles by the time it is moved, two-matrix karts too: DKR_INTERP60_ROWS=0 is the walk's) */
+int gfxb_interp_rows(void) {
+    return plat_switch("DKR_INTERP60_ROWS", 1) != 0;
+}
+
 static void *ip_grow(void *p, int *cap, int need, size_t size) {
     if (need > *cap) {
         *cap = need * 2 + 64;

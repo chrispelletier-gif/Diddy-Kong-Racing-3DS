@@ -10980,7 +10980,7 @@ static NOINLINE s32 native_gpu_draw2(NMat *mat, s32 textured, const Vertex *vtx,
     if (numCorners > NATIVE_MAX_CORNERS || count > MAX_BATCH_TRIANGLES || start <= 0 || start >= total) {
         return FALSE;
     }
-    if (sLightOn || sIkeyOn || !gfxb_model_mtx2_ok()) {
+    if (sLightOn || sIkeyOne || !gfxb_model_mtx2_ok()) {
         sKartMtx2Stats[3]++;
         return FALSE;
     }
@@ -14892,8 +14892,8 @@ static COLD NOINLINE void wheel_usual(const Gfx *dl) {
     sMtxGen++;
     __builtin_memcpy(g.matrices[2], seg_addr(dl[0].words.w0), sizeof(g.matrices[2]));
     g.curMatrix = 2;
-    if (UNLIKELY(sIkeyOn)) {
-        ikey_load(2);
+    if (UNLIKELY(sIkeyOne)) {
+        ikey_load(2); // (Otherwise its kart's delta, as the wheels drawn in one go take)
     }
     if (sAnyPending) {
         forget_slots(0, 1);
@@ -14996,8 +14996,8 @@ static NOINLINE s32 native_wheels(const Gfx *dl, s32 remaining) {
     // What the usual way tests for each tile, the same for all of these
     s32 fast = sWheelKit && sNativeRecords && sWalkLean && !lane_paged_kind() && sOpaqueSortSwitch && !sRemote &&
                sDrawKind != PORT_DRAW_SKY && !g.billboard && !(sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1)) &&
-               !UNLIKELY(sAuditFrame | sGxBigOn | sGxMirrorOn | sGxWater | sLightOn | sIkeyOn) && !UNLIKELY(sTracing) &&
-               !REF_ACTIVE();
+               !UNLIKELY(sAuditFrame | sGxBigOn | sGxMirrorOn | sGxWater | sLightOn | sIkeyOne) &&
+               !UNLIKELY(sTracing) && !REF_ACTIVE();
     u8 shadeAlpha = g.combinerShadeAlpha;
     float keepSign = 1.0f;
     if (fast) {

@@ -219,6 +219,12 @@ static int sEyeUniform = -1; // The shader's eye uniform register, if found
 static int sStereoOnce;      // DKR_STEREO_ONCE (P33): stereo frames made once and drawn twice, see stereo_once_lists
 static int sOnceFrame;       // This frame is
 static int sInterpFrame;     // DKR_INTERP60: this frame is made for two runs, two pictures (gpu_interp.inc)
+static int sInterpRows;      // ... by its matrix rows (DKR_INTERP60_ROWS): no shader of its own, all programs draw
+static int interp_no_programs(void);
+static unsigned interp_rows_changed(unsigned changed);
+static void interp_note_uniforms(unsigned changed);
+static void interp_note_mtx2(u32 *p);
+static int interp_mtx2_same(void);
 static volatile int sInterpChain; // gpu_interp.inc: 0 idle, 1 and 2 its runs on the GPU, 3 its second picture waits
 static shaderProgram_s sProgramI; // interp.v.pica (gpu_interp.inc)
 static int sEyeUniformI;
@@ -4861,7 +4867,13 @@ static void PLAT_COLD unif_write_twice_now(void) {
     int u;
     sUnifChanged = 0;
     if (sRawDraw) {
+        if (__builtin_expect(sInterpRows, 0)) {
+            changed = interp_rows_changed(changed);
+        }
         raw_emit_uniforms(changed); // Written now, twice unless DKR_UNIF_TWICE=0
+        if (__builtin_expect(sInterpRows, 0)) {
+            interp_note_uniforms(changed); // DKR_INTERP60_ROWS: where the matrix rows are, for the in-between picture
+        }
         return;
     }
     if (!sUnifTwice) {
@@ -5064,7 +5076,8 @@ static shaderProgram_s *sProgBase; // The frame's program (set here; defined wit
 static void interp_use_locations(int interp);
 static void transform_frame_start(void) {
     int on = sTransformWanted && sProgramTUsable && !sTransformHung;
-    int interp = on && sInterpFrame; // DKR_INTERP60: interp.v.pica, transform.v.pica with the delta (gpu_interp.inc)
+    // DKR_INTERP60: interp.v.pica, transform.v.pica with the delta (gpu_interp.inc); not with DKR_INTERP60_ROWS
+    int interp = on && sInterpFrame && !sInterpRows;
     if (on != sTransformOn || interp != sInterpBound) {
         sInterpBound = interp;
         C3D_BindProgram(!on ? &sProgram : interp ? &sProgramI : &sProgramT);
@@ -5350,7 +5363,7 @@ void gfxb_wave_tile_call(void *payload) {
 }
 
 int gfxb_wave_shader_ok(void) {
-    return sProgramWUsable && !sWaveTest.hung && !sInterpWanted; // (No interpolation delta in waves.v.pica)
+    return sProgramWUsable && !sWaveTest.hung && !interp_no_programs(); // (No interpolation delta in waves.v.pica)
 }
 
 /* Uniform vectors as words: the start register, then their values (the order citro3d's C3D_FVec keeps). */
@@ -5541,8 +5554,8 @@ void gfxb_model_mtx2_call(void *payload) {
 int gfxb_model_mtx2_ok(void) {
     sMtx2Asked = 1; // (DKR_MTX2_RACE_ARM: the next frame start arms the marker)
     // (No interpolation delta in transform2.v.pica)
-    return shader_marker_may_draw(sProgram2Usable && !sInterpWanted, sMtx2Test.hung, sMtx2RaceArm, sMtx2Test.armed,
-                                  sMtx2Test.testFrame);
+    return shader_marker_may_draw(sProgram2Usable && !interp_no_programs(), sMtx2Test.hung, sMtx2RaceArm,
+                                  sMtx2Test.armed, sMtx2Test.testFrame);
 }
 
 /* The two-matrix program's marker when a hang marker left it off this start (bench reports), else NULL. */
@@ -5639,7 +5652,7 @@ static void PLAT_COLD mtx2_uniforms_write(void) {
     int t, hit;
     hit = sMtx2MemoOn && sMtx2MemoValid && sMtx2MemoScale == sScale3D && sMtx2MemoCam[0] == sLastCam[0] &&
           sMtx2MemoCam[1] == sLastCam[1] && sMtx2MemoCam[2] == sLastCam[2] &&
-          memcmp(sMtx2MemoIn, sMtx2, sizeof(sMtx2)) == 0;
+          memcmp(sMtx2MemoIn, sMtx2, sizeof(sMtx2)) == 0 && (!sInterpRows || interp_mtx2_same());
     if (hit && !sMtx2MemoCheck) {
         sMtx2MemoHits++;
         return;
@@ -5659,6 +5672,9 @@ static void PLAT_COLD mtx2_uniforms_write(void) {
     for (t = 0; t < 2; t++) {
         if (__builtin_expect(sKcCap, 0)) {
             kc_note_words(KC_SRC_MTX2, gpuCmdBuf + gpuCmdBufOffset); // P84 s7 #2: patched when the kart's words are copied
+        }
+        if (__builtin_expect(sInterpRows, 0)) {
+            interp_note_mtx2(gpuCmdBuf + gpuCmdBufOffset); // DKR_INTERP60_ROWS: the in-between picture's rows
         }
         wave_unif_words(sMtx2Loc, v, 4);
     }
@@ -5769,13 +5785,13 @@ static void model_programs_frame_start(void) {
     }
     sSlimOn = sSlimWanted && sProgramKUsable && !sSlimTest.hung && sTransformOn && !sInterpBound;
     shader_test_arm(&sSlimTest, sSlimOn);
-    shader_test_arm(&sWaveTest, sWaveSwitchOn && sProgramWUsable && sTransformOn && !sInterpWanted);
+    shader_test_arm(&sWaveTest, sWaveSwitchOn && sProgramWUsable && sTransformOn && !interp_no_programs());
     {
         // DKR_MTX2_RACE_ARM: armed only once the walk asked for it (and kept armed until drawn), not from start-up
         int asked = sMtx2Asked || sMtx2Test.armed;
         sMtx2Asked = 0;
         shader_test_arm(&sMtx2Test, shader_marker_arm_wanted(sMtx2SwitchOn && sProgram2Usable && sTransformOn &&
-                                                                 !sInterpWanted,
+                                                                 !interp_no_programs(),
                                                              sMtx2RaceArm, asked));
     }
     if (sProgFrameSwitches > sProgMaxFrame) {
@@ -6229,7 +6245,8 @@ void gfxb_start_frame(void) {
     // DKR_RAW_ONCE (G5g): a stereo frame made once runs its words a second time for the right eye, which finds the
     // GPU as the first run left it. So nothing in it may rely on what an earlier frame left, the clear below included
     // (it would draw with the uniforms and block the last frame ended on): the raw path forgets them first.
-    rawEarly = sOnceFrame && sStereo && sRawOnce;
+    // DKR_INTERP60's two pictures are two runs of the words as well.
+    rawEarly = sOnceFrame && (sStereo ? sRawOnce != 0 : 1);
     if (rawEarly) {
         raw_frame_start();
     }

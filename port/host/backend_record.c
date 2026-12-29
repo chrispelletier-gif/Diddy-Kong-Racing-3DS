@@ -464,6 +464,15 @@ void __wrap_gfxb_gx_big_call(void *payload) {
     __real_gfxb_gx_big_call(payload);
 }
 
+void __real_gfxb_interp_call(void *payload);
+void __wrap_gfxb_interp_call(void *payload) {
+    if (draws_kept()) {
+        put_op(REC_INTERP);
+        put(payload, sizeof(GfxInterpCall));
+    }
+    __real_gfxb_interp_call(payload);
+}
+
 void __real_gfxb_draw_water2_call(void *payload);
 void __wrap_gfxb_draw_water2_call(void *payload) {
     if (draws_kept()) {

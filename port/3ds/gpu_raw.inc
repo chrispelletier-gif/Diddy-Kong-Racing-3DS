@@ -334,6 +334,11 @@ static void PLAT_COLD raw_log_stats(void) {
     }
 }
 
+/* Whether 2D frames are drawn raw (DKR_INTERP60_ROWS asks before the frame starts, gpu_interp.inc). */
+static int PLAT_COLD raw_ready_2d(void) {
+    return sRawWanted && sRawBlocks != NULL;
+}
+
 /* At the end of gfxb_start_frame: whether this frame's draws are raw, and whether the blocks still hold. */
 static void raw_frame_start(void) {
     float nearPlane;

@@ -40,6 +40,8 @@ typedef struct IkeyEntry {
 } IkeyEntry;
 
 static s32 sIkeyOn;           // This frame: 0, or 1 / 2 (gfxb_interp_frame)
+static s32 sIkeyOne;          // The delta shader draws this frame (DKR_INTERP60_ROWS=0): no two-matrix karts, kart
+                              // page or wheels in one go, and no opaque sort
 static s32 sIkeyCheck;        // DKR_INTERP60_CHECK
 static IkeyEntry *sIkeyTab[2]; // [sIkeyCur] this frame's, the other the last frame's
 static s32 sIkeyCur;
@@ -263,6 +265,7 @@ static void ikey_apply(const float d[4][4]) {
     if (sTrackPending) {
         track_flush(); // The native track's waiting pieces were made with the D before
     }
+    OPAQUE_FLUSH(); // ... and so were the opaque sort's (DKR_INTERP60_ROWS; without it nothing is held)
     __builtin_memcpy(sIkeyForce, d, sizeof(sIkeyForce));
     ikey_send(ident ? GFX_INTERP_IDENTITY : GFX_INTERP_DELTA, d);
     sIkeyStats[3]++;
@@ -348,12 +351,14 @@ static COLD NOINLINE void ikey_tag(u32 w1) {
 }
 
 
-/* read_switches_now: the walk's own settings DKR_INTERP60 turns off. Draws keep their order (the opaque sort would draw
- * them after the deltas they belong with were replaced), and sprites stay triangles (the sprite program has no
- * delta). */
+/* read_switches_now: the walk's own settings DKR_INTERP60 turns off. Sprites stay triangles (the sprite programs have
+ * no delta). Without DKR_INTERP60_ROWS draws keep their order too, as that mode was first made; with it the opaque
+ * sort's buckets are drawn before the delta changes (ikey_apply). */
 static COLD NOINLINE void ikey_switches(void) {
     if (plat_switch("DKR_INTERP60", 0) != 0) {
-        sOpaqueSortSwitch = 0;
+        if (plat_switch("DKR_INTERP60_ROWS", 1) == 0) {
+            sOpaqueSortSwitch = 0;
+        }
         sSpriteGs = 0;
         // Review D (finding 6): the sprite table's program has no delta, so its sprites stood still in the in-between
         // picture, and its set-up marked the delta uniforms without writing them (a stale index on the next frame).
@@ -380,6 +385,7 @@ static COLD NOINLINE void ikey_frame_start(void) {
         sIkeyGen += 2; // Nothing from before the switch matches
     }
     sIkeyOn = on;
+    sIkeyOne = on && !gfxb_interp_rows();
     if (!on) {
         return;
     }

@@ -16,9 +16,22 @@
  * its copy is done; the real one when its copy is done and the first has reached the screen, else at the next retrace
  * (interp_vblank). So the screen gets one new picture every retrace, and the frames still come every two.
  * The CPU builds each frame once: the cost is the GPU's second picture and a few hundred command words.
+ *
+ * DKR_INTERP60_ROWS (default 1; 0 is the way above; it needs raw words, DKR_RAW_REGS): no shader of its own. A draw's
+ * position is clip = M v and the in-between picture's D M v, so all it takes is D M in the matrix rows' place. The
+ * frame's words hold M. Where each matrix row is written (raw_emit_uniforms, the second matrix's mtx2_uniforms_write, a
+ * copied kart's words) its place is noted with the row of D M (interp_note). The hand-over swaps all of them into the
+ * words before the first run, and interp_queue_done swaps M back, with the GPU idle, before the second. So all programs
+ * draw in the frame, and what the mode used to turn off works in it: the kart kit's two-matrix karts, the kart page
+ * and copied kart chunks, the slim track, the waves. A draw's delta that differs from the one its matrix was written
+ * for (flat draws have none) makes the matrix be written again (interp_draw_now). A frame shown as one picture is run
+ * as it was made. DKR_INTERP60_CHECK=1 also reads the finished frame's words back (interp_rows_check): every draw's
+ * matrix rows must have been noted. 4 loses one note a frame on purpose (rule K6).
  */
 
 #include "gfx/gfx_interp_math.h"
+
+static int raw_ready_2d(void); // gpu_raw.inc
 
 // Per slot: the two short lists (target, formats, ipk: ~32 words each with FINALIZE). 64 left no spare word, and
 // GPUCMD_Add drops overflow silently (a lost FINALIZE runs the GPU off the list), so 128 as EYE_CMD_WORDS (review D).
@@ -40,6 +53,13 @@ static int sInterpVblankHooked;
 static unsigned int sInterpStats[6]; // Pictures in pairs, single (not valid), no buffers, Y waited a retrace, deltas, check misses
 static unsigned int sInterpCheckRuns;
 
+/* DKR_INTERP60_ROWS: a matrix row in the frame's words. */
+typedef struct InterpNote {
+    u32 at;       // The place of a matrix row's words: its command's address, + 0 the first row of it, + 1..3 the next
+                  // ones (a second matrix's four rows are one command)
+    float v[4];   // The row's words for the other picture: the in-between one's, or the real one's while swapped
+} InterpNote;
+
 /* The frame on the GPU (the GSP thread's side, interp_queue_done and interp_vblank). */
 typedef struct InterpRun {
     u32 *list[2];          // The two short lists: [0] the in-between picture's (ipk 1), [1] the real one's (ipk 0)
@@ -50,6 +70,8 @@ typedef struct InterpRun {
     u32 *colour;           // The render target's colour buffer, its size and copy flags
     u32 dim, flags;
     int buf[2];            // The top screen buffers (sTriple) of the two pictures
+    InterpNote *notes;     // DKR_INTERP60_ROWS: the matrix rows that differ between the two (none: numNotes 0)
+    int numNotes;
     void (*citroCb)(gxCmdQueue_s *); // citro3d's own queue callback (onQueueFinish), put back and called at the end
     void *citroUser;
 } InterpRun;
@@ -103,6 +125,173 @@ static PLAT_COLD void init_interp(void) {
              sEyeUniformI, sUnifLocI[UNIF_MTX], sUnifLocI[UNIF_DLT], sIpkLoc);
 }
 
+/******** DKR_INTERP60_ROWS ********/
+
+#define INTERP_NOTES 1536 // 30 KB a frame slot; the busiest replayed race frame has 520 (in_rows_max)
+static InterpNote *sIpNotes[2];
+static int sIpNotesFailed;
+static int sIpCount[2], sIpOver; // Notes this frame, and the frame has more than there is room for
+static unsigned int sIpMost;
+static int sIpWanted = 1;        // DKR_INTERP60_ROWS
+static unsigned int sIpGen;      // The delta in force for 3D draws has this number (0: the identity)
+static unsigned int sIpGenLast;  // The last one given out
+static unsigned int sIpGenDraw;  // The draw being made's: sIpGen, or 0 for a flat one
+static unsigned int sIpGenPut, sIpGenPut2; // What the matrix rows, and the second matrix's, were last noted with
+static unsigned int sIpCheckRuns, sIpCheckWrong;
+
+/* Whether frames can be made by their matrix rows. */
+static int PLAT_COLD interp_rows_can(void) {
+    return sIpWanted && sIpNotes[0] != NULL && sIpNotes[1] != NULL && raw_ready_2d();
+}
+
+/* The 60 Hz picture is on and its frames take a program of their own, so no other vertex program draws in them. */
+static int PLAT_COLD interp_no_programs(void) {
+    return sInterpWanted && !interp_rows_can();
+}
+
+/* A matrix's rows (C3D_FVec order in memory: w z y x) in the in-between picture: D M. */
+static void PLAT_COLD interp_mid_rows(const C3D_FVec m[4], float out[4][4]) {
+    int r, c;
+    if (sIpGenDraw == 0) {
+        memcpy(out, m, sizeof(float) * 16);
+        return;
+    }
+    for (r = 0; r < 4; r++) {
+        const float *d = sInterpDs[r];
+        for (c = 0; c < 4; c++) {
+            out[r][c] = d[0] * m[0].c[c] + d[1] * m[1].c[c] + d[2] * m[2].c[c] + d[3] * m[3].c[c];
+        }
+    }
+}
+
+/* Row k of the uniform command at p (index word, header, first word, header, the rest) has these words in the
+ * in-between picture. */
+static void PLAT_COLD interp_note(u32 *p, int k, const float v[4]) {
+    InterpNote *n;
+    if (sIpCount[sRec] >= INTERP_NOTES) {
+        sIpOver = 1;
+        return;
+    }
+    n = &sIpNotes[sRec][sIpCount[sRec]++];
+    n->at = (u32) (uintptr_t) p | (u32) k;
+    memcpy(n->v, v, sizeof(n->v));
+}
+
+/* The matrix in the words is noted with the draw's delta (second: the second one too). */
+static void PLAT_COLD interp_rows_put(int second) {
+    sIpGenPut = sIpGenDraw;
+    if (second) {
+        sIpGenPut2 = sIpGenDraw;
+    }
+}
+
+/* unif_write_twice_now: a row of D M needs all four of M, so they are written together. */
+static unsigned PLAT_COLD interp_rows_changed(unsigned changed) {
+    return (changed & 0xF) != 0 || sIpGenPut != sIpGenDraw ? changed | 0xF : changed;
+}
+
+/* The uniforms raw_emit_uniforms has just written (8 words each, UNIF_MTX's four first, the set once or twice). */
+static void PLAT_COLD interp_note_uniforms(unsigned changed) {
+    float mid[4][4];
+    C3D_FVec m[4];
+    int k, t, times = sUnifTwice ? 2 : 1, set = __builtin_popcount(changed) * 8;
+    u32 *p = gpuCmdBuf + gpuCmdBufOffset - times * set;
+    if ((changed & 0xF) == 0) {
+        return;
+    }
+    for (k = 0; k < 4; k++) {
+        m[k] = C3D_FVUnif[GPU_VERTEX_SHADER][sUnifLoc[UNIF_MTX + k]];
+    }
+    interp_mid_rows(m, mid);
+    for (t = 0; t < times; t++) {
+        for (k = 0; k < 4; k++) {
+            interp_note(p + t * set + k * 8, 0, mid[k]);
+        }
+    }
+    interp_rows_put(0);
+}
+
+/* The second matrix's rows, about to be written at p (mtx2_uniforms_write). */
+static int PLAT_COLD interp_mtx2_same(void) {
+    return sIpGenPut2 == sIpGenDraw;
+}
+
+static void PLAT_COLD interp_note_mtx2(u32 *p) {
+    float mid[4][4];
+    C3D_FVec m[4];
+    int k;
+    mtx2_rows(m);
+    interp_mid_rows(m, mid);
+    for (k = 0; k < 4; k++) {
+        interp_note(p, k, mid[k]);
+    }
+    sIpGenPut2 = sIpGenDraw;
+}
+
+/* Every noted row changes places with its other picture's (before the first run, and before the second: GSP thread). */
+static void interp_swap(InterpNote *n, int count) {
+    for (; count > 0; count--, n++) {
+        u32 *p = (u32 *) (uintptr_t) (n->at & ~3u), *v = (u32 *) n->v, t;
+        int k = (int) (n->at & 3);
+        if (k == 0) {
+            t = p[2], p[2] = v[0], v[0] = t;
+            p += 3; // (the command's header is between its first word and the rest)
+        } else {
+            p += 3 + k * 4;
+            t = p[0], p[0] = v[0], v[0] = t;
+        }
+        t = p[1], p[1] = v[1], v[1] = t;
+        t = p[2], p[2] = v[2], v[2] = t;
+        t = p[3], p[3] = v[3], v[3] = t;
+    }
+}
+
+#ifndef PORT_RELEASE
+/*
+ * DKR_INTERP60_CHECK: the finished frame's words read as the GPU does. Each write of the matrix's or second matrix's
+ * rows that a draw then uses must be a noted one: a matrix written some other way (citro3d's own uniform writes, a new
+ * draw path) would stand still in the in-between picture. The second matrix's rows are other programs' too (the waves'
+ * tables), so only a write of exactly those four counts as one. The notes are in the words' order, but for the parts
+ * of a split list (a frame made for two runs has none).
+ */
+static void PLAT_COLD interp_rows_check(const FrameSlot *slot, const InterpNote *notes, int count) {
+    int part, k, wrong = 0, bad = 0xF; // bad: matrix rows written without a note since they last were with one
+    const InterpNote *n = notes, *end = notes + count;
+    for (part = 0; part < slot->numParts; part++) {
+        const u32 *w = slot->partAddr[part];
+        u32 i = 0, size = slot->partWords[part];
+        while (i + 2 <= size) {
+            u32 header = w[i + 1], reg = header & 0x3FF, extra = (header >> 20) & 0xFF;
+            if (reg == GPUREG_VSH_FLOATUNIFORM_CONFIG && extra == 0 && i + 4 <= size) {
+                u32 first = w[i] & 0xFF, rows = (((w[i + 3] >> 20) & 0xFF) + 1) / 4;
+                int noted = n < end && (n->at & ~3u) == (u32) (uintptr_t) (w + i);
+                for (k = 0; k < 4; k++) {
+                    u32 loc = (u32) sUnifLocT[UNIF_MTX + k];
+                    if (loc >= first && loc < first + rows) {
+                        bad = noted ? bad & ~(1 << k) : bad | 1 << k;
+                    }
+                }
+                wrong += (int) first == sMtx2Loc && rows == 4 && !noted;
+                while (n < end && (n->at & ~3u) == (u32) (uintptr_t) (w + i)) {
+                    n++;
+                }
+            } else if (reg == GPUREG_DRAWELEMENTS || reg == GPUREG_DRAWARRAYS) {
+                wrong += bad != 0;
+            }
+            i += 2 + extra + (extra & 1);
+        }
+    }
+    wrong += n != end; // A note whose words aren't in the frame
+    sIpCheckRuns++;
+    sIpCheckWrong += wrong != 0;
+    plat_check_report("60 Hz picture rows", wrong != 0);
+    if (wrong && sIpCheckWrong <= 3) {
+        plat_log("60 Hz picture rows: frame %d WRONG, %d draws or matrices without a note, %d notes left of %d",
+                 sFrameCount, wrong, (int) (end - n), count);
+    }
+}
+#endif
+
 /* The GPU is free for the next frame: no picture of the last one still to be queued or drawn (wait_for_gpu). */
 static inline int interp_gpu_free(void) {
     return sInterpChain != 1 && sInterpChain != 2;
@@ -129,10 +318,12 @@ void gfxb_interp_call(void *payload) {
     }
     if (c->kind == GFX_INTERP_IDENTITY) {
         sInterpIdentity = 1;
+        sIpGen = 0;
         return;
     }
     gfx_interp_to_screen(c->d, sScale3D, sInterpDs, sInterpCheck == 2);
     sInterpIdentity = 0;
+    sIpGen = ++sIpGenLast;
     sInterpStats[4]++;
     if (sInterpCheck) {
         interp_check(c->d, sInterpDs, sScale3D);
@@ -143,6 +334,13 @@ void gfxb_interp_call(void *payload) {
 static void PLAT_COLD __attribute__((noinline)) interp_draw_now(int flat) {
     const float (*d)[4] = (flat || sInterpIdentity) ? sIdentityRows : (const float (*)[4]) sInterpDs;
     int c;
+    if (sInterpRows) {
+        sIpGenDraw = flat ? 0 : sIpGen;
+        if (sIpGenDraw != sIpGenPut) {
+            sUnifChanged |= 0xF; // The matrix's rows again (unif_write_twice): the same ones, noted with this delta
+        }
+        return;
+    }
     for (c = 0; c < 4; c++) {
         set_unif(UNIF_DLT + c, d[c][0], d[c][1], d[c][2], d[c][3]);
     }
@@ -152,6 +350,14 @@ static void PLAT_COLD __attribute__((noinline)) interp_draw_now(int flat) {
 static void interp_read_switches(void) {
     int wanted = plat_switch("DKR_INTERP60", 0);
     sInterpCheck = plat_switch("DKR_INTERP60_CHECK", 0);
+    sIpWanted = plat_switch("DKR_INTERP60_ROWS", 1) != 0;
+    if ((wanted == 1 || wanted == 2) && sIpWanted && sIpNotes[0] == NULL && !sIpNotesFailed) {
+        sIpNotes[0] = malloc(sizeof(InterpNote) * INTERP_NOTES * 2);
+        sIpNotes[1] = sIpNotes[0] != NULL ? sIpNotes[0] + INTERP_NOTES : NULL;
+        sIpNotesFailed = sIpNotes[0] == NULL;
+        plat_log("60 Hz picture: room for %d matrix rows a frame %s", INTERP_NOTES,
+                 sIpNotesFailed ? "NOT had, the delta shader draws it" : "taken");
+    }
     if (wanted != sInterpWanted) {
         plat_log("60 Hz picture: %s", wanted == 1 ? "on (interpolated)" : wanted == 2 ? "on (extrapolated)" : "off");
     }
@@ -179,6 +385,11 @@ static int interp_frame_wanted(void) {
         plat_log("60 Hz picture: %s", why == -2 ? "two pictures a frame" : sWhyText[why]);
     }
     sWhy = why;
+    sInterpRows = why == -2 && interp_rows_can();
+    sIpCount[sRec] = 0;
+    sIpOver = 0;
+    sIpGen = sIpGenDraw = 0;
+    sIpGenPut = sIpGenPut2 = ~0u; // Nothing noted yet: the first draw writes its matrix
     return why == -2;
 }
 
@@ -193,8 +404,10 @@ static u32 interp_list(u32 *at, float k, u32 **start) {
     v.y = 0.0f;
     v.z = 0.0f;
     v.w = 0.0f;
-    GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000u | (u32) sIpkLoc);
-    GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, (u32 *) v.c, 4);
+    if (!sInterpRows) {
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000u | (u32) sIpkLoc);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, (u32 *) v.c, 4);
+    }
     GPUCMD_Split(&words, &n);
     *start = words;
     (void) at;
@@ -242,9 +455,10 @@ static void interp_queue_done(gxCmdQueue_s *queue) {
         // The in-between picture is in its screen buffer: shown at the next retrace. The real picture's run now.
         interp_present(sRun.buf[0]);
         sInterpChain = 2;
+        interp_swap(sRun.notes, sRun.numNotes); // DKR_INTERP60_ROWS: the real picture's matrices back in the words
         GX_ProcessCommandList(sRun.list[1], sRun.listWords[1] * 4, 0); // Flushed with the first run
         for (i = 0; i < sRun.numParts; i++) {
-            GX_ProcessCommandList(sRun.part[i], sRun.partWords[i] * 4, 0);
+            GX_ProcessCommandList(sRun.part[i], sRun.partWords[i] * 4, sRun.numNotes != 0 ? GX_CMDLIST_FLUSH : 0);
         }
         GX_DisplayTransfer(sRun.colour, sRun.dim, (u32 *) sTriple[sRun.buf[1]], sRun.dim, sRun.flags);
         return;
@@ -318,6 +532,14 @@ static int interp_hand_over(FrameSlot *slot, int listsMade) {
     if (!listsMade) {
         return 0;
     }
+    if (sInterpRows && sIpOver) {
+        static int sSaid;
+        if (!sSaid) {
+            sSaid = 1;
+            plat_log("60 Hz picture: more than %d matrix rows in a frame, shown as one picture", INTERP_NOTES);
+        }
+        sInterpValid = 0;
+    }
     if (!sInterpValid || !interp_pick_buffers(&a, &b)) {
         sInterpStats[sInterpValid ? 2 : 1]++;
         GX_ProcessCommandList(sRun.list[1], sRun.listWords[1] * 4, GX_CMDLIST_FLUSH);
@@ -332,6 +554,21 @@ static int interp_hand_over(FrameSlot *slot, int listsMade) {
         sRun.part[i] = slot->partAddr[i];
         sRun.partWords[i] = slot->partWords[i];
     }
+    i = (int) (slot - sSlots);
+    sRun.notes = sIpNotes[i];
+    sRun.numNotes = sInterpRows ? sIpCount[i] : 0;
+    if (sRun.numNotes > (int) sIpMost) {
+        sIpMost = (unsigned int) sRun.numNotes;
+    }
+#ifndef PORT_RELEASE
+    if (sInterpRows && sInterpCheck == 4 && sRun.numNotes > 0) { // Broken on purpose (K6): the last note lost
+        sRun.numNotes--;
+    }
+    if (sInterpRows && sInterpCheck) {
+        interp_rows_check(slot, sRun.notes, sRun.numNotes);
+    }
+#endif
+    interp_swap(sRun.notes, sRun.numNotes); // The in-between picture's matrices into the frame's words
     sRun.colour = (u32 *) sTarget->frameBuf.colorBuf;
     sRun.dim = GX_BUFFER_DIM((u32) sTarget->frameBuf.width, (u32) sTarget->frameBuf.height);
     sRun.flags = sTarget->transferFlags;
@@ -355,8 +592,12 @@ static int interp_hand_over(FrameSlot *slot, int listsMade) {
     C3D_FrameEnd(GX_CMDLIST_FLUSH); // Runs the queue
     if ((sInterpStats[0] + sInterpStats[1] + sInterpStats[2]) % 600 == 0) {
         plat_log("60 Hz picture: %u frames as two pictures, %u as one (camera cut or not valid), %u without free "
-                 "buffers, %u real pictures waited a retrace, %u deltas%s",
-                 sInterpStats[0], sInterpStats[1], sInterpStats[2], sInterpStats[3], sInterpStats[4], "");
+                 "buffers, %u real pictures waited a retrace, %u deltas; %s (most rows in a frame %u)",
+                 sInterpStats[0], sInterpStats[1], sInterpStats[2], sInterpStats[3], sInterpStats[4],
+                 sInterpRows ? "by matrix rows" : "by the delta shader", sIpMost);
+        if (sInterpCheck && sInterpRows) {
+            plat_log("60 Hz picture rows check: %u frames read back, %u wrong", sIpCheckRuns, sIpCheckWrong);
+        }
         if (sInterpCheck) {
             plat_log("60 Hz picture check: %u deltas checked, %u wrong", sInterpCheckRuns, sInterpStats[5]);
         }
@@ -368,6 +609,31 @@ static int interp_hand_over(FrameSlot *slot, int listsMade) {
 void gfxb_interp_check_counts(unsigned int *checked, unsigned int *wrong) {
     *checked = sInterpCheckRuns;
     *wrong = sInterpStats[5];
+}
+
+/* Whether the frame's draws may take any program and the kart kit's calls (gfx_backend.h, DKR_INTERP60_ROWS). */
+int gfxb_interp_rows(void) {
+    return sInterpWanted && interp_rows_can();
+}
+
+/* For the backend replay: frames as two pictures, as one, and DKR_INTERP60_ROWS's most rows, frames checked, wrong. */
+void gfxb_interp_stats(unsigned int out[5]) {
+    out[0] = sInterpStats[0];
+    out[1] = sInterpStats[1] + sInterpStats[2];
+    out[2] = sIpMost;
+    out[3] = sIpCheckRuns;
+    out[4] = sIpCheckWrong;
+}
+
+/* ... and the uniform rows of the matrix, the second one, the delta and ipk, which of its runs is made now, and the
+ * entry point of the program that reads the second matrix. */
+void gfxb_interp_layout(int out[6]) {
+    out[0] = sUnifLocT[UNIF_MTX];
+    out[1] = sMtx2Loc;
+    out[2] = sUnifLocI[UNIF_DLT];
+    out[3] = sIpkLoc;
+    out[4] = sInterpChain;
+    out[5] = sProgram2Usable ? sProgram2.vertexShader->dvle->mainOffset : -1;
 }
 
 /* The walk, at its frame start: whether to work deltas out this frame (gfx_backend.h). Read on the walk's thread; a

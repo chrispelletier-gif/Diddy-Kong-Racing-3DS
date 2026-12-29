@@ -472,6 +472,9 @@ typedef struct GfxInterpCall {
     int pad;
 } GfxInterpCall;
 int gfxb_interp_frame(void);
+/* DKR_INTERP60_ROWS: the backend moves each draw by its matrix rows, so two-matrix karts, the kart page and any vertex
+ * program may be used in such a frame (0: it draws them all with the delta shader, which has one matrix). */
+int gfxb_interp_rows(void);
 void gfxb_interp_call(void *payload);
 void gfxb_interp_check_counts(unsigned int *checked, unsigned int *wrong);
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
