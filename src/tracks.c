@@ -4240,6 +4240,13 @@ void shadow_render(Object *obj, ShadowData *shadow) {
                 alpha = (obj->opacity * alpha) >> 8;
                 gDPSetPrimColor(gTrackDL++, 0, 0, 255, 255, 255, alpha);
             }
+#ifdef TARGET_PORT
+            if (port_interp_tags() && i < shadow->meshEnd) { // DKR_INTERP60: these polygons move with the object
+                port_imove_ground(&gTrackDL, shadow, obj->trans.x_position, obj->trans.z_position,
+                                  &gCurrShadowVerts[gCurrShadowHeapData[i].vtxCount],
+                                  gCurrShadowHeapData[shadow->meshEnd].vtxCount - gCurrShadowHeapData[i].vtxCount);
+            }
+#endif
             while (i < shadow->meshEnd) {
                 if (port_native_batch(&gTrackDL, gCurrShadowHeapData[i].texture, flags, 0,
                                       &gCurrShadowVerts[gCurrShadowHeapData[i].vtxCount],
@@ -4262,6 +4269,9 @@ void shadow_render(Object *obj, ShadowData *shadow) {
                 gSPPolygon(gTrackDL++, OS_K0_TO_PHYSICAL(tri), numTris, 1);
                 i++;
             }
+#ifdef TARGET_PORT
+            port_imove_end(gTrackDL);
+#endif
 
             if (flags != RENDER_Z_COMPARE) {
                 gDPSetPrimColor(gTrackDL++, 0, 0, 255, 255, 255, 255);
@@ -4299,6 +4309,13 @@ void watereffect_render(Object *obj, WaterEffect *effect) {
             gCurrShadowHeapData = gShadowHeapData[gWaterEffectIndex];
             gCurrShadowTris = gShadowHeapTris[gWaterEffectIndex];
             gCurrShadowVerts = gShadowHeapVerts[gWaterEffectIndex];
+#ifdef TARGET_PORT
+            if (port_interp_tags() && i < effect->meshEnd) { // DKR_INTERP60: these polygons move with the object
+                port_imove_ground(&gTrackDL, effect, obj->trans.x_position, obj->trans.z_position,
+                                  &gCurrShadowVerts[gCurrShadowHeapData[i].vtxCount],
+                                  gCurrShadowHeapData[effect->meshEnd].vtxCount - gCurrShadowHeapData[i].vtxCount);
+            }
+#endif
             while (i < effect->meshEnd) {
                 if (port_native_batch(&gTrackDL, gCurrShadowHeapData[i].texture, flags, 0,
                                       &gCurrShadowVerts[gCurrShadowHeapData[i].vtxCount],
@@ -4320,6 +4337,9 @@ void watereffect_render(Object *obj, WaterEffect *effect) {
                 gSPPolygon(gTrackDL++, OS_K0_TO_PHYSICAL(tri), numTris, 1);
                 i++;
             }
+#ifdef TARGET_PORT
+            port_imove_end(gTrackDL);
+#endif
         }
     }
 }

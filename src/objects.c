@@ -4140,10 +4140,21 @@ void render_object(Gfx **dList, Mtx **mtx, Vertex **verts, Object *obj) {
                              (obj->trans.flags & OBJ_FLAGS_PARTICLE) ? PROF_OBJ_PARTICLES : (obj->behaviorId & 0x7F));
     }
     port_ikey_object(gObjectCurrDisplayList, obj); // DKR_INTERP60: this object's matrices come next
+    if (port_interp_tags() && !(obj->trans.flags & OBJ_FLAGS_PARTICLE) &&
+        obj->header->modelType == OBJECT_MODEL_TYPE_SPRITE_BILLBOARD) {
+        // A sprite's place is a point in the world. Particles are left out: each would be a draw of its own.
+        port_imove_at(&gObjectCurrDisplayList, obj, obj->trans.x_position, obj->trans.y_position,
+                      obj->trans.z_position);
+    }
 #endif
     scale = obj->trans.scale;
     render_object_parts(obj);
     obj->trans.scale = scale;
+#ifdef TARGET_PORT
+    if (!(obj->trans.flags & OBJ_FLAGS_PARTICLE) && obj->header->modelType == OBJECT_MODEL_TYPE_SPRITE_BILLBOARD) {
+        port_imove_end(gObjectCurrDisplayList);
+    }
+#endif
     *dList = gObjectCurrDisplayList;
     *mtx = gObjectCurrMatrix;
     *verts = gObjectCurrVertexList;

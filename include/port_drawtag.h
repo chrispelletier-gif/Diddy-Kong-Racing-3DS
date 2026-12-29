@@ -427,6 +427,19 @@ int port_interp_tags(void);
             gDPNoOpTag((dl)++, PORT_IKEY_TAG);                                                                         \
         }                                                                                                              \
     } while (0)
+/* The 60 Hz picture again: draws of world coordinates that move with an object (its shadow, a sprite's anchor), which
+ * have no matrix of their own to follow. PORT_IMOVE_TAG | 1 | hash << 1, then two words: where it is, x (w0) and y (w1),
+ * z (w0), floats' bits. The renderer moves what is drawn with the world's matrix from there on as far as it has moved
+ * since the last frame, until PORT_IMOVE_TAG alone, or another object's or the world's PORT_IKEY_TAG. */
+#define PORT_IMOVE_TAG 0x504A0000 /* "PJ" */
+void port_imove_at(Gfx **dl, const void *thing, float x, float y, float z);
+void port_imove_ground(Gfx **dl, const void *thing, float x, float z, const void *verts, int count);
+#define port_imove_end(dl)                                                                                             \
+    do {                                                                                                               \
+        if (port_interp_tags()) {                                                                                      \
+            gDPNoOpTag((dl)++, PORT_IMOVE_TAG);                                                                        \
+        }                                                                                                              \
+    } while (0)
 /* A material's capture (after port_nmat_key said so): its settings in full and the PORT_NMAT_TAG, with its texture
  * by handle when DKR_NATIVE_TEXHANDLE is on. For game sites that capture by hand (tracks.c, objects.c). */
 void port_nmat_capture(Gfx **dl, int id, void *texture, int flags, int texOffset);

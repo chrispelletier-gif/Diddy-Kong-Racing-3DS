@@ -1991,3 +1991,34 @@ int port_interp_tags(void) {
     }
     return sOn;
 }
+
+/* PORT_IMOVE_TAG (port_drawtag.h): thing is at (x, y, z), and what is drawn next moves with it. Only while
+ * port_interp_tags() says so. */
+PLAT_COLD void port_imove_at(Gfx **dl, const void *thing, float x, float y, float z) {
+    float at[3] = { x, y, z };
+    u32 bits[3], hash = ((u32) (uintptr_t) thing >> 3) * 0x9E3779B1u;
+    __builtin_memcpy(bits, at, sizeof(bits));
+    gDPNoOpTag((*dl)++, PORT_IMOVE_TAG | ((hash >> 17) << 1) | 1);
+    (*dl)->words.w0 = bits[0];
+    (*dl)->words.w1 = bits[1];
+    (*dl)++;
+    (*dl)->words.w0 = bits[2];
+    (*dl)->words.w1 = 0;
+    (*dl)++;
+}
+
+/* The same for something lying on the ground under thing, a shadow: its height is its own polygons' (halfway between
+ * the lowest and the highest corner), as a kart in the air has its shadow follow the ground. */
+PLAT_COLD void port_imove_ground(Gfx **dl, const void *thing, float x, float z, const void *corners, int count) {
+    const Vertex *verts = corners;
+    int i, low, high;
+    if (count <= 0) {
+        return;
+    }
+    low = high = verts[0].y;
+    for (i = 1; i < count; i++) {
+        low = verts[i].y < low ? verts[i].y : low;
+        high = verts[i].y > high ? verts[i].y : high;
+    }
+    port_imove_at(dl, thing, x, (float) (low + high) * 0.5f, z);
+}

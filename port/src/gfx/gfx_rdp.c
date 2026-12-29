@@ -15182,6 +15182,9 @@ static NOINLINE s32 rare_tag(const Gfx *dl, u32 w1, s32 remaining) {
     if (w1 == PORT_PARTD_TAG) {
         return native_particle_direct(dl, remaining);
     }
+    if ((w1 & 0xFFFF0000) == PORT_IMOVE_TAG) {
+        return ikey_move(dl, w1, remaining); // DKR_INTERP60: draws that move with an object
+    }
     return 0;
 }
 
