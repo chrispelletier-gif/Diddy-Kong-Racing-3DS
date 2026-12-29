@@ -2080,6 +2080,7 @@ static s32 sWheelKit;          // P93: DKR_KART_WHEELS (native_wheels)
 static s32 sWheelKitCheck;     // DKR_KART_WHEELS_CHECK (test builds): 1 on, 2 broken on purpose (K6); 3: obj_asm.c's
 static s32 sSpriteLaneCheck;   // DKR_SPRITE_LANE_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sPartDirect;        // P93: DKR_PART_DIRECT (native_particle_direct)
+static s32 sLaneFlat;          // P93: DKR_LANE_FLAT (lane_tile draws the HUD's and menus' flat sprites too)
 static s32 sPartDirectCheck;   // DKR_PART_DIRECT_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static u32 sPartChkArmed;      // The check is waiting for the usual way's tile to reach the lane (part_chk_note)
 static s32 sTrackKeep;         // DKR_TRACK_KEEP (P93): a track batch goes straight to its material's bucket (track_keep)
@@ -3884,6 +3885,10 @@ static COLD void read_switches_now(void) {
     // P93: a one-tile sprite particle as one record, drawn without the three records' own paths (obj_asm.c writes it
     // with the same switch; needs the sprite lane, DKR_SPRITE_LANE). Off until a console has raced it.
     sPartDirect = plat_switch("DKR_PART_DIRECT", 0) != 0;
+    // P93: the sprite lane also takes the tiles drawn flat on the screen (the race HUD's sprites: 13 a frame on Whale
+    // Bay, each of which built its whole state anew). Off until a console has raced it; DKR_SPRITE_LANE_CHECK checks
+    // it.
+    sLaneFlat = plat_switch("DKR_LANE_FLAT", 0) != 0;
 #if PLAT_DEBUG_TOOLS
     sPartDirectCheck = plat_switch("DKR_PART_DIRECT_CHECK", 0);
     if (sPartDirectCheck != 0) {
@@ -9214,7 +9219,7 @@ static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count
         if (idx[0] >= MAX_VERTICES || idx[1] >= MAX_VERTICES || idx[2] >= MAX_VERTICES) {
             return FALSE;
         }
-        if (sSprFlat && V[idx[0]].flat && V[idx[1]].flat && V[idx[2]].flat) {
+        if (sSprFlat && !sLaneFlat && V[idx[0]].flat && V[idx[1]].flat && V[idx[2]].flat) {
             return FALSE; // Drawn flat on the screen (a menu's or the HUD's sprite, as draw_triangles_impl decides it)
         }
     }
@@ -9239,7 +9244,8 @@ static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count
     }
     keepSign = (sLaneVp.scaleX * sLaneVp.scaleY < 0.0f) != (frontCull == 2) ? -1.0f : 1.0f;
     sBatchGeneration++;
-    if (e->nc != 0 && sBatchCount + count <= MAX_BATCH_TRIANGLES && sBatchVertices + count * 3 <= MAX_BATCH_VERTICES) {
+    if (e->nc != 0 && !sSprFlat && sBatchCount + count <= MAX_BATCH_TRIANGLES &&
+        sBatchVertices + count * 3 <= MAX_BATCH_VERTICES) {
         // The whole tile at once: each corner's place and edges worked out once, and when no triangle is past an
         // edge or facing away (nearly every tile) the corners and indices go in as the loop below would have put
         // them. Anything else is left to the loop, with nothing written.
@@ -9311,14 +9317,22 @@ static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count
         TexCoords uv[3];
         u32 c0 = vertex_outcode(&V[idx[0]], &sLaneVp), c1 = vertex_outcode(&V[idx[1]], &sLaneVp),
             c2 = vertex_outcode(&V[idx[2]], &sLaneVp);
-        u8 cull = (t->flags & BACKFACE_DRAW) ? 0 : frontCull;
+        u8 cull = (t->flags & BACKFACE_DRAW) ? 0 : frontCull, flat = 0;
         u16 *out;
+        if (sSprFlat) {
+            // DKR_LANE_FLAT: drawn flat on the screen, as draw_record_triangles decides it
+            u8 flat0 = V[idx[0]].flat, flat1 = V[idx[1]].flat, flat2 = V[idx[2]].flat;
+            flat = (flat0 && flat1 && flat2) ? (flat0 | flat1 | flat2) : 0;
+            if (flat == 1 && !flat_triangle_spans_screen(V, idx, &sLaneVp)) {
+                flat = GFX_FLAT_PLACED;
+            }
+        }
         all &= c0 & c1 & c2;
-        if ((c0 & c1 & c2) != 0) {
+        if (!flat && (c0 & c1 & c2) != 0) {
             sWalkRejectedTris++;
             continue;
         }
-        if (sCpuCull && cull != 0) {
+        if (sCpuCull && cull != 0 && !flat) {
             s32 face = face_test(&V[idx[0]], &V[idx[1]], &V[idx[2]], keepSign);
             if (face == FACE_AWAY) {
                 continue;
@@ -9327,7 +9341,7 @@ static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count
                 cull = 0;
             }
         }
-        if (cull == 0) {
+        if (cull == 0 && !flat) {
             if (sLaneBatch == e && sLaneBatchSeq == e->seq && sLaneBatchFlushes == sCpuFlushes && sBatchCount > 0 &&
                 batch_has_room() && (sModelCount | sMeshPartCount | sBatchPoints | sBatchTable) == 0) {
                 out = &sBatchIndices[sBatchCount++ * 3]; // The batch's state is this entry's still
@@ -9342,10 +9356,12 @@ static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count
                 }
             }
         } else {
-            // Nearly edge on in 3D (face_test's FACE_GPU), or culling left to the GPU: its own state
+            // Nearly edge on in 3D (face_test's FACE_GPU), culling left to the GPU, or flat on the screen: its own
+            // state
             GfxDrawState own = *st;
             u32 generation = sBatchGeneration;
             own.cullMode = cull;
+            own.flat = flat;
             out = batch_triangle(&own);
             sLaneBatch = NULL;
             if (sBatchGeneration != generation) {
@@ -9422,6 +9438,18 @@ static NOINLINE COLD void lane_reference(NMat *mat, const Triangle *tris, s32 co
     sPresetAxes = NULL;
 }
 
+/* Whether the entry keeps the state the reference drew with. A tile flat on the screen (DKR_LANE_FLAT) is drawn with
+ * the kept state bar its flat mark and culling, which lane_tile sets for each triangle: those two are the reference's
+ * here, and the batch's own state is compared whole by the caller. */
+static s32 lane_kept_equal(const GfxDrawState *old, const SprLane *e) {
+    GfxDrawState kept = e->state;
+    if (old->flat != 0) {
+        kept.flat = old->flat;
+        kept.cullMode = old->cullMode;
+    }
+    return draw_states_equal(old, &kept);
+}
+
 /* DKR_SPRITE_LANE_CHECK: the tile the reference way, taken back out of the batch, then by the lane; triangles,
  * corners and state compared. Returns whether the lane drew it. */
 static NOINLINE COLD s32 lane_checked(NMat *mat, u32 id, const Triangle *tris, s32 count) {
@@ -9470,8 +9498,7 @@ static NOINLINE COLD s32 lane_checked(NMat *mat, u32 id, const Triangle *tris, s
     }
     if (sCpuFlushes != flushes || sBatchCount - base != oldTris || sWalkRejectedTris - rejTris != rejTrisOld ||
         sWalkRejected - rej != rejOld ||
-        (oldTris > 0 && (!draw_states_equal(&oldState, &sBatchState) ||
-                         !draw_states_equal(&oldState, &lane_of(id)->state)))) {
+        (oldTris > 0 && (!draw_states_equal(&oldState, &sBatchState) || !lane_kept_equal(&oldState, lane_of(id))))) {
         wrong = TRUE;
     } else {
         for (i = 0; i < oldTris * 3 && !wrong; i++) {
