@@ -379,6 +379,21 @@ int port_particle_thin(void); /* P93 (DKR_PARTICLE_THIN): bit 0 half the burst p
  * the renderer draws them in one go.
  */
 #define PORT_WHEEL_TAG 0x50560000 /* "PV" */
+/*
+ * A billboard or sprite particle of one tile (P93, DKR_PART_DIRECT; camera.c render_sprite_billboard, obj_asm.c
+ * port_particle_record, gfx_rdp.c native_particle_direct): PORT_PARTD_TAG, then four words in place of its anchor,
+ * matrix load and billboard mode (a particle's PORT_PART_TAG record), its sprite record and the matrix select and
+ * billboard mode off after it (a particle's second PORT_PART_TAG record): the first three as a wheel's (w0 its MtxF,
+ * w1 the anchor; w0 its vertices, w1 its triangles; w0 its material | vertex count << 16 | textured << 24 | the
+ * matrix index afterwards << 25 | the primitive colour set back << 26 | the environment colour set back << 27 | the
+ * fourth word's colours are set << 28 | the primitive colour set white first << 29, w1 its triangle count), then w0
+ * the environment colour, w1 the primitive colour (a particle's). Written only for a frame of one tile whose material
+ * needs no capture.
+ */
+#define PORT_PARTD_TAG 0x50450000 /* "PE" */
+int port_particle_direct(void);
+int port_particle_record(Gfx **dl, const Gfx *frame, int flags, const void *mtx, const void *anchor, unsigned env,
+                         unsigned prim, int bits);
 int port_wheel_kit(void);
 void port_wheel_parts(int count);
 /* P93 (DKR_KIT_IDS, obj_asm.c): a racer's batches' material ids kept from its last record (render_mesh_kit). begin

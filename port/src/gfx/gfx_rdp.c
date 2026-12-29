@@ -2079,6 +2079,9 @@ static s32 sSpriteLane;        // P93: DKR_SPRITE_LANE (lane_tile)
 static s32 sWheelKit;          // P93: DKR_KART_WHEELS (native_wheels)
 static s32 sWheelKitCheck;     // DKR_KART_WHEELS_CHECK (test builds): 1 on, 2 broken on purpose (K6); 3: obj_asm.c's
 static s32 sSpriteLaneCheck;   // DKR_SPRITE_LANE_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sPartDirect;        // P93: DKR_PART_DIRECT (native_particle_direct)
+static s32 sPartDirectCheck;   // DKR_PART_DIRECT_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static u32 sPartChkArmed;      // The check is waiting for the usual way's tile to reach the lane (part_chk_note)
 static s32 sTrackKeep;         // DKR_TRACK_KEEP (P93): a track batch goes straight to its material's bucket (track_keep)
 static s32 sTrackKeepCheck;    // DKR_TRACK_KEEP_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sBoxQuick;          // DKR_BOX_QUICK (P93): a track batch's box test from its centre and extents (box_quick)
@@ -3876,6 +3879,15 @@ static COLD void read_switches_now(void) {
     sWheelKitCheck = plat_switch("DKR_KART_WHEELS_CHECK", 0);
     if (sWheelKitCheck != 0) {
         sWheelKit = 1;
+    }
+#endif
+    // P93: a one-tile sprite particle as one record, drawn without the three records' own paths (obj_asm.c writes it
+    // with the same switch; needs the sprite lane, DKR_SPRITE_LANE). Off until a console has raced it.
+    sPartDirect = plat_switch("DKR_PART_DIRECT", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sPartDirectCheck = plat_switch("DKR_PART_DIRECT_CHECK", 0);
+    if (sPartDirectCheck != 0) {
+        sPartDirect = 1;
     }
 #endif
     sSpriteKit = plat_switch("DKR_SPRITE_KIT", 0) != 0;
@@ -9483,6 +9495,7 @@ static NOINLINE COLD s32 lane_checked(NMat *mat, u32 id, const Triangle *tris, s
 }
 #endif
 
+static void part_direct_log(void);
 static COLD void sprite_lane_log(void) {
     if ((sLaneStats[0] | sLaneStats[1]) != 0) {
         plat_log("sprite lane (DKR_SPRITE_LANE): %lu tiles by the lane, %lu the usual way, %lu entries made; check%s "
@@ -9495,8 +9508,14 @@ static COLD void sprite_lane_log(void) {
 
 /* DKR_SPRITE_LANE: the tile by the lane (or, with its check on, by the check); FALSE: the usual way draws it. Out of
  * native_sprite_free's hot code: only the switch's test stays there. */
+static void part_chk_note(const NMat *mat, const Triangle *tris, s32 count);
 static NOINLINE s32 lane_try(NMat *mat, const Triangle *tris, s32 count) {
     s32 did;
+#if PLAT_DEBUG_TOOLS
+    if (UNLIKELY(sPartChkArmed)) {
+        part_chk_note(mat, tris, count); // DKR_PART_DIRECT_CHECK: what the usual way brings to the lane
+    }
+#endif
     if (sTabLoadNoted) {
         return FALSE; // DKR_SPRITE_TABLE: the load was only noted, sSprVerts holds an earlier sprite's corners
     }
@@ -14572,6 +14591,250 @@ static inline void native_particle_end(u32 w1) {
 }
 
 /*
+ * P93 (DKR_PART_DIRECT, default 0; needs DKR_SPRITE_LANE): a billboard or sprite particle of one tile as one record
+ * (port_drawtag.h PORT_PARTD_TAG, obj_asm.c port_particle_record). The usual way is three records for a particle (its
+ * start, its sprite record, its end), six commands for any other billboard (anchor, matrix, billboard mode, sprite
+ * record, matrix select, billboard mode off) and, for the tile, the record's path down to the lane: native_record,
+ * native_record_append, native_sprite_free, lane_try. Here the one record does the start's work (part_direct_begin, as
+ * native_particle_begin), loads the tile's vertices where native_sprite_free would have (part_direct_load) and hands
+ * them to the lane (lane_tile) itself, then the end's work. The same corners and state go into the same batch. A tile
+ * the lane leaves, and any record while the switch or the lane is off or a reference, trace or lane check frame is
+ * on, is drawn by the usual records' own code (part_direct_usual).
+ * DKR_PART_DIRECT_CHECK=1 (test builds): each particle is drawn the usual way, and what that brings to the lane (the
+ * material, triangles, vertices, colours, tiles, matrix and modes: part_chk_hash, taken in lane_try) is compared with
+ * what this path had ready for it ("particle direct" check); a particle this path would have drawn that the usual way
+ * never brought to the lane is wrong too. =2 (rule K6): once a race this path's primitive colour is off by one.
+ */
+static unsigned long sPartDStats[5]; // Drawn here, the usual way, checked, wrong, left by the lane
+static u32 sPartChkHash, sPartChkHits, sPartChkVerts, sPartDBreakEpoch = ~0u, sPartDShown;
+
+static COLD void part_direct_log(void) {
+    if ((sPartDStats[0] | sPartDStats[1]) != 0) {
+        plat_log("particle direct (DKR_PART_DIRECT): %lu sprites drawn from one record, %lu the usual way (%lu left "
+                 "by the lane); check%s %lu compared, %lu wrong (600 frames)",
+                 sPartDStats[0], sPartDStats[1], sPartDStats[4],
+                 sPartDirectCheck == 2 ? " (broken on purpose, K6)" : "", sPartDStats[2], sPartDStats[3]);
+        __builtin_memset(sPartDStats, 0, sizeof(sPartDStats));
+    }
+}
+
+/* Everything lane_tile reads of a particle's tile, as one number: the vertices (the anchor and the numVerts after
+ * it), the colours, the tiles, the billboard's matrix and the modes. */
+static NOINLINE COLD u32 part_chk_hash(const NMat *mat, const Triangle *tris, s32 count, u32 numVerts) {
+    u32 h = 2166136261u, words[8], i;
+    const u8 *b;
+#define PART_HASH(ptr, size)                                                                                           \
+    for (b = (const u8 *) (ptr), i = 0; i < (u32) (size); i++) {                                                       \
+        h = (h ^ b[i]) * 16777619u;                                                                                    \
+    }
+    words[0] = (u32) (mat - sNMats);
+    words[1] = (u32) (size_t) tris;
+    words[2] = (u32) count;
+    words[3] = g.geometryMode;
+    words[4] = (u32) g.combinerShadeAlpha | (u32) g.curMatrix << 8 | (u32) g.billboard << 16 |
+               (u32) sTabLoadNoted << 24;
+    words[5] = sSprFlat;
+    words[6] = (u32) sSprValid | (sSprFrame == (u32) sFrameCount ? 2u : 0u);
+    words[7] = numVerts;
+    PART_HASH(words, sizeof(words));
+    PART_HASH(sSprVerts, (numVerts + 1) * sizeof(RspVertex));
+    PART_HASH(g.prim, 4);
+    PART_HASH(g.env, 4);
+    PART_HASH(&g.tiles[0], sizeof(g.tiles[0]) * 2);
+    PART_HASH(g.matrices[2], sizeof(g.matrices[2]));
+#undef PART_HASH
+    return h;
+}
+
+/* DKR_PART_DIRECT_CHECK: the usual way's tile has reached the lane (lane_try). */
+static void part_chk_note(const NMat *mat, const Triangle *tris, s32 count) {
+    sPartChkHash = part_chk_hash(mat, tris, count, sPartChkVerts);
+    sPartChkHits++;
+}
+
+/* The start, as native_particle_begin does it from a particle's record, and a billboard's anchor, matrix load,
+ * billboard mode and white primitive colour commands do. */
+static inline void part_direct_begin(const Gfx *dl) {
+    u32 info = dl[2].words.w0;
+    BC(bc_sprite_start());
+    sTriStateValid = FALSE;
+    if (info & (1u << 28)) {
+        unpack_rgba(dl[3].words.w0, g.env);
+        unpack_rgba(dl[3].words.w1, g.prim);
+        g.primLodFrac = 0;
+    } else if (info & (1u << 29)) {
+        unpack_rgba(0xFFFFFFFFu, g.prim); // (the game's white primitive colour before a billboard's sprite)
+        g.primLodFrac = 0;
+    }
+    if (sAnyPending) {
+        forget_slots(0, 1);
+    }
+    g.vertexIndex = 0;
+    load_vertices_now((const Vertex *) seg_addr(dl[0].words.w1), 1, 0, g.matrices[g.curMatrix],
+                      (g.geometryMode & G_FOG) != 0, g.billboard);
+    g.vertexIndex = 1;
+    sMtxGen++;
+    __builtin_memcpy(g.matrices[2], seg_addr(dl[0].words.w0), sizeof(g.matrices[2]));
+    g.curMatrix = 2;
+    g.billboard = 1;
+    if (UNLIKELY(sIkeyOn)) {
+        ikey_load(2);
+    }
+}
+
+/* The tile by the sprite record the usual way reads (as wheel_usual and sprite_run_tiles make it). */
+static NOINLINE void part_direct_usual(const Gfx *dl) {
+    Gfx rec[3];
+    u32 info = dl[2].words.w0;
+    rec[0].words.w0 = (u32) (u8) G_NOOP << 24;
+    rec[0].words.w1 = PORT_NDRAW_TAG | (info & 0xFFFF);
+    rec[1] = dl[1];
+    rec[2].words.w0 = ((info >> 16) & 0xFF) | ((info >> 24) & 1) << 16 | (1u << 17) | (1u << 18);
+    rec[2].words.w1 = dl[2].words.w1;
+    native_record(&rec[1], 2, info & 0xFFFF);
+    sPartDStats[1]++;
+}
+
+/* What the record's path sets before the lane (native_record_append, native_sprite_free): the material's alpha mode,
+ * tiles and fog, and the tile's vertices after the anchor in sSprVerts. part_direct_unload puts back what it does
+ * after the tile. */
+typedef struct PartKeep {
+    Tile t0, t1;
+    u32 geometry;
+    u8 shadeAlpha;
+} PartKeep;
+
+static NOINLINE void part_direct_load(NMat *mat, const Vertex *vtx, s32 numVerts, PartKeep *keep) {
+    u32 f, flatBits, ws;
+    keep->t0 = g.tiles[0];
+    keep->t1 = g.tiles[1];
+    keep->geometry = g.geometryMode;
+    keep->shadeAlpha = g.combinerShadeAlpha;
+    if (sFogMat) {
+        g.combinerShadeAlpha = mat->shadeAlpha;
+    }
+    if (sAnyPending) {
+        resolve_slots(0, 1); // The billboard's anchor
+        forget_slots(1, 1 + numVerts);
+    }
+    sSprVerts[0] = g.verts[0];
+    flatBits = sSprVerts[0].flat;
+    g.tiles[0] = mat->tiles[0];
+    g.tiles[1] = mat->tiles[1];
+    g.geometryMode = mat->fog ? (keep->geometry | G_FOG) : (keep->geometry & ~G_FOG);
+    ws = walk_step(WS_SPR_CORNERS);
+    sTabLoadNoted = FALSE;
+    load_vertices_core(sSprVerts, &g.verts[0], vtx, numVerts, 1, g.matrices[g.curMatrix], mat->fog, g.billboard, &f);
+    sSprFlat = flatBits | f;
+    walk_step(ws);
+    sSprFrame = (u32) sFrameCount;
+    sSprValid = TRUE;
+}
+
+static inline void part_direct_unload(const PartKeep *keep) {
+    sPresetAxes = NULL;
+    g.vertexIndex = 0;
+    g.tiles[0] = keep->t0;
+    g.tiles[1] = keep->t1;
+    g.geometryMode = keep->geometry;
+    g.combinerShadeAlpha = keep->shadeAlpha;
+    sTriStateValid = FALSE;
+}
+
+#if PLAT_DEBUG_TOOLS
+/* DKR_PART_DIRECT_CHECK: this path's vertices and settings made but not drawn, then the particle the usual way with
+ * lane_try's note taken, and the two compared. */
+static NOINLINE COLD void part_direct_checked(const Gfx *dl, NMat *mat, const Vertex *vtx, const Triangle *tris,
+                                              s32 count, s32 numVerts, s32 curMatrix, s32 billboard) {
+    PartKeep keep;
+    u32 mine;
+    s32 wrong, breakIt = sPartDirectCheck == 2 && sPartDBreakEpoch != plat_checks_epoch();
+    part_direct_load(mat, vtx, numVerts, &keep);
+    if (breakIt) {
+        g.prim[0] ^= 1; // Rule K6: the check broken on purpose
+    }
+    mine = part_chk_hash(mat, tris, count, (u32) numVerts);
+    part_direct_unload(&keep);
+    g.curMatrix = curMatrix; // The usual way's start again, from where the record began: the same colours, anchor
+    g.billboard = billboard; // and matrix
+    part_direct_begin(dl);
+    sPartChkVerts = (u32) numVerts;
+    sPartChkHits = 0;
+    sPartChkArmed = 1;
+    part_direct_usual(dl);
+    sPartChkArmed = 0;
+    if (sPartChkHits == 0 && sTabLoadNoted) {
+        return; // (DKR_SPRITE_TABLE took the tile: not the lane's, nothing to compare)
+    }
+    wrong = sPartChkHits != 1 || sPartChkHash != mine;
+    if (breakIt) {
+        sPartDBreakEpoch = plat_checks_epoch();
+    }
+    sPartDStats[2]++;
+    sPartDStats[3] += (unsigned long) wrong;
+    plat_check_report("particle direct", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sPartDShown < 5 && !breakIt) {
+        sPartDShown++;
+        plat_log("particle direct check: a particle's tile differs from the usual records' (%u lane notes), frame %d",
+                 (unsigned) sPartChkHits, (int) sFrameCount);
+    }
+}
+#endif
+
+static NOINLINE s32 native_particle_direct(const Gfx *dl, s32 remaining) {
+    u32 info, id, ws;
+    s32 count, numVerts, curMatrix = g.curMatrix, billboard = g.billboard;
+    NMat *mat;
+    const Vertex *vtx;
+    const Triangle *tris;
+    if (remaining < 4) {
+        return remaining; // (Bad data)
+    }
+    ws = walk_step(WS_ENTRY);
+    info = dl[2].words.w0;
+    id = info & (NMAT_MAX - 1);
+    count = (s32) dl[2].words.w1;
+    numVerts = (s32) ((info >> 16) & 0xFF);
+    mat = &sNMats[id];
+    vtx = (const Vertex *) seg_addr(dl[1].words.w0);
+    tris = (const Triangle *) seg_addr(dl[1].words.w1);
+    part_direct_begin(dl);
+    // What the record's path tests on its way to the lane (native_record_body, native_record_append_now,
+    // native_sprite_free); the lane tests the rest itself.
+    if (sPartDirect && sSpriteLane && sNativeRecords && !sSpriteTable && !sSpriteLaneCheck && ((info >> 24) & 1) &&
+        count > 0 && numVerts > 0 && 1 + numVerts <= MAX_VERTICES && mat->valid && nmat_textures_ok(mat)) {
+#if PLAT_DEBUG_TOOLS
+        if (UNLIKELY(sPartDirectCheck)) {
+            part_direct_checked(dl, mat, vtx, tris, count, numVerts, curMatrix, billboard);
+        } else
+#endif
+        {
+            PartKeep keep;
+            s32 did;
+            if (UNLIKELY(sFogSkip)) {
+                fog_mat_count(mat->shadeAlpha, mat->fog);
+            }
+            part_direct_load(mat, vtx, numVerts, &keep);
+            did = lane_tile(mat, id, tris, count, FALSE);
+            part_direct_unload(&keep);
+            if (did) {
+                sLaneStats[0]++;
+                sNDrawStats[0]++;
+                sPartDStats[0]++;
+            } else {
+                sPartDStats[4]++;
+                part_direct_usual(dl); // (Its own lane_try counts the tile as left)
+            }
+        }
+    } else {
+        part_direct_usual(dl);
+    }
+    native_particle_end(((info >> 25) & 1) << 1 | ((info >> 26) & 1) << 3 | ((info >> 27) & 1) << 4);
+    walk_step(ws);
+    return 4;
+}
+
+/*
  * P93 (DKR_KART_WHEELS, default 0): a racer's wheels (port_drawtag.h PORT_WHEEL_TAG, one record each, in a row) drawn
  * in one go. The usual way ran five records and the whole sprite path for each wheel's two triangles, most of it
  * instruction cache misses. Here each wheel is its four vertices, its corners from what the sprite lane's table keeps
@@ -14888,6 +15151,9 @@ static NOINLINE s32 rare_tag(const Gfx *dl, u32 w1, s32 remaining) {
     }
     if ((w1 & 0xFFFF0000) == PORT_WHEEL_TAG) {
         return native_wheels(dl, remaining);
+    }
+    if (w1 == PORT_PARTD_TAG) {
+        return native_particle_direct(dl, remaining);
     }
     return 0;
 }
@@ -16056,6 +16322,7 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
         atlas_pinned_frame();
         if (sFrameCount % 600 == 0) {
             sprite_lane_log();
+            part_direct_log();
         }
     }
     if (UNLIKELY(sTrackKeep | sBoxQuick) && sFrameCount % 600 == 0) {

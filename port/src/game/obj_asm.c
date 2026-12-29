@@ -197,6 +197,8 @@ static int sNMatCheck; // DKR_NMAT_DROPPED_CHECK (test builds): 1 checks, 2 also
 
 static int sWheelKit;      // P93 (DKR_KART_WHEELS): a racer's wheel as one PORT_WHEEL_TAG record
 static int sWheelKitCheck; // DKR_KART_WHEELS_CHECK's game side: a kept frame against its list (3: broken on purpose)
+static int sPartDirect;      // P93 (DKR_PART_DIRECT): a one-tile billboard or particle as one PORT_PARTD_TAG record
+static int sPartDirectCheck; // DKR_PART_DIRECT_CHECK's game side: its kept frames checked as the wheels' are
 static int sKitIds;        // P93 (DKR_KIT_IDS): a racer's batches' material ids kept
 static int sKitIdsCheck;   // DKR_KIT_IDS_CHECK (test builds): 1 on, 2 broken on purpose (rule K6)
 static int sWheelsNow;     // ... for the object being drawn (port_wheel_parts)
@@ -249,6 +251,8 @@ static void nmat_level_reset(void) {
                                      (PLAT_DEBUG_TOOLS && plat_switch("DKR_SPRITE_RUN_CHECK", 0) != 0));
         sWheelKitCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KART_WHEELS_CHECK", 0) : 0;
         sWheelKit = sNativeCamera && (plat_switch("DKR_KART_WHEELS", 0) != 0 || sWheelKitCheck != 0);
+        sPartDirectCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_PART_DIRECT_CHECK", 0) : 0;
+        sPartDirect = sNativeCamera && (plat_switch("DKR_PART_DIRECT", 0) != 0 || sPartDirectCheck != 0);
         sKitIdsCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_KIT_IDS_CHECK", 0) : 0;
         sKitIds = sKartKit != 0 && (plat_switch("DKR_KIT_IDS", 0) != 0 || sKitIdsCheck != 0);
         sprite_plan_clear();
@@ -1392,18 +1396,18 @@ static __attribute__((cold, noinline)) void wheel_check(WheelMemo *m, const Gfx 
 
 /* A vehicle part's frame as one record (the caller hasn't sent its matrix and anchor yet). Returns 0, with nothing
  * written, for one that must go the usual way. */
-int port_wheel_record(Gfx **dl, const Gfx *frame, int flags, const void *mtx, const void *anchor, int index) {
-    u32 keyFlags = 0x10000000u | ((u32) (gSpriteOpaque != 0) << 27) | (u32) flags;
+/* The kept record of a one-tile sprite frame (a wheel's, a particle's): read anew when its list, the material keys or
+ * the settings that make its material have changed. NULL: more than a tile, or its material needs its capture. */
+static WheelMemo *wheel_memo(const Gfx *frame, u32 keyFlags, int check) {
     WheelMemo *m;
-    Gfx *g;
     s32 i;
     if (frame == NULL) {
-        return 0;
+        return NULL;
     }
     if (sWheelMemos == NULL) {
         sWheelMemos = (WheelMemo *) plat_malloc(WHEEL_MEMOS * sizeof(WheelMemo));
         if (sWheelMemos == NULL) {
-            return 0;
+            return NULL;
         }
         __builtin_memset(sWheelMemos, 0, WHEEL_MEMOS * sizeof(WheelMemo));
     }
@@ -1418,16 +1422,22 @@ int port_wheel_record(Gfx **dl, const Gfx *frame, int flags, const void *mtx, co
             }
         }
         if (i == m->count) {
-            if (PLAT_DEBUG_TOOLS && sWheelKitCheck) {
+            if (PLAT_DEBUG_TOOLS && check) {
                 wheel_check(m, frame, keyFlags);
             }
-            goto write;
+            return m;
         }
     }
-    if (!wheel_read(m, frame, keyFlags)) {
+    return wheel_read(m, frame, keyFlags) ? m : NULL;
+}
+
+int port_wheel_record(Gfx **dl, const Gfx *frame, int flags, const void *mtx, const void *anchor, int index) {
+    u32 keyFlags = 0x10000000u | ((u32) (gSpriteOpaque != 0) << 27) | (u32) flags;
+    WheelMemo *m = wheel_memo(frame, keyFlags, sWheelKitCheck);
+    Gfx *g;
+    if (m == NULL) {
         return 0;
     }
-write:
     g = *dl;
     gDPNoOpTag(g++, PORT_WHEEL_TAG);
     g->words.w0 = OS_K0_TO_PHYSICAL(mtx);
@@ -1438,6 +1448,44 @@ write:
     g++;
     g->words.w0 = m->info | (u32) (index != 0) << 25;
     g->words.w1 = m->triCount;
+    g++;
+    *dl = g;
+    port_native_end();
+    return 1;
+}
+
+/* P93 (DKR_PART_DIRECT, default 0; port_drawtag.h PORT_PARTD_TAG): whether camera.c keeps a billboard's anchor and
+ * matrix (and a sprite particle's colours) back for port_particle_record. */
+int port_particle_direct(void) {
+    return sPartDirect;
+}
+
+/* A billboard or sprite particle whose frame is one tile with a captured material, as one record: what its anchor,
+ * matrix and billboard commands (a particle's PORT_PART_TAG record), its sprite record and the commands after it say.
+ * bits: 1 the matrix index afterwards, 2 and 4 the primitive and environment colours set back, 8 env and prim are a
+ * particle's colours, 16 the primitive colour is set white first. Returns 0, with nothing written, for any other
+ * frame: the caller writes the usual commands. */
+int port_particle_record(Gfx **dl, const Gfx *frame, int flags, const void *mtx, const void *anchor, unsigned env,
+                         unsigned prim, int bits) {
+    u32 keyFlags = 0x10000000u | ((u32) (gSpriteOpaque != 0) << 27) | (u32) flags;
+    WheelMemo *m = wheel_memo(frame, keyFlags, sWheelKitCheck | sPartDirectCheck);
+    Gfx *g;
+    if (m == NULL) {
+        return 0;
+    }
+    g = *dl;
+    gDPNoOpTag(g++, PORT_PARTD_TAG);
+    g->words.w0 = OS_K0_TO_PHYSICAL(mtx);
+    g->words.w1 = OS_K0_TO_PHYSICAL(anchor);
+    g++;
+    g->words.w0 = m->vtxAddr;
+    g->words.w1 = m->triW1;
+    g++;
+    g->words.w0 = m->info | ((u32) bits & 31) << 25;
+    g->words.w1 = m->triCount;
+    g++;
+    g->words.w0 = env;
+    g->words.w1 = prim;
     g++;
     *dl = g;
     port_native_end();
