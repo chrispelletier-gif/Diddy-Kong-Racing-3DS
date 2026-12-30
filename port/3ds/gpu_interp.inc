@@ -607,12 +607,13 @@ int gfxb_interp_rows(void) {
 }
 
 /* For the bench and the backend replay (gfx_backend.h). */
-void gfxb_interp_stats(unsigned int out[5]) {
+void gfxb_interp_stats(unsigned int out[6]) {
     out[0] = sInterpStats[0];
     out[1] = sInterpStats[1] + sInterpStats[2];
     out[2] = sIpMost;
     out[3] = sIpCheckRuns;
     out[4] = sIpCheckWrong;
+    out[5] = sInterpStats[2];
 }
 
 /* ... and the uniform rows of the matrix, the second one, the delta and ipk, which of its runs is made now, and the

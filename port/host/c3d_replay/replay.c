@@ -357,7 +357,7 @@ static uint64_t draw_data_hash(int elements) {
  */
 extern void gfxb_interp_layout(int out[6]) __attribute__((weak)); // Uniform rows: mtx, mtx2, dlt, ipk; sInterpChain;
                                                                   // the two-matrix program's entry point
-extern void gfxb_interp_stats(unsigned int out[5]) __attribute__((weak));
+extern void gfxb_interp_stats(unsigned int out[6]) __attribute__((weak));
 extern void gfxb_interp_call(void *payload) __attribute__((weak));
 typedef struct PairDraw {
     uint32_t run, chain, prog, at; // at: where its vertices are
@@ -1070,7 +1070,7 @@ done:
         }
     }
     if (gfxb_interp_stats != NULL) {
-        unsigned int v[5];
+        unsigned int v[6];
         gfxb_interp_stats(v);
         printf("in_two %u in_one %u in_rows_max %u in_checked %u in_wrong %u ", v[0], v[1], v[2], v[3], v[4]);
     }

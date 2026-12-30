@@ -1881,10 +1881,10 @@ void gfxb_interp_call(void *payload) {
     }
 }
 
-void gfxb_interp_stats(unsigned int out[5]) {
+void gfxb_interp_stats(unsigned int out[6]) {
     out[0] = sIpStats[0];
     out[1] = sIpStats[1];
-    out[2] = out[3] = out[4] = 0; /* No command words here */
+    out[2] = out[3] = out[4] = out[5] = 0; /* No command words here */
 }
 
 void gfxb_interp_check_counts(unsigned int *checked, unsigned int *wrong) {

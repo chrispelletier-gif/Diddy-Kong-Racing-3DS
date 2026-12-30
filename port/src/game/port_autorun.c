@@ -731,7 +731,8 @@ static const BenchSwitch sSwitches60[] = {
       1, 2, 1, 0 },
     // P39, 2026-12-29: the smoothed 60 (DKR_INTERP60): the game at 30 and each frame shown as two pictures, a 60 fps
     // mode of its own (owner). Against the same settings at the 30 cap: fps must stay at 30, and autorun_cores.txt must
-    // say nearly every frame was shown as two pictures. The GPU draws twice, so read its ms: a frame has 33.3. Then the
+    // say nearly every frame was shown as two pictures (run 128: 5-13%, fixed since; the line says why the others were
+    // not). The GPU draws twice, so read its ms: a frame has 33.3. Then the
     // self-check (chk: 0 wrong) and one matrix row a frame lost on purpose (rule K6: 1 wrong or more).
     { "30 cap, everything on",
       { "DKR_FPS_PIN", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1", "DKR_GPU_LEFTOVERS=14",
@@ -2348,6 +2349,36 @@ static s32 config_uncapped(s32 config) {
     return FALSE;
 }
 
+/* P39: the smoothed 60's frames since the race's start (start: they are counted from here): shown as two pictures, as
+ * one, and of those for no world matrix, a camera cut, two viewports, and no free screen buffer. */
+#define INTERP_COUNTS 6
+static void interp_counts(unsigned int out[INTERP_COUNTS], s32 start) {
+    static unsigned int sAt[INTERP_COUNTS];
+    unsigned int now[INTERP_COUNTS], stats[6];
+    s32 i;
+    gfxb_interp_stats(stats);
+    now[0] = stats[0];
+    now[1] = stats[1];
+    gfx_interp_walk_counts(&now[2]);
+    now[5] = stats[5];
+    for (i = 0; i < INTERP_COUNTS; i++) {
+        if (start) {
+            sAt[i] = now[i];
+        }
+        out[i] = now[i] - sAt[i];
+    }
+}
+
+/* DKR_INTERP60_CHECK: a race that shows under three frames in four as two pictures is wrong. (Run 128's self-check
+ * passed with 5% of them: it only looked at the frames that were.) */
+static void interp_share_report(void) {
+    unsigned int n[INTERP_COUNTS];
+    if (plat_switch("DKR_INTERP60", 0) != 0 && plat_switch("DKR_INTERP60_CHECK", 0) != 0) {
+        interp_counts(n, FALSE);
+        plat_check_report("60 Hz picture share", n[0] < 3 * n[1] || n[0] == 0);
+    }
+}
+
 /* The uncapped section of the switch bench's issue: the usual and uncapped rows' races of this launch, with what
  * each core took and where the game core's time went (the parts-timed row's breakdown in full). */
 #define CORE_LINES 16
@@ -2377,16 +2408,14 @@ static void record_cores(const char *outcome, const ProfCoreStats *c, const Prof
         append_file(CORES_FILE, text, NULL);
         port_log("%s", "autorun: cache misses by section written to " CORES_FILE);
     }
-    if (plat_switch("DKR_INTERP60", 0) != 0) { // P39: whether the race was shown at 60 (frames since the last such line)
-        static unsigned int last[2];
-        unsigned int now[5];
-        gfxb_interp_stats(now);
+    if (plat_switch("DKR_INTERP60", 0) != 0) { // P39: whether the race was shown at 60, and why not
+        unsigned int n[INTERP_COUNTS];
+        interp_counts(n, FALSE);
         plat_snprintf(text, sizeof(text),
-                      "run %d race %d, %s, %s, smoothed 60: %u frames shown as two pictures, %u as one\n", (int) sRun,
-                      (int) sNext + 1, stop_name(race), config >= 0 ? config_name(config) : "-", now[0] - last[0],
-                      now[1] - last[1]);
-        last[0] = now[0];
-        last[1] = now[1];
+                      "run %d race %d, %s, %s, smoothed 60: %u frames shown as two pictures, %u as one (camera cut %u, "
+                      "no world matrix %u, two viewports %u, no free buffer %u)\n",
+                      (int) sRun, (int) sNext + 1, stop_name(race), config >= 0 ? config_name(config) : "-", n[0], n[1],
+                      n[3], n[2], n[4], n[5]);
         append_file(CORES_FILE, text, NULL);
     }
     if ((config == 0 || config_uncapped(config)) && sCoreLineCount < CORE_LINES) {
@@ -2696,6 +2725,7 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
     if (stats != &empty) {
         plat_audio_checks_report(); // (before the checks are taken: record_cores' sound line comes after this row)
         plat_gfx_checks_report();
+        interp_share_report();
     }
     screen_check_cells(line + length, sizeof(line) - length, stats == &empty ? NULL : stats);
     // Then (2026-11-30, P75 U1) the idle map, after the "umap" mark: the game's frame period, core 0 busy and idle,
@@ -5024,7 +5054,9 @@ void port_autorun_frame(s32 updateRate) {
                     unsigned run, wrong;
                     const char *first;
                     int vramWrong;
+                    unsigned int interp[INTERP_COUNTS];
                     plat_checks_take(&run, &wrong, &first); /* the race's checks from here on */
+                    interp_counts(interp, TRUE);
                     if (gfx_load_vram_check_take(&vramWrong)) {
                         // P85: the load's VRAM copy check ran before the race's checks start; counted in its race
                         plat_check_report("load VRAM copies", vramWrong != 0);

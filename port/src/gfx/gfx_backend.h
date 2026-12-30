@@ -478,8 +478,9 @@ int gfxb_interp_rows(void);
 void gfxb_interp_call(void *payload);
 void gfxb_interp_check_counts(unsigned int *checked, unsigned int *wrong);
 /* Since the start: frames shown as two pictures, as one, the most matrix rows in a frame, frames whose rows were
- * checked, and wrong. */
-void gfxb_interp_stats(unsigned int out[5]);
+ * checked, and wrong; and those shown as one for want of two free screen buffers. */
+void gfxb_interp_stats(unsigned int out[6]);
+void gfx_interp_walk_counts(unsigned int out[3]); // gfx_interp.inc (the walk's)
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
                      const unsigned short *indices, int numTriangles);
 /*

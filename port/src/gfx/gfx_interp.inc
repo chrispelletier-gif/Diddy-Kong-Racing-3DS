@@ -11,7 +11,7 @@
  * (mtx_world_origin) with PORT_IKEY_TAG while the switch is on; a key is the last tag (or draw kind tag), the number of
  * matrix loads since it and how often that pair came before in the frame. Last frame's matrices are kept by key.
  *  - Matched: D from the two matrices, if it passes the sanity check (ikey_sane for the world's: no corner of the screen
- *    moves more than IKEY_MOVE_LIMIT, nothing at the near plane goes behind the camera; ikey_sane_at for an object's:
+ *    moves more than IKEY_MOVE_LIMIT, nothing 10 units away goes behind the camera; ikey_sane_at for an object's:
  *    its middle moves no further than that). Each matrix its own D: the sky's matrix has no camera translation in it,
  *    so neither has its D (F-Zero X's sky jitter came from one camera delta for all).
  *  - Not matched (an object's first frame), or not sane (a teleport, a respawn): the camera's D (the world's), so the
@@ -27,7 +27,8 @@
  * What is drawn in world coordinates but belongs to a moving object, its shadow or a sprite's anchor, has no matrix to
  * match: the game says where the object is (PORT_IMOVE_TAG) and it takes the world's D moved along (ikey_move).
  * DKR_INTERP60_CHECK: each D is checked (C D against C'), counted in the log once every 300 frames; 3 breaks the walk's
- * D on purpose and 5 ikey_move's (rule K6), 2 the backend's conversion (gpu_interp.inc), 4 the backend's noted rows.
+ * D on purpose and 5 ikey_move's (rule K6), 2 the backend's conversion (gpu_interp.inc), 4 the backend's noted rows,
+ * 7 the camera's sanity check in widescreen (ikey_sane).
  */
 
 #define IKEY_SLOTS 1024    // Matrices kept a frame (a race has a few hundred loads)
@@ -135,15 +136,22 @@ static s32 ikey_invert(const float m[4][4], float inv[4][4]) {
     return TRUE;
 }
 
-/* Whether D keeps the picture together: the screen's corners and middle at three depths move at most
- * IKEY_MOVE_LIMIT, and points at the near plane stay in front of the camera (no giant triangles). */
+/*
+ * Whether D keeps the picture together: the screen's corners and middle at three depths move at most
+ * IKEY_MOVE_LIMIT, and points 10 units away stay in front of the camera (no giant triangles).
+ * The depths are the N64's, near plane 10: about 10, 40, 200 and 2,000 units away. Widescreen's near plane is 2.5
+ * (plat_camera_near), where the same clip z is 4 times closer: a camera that follows a kart moves more than the limit
+ * there, so nearly every race frame was taken for a camera cut and shown as one picture (Old 3DS bench run 128, #765:
+ * 5-13% of frames as two). 1 - z goes by near / distance, so it is scaled. DKR_INTERP60_CHECK=7: as it was (K6).
+ */
 static s32 ikey_sane(const float d[4][4]) {
     static const float sXY[5][2] = { { -0.9f, -0.9f }, { 0.9f, -0.9f }, { -0.9f, 0.9f }, { 0.9f, 0.9f }, { 0, 0 } };
     static const float sZ[4] = { -1.0f, 0.5f, 0.9f, 0.99f };
+    const float nearScale = sIkeyCheck == 7 ? 1.0f : plat_camera_near() / 10.0f;
     s32 i, j, c;
     for (i = 0; i < 5; i++) {
         for (j = 0; j < 4; j++) {
-            float p[4] = { sXY[i][0], sXY[i][1], sZ[j], 1.0f }, q[4];
+            float p[4] = { sXY[i][0], sXY[i][1], 1.0f - (1.0f - sZ[j]) * nearScale, 1.0f }, q[4];
             for (c = 0; c < 4; c++) {
                 q[c] = p[0] * d[0][c] + p[1] * d[1][c] + p[2] * d[2][c] + p[3] * d[3][c];
             }
@@ -548,10 +556,10 @@ static COLD NOINLINE void ikey_frame_end(void) {
     }
 }
 
-/* For the bench results and the host test: the walk check's counts and frames valid / not. */
-void gfx_interp_walk_counts(unsigned int out[4]) {
-    out[0] = sIkeyStats[6];
-    out[1] = sIkeyStats[7];
-    out[2] = sIkeyStats[4];
-    out[3] = sIkeyStats[5];
+/* For the bench results: frames the walk found not fit for two pictures, since the start, for no world matrix, a camera
+ * cut and a second viewport. */
+void gfx_interp_walk_counts(unsigned int out[3]) {
+    out[0] = sIkeyStats[8];
+    out[1] = sIkeyStats[9];
+    out[2] = sIkeyStats[10];
 }
