@@ -4,7 +4,8 @@ An Old 3DS core has a 16 KB instruction cache and nothing behind it. On Whale Ba
 code costs the game core about 1.5 M cycles a frame (5.6 ms, run 128). `make HOT_ORDER=1` gives every function a section
 of its own (`-ffunction-sections`) and has the link lay the game core's out in the order of `port/3ds/hot_order.ld`
 (`--section-ordering-file`), each on a cache line of its own. The game computes the same; only addresses change.
-HOT_ORDER is 0 by default, and then the build is byte for byte what it was.
+HOT_ORDER is 1 by default in the debug build only (the owner's yes, 2026-12-30); the player's build (RELEASE=1) and the
+profile-guided ones keep 0 until a console bench backs it. With HOT_ORDER=0 the build is byte for byte what it was.
 
 The order comes from a model: the host build compiled by devkitARM's GCC with the 3DS's flags, run in QEMU, every block of
 code it runs in 300 race frames written down, and a 16 KB 4-way cache fed with that.
