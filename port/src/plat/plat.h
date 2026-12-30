@@ -49,11 +49,18 @@ extern "C" {
  * PLAT_HOT_WALK is the walk's own per-command code (run_command_list and the draws only it makes), which the Old 3DS's
  * native frame (DKR_NATIVE_FRAME) doesn't run: kept next to the game core's set, but out of it. The layout changes no
  * behaviour; HOT_LAYOUT=0 (Makefile, DKR_HOT_LAYOUT 0) builds the old one, for a bench against it.
+ *
+ * P93 (make HOT_ORDER=1, DKR_HOT_ORDER): every function gets a section of its own and the link lays the game core's
+ * out in the order of 3ds/hot_order.ld, so its two marks name no section (a mark would keep its functions in one
+ * piece). The backend's stretch, on the other core, stays as it is.
  */
 #ifndef DKR_HOT_LAYOUT
 #define DKR_HOT_LAYOUT 1
 #endif
-#if defined(__arm__) && DKR_HOT_LAYOUT
+#if defined(__arm__) && defined(DKR_HOT_ORDER)
+#define PLAT_HOT_GAME
+#define PLAT_HOT_WALK
+#elif defined(__arm__) && DKR_HOT_LAYOUT
 #define PLAT_HOT_GAME __attribute__((section(".text.hot.game")))
 #define PLAT_HOT_WALK __attribute__((section(".text.hot.walk")))
 #else
