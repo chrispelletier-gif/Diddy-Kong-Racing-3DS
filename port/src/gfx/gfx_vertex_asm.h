@@ -57,7 +57,7 @@ typedef struct VertexAsmArgs {
  * src: count (>= 1) Vertex; dst: count RspVertex (x, y, z, w and rgba written; the next word left as it is).
  * Returns the AND of the vertices' edges (0x1F ANDed with each).
  */
-__attribute__((naked, noinline, used)) VERTEX_ASM_SECTION static unsigned int
+__attribute__((naked, noinline, used, no_profile_instrument_function)) VERTEX_ASM_SECTION static unsigned int
 gfx_vertex_asm(__attribute__((unused)) const void *src, __attribute__((unused)) int count,
                __attribute__((unused)) void *dst, __attribute__((unused)) const VertexAsmArgs *args) {
     __asm__ volatile(
