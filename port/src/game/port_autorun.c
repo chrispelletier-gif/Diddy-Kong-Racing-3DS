@@ -536,185 +536,28 @@ static const BenchSwitch sSwitchesShelved[] = {
  * row here. Performance rows race full laps, checks one.
  */
 static const BenchSwitch sSwitches60[] = {
-    // P93, second bench (2026-12-29). Run 127 (#764, build 24) read the first list: everything together took Whale Bay
-    // from 33.4 to 42.0 fps (58% of frames at 60, game core 17.33 to 16.04 ms), EverFrost Peak 35.0 to 46.3 and Jungle
-    // Falls 49.5 to 57.5; every self-check read 0 wrong on the console and every break was reported, so the check
-    // rows went. The single-cut rows went too: Whale Bay's game core sits just over 16.7 ms, a race with one cut stays
-    // at the 30 pace, and a frame at that pace carries more work, so they could not be ranked (all 30.1 to 32.9 fps).
-    // Now each cut is left out of everything together instead: read how far a row falls below "everything together"
-    // (fps, frames at 60, each core's ms in autorun_cores.txt). The HUD place rows and the 30 cap row were read too.
-    // The third buffer alone and everything together race every track, twice: on EverFrost Peak the buffer alone beat
-    // everything together by 2.5 fps in run 127 with core 1 3.3 ms lower, one race each.
-    { "third screen buffer", { "DKR_O3DS_60_TRIPLE=1", NULL }, -1, 1, 1, 0 },
     { "everything together",
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "all but the third buffer",
-      { "BENCH_RENDER_AHEAD", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1", "DKR_GPU_LEFTOVERS=14",
-        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
-        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
-        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "all but 2 queued frames",
-      { "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1", "DKR_GPU_LEFTOVERS=14",
-        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
-        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
-        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3", NULL },
-      -1, 1, 1, 0 },
-    { "all but sound on core 1",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1", "DKR_GPU_LEFTOVERS=14",
-        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
-        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
-        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "all but the sprite lane",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_GPU_LEFTOVERS=14",
-        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
-        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
-        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "all but leftovers on the GPU",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
-        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1",
-        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    // P93, 2026-12-29: the static track as one resident record a pass (DKR_TRACK_KIT) and the water sheet and the near
-    // track batches made on core 1 (DKR_KIT_CORE1), in every row above and below. Without the kit the track is drawn as
-    // in run 127, whose track cuts (DKR_TRACK_KEEP, DKR_BOX_QUICK) gained 0 ms and have no row of their own any more.
-    // Read the track's build and walk in autorun_drawmix.csv, and core 1's ms for the second row. Then both
-    // self-checks (chk: 0 wrong) and both broken on purpose (rule K6: 1 wrong or more).
-    { "all but the track kit",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "all but the kits on core 1",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "track kit and core 1 self-check (1 lap)",
-      { "DKR_WATER_KIT=1", "DKR_TRACK_KIT=3", "DKR_TRACK_KIT_CHECK=1", "DKR_KIT_CORE1=3", "DKR_KIT_CORE1_CHECK=1",
-        NULL },
-      -1, 1, 1, 1 },
-    { "track kit check broken (K6, 1 lap)",
-      { "DKR_WATER_KIT=1", "DKR_TRACK_KIT=3", "DKR_TRACK_KIT_CHECK=2", "DKR_KIT_CORE1=3", "DKR_KIT_CORE1_CHECK=2",
-        NULL },
-      -1, 1, 1, 1 },
-    { "all but the water kit",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3",
-        "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1",
-        "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "all but the kart drawing cuts",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_STEP30=1", "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "all but computer karts at 30",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_SHADOW_ALT=1",
-        "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "all but kept shadows",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    { "all but object lists",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    // P93, 2026-12-29: the line and point particles the GPU draws share a draw with their neighbours (DKR_FX_JOIN,
-    // with the leftovers' bit 2; Whale Bay on the PC: 17.6 effects draws a frame to 13.0). It is in every row above
-    // that has the leftovers; this row leaves it out. Then its self-check, and that broken on purpose (rule K6).
-    { "all but the particle join",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
         "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
         "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3",
         "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
         "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
       1, 2, 1, 0 },
-    { "particle join self-check (1 lap)", { "DKR_GPU_LEFTOVERS=14", "DKR_FX_JOIN_CHECK=1", NULL }, -1, 1, 1, 1 },
-    { "particle join check broken (K6, 1 lap)", { "DKR_GPU_LEFTOVERS=14", "DKR_FX_JOIN_CHECK=2", NULL }, -1, 1, 1, 1 },
-    // P93, 2026-12-29: a one-tile billboard or sprite particle as one record, drawn straight by the sprite lane
-    // (DKR_PART_DIRECT, with the particles' records DKR_NATIVE_PARTICLES; Whale Bay on the PC: 23 sprites a frame, the
-    // walk 3 in 100 shorter). Both are in every "everything" row; this row leaves them out. Then the self-check, and
-    // that broken on purpose (rule K6).
-    { "all but direct sprites",
+    // Run 128: without the leftovers on the GPU and the particle join the renderer core had 1.35 ms less to do
+    // (55.1 fps against 53.6), so they are out of "everything"; this row is the old one, to confirm.
+    { "everything + GPU leftovers and join",
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
         "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
         "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
         "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3", NULL },
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
       1, 2, 1, 0 },
     { "direct sprites self-check (1 lap)",
       { "DKR_SPRITE_LANE=1", "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT_CHECK=1", NULL }, -1, 1, 1, 1 },
     { "direct sprites check broken (K6, 1 lap)",
       { "DKR_SPRITE_LANE=1", "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT_CHECK=2", NULL }, -1, 1, 1, 1 },
-    // The lane's own check with the HUD's flat sprites in it (DKR_LANE_FLAT, in every "everything" row and left out
-    // of "all but direct sprites"; 13 tiles a frame on Whale Bay).
-    { "HUD sprites in the lane, check (1 lap)",
-      { "DKR_SPRITE_LANE=1", "DKR_LANE_FLAT=1", "DKR_SPRITE_LANE_CHECK=1", NULL }, -1, 1, 1, 1 },
-    // Fewer particles made (DKR_PARTICLE_THIN=3: every other burst particle, trails half as long), on top of everything
-    // together. A test row for the owner to look at: it changes the picture, and no console's default.
-    { "everything + fewer particles",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_PARTICLE_THIN=3",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
-    // A measurement: the walk's time step by step and kind by kind (DKR_WALK_STEPS, in autorun_cores.txt), with
-    // everything together. Run 127 showed PC instruction counts do not predict the console's ms.
-    { "everything + walk step times",
-      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
-        "DKR_WALK_STEPS=1",
-        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
-        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
-      1, 2, 1, 0 },
     // P93, 2026-12-29: the game core's cache misses by section, on Whale Bay with everything on (DKR_PMU_SECTIONS;
     // port_profile.c): is laying the hot code out again worth it (82 KB of it, a 16 KB instruction cache)? Read the
     // table "cache misses by section" under the race in autorun_cores.txt: "fetch stall" is the most a layout can win
@@ -723,9 +566,9 @@ static const BenchSwitch sSwitches60[] = {
     // Twice, a few races apart, as one Whale Bay race differs from the next.
     { "everything together, cache misses",
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
         "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1", "DKR_PMU_SECTIONS=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_PMU_SECTIONS=1",
         "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
         "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
       1, 2, 1, 0 },
@@ -735,16 +578,16 @@ static const BenchSwitch sSwitches60[] = {
     // not). The GPU draws twice, so read its ms: a frame has 33.3. Then the
     // self-check (chk: 0 wrong) and one matrix row a frame lost on purpose (rule K6: 1 wrong or more).
     { "30 cap, everything on",
-      { "DKR_FPS_PIN", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1", "DKR_GPU_LEFTOVERS=14",
+      { "DKR_FPS_PIN", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
         "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
-        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
+        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3",
         "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
         "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
       0, 30, 1, 0 },
     { "smoothed 60",
       { "DKR_FPS_PIN", "DKR_INTERP60=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
-        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3",
         "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
         "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
       0, 30, 1, 0 },
@@ -754,21 +597,19 @@ static const BenchSwitch sSwitches60[] = {
     { "smoothed 60 check broken (K6, 1 lap)",
       { "DKR_FPS_PIN", "DKR_INTERP60=1", "DKR_INTERP60_CHECK=4", "DKR_WATER_KIT=1", "DKR_TRACK_KIT=3", NULL },
       0, 30, 1, 1 },
-    // The pair again, last, so the two races of a row sit a whole list apart (race luck and warm-up show).
-    { "third screen buffer, again", { "DKR_O3DS_60_TRIPLE=1", NULL }, -1, 1, 1, 0 },
     { "everything together, again",
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
         "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3",
         "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
         "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
       1, 2, 1, 0 },
     { "everything together, cache misses again",
       { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
-        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
         "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
-        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1", "DKR_PMU_SECTIONS=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_PMU_SECTIONS=1",
         "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
         "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
       1, 2, 1, 0 },
@@ -977,10 +818,9 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
 #define BENCH_60 (plat_old_3ds() && sShort)
 
 /* The 60 fps bench (P93): Whale Bay, its first track, races every row. The tracks after it race only the usual
- * settings, the third screen buffer and everything together, each of the two twice, and the smoothed 60 pair. */
+ * settings, everything together twice, and the smoothed 60 pair (the third screen buffer's rows went after run 128). */
 static s32 bench60_row_everywhere(const char *name) {
-    return __builtin_strcmp(name, "third screen buffer") == 0 || __builtin_strcmp(name, "everything together") == 0 ||
-           __builtin_strcmp(name, "third screen buffer, again") == 0 ||
+    return __builtin_strcmp(name, "everything together") == 0 ||
            __builtin_strcmp(name, "everything together, again") == 0 ||
            __builtin_strcmp(name, "30 cap, everything on") == 0 || __builtin_strcmp(name, "smoothed 60") == 0;
 }
