@@ -20,6 +20,10 @@ The stretches must not interleave (P57 D: the two cores have an instruction cach
 core's stretch that holds backend code is wasted on both): a function of one group inside another group's span fails
 the check, whatever the budgets.
 
+A HOT_ORDER=1 build (port/tools/hot_order) lays the game core's functions out by its own order file, unmarked ones among
+them, so it has no such stretches. An ELF that follows that file is held to the same budgets with hot_span as the sum of
+the marked functions' sizes; one that doesn't is measured as before (and fails on its spans).
+
 It also checks that the port's memcpy (libultra/src/libc/string.c) makes no call to memcpy, memmove or memset: GCC
 can turn its copy loops into such a call, which would recurse or copy overlapping bytes differently from the N64.
 
@@ -33,6 +37,9 @@ import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hot_order"))
+import hot_order  # noqa: E402
 
 # Budgets in bytes, from the CI debug build of PR #565 (master f07de6f + this check), then PR #563 (P54 step 2): its
 # backend_set adds walk_draw_ready (the backend's draw of the walk's finished vertices: with DKR_WALK_VERTS on it is
@@ -288,6 +295,13 @@ def main():
         lines.append("")
         lines.append("hot_span: no marked function found")
 
+    ordered = hot_order.follows([(a, sz, name) for a, sz, name, _ in syms])
+    if ordered:
+        hot_span = sum(sz for _, sz, _, _ in hot)
+        lines.append("")
+        lines.append("laid out by 3ds/hot_order.ld (HOT_ORDER=1): hot_span is the marked functions' total size, {} bytes"
+                     .format(fmt(hot_span)))
+
     # The stretches by group (P57 D), and the check that none lies inside another's span.
     groups = {}
     for name, (_, group) in hot_names.items():
@@ -316,8 +330,11 @@ def main():
             for addr, size, sym, _ in members:
                 if o_lo < addr + size and addr < o_hi:
                     interleaved.append("{} ({}) inside the {} stretch".format(sym, group, other))
+    if ordered:
+        interleaved = []
     lines.append("")
-    lines.append("stretches interleaved: " + ("; ".join(sorted(interleaved)) if interleaved else "none"))
+    lines.append("stretches interleaved: " + ("; ".join(sorted(interleaved)) if interleaved else
+                                               "not checked (HOT_ORDER=1)" if ordered else "none"))
 
     walk_names = list(WALK_SET)
     note = ""

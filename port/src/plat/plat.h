@@ -49,11 +49,18 @@ extern "C" {
  * PLAT_HOT_WALK is the walk's own per-command code (run_command_list and the draws only it makes), which the Old 3DS's
  * native frame (DKR_NATIVE_FRAME) doesn't run: kept next to the game core's set, but out of it. The layout changes no
  * behaviour; HOT_LAYOUT=0 (Makefile, DKR_HOT_LAYOUT 0) builds the old one, for a bench against it.
+ *
+ * P93 (make HOT_ORDER=1, DKR_HOT_ORDER): every function gets a section of its own and the link lays the game core's
+ * out in the order of 3ds/hot_order.ld, so its two marks name no section (a mark would keep its functions in one
+ * piece). The backend's stretch, on the other core, stays as it is.
  */
 #ifndef DKR_HOT_LAYOUT
 #define DKR_HOT_LAYOUT 1
 #endif
-#if defined(__arm__) && DKR_HOT_LAYOUT
+#if defined(__arm__) && defined(DKR_HOT_ORDER)
+#define PLAT_HOT_GAME
+#define PLAT_HOT_WALK
+#elif defined(__arm__) && DKR_HOT_LAYOUT
 #define PLAT_HOT_GAME __attribute__((section(".text.hot.game")))
 #define PLAT_HOT_WALK __attribute__((section(".text.hot.walk")))
 #else
@@ -461,6 +468,10 @@ int plat_audio_callback_line(int reset, char *out, int size);
  * a window; called before the race's checks are taken. The host: DKR_HOST_AUDIO_CHECK=1 reports one right, 2 one wrong
  * (the test that the bench's "chk" cells get it). */
 void plat_audio_checks_report(void);
+/* The renderer's own (P93, DKR_O3DS_60_TRIPLE_CHECK: a race with no frame on the three screen buffers is wrong). */
+void plat_gfx_checks_report(void);
+/* The GPU's linear memory free now, in KB (textures come from it); 0 where there is none (the host). */
+unsigned int plat_gfx_linear_free_kb(void);
 /* P75 U3 (DKR_NDSP_CORE 2, DKR_REMOTE_AUTO; proposals/3ds-old3ds-core-balance-u3-plan.md): the four sound callback
  * reasons' counts (core 1 idle, core 0 idle, both busy to core 1, both busy to core 0) and the helper-off fallbacks
  * since the per-race window's start (plat_audio_callback_line with reset 1); zeros where there is none (host). */
@@ -552,6 +563,11 @@ typedef struct PlatPmuSample {
 enum { PLAT_PMU_GAME, PLAT_PMU_RENDER, PLAT_PMU_SLOTS };
 int plat_pmu_on(void);
 void plat_pmu_thread_start(void); /* Sets the calling core's events (plat_pmu_frame does on a thread's first use). */
+/*
+ * P93 (DKR_PMU_SECTIONS, port_profile.c): sets the calling core's counters to a kind (1 to 6) for one frame, whatever
+ * DKR_PMU says; 0 when they are not available or DKR_PMU is counting. On a PC: made-up counters, for the PC's test.
+ */
+int plat_pmu_turn(int kind);
 void plat_pmu_sample(PlatPmuSample *s);
 void plat_pmu_frame(int slot);
 void plat_pmu_totals(int slot, PlatPmuSample *sum, unsigned int *frames);

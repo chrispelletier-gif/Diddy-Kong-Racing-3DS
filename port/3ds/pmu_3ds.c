@@ -69,12 +69,9 @@ int plat_pmu_on(void) {
     return sKind;
 }
 
-void plat_pmu_thread_start(void) {
+/* Sets the calling core's events for a kind and starts its counters from 0. */
+static void pmu_set_events(int kind) {
     u64 unused;
-    int kind = plat_pmu_on();
-    if (kind == 0) {
-        return;
-    }
     // PMN0 and PMN1 by kind (plat.h plat_pmu_on): 1 fetch stall + I-cache misses, 2 fetch stall + D-cache read misses,
     // 3 data hazard stall + instructions executed, 4 load/store unit full stall + D-cache write misses, P64: 5 data
     // micro TLB misses + main TLB misses, 6 instruction micro TLB misses + main TLB misses.
@@ -90,6 +87,27 @@ void plat_pmu_thread_start(void) {
                                  PERFCOUNTEREVT_CORE_CYCLE_COUNT);
     svcControlPerformanceCounter(&unused, PERFCOUNTEROP_RESET, BIT(0) | BIT(1) | BIT(2), BIT(0) | BIT(1) | BIT(2));
     sThreadKind = kind;
+}
+
+void plat_pmu_thread_start(void) {
+    int kind = plat_pmu_on();
+    if (kind != 0) {
+        pmu_set_events(kind);
+    }
+}
+
+int plat_pmu_turn(int kind) {
+    if (kind < 1 || kind > 6 || plat_pmu_on() != 0) {
+        return 0; // (DKR_PMU counts its own kind all race: the two don't share the counters)
+    }
+    if (sState == 0) {
+        sState = pmu_enable();
+    }
+    if (sState < 0) {
+        return 0;
+    }
+    pmu_set_events(kind);
+    return 1;
 }
 
 void plat_pmu_sample(PlatPmuSample *s) {
@@ -207,6 +225,10 @@ int plat_pmu_on(void) {
     return 0;
 }
 void plat_pmu_thread_start(void) {
+}
+int plat_pmu_turn(int kind) {
+    (void) kind;
+    return 0;
 }
 void plat_pmu_sample(PlatPmuSample *s) {
     s->cycles = s->pmn0 = s->pmn1 = 0;

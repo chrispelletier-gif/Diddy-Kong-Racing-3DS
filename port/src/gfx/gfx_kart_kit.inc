@@ -1848,11 +1848,11 @@ static s32 kit_draw(const void *model, const Vertex *vtx, const void *inst, u32 
         walk_step(ws);
         return KIT_PLAN;
     }
-    if (p->twoLoad && (lit || sIkeyOn || !gfxb_model_mtx2_ok())) {
+    if (p->twoLoad && (lit || sIkeyOne || !gfxb_model_mtx2_ok())) {
         walk_step(ws);
         return KIT_MTX2;
     }
-    if (sKartPage && !lit && !sIkeyOn && p->puv != NULL) {
+    if (sKartPage && !lit && !sIkeyOne && p->puv != NULL) {
         // P86: the kart's page. Nothing changed since its last full look: no material is read at all
         if (p->pageOn && p->pageGen == p->gen && p->pageLayout == p->layout && p->pageTexEpoch == sTexFreeEpoch &&
             (p->pageMatEpoch == sNMatEpoch || kit_page_mats(p, p->pageIds, n)) &&

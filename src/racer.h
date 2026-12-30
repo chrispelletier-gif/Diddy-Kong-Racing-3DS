@@ -208,6 +208,8 @@ void update_AI_racer(Object* obj, Object_Racer* racer, s32 updateRate, f32 updat
 #ifdef TARGET_PORT
 void port_boss_step(Object *obj, Object_Racer *racer, s32 updateRate, f32 updateRateF);
 void port_boss_step_forget(Object *obj);
+void port_kart_step_forget(Object *obj);
+void port_racer_update(Object *obj, s32 slot, s32 updateRate);
 #endif
 void func_80042D20(Object *obj, Object_Racer *racer, s32 updateRate);
 void handle_racer_items(Object *obj, Object_Racer *racer, s32 updateRate);

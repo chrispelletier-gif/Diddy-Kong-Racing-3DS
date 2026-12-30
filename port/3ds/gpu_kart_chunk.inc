@@ -27,7 +27,8 @@
  * block cache does (sKcEpoch: raw_flush and raw_groups_flush end every chunk). A chunk is kept only when its draws made
  * no new raw block with groups on (a made block is written whole where a known one would be written by groups), left
  * no citro3d setting pending, and all its draws share one matrix and lit draws one non-zero light. Karts the backend
- * can't keep (3D, but for a stereo frame made once with DKR_KC_ONCE and DKR_RAW_ONCE, G5g; interpolated frames, the
+ * can't keep (3D, but for a stereo frame made once with DKR_KC_ONCE and DKR_RAW_ONCE, G5g; interpolated frames without
+ * DKR_INTERP60_ROWS, the
  * GPU draw timing frame, flush or split modes, DKR_REWRITE=3, raw words off, no room) are drawn one by one, as before. Chunks live in a ring of words: a new one writes over the oldest.
  *
  * Backend replay (bench tracks, Old 3DS, with DKR_KART_ONE_PROG): 76% of karts copied, every copied kart's words and
@@ -508,6 +509,30 @@ static void kc_patch(const KcChunk *c, const KcSeg *g, u32 *w, const KcCur *cur,
     }
 }
 
+/* DKR_INTERP60_ROWS (gpu_interp.inc): a copied segment's matrix rows, noted as drawn ones are when written. */
+static void PLAT_COLD __attribute__((noinline)) interp_note_kart(const KcChunk *c, const KcSeg *g, u32 *w,
+                                                                 const KcCur *cur) {
+    float mid[4][4], mid2[4][4];
+    int n, k, have2 = 0;
+    interp_draw_now(0); // (the kart's draws are 3D ones: the delta in force)
+    interp_mid_rows(cur->row, mid);
+    for (n = g->firstNote; n < g->firstNote + g->numNotes; n++) {
+        int src = c->noteSrc[n];
+        if (src < 4) {
+            interp_note(w + c->noteAt[n], 0, mid[src]);
+        } else if (src == KC_SRC_MTX2) {
+            if (!have2) {
+                interp_mid_rows(cur->m2, mid2);
+                have2 = 1;
+            }
+            for (k = 0; k < 4; k++) {
+                interp_note(w + c->noteAt[n], k, mid2[k]);
+            }
+        }
+    }
+    interp_rows_put(have2);
+}
+
 /* A kept segment's end uniforms with this frame's values. */
 static void kc_seg_unif(const KcSeg *g, const u32 *pool, const KcCur *cur, float out[UNIF_DLT][4]) {
     int u;
@@ -555,6 +580,9 @@ static int kc_play(const GfxKartHead *head, KcChunk *c, const KcCur *cur) {
         memcpy(w, sKcPool + g->at, g->words * 4);
         gpuCmdBufOffset += g->words;
         kc_patch(c, g, w, cur, d);
+        if (__builtin_expect(sInterpRows, 0)) {
+            interp_note_kart(c, g, w, cur); // DKR_INTERP60_ROWS: the copied matrix rows' in-between values
+        }
         kc_seg_unif(g, sKcPool, cur, unif);
         memcpy(sUnifVal, unif, sizeof(unif));
         for (u = 0; u < UNIF_DLT; u++) {
@@ -790,8 +818,8 @@ void gfxb_draw_kart(const GfxKartHead *head) {
         sKcLogFrame = sFrameCount;
         kc_log();
     }
-    if (sKcMode == 0 || (sStereo && !(sOnceFrame && sKcOnce)) || !sRawDraw || !sTransformOn || sInterpFrame ||
-        sDpFrame[sRec] || sClearing ||
+    if (sKcMode == 0 || (sStereo && !(sOnceFrame && sKcOnce)) || !sRawDraw || !sTransformOn ||
+        (sInterpFrame && !sInterpRows) || sDpFrame[sRec] || sClearing ||
         sDepthOnly || sScissorClamp || sDiagAlpha != 0 || sFlushMode != 0 || sSplitMode != 0 || sRewrite == 3 ||
         sMtx2MemoCheck || sMeshArena == NULL || sKcNoRoom) {
         sKcStats.unchecked += sKcCheck != 0;

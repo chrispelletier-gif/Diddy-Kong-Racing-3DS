@@ -1239,6 +1239,11 @@ s32 render_sprite_billboard(Gfx **dList, Mtx **mtx, Vertex **vtx, Object *obj, S
     s32 result;
     s32 frameID;
     s32 particle = sPartPending; // A particle's record (cam_particle_next)
+#ifdef TARGET_PORT
+    Mtx *wheelMtx = NULL; // DKR_KART_WHEELS: the matrix of a vehicle part to be sent as one record
+    Vertex *partAnchor = NULL; // DKR_PART_DIRECT: a particle's anchor and matrix kept back for its one record
+    Mtx *partMtx = NULL;
+#endif
 
     sPartPending = FALSE;
     if (obj == NULL) {
@@ -1316,11 +1321,19 @@ s32 render_sprite_billboard(Gfx **dList, Mtx **mtx, Vertex **vtx, Object *obj, S
         mtxf_mul(gModelMatrixF[gModelMatrixStackPos], &gViewProjMatrixF, &gCurrentModelMatrixF);
         CAM_MTX_STORE(&gCurrentModelMatrixF, *mtx);
         gModelMatrix[gModelMatrixStackPos] = *mtx;
+#ifdef TARGET_PORT
+        if (!particle && (flags & RENDER_Z_UPDATE) && port_wheel_kit()) {
+            wheelMtx = (*mtx)++; // Its load and anchor go in the wheel's record, below
+        } else {
+#endif
         CAM_MTX_LOAD(dList, (*mtx)++, G_MTX_DKR_INDEX_2);
         // Push an empty vertex because sprite vertices are hardcoded to start from index 1,
         // and billboard mode is not enabled for vehicle parts.
         if (!cam_anchor(dList, &gVehiclePartVertex))
         gSPVertexDKR((*dList)++, OS_K0_TO_PHYSICAL(&gVehiclePartVertex), 1, 0);
+#ifdef TARGET_PORT
+        }
+#endif
     } else {
         // For non-vehicle parts, set up a standard billboard.
 
@@ -1334,6 +1347,11 @@ s32 render_sprite_billboard(Gfx **dList, Mtx **mtx, Vertex **vtx, Object *obj, S
         v->b = 255;
         v->a = 255;
         if (particle == 1) {
+#ifdef TARGET_PORT
+            if (port_particle_direct()) {
+                partAnchor = *vtx; // (its records are written below, once its frame is known)
+            } else {
+#endif
             // The particle's record (port_drawtag.h PORT_PART_TAG): its colours, this anchor and the matrix below.
             gDPNoOpTag((*dList)++, PORT_PART_TAG);
             (*dList)->words.w0 = OS_K0_TO_PHYSICAL(*vtx);
@@ -1342,6 +1360,13 @@ s32 render_sprite_billboard(Gfx **dList, Mtx **mtx, Vertex **vtx, Object *obj, S
             (*dList)->words.w0 = sPartEnv;
             (*dList)->words.w1 = sPartPrim;
             (*dList)++;
+#ifdef TARGET_PORT
+            }
+#endif
+#ifdef TARGET_PORT
+        } else if (!particle && port_particle_direct()) {
+            partAnchor = *vtx; // (an object's billboard: the same, see below)
+#endif
         } else if (!cam_anchor(dList, *vtx))
         gSPVertexDKR((*dList)++, OS_K0_TO_PHYSICAL(*vtx), 1, 0);
         (*vtx)++;
@@ -1360,8 +1385,17 @@ s32 render_sprite_billboard(Gfx **dList, Mtx **mtx, Vertex **vtx, Object *obj, S
         CAM_MTX_STORE(gModelMatrixF[gModelMatrixStackPos], *mtx);
         gModelMatrix[gModelMatrixStackPos] = *mtx;
         if (particle == 1) {
+#ifdef TARGET_PORT
+            if (partAnchor != NULL) {
+                partMtx = *mtx;
+            } else
+#endif
             (*dList)[-2].words.w1 = OS_K0_TO_PHYSICAL(*mtx); // The record's matrix (it loads it and turns billboards on)
             (*mtx)++;
+#ifdef TARGET_PORT
+        } else if (partAnchor != NULL) {
+            partMtx = (*mtx)++;
+#endif
         } else {
         CAM_MTX_LOAD(dList, (*mtx)++, G_MTX_DKR_INDEX_2);
         // Enable billboard mode; subsequent vertices will be rendered relative to the anchor point
@@ -1381,6 +1415,51 @@ s32 render_sprite_billboard(Gfx **dList, Mtx **mtx, Vertex **vtx, Object *obj, S
         flags |= RENDER_ANTI_ALIASING;
     }
 
+#ifdef TARGET_PORT
+    if (wheelMtx != NULL) {
+        if (port_wheel_record(dList, sprite->frames[frameID],
+                              sprite->drawFlags | (flags & (RENDER_FOG_ACTIVE | RENDER_SEMI_TRANSPARENT |
+                                                            RENDER_Z_COMPARE | RENDER_ANTI_ALIASING)),
+                              wheelMtx, &gVehiclePartVertex, gModelMatrixStackPos > 1)) {
+            gModelMatrixStackPos--;
+            return result;
+        }
+        // Not this time (its material needs its capture): the usual commands
+        CAM_MTX_LOAD(dList, wheelMtx, G_MTX_DKR_INDEX_2);
+        if (!cam_anchor(dList, &gVehiclePartVertex)) {
+            gSPVertexDKR((*dList)++, OS_K0_TO_PHYSICAL(&gVehiclePartVertex), 1, 0);
+        }
+    }
+    if (partAnchor != NULL) {
+        // DKR_PART_DIRECT: the particle or billboard as one record; a frame that can't be (more than a tile, a
+        // material to capture) gets its usual first commands now, and the rest as ever. The record's bits: 1 the
+        // matrix index afterwards, 2 and 4 the colours set back, 8 a particle's colours, 16 the white primitive
+        // colour the game sets before the sprite.
+        if (port_native_draw() &&
+            port_particle_record(dList, sprite->frames[frameID],
+                                 sprite->drawFlags | (flags & (RENDER_FOG_ACTIVE | RENDER_SEMI_TRANSPARENT |
+                                                               RENDER_Z_COMPARE | RENDER_ANTI_ALIASING)),
+                                 partMtx, partAnchor, sPartEnv, sPartPrim,
+                                 (gModelMatrixStackPos > 1 ? 1 : 0) |
+                                     (particle ? (sPartRestore >> 2) | 8 : !(flags & RENDER_Z_UPDATE) ? 16 : 0))) {
+            gModelMatrixStackPos--;
+            return result;
+        }
+        if (particle) {
+            gDPNoOpTag((*dList)++, PORT_PART_TAG);
+            (*dList)->words.w0 = OS_K0_TO_PHYSICAL(partAnchor);
+            (*dList)->words.w1 = OS_K0_TO_PHYSICAL(partMtx);
+            (*dList)++;
+            (*dList)->words.w0 = sPartEnv;
+            (*dList)->words.w1 = sPartPrim;
+            (*dList)++;
+        } else {
+            cam_anchor(dList, partAnchor);
+            CAM_MTX_LOAD(dList, partMtx, G_MTX_DKR_INDEX_2);
+            gDkrEnableBillboard((*dList)++);
+        }
+    }
+#endif
     if (port_native_draw()) {
         port_native_sprite(dList, sprite->frames[frameID],
                            sprite->drawFlags | (flags & (RENDER_FOG_ACTIVE | RENDER_SEMI_TRANSPARENT |

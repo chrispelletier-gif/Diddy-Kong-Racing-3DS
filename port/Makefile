@@ -84,6 +84,12 @@ GAME_DEFINES += $(RELEASE_DEFINES)
 # layout before P57, so a build of each can be benched against the other. Behaviour is the same either way.
 HOT_LAYOUT ?= 1
 GAME_DEFINES += -DDKR_HOT_LAYOUT=$(HOT_LAYOUT)
+# P93: HOT_ORDER=1 gives every function a section of its own and links the game core's in the order of
+# 3ds/hot_order.ld, the one that costs a 16 KB instruction cache the fewest misses in recorded races
+# (port/tools/hot_order/README.md). Same code, other addresses. In place of HOT_LAYOUT's three stretches.
+# On in the debug build (the test builds; owner, 2026-12-30), off in the player's build until a console bench backs it,
+# and off in the profile-guided builds.
+HOT_ORDER ?= $(if $(filter 1,$(RELEASE))$(PGO),0,1)
 
 GAME_INCLUDES := -I$(ROOT) -I$(ROOT)/include -I$(ROOT)/include/libc -I$(ROOT)/include/PR -I$(ROOT)/include/sys \
                  -I$(ROOT)/src -I$(ROOT)/libultra -I$(ROOT)/libultra/src/gu -I$(ROOT)/libultra/src/libc \
@@ -107,6 +113,10 @@ else
   HOT_OPT ?= $(OPT)
   LTO ?= 1
   OPT_FLAGS := -O$(OPT) -g $(if $(filter 1,$(LTO)),-flto=auto)
+endif
+ifeq ($(TARGET)$(HOT_ORDER),3ds1)
+  OPT_FLAGS += -ffunction-sections -DDKR_HOT_ORDER=1
+  LDFLAGS_ORDER := -Wl,--section-ordering-file,3ds/hot_order.ld
 endif
 # Profile-guided optimisation (Old 3DS game core): PGO=gen builds the training build, whose counts src/plat/pgo.c
 # writes to pgo_counts.bin during the whole game run; port/tools/pgo_unpack.py puts them next to the objects (the same
@@ -181,6 +191,7 @@ ifeq ($(TARGET),3ds)
   # One link-time partition, so that the renderer's per-draw functions (plat.h PLAT_HOT) come out in one .text.hot
   # section: with several, each partition's .text.hot lands among the others' cold code (roadmap O9).
   LDFLAGS   += $(if $(filter 1,$(LTO)),-flto-partition=one)
+  LDFLAGS   += $(LDFLAGS_ORDER)
   # curl and mbedtls (devkitPro's 3ds-curl) send bug reports and download updates, so a player's build has neither.
   LIBS      := -lcitro3d $(if $(filter 1,$(RELEASE)),,-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz) -lctru -lm
   EXE       := $(BUILD_DIR)/dkr.elf
@@ -195,7 +206,7 @@ else
   RECORD_WRAPS := init start_frame end_frame clear_color clear_depth draw_triangles draw_indexed draw_model \
                   draw_meshes mesh_create mesh_free texture_upload texture_free texture_share gpu_kind gpu_kind_call \
                   gpu_kinds_frame gpu_transform mesh_written draw_kart_call textures_to_vram_now textures_to_vram_early \
-                  draw_water2_call gx_big_call
+                  draw_water2_call gx_big_call interp_call
   LDFLAGS   += $(foreach f,$(RECORD_WRAPS),-Wl,--wrap=gfxb_$(f))
   LIBS      := -lm -lpthread
   EXE       := $(BUILD_DIR)/dkr
@@ -266,9 +277,9 @@ ifneq ($(strip $(HOT_FLAGS)),)
 $(foreach f,$(HOT_SRC),$(call obj,$(f))): FILE_FLAGS := $(HOT_FLAGS)
 endif
 
-$(EXE): $(ALL_OBJS)
+$(EXE): $(ALL_OBJS) $(if $(LDFLAGS_ORDER),3ds/hot_order.ld)
 	@echo "LD $@"
-	@$(CC) $(LDFLAGS) $(OPT_FLAGS) $(LDFLAGS_PGO) $(COMMON_FLAGS) $^ $(LIBS) -o $@
+	@$(CC) $(LDFLAGS) $(OPT_FLAGS) $(LDFLAGS_PGO) $(COMMON_FLAGS) $(filter-out %.ld,$^) $(LIBS) -o $@
 
 -include 3ds/rules.mk
 

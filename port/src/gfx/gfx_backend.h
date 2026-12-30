@@ -434,6 +434,11 @@ int gfxb_cpu_cull_ok(void);
  * in both eyes, and leaves the GPU's culling on one that faces away in one. 0: no 3D, the plain test. */
 float gfxb_cpu_cull_margin(void);
 int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short boxMax[3]);
+/* What gfxb_model_check tests with this frame (P93, DKR_BOX_QUICK): 0 every box is GFX_MODEL_CPU, 1 every box is
+ * GFX_MODEL_GPU, 2 a corner is outside when |x| > bandX w or |y| > bandY w, and behind when w <= nearW. */
+int gfxb_box_test_band(float *bandX, float *bandY, float *nearW);
+/* The guard band gfxb_model_check tests against, in w (huge without one); 0: no GPU vertex maths this frame. */
+int gfxb_model_band(float *bandX, float *bandY);
 
 /*
  * The GPU timeline's draw kinds (3DS gpu_cuts.inc): whether the walk is to say, in this frame, what kind of draws
@@ -467,8 +472,15 @@ typedef struct GfxInterpCall {
     int pad;
 } GfxInterpCall;
 int gfxb_interp_frame(void);
+/* DKR_INTERP60_ROWS: the backend moves each draw by its matrix rows, so two-matrix karts, the kart page and any vertex
+ * program may be used in such a frame (0: it draws them all with the delta shader, which has one matrix). */
+int gfxb_interp_rows(void);
 void gfxb_interp_call(void *payload);
 void gfxb_interp_check_counts(unsigned int *checked, unsigned int *wrong);
+/* Since the start: frames shown as two pictures, as one, the most matrix rows in a frame, frames whose rows were
+ * checked, and wrong; and those shown as one for want of two free screen buffers. */
+void gfxb_interp_stats(unsigned int out[6]);
+void gfx_interp_walk_counts(unsigned int out[3]); // gfx_interp.inc (the walk's)
 void gfxb_draw_model(const GfxDrawState *state, const GfxModelParams *params, const GfxModelVertex *verts, int numVerts,
                      const unsigned short *indices, int numTriangles);
 /*

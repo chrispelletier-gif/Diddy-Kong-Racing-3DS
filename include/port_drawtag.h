@@ -172,6 +172,55 @@ extern int gPortObjPrefetch;
         }                                                                                                             \
     } while (0)
 /*
+ * P93 (DKR_OBJ_LISTS, default 0; bit 0 the updates, bit 1 the draw passes): what each object is good for, one byte an
+ * object, in the object list's order. The game's loops over every object read the bytes first and leave out, without
+ * touching the object, those the loop's own tests would pass over anyway. The tests themselves stay as they were, so a
+ * byte may say "maybe" too often but never too seldom (DKR_OBJ_LISTS_CHECK looks at every object left out). Objects
+ * from count on (added since the bytes were written) are always looked at; count 0 = no bytes, every loop as before.
+ * gPortObjUpd is written by port_obj_gather at each obj_update, gPortObjDraw by the draw's distance sort.
+ */
+#define PORT_OBJ_MAIN 0x01   /* updates: the main loop has something to do */
+#define PORT_OBJ_WEAPON 0x02 /* a weapon or a fog changer */
+#define PORT_OBJ_PARTICLE 0x04
+#define PORT_OBJ_SHADING 0x08  /* has a shading block (light_update_shading) */
+#define PORT_OBJ_GROUND 0x10   /* has a shadow or a water effect (shadow_update) */
+#define PORT_OBJ_GATHER 0x20   /* port_obj_gather itself has to look at it again at the next update */
+#define PORT_OBJ_MODELS 0x40   /* port_obj_gather did the main loop's work on its models */
+#define PORT_OBJ_D_SHADOW 0x01 /* draw: the shadows-first pass */
+#define PORT_OBJ_D_SOLID 0x02  /* the solid pass */
+#define PORT_OBJ_D_FLAG100 0x04
+#define PORT_OBJ_D_LATE 0x08   /* the last pass (see-through, particles, racers' shields) */
+#define PORT_OBJ_D_TESTED 0x10 /* check_if_in_draw_range already ran in this scene, */
+#define PORT_OBJ_D_INSIDE 0x20 /* and said yes */
+typedef struct {
+    int count;
+    unsigned char cls[512]; /* OBJECT_SLOT_COUNT */
+} PortObjBytes;
+extern PortObjBytes gPortObjUpd, gPortObjDraw;
+extern int gPortObjClsCheck; /* DKR_OBJ_LISTS_CHECK */
+/* The first object from i up (before end) that a pass has to look at, or end. */
+static inline int port_obj_up(const PortObjBytes *b, int i, int end, int bits) {
+    int lim = b->count < end ? b->count : end;
+    while (i < lim && !(b->cls[i] & bits)) {
+        i++;
+    }
+    return i;
+}
+/* The first from i down (not below start), or start - 1. */
+static inline int port_obj_down(const PortObjBytes *b, int i, int start, int bits) {
+    while (i >= start && i < b->count && !(b->cls[i] & bits)) {
+        i--;
+    }
+    return i;
+}
+/* Starts loading the next object of the pass: its first line and the one at 0x40, as PORT_PREFETCH_OBJS does. */
+#define PORT_PREFETCH_ONE(list, n)                     \
+    do {                                               \
+        const char *pfObj_ = (const char *) (list)[n]; \
+        __builtin_prefetch(pfObj_);                    \
+        __builtin_prefetch(pfObj_ + 0x40);             \
+    } while (0)
+/*
  * Native model meshes (roadmap NR1, DKR_NATIVE_MESH, a bitmask: 1 the racers, 2 other objects' 3D models): render_mesh
  * puts this tag before each batch's vertex loads and triangles. The renderer then draws the batch from its own tables
  * (gfx_rdp.c native_mesh: each model's corners and indices worked out once, every vertex transformed once) instead of
@@ -203,6 +252,59 @@ int port_native_track(void);
  */
 #define PORT_NTRACK_TAG 0x50510000 /* "PQ" */
 int port_track_nmat(void);
+/*
+ * P93 item 8, the track kit (DKR_TRACK_KIT, default 0: 1 the opaque track, 2 the see-through track, 3 both; needs
+ * DKR_TRACK_NMAT; port/src/game/track_kit.c, port/src/gfx/gfx_track_kit.inc): a pass over the track is one record,
+ * PORT_TRACK_KIT_TAG and a no-op with the address of a PortTrackRec, instead of a tag, a vertex load and a triangle
+ * command a batch. What never changes in a level (each batch's box, material and GPU copy) is worked out once, in a
+ * PortTrackKit; a frame's record only lists the segments in view and their materials' ids.
+ */
+#define PORT_TRACK_KIT_TAG 0x544B0000 /* "TK" */
+#define PORT_TRACK_KIT_MATS 192       /* Materials a level may have (more: the old way) */
+#define PORT_TRACK_KIT_ANIMS 96       /* Batches in view with an animated texture */
+#define PORT_TRACK_KIT_SEGS 128       /* tracks.c LEVEL_SEGMENT_MAX */
+/* PortTrackBatch.info */
+#define PORT_TKB_TRIS(info) ((info) & 0x3FF)
+#define PORT_TKB_VERTS(info) ((((info) >> 10) & 0x3F) + 1)
+#define PORT_TKB_MAT(info) (((info) >> 16) & 0xFF)
+#define PORT_TKB_TEXTURED (1u << 24)
+#define PORT_TKB_WATER (1u << 25)
+#define PORT_TKB_ANIM (1u << 26)    /* Its material's id is the record's next anims entry */
+#define PORT_TKB_READY (1u << 27)   /* The renderer's: mesh is its GPU copy, all of it of one cull mode, */
+#define PORT_TKB_DOUBLE (1u << 28)  /* double sided */
+typedef struct PortTrackBatch {
+    float c[3], e[3]; // Its box: centre and half sizes
+    void *mesh;       // The renderer's
+    unsigned int info;
+} PortTrackBatch;
+typedef struct PortTrackRun { // A segment's batches of one pass
+    float c[3], e[3];
+    unsigned short first, count, animFirst, anims;
+} PortTrackRun;
+struct LevelModelSegment;
+typedef struct PortTrackKit {
+    unsigned int level; // gPortLevelLoads
+    unsigned int walkGen; // The renderer's: the mesh table's generation its mesh entries are of
+    float maxAbs;         // The largest coordinate
+    const struct LevelModelSegment *segments;
+    PortTrackRun *runs;      // Two a segment: opaque, see-through
+    PortTrackBatch *batches;
+    unsigned short *place;   // Each batch's number in its segment
+} PortTrackKit;
+#define PORT_TKM_TEXTURED 0x2000
+typedef struct PortTrackRec {
+    PortTrackKit *kit;
+    unsigned char through, numSegs;
+    unsigned char segs[PORT_TRACK_KIT_SEGS];     // In drawing order; 0x80: its water batches are left out (waves)
+    unsigned char env[8][4];                     // Environment colours (the level header's)
+    unsigned short ids[PORT_TRACK_KIT_MATS];     // The materials in view: id | env << 10 | PORT_TKM_TEXTURED
+    unsigned short anims[PORT_TRACK_KIT_ANIMS];  // The animated batches', in drawing order
+} PortTrackRec;
+struct LevelModel;
+/* The pass as one record. 0: not this way, nothing written. */
+int port_track_kit_draw(Gfx **dl, const unsigned char *segs, int numSegs, int through);
+int port_track_kit_pulse(void); // render_level_segment draws only the pulsing lights (the record has the rest)
+unsigned int port_nmat_keys_gen(void); // Moves when every material id given out before means nothing
 /* P79 L2 (DKR_SNOW_PACK, default 0, needs native draws): snow_render draws 16 snowflakes a record instead of one (the
  * same vertices, triangles and order). */
 int port_snow_pack(void);
@@ -259,6 +361,7 @@ int port_native_camera(void);
  */
 #define PORT_PART_TAG 0x50500000 /* "PP" */
 int port_native_particles(void);
+int port_particle_thin(void); /* P93 (DKR_PARTICLE_THIN): bit 0 half the burst particles, bit 1 trails half as long */
 /* A texture rectangle without its texture load (native draws): PORT_NRECT_TAG | material, then the game's
  * G_TEXRECT and its two G_RDPHALF words. */
 #define PORT_NRECT_TAG 0x50520000 /* "PR" */
@@ -267,6 +370,37 @@ int port_native_particles(void);
  * w0 its material | vertex count << 16 | textured << 24, w1 its triangle count. Written only when no tile captures
  * its material that frame; the renderer draws the tiles as one, or one by one as their PORT_NDRAW_TAG records. */
 #define PORT_SPRITE_TAG 0x50530000 /* "PS" */
+/*
+ * A racer's wheel or propeller (P93, DKR_KART_WHEELS; camera.c render_sprite_billboard, obj_asm.c port_wheel_record,
+ * gfx_rdp.c native_wheels): PORT_WHEEL_TAG, then three words in place of its matrix load, empty anchor, draw record,
+ * matrix select and billboard off: w0 its MtxF, w1 the anchor (one Vertex); w0 its vertices, w1 its triangles; w0 its
+ * material | vertex count << 16 | textured << 24 | the matrix index afterwards << 25, w1 its triangle count. Written
+ * only for a frame of one tile whose material needs no capture. A racer's wheels follow one another in the list, and
+ * the renderer draws them in one go.
+ */
+#define PORT_WHEEL_TAG 0x50560000 /* "PV" */
+/*
+ * A billboard or sprite particle of one tile (P93, DKR_PART_DIRECT; camera.c render_sprite_billboard, obj_asm.c
+ * port_particle_record, gfx_rdp.c native_particle_direct): PORT_PARTD_TAG, then four words in place of its anchor,
+ * matrix load and billboard mode (a particle's PORT_PART_TAG record), its sprite record and the matrix select and
+ * billboard mode off after it (a particle's second PORT_PART_TAG record): the first three as a wheel's (w0 its MtxF,
+ * w1 the anchor; w0 its vertices, w1 its triangles; w0 its material | vertex count << 16 | textured << 24 | the
+ * matrix index afterwards << 25 | the primitive colour set back << 26 | the environment colour set back << 27 | the
+ * fourth word's colours are set << 28 | the primitive colour set white first << 29, w1 its triangle count), then w0
+ * the environment colour, w1 the primitive colour (a particle's). Written only for a frame of one tile whose material
+ * needs no capture.
+ */
+#define PORT_PARTD_TAG 0x50450000 /* "PE" */
+int port_particle_direct(void);
+int port_particle_record(Gfx **dl, const Gfx *frame, int flags, const void *mtx, const void *anchor, unsigned env,
+                         unsigned prim, int bits);
+int port_wheel_kit(void);
+void port_wheel_parts(int count);
+/* P93 (DKR_KIT_IDS, obj_asm.c): a racer's batches' material ids kept from its last record (render_mesh_kit). begin
+ * fills in the ids that still hold and PORT_KIT_ID_NONE for the rest, which the caller looks up and gives to keep. */
+#define PORT_KIT_ID_NONE 0xFFFE
+void port_kit_ids_begin(const void *model, int start, int n, unsigned short *ids);
+void port_kit_ids_keep(int batch, int id);
 /* A texture by handle (roadmap R3, DKR_NATIVE_TEXHANDLE): PORT_NTEX_TAG | its load list's command count,
  * then a word whose w1 is the load list (TextureHeader.cmd), in place of a list call to it. The renderer sets the
  * tiles and TMEM state the list would have left from its table of the textures decoded at load (gfx_rdp.c
@@ -291,6 +425,19 @@ int port_interp_tags(void);
     do {                                                                                                               \
         if (port_interp_tags()) {                                                                                      \
             gDPNoOpTag((dl)++, PORT_IKEY_TAG);                                                                         \
+        }                                                                                                              \
+    } while (0)
+/* The 60 Hz picture again: draws of world coordinates that move with an object (its shadow, a sprite's anchor), which
+ * have no matrix of their own to follow. PORT_IMOVE_TAG | 1 | hash << 1, then two words: where it is, x (w0) and y (w1),
+ * z (w0), floats' bits. The renderer moves what is drawn with the world's matrix from there on as far as it has moved
+ * since the last frame, until PORT_IMOVE_TAG alone, or another object's or the world's PORT_IKEY_TAG. */
+#define PORT_IMOVE_TAG 0x504A0000 /* "PJ" */
+void port_imove_at(Gfx **dl, const void *thing, float x, float y, float z);
+void port_imove_ground(Gfx **dl, const void *thing, float x, float z, const void *verts, int count);
+#define port_imove_end(dl)                                                                                             \
+    do {                                                                                                               \
+        if (port_interp_tags()) {                                                                                      \
+            gDPNoOpTag((dl)++, PORT_IMOVE_TAG);                                                                        \
         }                                                                                                              \
     } while (0)
 /* A material's capture (after port_nmat_key said so): its settings in full and the PORT_NMAT_TAG, with its texture
@@ -395,6 +542,7 @@ int port_native_batch(Gfx **dl, void *texture, int flags, int texOffset, const v
 void port_native_end(void);
 void port_nmat_texture_freed(const void *start, const void *end);
 int port_native_sprite(Gfx **dl, const Gfx *frame, int flags, int whitePrim);
+int port_wheel_record(Gfx **dl, const Gfx *frame, int flags, const void *mtx, const void *anchor, int index);
 void port_native_record(Gfx **dl, int id, const void *verts, int numVerts, const void *tris, int numTris, int textured,
                         int dynamic);
 int port_native_material_here(Gfx **dl, const void *key, int keyFlags);
@@ -438,6 +586,36 @@ void port_wave_tile_cpu(const PortWaveTile *t, void *out);
 int port_wave_tile_mesh(const PortWaveTile *t, void *verts, unsigned short *indices);
 /* The level's height table (count entries, at most 188) and scale table (12 entries), and its version. */
 unsigned int port_wave_tables(const float **heights, int *count, const float **scales);
+
+/*
+ * The water kit (P93 item 6, DKR_WATER_KIT, default 0). waves_render writes PORT_WATER_TAG, then a no-op whose second
+ * word is a PortWaterKit: the see-through water's tiles that share the matrix just pushed, all values as the frame had
+ * them. The renderer (gfx_water_kit.inc) works out the vertices of the tiles on the screen and draws them together.
+ */
+#define PORT_WATER_TAG 0x505A0000 /* "PZ" */
+#define PORT_WATER_TILES 26
+#define PORT_WATER_MAX_SUB 8
+typedef struct PortWaterTile {
+    short x, y, z;       // The tile's corner in the matrix's units
+    short gridX, gridZ;  // Its first column and row in the height index grid
+    short shade;
+    int colour;          // Its first colour table entry
+    const float *scales; // Its row of the edges' scale table, an entry a vertex; NULL: a flat quarter, one square
+    const void *check;   // DKR_WATER_KIT_CHECK: the game's own vertices for it, else NULL
+} PortWaterTile;
+typedef struct PortWaterKit {
+    short mat, count;              // The native material; tiles
+    short sub, tileCount;          // Squares along a tile's side; the height index grid's side
+    short colourStride, boxY;      // Colour entries a row; heights lie within -boxY..boxY
+    int u, v, stepU, stepV;        // Texture coordinates: the first corner's, a square's
+    float stepX, stepZ;            // A square's size
+    float magnitude, unk44, unk48; // gWaveController's
+    const float *heights;          // The height table from this frame's step on
+    const short *indices;          // The grid: two height table entries a point
+    const unsigned char *colours;
+    const void *checkTris;         // DKR_WATER_KIT_CHECK: the game's own triangles (texture coordinates), else NULL
+    PortWaterTile tiles[PORT_WATER_TILES];
+} PortWaterKit;
 
 /* Host builds with the walk census (PORT_CENSUS_SITES): the records obj_asm.c writes are named by the line that
  * called its functions (port/host/census_sites.c). obj_asm.c undefines these before defining the functions. */

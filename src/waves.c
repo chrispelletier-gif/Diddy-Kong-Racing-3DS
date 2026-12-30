@@ -25,6 +25,15 @@ static Gfx *port_wave_tag(s32 block, s32 quadrant, s32 viewportID, Vertex *verts
 static void port_wave_tag_end(Gfx *data);
 static s32 sPortWavesFrame; // This waves_render leaves the tiles' heights to the renderer (DKR_WAVE_SHADER)
 static s32 sWaveColourStart[26]; // D_8012A5E8's unk8 as this waves_render started
+static void water_kit_table(s32 start);
+static void water_kit_advance(s32 updateRate);
+static void wave_tris_fresh(void);
+static s32 water_kit_draw(s32 waveMat, s32 viewportID);
+static s32 sWaterKit;      // DKR_WATER_KIT as the level loaded (see water_kit_draw)
+static s32 sWaterKitCheck; // DKR_WATER_KIT_CHECK as the level loaded
+static s32 sWaveTrisStale; // The current buffer's texture coordinates have yet to be made (wave_tris_fresh)
+static s32 sWaveTrisOnly;  // waves_update only makes them
+static s32 sWaveHeightOff; // Entries gWaveHeightTable is ahead of its memory (water_kit_table; 0 without the kit)
 #endif
 
 /************ .data ************/
@@ -208,6 +217,9 @@ static s32 wave_pack_draw(s32 buf, s32 waveMat, Vertex *vtx) {
 void waves_free(void) {
     TextureHeader *tempTex;
     s32 *tempMem;
+#ifdef TARGET_PORT
+    water_kit_table(FALSE);
+#endif
     FREE_MEM(gWaveHeightTable);
     FREE_MEM(gWaveHeightIndices);
     FREE_MEM(gWaveUVTable);
@@ -243,7 +255,15 @@ void waves_alloc(void) {
     s32 i;
 
     waves_free();
+#ifdef TARGET_PORT
+    sWaterKitCheck = PLAT_DEBUG_TOOLS ? plat_switch("DKR_WATER_KIT_CHECK", 0) : 0;
+    sWaterKit = gWavePlayerCount != 2 && (plat_switch("DKR_WATER_KIT", 0) != 0 || sWaterKitCheck != 0);
+    // The kit holds the table twice over, one copy after the other (water_kit_table)
+    gWaveHeightTable =
+        (f32 *) mempool_alloc_safe((gWaveController.seedSize << sWaterKit) * sizeof(f32), COLOUR_TAG_CYAN);
+#else
     gWaveHeightTable = (f32 *) mempool_alloc_safe(gWaveController.seedSize * sizeof(f32), COLOUR_TAG_CYAN);
+#endif
     gWaveHeightIndices = (Vec2s *) mempool_alloc_safe(
         (gWaveController.tileCount * sizeof(Vec2s *)) * gWaveController.tileCount, COLOUR_TAG_CYAN);
     gWaveUVTable = (TexCoords *) mempool_alloc_safe(((gWaveController.subdivisions + 1) * sizeof(TexCoords *)) *
@@ -379,6 +399,7 @@ void waves_init(LevelModel *model, LevelHeader *header, s32 playerCount) {
     }
 #ifdef TARGET_PORT
     port_wave_snapshot(); // P65 rank 3: the indices as the level starts (the wave shader's meshes)
+    water_kit_table(TRUE);
 #endif
     var_s5 = 0;
     i_2 = 0;
@@ -1034,7 +1055,17 @@ void waves_update(s32 updateRate) {
     s32 j_2;
     s32 i_2;
 
+#ifdef TARGET_PORT
+    if (sWaveTrisOnly) {
+        goto texture_coords;
+    }
+#endif
     gWaveVertexFlip = FRAME_FLIP(gWaveVertexFlip);
+#ifdef TARGET_PORT
+    if (sWaterKit) {
+        water_kit_advance(updateRate);
+    } else
+#endif
     for (i_2 = 0, j_2 = 0; i_2 < gWaveController.tileCount; i_2++) {
         for (k_2 = 0; k_2 < gWaveController.tileCount; k_2++) {
             gWaveHeightIndices[j_2].s[0] += updateRate;
@@ -1060,6 +1091,13 @@ void waves_update(s32 updateRate) {
 
     gWaveUVBaseX = ((gWaveController.uvScrollX * updateRate) + gWaveUVBaseX) & gWaveTexUVMaskX;
     gWaveUVBaseY = ((gWaveController.uvScrollY * updateRate) + gWaveUVBaseY) & gWaveTexUVMaskY;
+#ifdef TARGET_PORT
+    if (sWaterKit) {
+        sWaveTrisStale = TRUE; // Made when something draws from them (wave_tris_fresh)
+        goto texture_coords_done;
+    }
+texture_coords:
+#endif
     var_a2 = gWaveUVBaseY;
     for (i = 0, var_s0 = 0; i <= gWaveController.subdivisions; i++) {
         var_v1 = gWaveUVBaseX;
@@ -1130,6 +1168,12 @@ void waves_update(s32 updateRate) {
     D_800E3090[2 * gWaveVertexFlip + 1].uv2.v =
         gWaveUVTable[gWaveController.subdivisions * (gWaveController.subdivisions + 1) + gWaveController.subdivisions]
             .v;
+#ifdef TARGET_PORT
+    if (sWaveTrisOnly) {
+        return;
+    }
+texture_coords_done:
+#endif
 
     if (gWaveGenCount > 0) {
         func_800BFE98(updateRate);
@@ -1319,6 +1363,11 @@ void waves_render(Gfx **dList, Mtx **mtx, s32 viewportID) {
             for (kk = 0; kk < 26 && D_8012A5E8[kk].blockID != -1; kk++) {
                 sWaveColourStart[kk] = D_8012A5E8[kk].unk8;
             }
+        }
+        if (!sPortWavesFrame && water_kit_draw(waveMat, viewportID)) {
+            i = gVisibleWaveTiles; // P93 item 6: the whole sheet is in the list
+        } else {
+            wave_tris_fresh();
         }
 #endif
         // High Quality water
@@ -3040,7 +3089,7 @@ unsigned int port_wave_tables(const float **heights, int *count, const float **s
     for (; i < 12; i++) {
         sWaveScales[i] = 1.0f;
     }
-    *heights = gWaveHeightTable;
+    *heights = gWaveHeightTable - sWaveHeightOff;
     *count = gWaveController.seedSize;
     *scales = sWaveScales;
     return sWaveVersion;
@@ -3062,6 +3111,9 @@ static s32 wave_index_offset(void) {
     s32 S = gWaveController.seedSize, off;
     if (sWaveIndicesStart == NULL || sWaveIndicesCount != gWaveController.tileCount * gWaveController.tileCount) {
         return -1;
+    }
+    if (sWaterKit) {
+        return sWaveHeightOff; // The indices stay as they started
     }
     off = gWaveHeightIndices[0].s[0] - sWaveIndicesStart[0].s[0];
     if (off < 0) {
@@ -3170,7 +3222,7 @@ void port_wave_tile_cpu(const PortWaveTile *t, void *out) {
     unk44 = gWaveController.unk44;
     unk48 = gWaveController.unk48;
     temp = (1.0f - unk44) / 255.0f;
-    heightTable = gWaveHeightTable;
+    heightTable = gWaveHeightTable - sWaveHeightOff;
     scaleRow = D_800E304C[t->scaleRow];
     vertices = (Vertex *) (out != NULL ? out : t->verts);
     row = t->gridZ;
@@ -3267,5 +3319,200 @@ int port_wave_tile_mesh(const PortWaveTile *t, void *out, unsigned short *indice
         }
     }
     return n;
+}
+
+/******************************** The water kit (P93 item 6) ********************************/
+/*
+ * DKR_WATER_KIT (default 0, read as a level loads; port_drawtag.h PORT_WATER_TAG, port/src/gfx/gfx_water_kit.inc). The
+ * see-through water near the camera is a sheet of tiles. The game made every tile's heights and colours, a matrix and
+ * a record or more each, also for those behind the camera, and moved a whole grid of height indices and all the
+ * triangles' texture coordinates on each frame. With the kit:
+ *  - The height table is held twice in a row and gWaveHeightTable itself moves on by a step, wrapping after one table:
+ *    entry i of it is then what entry (i + steps) modulo the size was, for every reader, and the indices stay put.
+ *  - The sheet goes to the renderer as one matrix and one record that lists the tiles. The renderer works out the
+ *    heights of the tiles on the screen only, and draws them together.
+ *  - The triangles' texture coordinates are made only when the old way draws (wave_tris_fresh): lava, two players,
+ *    boats' waves (wave generators add terms per vertex).
+ * DKR_WATER_KIT_CHECK=1 (test builds): the game's own loop runs too, and the renderer compares its vertices with it.
+ */
+#define WATER_KIT_RECS 8 // Used in turn: one a frame, two in a hub, at most three frames on their way
+static PortWaterKit sWaterRecs[WATER_KIT_RECS];
+static u32 sWaterRecFrame[WATER_KIT_RECS]; // The display list each was last written for, as the renderer counts them
+static s32 sWaterRecNext;
+// A tile this far from its record's origin starts another record (its place is kept in 16 bits)
+#define WATER_KIT_FAR(v) ((v) < -20000 || (v) > 20000)
+
+/* The table ready for the level (start), or as it was allocated, to be freed. */
+static void water_kit_table(s32 start) {
+    s32 i;
+    if (gWaveHeightTable != NULL) {
+        gWaveHeightTable -= sWaveHeightOff;
+        for (i = 0; start && sWaterKit && i < gWaveController.seedSize; i++) {
+            gWaveHeightTable[gWaveController.seedSize + i] = gWaveHeightTable[i];
+        }
+    }
+    sWaveHeightOff = 0;
+    sWaveTrisStale = FALSE;
+}
+
+/* Every height index one frame on (waves_update's loop over them all). */
+static void water_kit_advance(s32 updateRate) {
+    gWaveHeightTable -= sWaveHeightOff;
+    sWaveHeightOff += updateRate;
+    while (sWaveHeightOff >= gWaveController.seedSize) {
+        sWaveHeightOff -= gWaveController.seedSize;
+    }
+    gWaveHeightTable += sWaveHeightOff;
+}
+
+static void wave_tris_fresh(void) {
+    if (sWaveTrisStale) {
+        sWaveTrisStale = FALSE;
+        sWaveTrisOnly = TRUE;
+        waves_update(0);
+        sWaveTrisOnly = FALSE;
+    }
+}
+
+/*
+ * Whether the records the sheet takes are free. The renderer reads a record on its own thread, up to two frames after
+ * the game wrote it (three with two frames queued), so a record is free once the display list it was written for is
+ * done. Counted as water_kit_draw's loop takes them: a view over more water than usual takes more records a frame
+ * than the ring was sized for, and the next in turn would then be one a frame on its way still reads.
+ * FALSE: the old way draws this frame's sheet.
+ */
+static s32 water_kit_room(s32 dd) {
+    static u32 sRefused;
+    u32 done = gPlatCounters[PLAT_COUNTER_GFX_DONE];
+    s32 i, q, x, y, z, need = 0, count = 0, baseX = 0, baseY = 0, baseZ = 0;
+    for (i = 0; i < gVisibleWaveTiles; i++) {
+        LevelModel_Alternate *model = &gWaveModel[gWaveBlockIDs[i]];
+        for (q = 0; q < (dd ? 4 : 1); q++) {
+            x = ((model->originX - baseX) << dd) + (q & 1) * gWaveBoundingBoxDiffX;
+            y = (model->originY - baseY) << dd;
+            z = ((model->originZ - baseZ) << dd) + (q >> 1) * gWaveBoundingBoxDiffZ;
+            if (need == 0 || count == PORT_WATER_TILES || WATER_KIT_FAR(x) || WATER_KIT_FAR(y) || WATER_KIT_FAR(z)) {
+                if (need == WATER_KIT_RECS ||
+                    (s32) (done - sWaterRecFrame[(sWaterRecNext + need) % WATER_KIT_RECS]) < 0) {
+                    if ((sRefused & (sRefused + 1)) == 0) { // (the 1st, 2nd, 4th, 8th...)
+                        plat_log("water kit: no free record for a sheet's record %d, the old way draws it (%u times)",
+                                 (int) need + 1, (unsigned) sRefused + 1);
+                    }
+                    sRefused++;
+                    return FALSE;
+                }
+                need++;
+                count = 0;
+                baseX = model->originX;
+                baseY = model->originY;
+                baseZ = model->originZ;
+            }
+            count++;
+        }
+    }
+    return TRUE;
+}
+
+/* The frame's sheet into the list. FALSE: not water the kit draws, nothing written. */
+static s32 water_kit_draw(s32 waveMat, s32 viewportID) {
+    PortWaterKit *w = NULL;
+    ObjectTransform transform;
+    s32 i, q, k, lod, x, y, z, baseX = 0, baseY = 0, baseZ = 0;
+    s32 sub = gWaveController.subdivisions, dd = gWaveController.doubleDensity != 0, side = sub + 1;
+    f32 unk44 = gWaveController.unk44, bound, f;
+    if (!sWaterKit || waveMat < 0 || !gWaveController.xlu || viewportID != 0 || gWaveGenCount > 0 || sub < 1 ||
+        sub > PORT_WATER_MAX_SUB || gWaveBoundingBoxDiffX > 8000 || gWaveBoundingBoxDiffZ > 8000) {
+        return FALSE;
+    }
+    // |y| <= the largest table entry * 2 * |magnitude| * the largest colour factor (scale rows <= 1): port_wave_tag's
+    bound = gWaveUpperY > -gWaveLowerY ? gWaveUpperY : -gWaveLowerY;
+    f = (unk44 < 0.0f ? -unk44 : unk44) + (unk44 > 1.0f ? unk44 - 1.0f : 1.0f - unk44);
+    bound *= 2.0f * (gWaveController.magnitude < 0.0f ? -gWaveController.magnitude : gWaveController.magnitude) *
+             (f > 1.0f ? f : 1.0f);
+    if (!(bound < 8000.0f) || !water_kit_room(dd)) {
+        return FALSE;
+    }
+    transform.rotation.x = transform.rotation.y = transform.rotation.z = 0;
+    transform.scale = dd ? 0.5f : 1.0f;
+    for (i = 0; i < gVisibleWaveTiles; i++) {
+        s32 block = gWaveBlockIDs[i];
+        LevelModel_Alternate *model = &gWaveModel[block];
+        u32 lods = D_800E30D4[model->unkC];
+        for (q = 0; q < (dd ? 4 : 1); q++, lods >>= 8) {
+            PortWaterTile *t;
+            // From the sheet's origin, in the matrix's units (half the world's in double density)
+            x = ((model->originX - baseX) << dd) + (q & 1) * gWaveBoundingBoxDiffX;
+            y = (model->originY - baseY) << dd;
+            z = ((model->originZ - baseZ) << dd) + (q >> 1) * gWaveBoundingBoxDiffZ;
+            if (w == NULL || w->count == PORT_WATER_TILES || WATER_KIT_FAR(x) || WATER_KIT_FAR(y) || WATER_KIT_FAR(z)) {
+                if (w != NULL) {
+                    mtx_pop(&gWaveDL);
+                }
+                baseX = model->originX;
+                baseY = model->originY;
+                baseZ = model->originZ;
+                x = (q & 1) * gWaveBoundingBoxDiffX;
+                y = 0;
+                z = (q >> 1) * gWaveBoundingBoxDiffZ;
+                transform.x_position = baseX;
+                transform.y_position = baseY;
+                transform.z_position = baseZ;
+                mtx_cam_push(&gWaveDL, &gWaveMtx, &transform, 1.0f, 0.0f);
+                w = &sWaterRecs[sWaterRecNext];
+                // (This frame's list is the next one handed over: done when the renderer has counted that many)
+                sWaterRecFrame[sWaterRecNext] = gPlatCounters[PLAT_COUNTER_GFX_QUEUED] + 1;
+                sWaterRecNext = (sWaterRecNext + 1) % WATER_KIT_RECS;
+                w->mat = waveMat;
+                w->count = 0;
+                w->sub = sub;
+                w->tileCount = gWaveController.tileCount;
+                w->colourStride = dd ? sub * 2 + 1 : side;
+                w->boxY = (s16) bound + 2;
+                w->u = gWaveUVBaseX;
+                w->v = gWaveUVBaseY;
+                w->stepU = gWaveUVStepX;
+                w->stepV = gWaveUVStepY;
+                w->stepX = gWaveVtxStepX;
+                w->stepZ = gWaveVtxStepZ;
+                w->magnitude = gWaveController.magnitude;
+                w->unk44 = unk44;
+                w->unk48 = gWaveController.unk48;
+                w->heights = gWaveHeightTable;
+                w->indices = &gWaveHeightIndices[0].s[0];
+                w->colours = D_800E3178;
+                w->checkTris = sWaterKitCheck ? gWaveTriangles[gWaveVertexFlip] : NULL;
+                gDPNoOpTag(gWaveDL++, PORT_WATER_TAG);
+                gDPNoOpTag(gWaveDL++, (u32) (uintptr_t) w);
+            }
+            t = &w->tiles[w->count++];
+            t->x = x;
+            t->y = y;
+            t->z = z;
+            lod = lods & 0xFF;
+            k = lod != 0 ? wave_find_k(block, q) : -1;
+            t->scales = NULL; // A flat quarter
+            t->check = NULL;
+            if (k >= 0) {
+                t->scales = D_800E304C[D_800E30E4[lod - 1]];
+                t->gridX = D_8012A5E8[k].unk4;
+                t->gridZ = D_8012A5E8[k].unk6;
+                t->colour = D_8012A5E8[k].unk8;
+                t->shade = model->unk14[0].unk0[D_8012A5E8[k].unk2];
+                if (sWaterKitCheck) {
+                    t->check = &gWaveVertices[gWaveVertexFlip][(lod - 1) * side * side];
+                }
+            }
+        }
+    }
+    if (w != NULL) {
+        mtx_pop(&gWaveDL);
+    }
+    if (sWaterKitCheck) {
+        wave_tris_fresh();
+        for (i = 0; i < gVisibleWaveTiles; i++) {
+            func_800B92F4(gWaveBlockIDs[i], viewportID); // (moves the tiles' unk8 on: after the records)
+        }
+    }
+    return TRUE;
 }
 #endif

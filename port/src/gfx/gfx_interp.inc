@@ -10,9 +10,10 @@
  * "The same thing" is a key: the game tags each object's draws with the object (render_object) and the world matrix
  * (mtx_world_origin) with PORT_IKEY_TAG while the switch is on; a key is the last tag (or draw kind tag), the number of
  * matrix loads since it and how often that pair came before in the frame. Last frame's matrices are kept by key.
- *  - Matched: D from the two matrices, if it passes the sanity check (ikey_sane: no corner of the screen moves more than
- *    IKEY_MOVE_LIMIT, nothing at the near plane goes behind the camera). Each matrix its own D: the sky's matrix has
- *    no camera translation in it, so neither has its D (F-Zero X's sky jitter came from one camera delta for all).
+ *  - Matched: D from the two matrices, if it passes the sanity check (ikey_sane for the world's: no corner of the screen
+ *    moves more than IKEY_MOVE_LIMIT, nothing 10 units away goes behind the camera; ikey_sane_at for an object's:
+ *    its middle moves no further than that). Each matrix its own D: the sky's matrix has no camera translation in it,
+ *    so neither has its D (F-Zero X's sky jitter came from one camera delta for all).
  *  - Not matched (an object's first frame), or not sane (a teleport, a respawn): the camera's D (the world's), so the
  *    thing stays put in the world while the camera moves smoothly (30 Hz motion for it, never a jump).
  *  - Affine matrices (no perspective: the HUD, menus, billboards' offsets placed next to their anchor) keep the D in
@@ -23,8 +24,11 @@
  * Batches carry on across matrix loads (one draw for many bananas); a change of D cuts them (ikey_apply), and only
  * moving things change it. Vertices loaded with one matrix and drawn after another was selected take the second's D
  * (both belong to one object, so their motion is nearly the same).
+ * What is drawn in world coordinates but belongs to a moving object, its shadow or a sprite's anchor, has no matrix to
+ * match: the game says where the object is (PORT_IMOVE_TAG) and it takes the world's D moved along (ikey_move).
  * DKR_INTERP60_CHECK: each D is checked (C D against C'), counted in the log once every 300 frames; 3 breaks the walk's
- * D on purpose (rule K6), 2 the backend's conversion (gpu_interp.inc).
+ * D on purpose and 5 ikey_move's (rule K6), 2 the backend's conversion (gpu_interp.inc), 4 the backend's noted rows,
+ * 7 the camera's sanity check in widescreen (ikey_sane).
  */
 
 #define IKEY_SLOTS 1024    // Matrices kept a frame (a race has a few hundred loads)
@@ -40,6 +44,8 @@ typedef struct IkeyEntry {
 } IkeyEntry;
 
 static s32 sIkeyOn;           // This frame: 0, or 1 / 2 (gfxb_interp_frame)
+static s32 sIkeyOne;          // The delta shader draws this frame (DKR_INTERP60_ROWS=0): no two-matrix karts, kart
+                              // page or wheels in one go, and no opaque sort
 static s32 sIkeyCheck;        // DKR_INTERP60_CHECK
 static IkeyEntry *sIkeyTab[2]; // [sIkeyCur] this frame's, the other the last frame's
 static s32 sIkeyCur;
@@ -51,10 +57,15 @@ static float sIkeyCam[4][4];  // The camera's D (the world matrix's), for things
 static float sIkeySlot[4][4][4]; // The D of each matrix index's matrix
 static u8 sIkeyKeep[4];       // That index holds an affine matrix: it keeps the D in force
 static float sIkeyForce[4][4]; // The D the backend has (sent last)
+static u8 sIkeyIsWorld[4];    // That index holds the world matrix
+static s32 sIkeyMoving;       // PORT_IMOVE_TAG: draws with the world matrix take sIkeyMove
+static float sIkeyMove[4][4];
+static float sIkeyWorldM[4][4], sIkeyWorldW[4]; // The world matrix, and its inverse's last column (clip to world w)
 static float sIkeyVp[6];
 static s32 sIkeyVpSeen;
-static unsigned int sIkeyStats[11];  // Matched, not matched, not sane, deltas sent, frames valid, not valid, checked, wrong;
-                              // frames not valid for: no world matrix, the world's D, two viewports
+static unsigned int sIkeyStats[12];  // Matched, not matched, not sane, deltas sent, frames valid, not valid, checked, wrong;
+                              // frames not valid for: no world matrix, the world's D, two viewports; things that
+                              // moved in the world (ikey_move)
 static const float sIkeyI[4][4] = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 }, { 0, 0, 0, 1 } };
 
 static inline u32 ikey_mix(u32 a, u32 b) {
@@ -125,15 +136,22 @@ static s32 ikey_invert(const float m[4][4], float inv[4][4]) {
     return TRUE;
 }
 
-/* Whether D keeps the picture together: the screen's corners and middle at three depths move at most
- * IKEY_MOVE_LIMIT, and points at the near plane stay in front of the camera (no giant triangles). */
+/*
+ * Whether D keeps the picture together: the screen's corners and middle at three depths move at most
+ * IKEY_MOVE_LIMIT, and points 10 units away stay in front of the camera (no giant triangles).
+ * The depths are the N64's, near plane 10: about 10, 40, 200 and 2,000 units away. Widescreen's near plane is 2.5
+ * (plat_camera_near), where the same clip z is 4 times closer: a camera that follows a kart moves more than the limit
+ * there, so nearly every race frame was taken for a camera cut and shown as one picture (Old 3DS bench run 128, #765:
+ * 5-13% of frames as two). 1 - z goes by near / distance, so it is scaled. DKR_INTERP60_CHECK=7: as it was (K6).
+ */
 static s32 ikey_sane(const float d[4][4]) {
     static const float sXY[5][2] = { { -0.9f, -0.9f }, { 0.9f, -0.9f }, { -0.9f, 0.9f }, { 0.9f, 0.9f }, { 0, 0 } };
     static const float sZ[4] = { -1.0f, 0.5f, 0.9f, 0.99f };
+    const float nearScale = sIkeyCheck == 7 ? 1.0f : plat_camera_near() / 10.0f;
     s32 i, j, c;
     for (i = 0; i < 5; i++) {
         for (j = 0; j < 4; j++) {
-            float p[4] = { sXY[i][0], sXY[i][1], sZ[j], 1.0f }, q[4];
+            float p[4] = { sXY[i][0], sXY[i][1], 1.0f - (1.0f - sZ[j]) * nearScale, 1.0f }, q[4];
             for (c = 0; c < 4; c++) {
                 q[c] = p[0] * d[0][c] + p[1] * d[1][c] + p[2] * d[2][c] + p[3] * d[3][c];
             }
@@ -146,6 +164,23 @@ static s32 ikey_sane(const float d[4][4]) {
         }
     }
     return TRUE;
+}
+
+/* The same for an object's own D: only where the object is matters (its matrix's last row is its middle). A kart that
+ * moves 10 units past a camera 10 units from the near plane isn't sane there, and is where it is drawn. A middle
+ * behind the camera or beside it falls back on the whole screen's test. */
+static s32 ikey_sane_at(const float m[4][4], const float d[4][4]) {
+    float q[4];
+    s32 c;
+    if (!(m[3][3] > 1.0f)) {
+        return ikey_sane(d);
+    }
+    for (c = 0; c < 4; c++) {
+        q[c] = m[3][0] * d[0][c] + m[3][1] * d[1][c] + m[3][2] * d[2][c] + m[3][3] * d[3][c];
+    }
+    return q[3] > m[3][3] * 0.5f && q[3] < m[3][3] * 2.0f &&
+           fabsf(q[0] / q[3] - m[3][0] / m[3][3]) < IKEY_MOVE_LIMIT &&
+           fabsf(q[1] / q[3] - m[3][1] / m[3][3]) < IKEY_MOVE_LIMIT;
 }
 
 /* DKR_INTERP60_CHECK: C D against C' (made the plain way). */
@@ -169,6 +204,34 @@ static COLD void ikey_check(const float c[4][4], const float p[4][4], const floa
     sIkeyStats[6]++;
     sIkeyStats[7] += miss;
     plat_check_report("60 Hz picture walk", miss); /* P59 E: the race's checks_run / checks_wrong (CSV "chk" cells) */
+}
+
+/* DKR_INTERP60_CHECK: sIkeyMove against the plain way, for a few points: moved in the world, then the camera's delta. */
+static COLD void ikey_check_move(const float t[3]) {
+    static const float sPoints[3][3] = { { 0, 0, 0 }, { 700, -300, 200 }, { -1500, 90, 2500 } };
+    s32 i, c, k, miss = 0;
+    for (i = 0; i < 3; i++) {
+        float clip[4], moved[4], want, got, scale;
+        for (c = 0; c < 4; c++) {
+            clip[c] = moved[c] = sIkeyWorldM[3][c];
+            for (k = 0; k < 3; k++) {
+                clip[c] += sPoints[i][k] * sIkeyWorldM[k][c];
+                moved[c] += (sPoints[i][k] + t[k]) * sIkeyWorldM[k][c];
+            }
+        }
+        scale = fabsf(clip[0]) + fabsf(clip[1]) + fabsf(clip[2]) + fabsf(clip[3]) + 1.0f;
+        for (c = 0; c < 4; c++) {
+            want = got = 0.0f;
+            for (k = 0; k < 4; k++) {
+                want += moved[k] * sIkeyCam[k][c];
+                got += clip[k] * sIkeyMove[k][c];
+            }
+            miss |= fabsf(want - got) > 1e-3f * scale;
+        }
+    }
+    sIkeyStats[6]++;
+    sIkeyStats[7] += miss;
+    plat_check_report("60 Hz picture walk", miss);
 }
 
 /* The D of a matched matrix C (last frame's P); FALSE if C can't be inverted. */
@@ -263,6 +326,7 @@ static void ikey_apply(const float d[4][4]) {
     if (sTrackPending) {
         track_flush(); // The native track's waiting pieces were made with the D before
     }
+    OPAQUE_FLUSH(); // ... and so were the opaque sort's (DKR_INTERP60_ROWS; without it nothing is held)
     __builtin_memcpy(sIkeyForce, d, sizeof(sIkeyForce));
     ikey_send(ident ? GFX_INTERP_IDENTITY : GFX_INTERP_DELTA, d);
     sIkeyStats[3]++;
@@ -272,8 +336,58 @@ static void ikey_apply(const float d[4][4]) {
 static COLD NOINLINE void ikey_select(void) {
     s32 cur = g.curMatrix & 3;
     if (!sIkeyKeep[cur]) {
-        ikey_apply(sIkeySlot[cur]);
+        ikey_apply(sIkeyMoving && sIkeyIsWorld[cur] ? sIkeyMove : sIkeySlot[cur]);
     }
+}
+
+/*
+ * PORT_IMOVE_TAG (port_drawtag.h): what is drawn with the world matrix W moves with an object that went dp since the
+ * last frame. Such a vertex v W is (v + s dp) W' in the other picture (W' the world's there, W Dcam), so with t = s dp
+ * its delta is W^-1 T(t) W Dcam = (I + k (t W)) Dcam: k the last column of W^-1, t W the direction t through W.
+ * An object that stands still, is new or went too far for one frame keeps the camera's delta, and cuts no batch.
+ */
+#define IKEY_MOVE_FAR 150.0f // World units a frame: a boosting kart moves about 40, a respawn further
+static COLD NOINLINE s32 ikey_move(const Gfx *dl, u32 w1, s32 remaining) {
+    s32 was = sIkeyMoving, i, j, used = (w1 & 1) && remaining >= 2 ? 2 : 0;
+    sIkeyMoving = FALSE;
+    if (!sIkeyOn) {
+        return used;
+    }
+    if (used && sIkeyHaveCam) {
+        u32 bits[3] = { dl[0].words.w0, dl[0].words.w1, dl[1].words.w0 };
+        u32 key = ikey_mix(w1 & 0xFFFF, 0x4D4F5645u);
+        IkeyEntry *e = ikey_insert(&key);
+        const IkeyEntry *prev = e != NULL ? ikey_find_prev(key) : NULL;
+        float s = sIkeyOn == 2 ? 0.5f : -0.5f, t[3], far = 0.0f;
+        if (e != NULL) {
+            __builtin_memcpy(e->m[0], bits, sizeof(bits));
+        }
+        if (prev != NULL) {
+            for (i = 0; i < 3; i++) {
+                t[i] = s * (e->m[0][i] - prev->m[0][i]);
+                far = fabsf(t[i]) > far ? fabsf(t[i]) : far;
+            }
+        }
+        if (far > 0.05f && far < IKEY_MOVE_FAR * 0.5f) {
+            float d[4][4], u;
+            for (j = 0; j < 4; j++) {
+                u = t[0] * sIkeyWorldM[0][j] + t[1] * sIkeyWorldM[1][j] + t[2] * sIkeyWorldM[2][j];
+                for (i = 0; i < 4; i++) {
+                    d[i][j] = (i == j ? 1.0f : 0.0f) + sIkeyWorldW[i] * u;
+                }
+            }
+            ikey_mul(d, sIkeyCam, sIkeyMove);
+            sIkeyMoving = TRUE;
+            if (UNLIKELY(sIkeyCheck)) {
+                ikey_check_move(t);
+            }
+            sIkeyStats[11]++;
+        }
+    }
+    if ((was || sIkeyMoving) && sIkeyIsWorld[g.curMatrix & 3]) {
+        ikey_select();
+    }
+    return used;
 }
 
 /* The viewport of each world matrix load: a second one in a frame (split screen) leaves the frame drawn once. */
@@ -297,6 +411,7 @@ static COLD NOINLINE void ikey_load(s32 index) {
     IkeyEntry *e;
     u32 key;
     index &= 3;
+    sIkeyIsWorld[index] = 0;
     if (m[0][3] == 0.0f && m[1][3] == 0.0f && m[2][3] == 0.0f) {
         sIkeyKeep[index] = 1; // Affine: keeps the D in force
         return;
@@ -316,7 +431,7 @@ static COLD NOINLINE void ikey_load(s32 index) {
     }
     prev = e != NULL ? ikey_find_prev(key) : NULL;
     if (prev != NULL && ikey_delta(m, prev->m, made)) {
-        ok = ikey_sane(made);
+        ok = world ? ikey_sane(made) : ikey_sane_at(m, made);
         sIkeyStats[ok ? 0 : 2]++;
     } else {
         sIkeyStats[1]++;
@@ -326,9 +441,17 @@ static COLD NOINLINE void ikey_load(s32 index) {
         if (!ok) {
             sIkeyBad |= 1; // A camera cut, the first frame of a race...
         } else if (!sIkeyHaveCam) {
+            float inv[4][4];
+            s32 i;
             __builtin_memcpy(sIkeyCam, made, sizeof(sIkeyCam));
+            __builtin_memcpy(sIkeyWorldM, m, sizeof(sIkeyWorldM));
+            ikey_invert(m, inv); // (it can: made came from it)
+            for (i = 0; i < 4; i++) {
+                sIkeyWorldW[i] = sIkeyCheck == 5 ? inv[3][i] : inv[i][3]; // 5: broken on purpose (rule K6)
+            }
             sIkeyHaveCam = TRUE;
         }
+        sIkeyIsWorld[index] = 1;
     }
     d = ok ? (const float(*)[4]) made : sIkeyHaveCam ? (const float(*)[4]) sIkeyCam : sIkeyI;
     __builtin_memcpy(sIkeySlot[index], d, sizeof(sIkeySlot[index]));
@@ -338,6 +461,12 @@ static COLD NOINLINE void ikey_load(s32 index) {
 /* PORT_IKEY_TAG (port_drawtag.h): the next loads are an object's (bit 0, a hash of it in bits 1-15), or the next one
  * is the world's. */
 static COLD NOINLINE void ikey_tag(u32 w1) {
+    if (sIkeyMoving) {
+        sIkeyMoving = FALSE;
+        if (sIkeyIsWorld[g.curMatrix & 3]) {
+            ikey_select(); // The world's own D again
+        }
+    }
     if (w1 & 1) {
         sIkeyBase = ikey_mix(w1 & 0xFFFF, 0x4F424A31u);
         sIkeyOrd = 0;
@@ -348,12 +477,14 @@ static COLD NOINLINE void ikey_tag(u32 w1) {
 }
 
 
-/* read_switches_now: the walk's own settings DKR_INTERP60 turns off. Draws keep their order (the opaque sort would draw
- * them after the deltas they belong with were replaced), and sprites stay triangles (the sprite program has no
- * delta). */
+/* read_switches_now: the walk's own settings DKR_INTERP60 turns off. Sprites stay triangles (the sprite programs have
+ * no delta). Without DKR_INTERP60_ROWS draws keep their order too, as that mode was first made; with it the opaque
+ * sort's buckets are drawn before the delta changes (ikey_apply). */
 static COLD NOINLINE void ikey_switches(void) {
     if (plat_switch("DKR_INTERP60", 0) != 0) {
-        sOpaqueSortSwitch = 0;
+        if (plat_switch("DKR_INTERP60_ROWS", 1) == 0) {
+            sOpaqueSortSwitch = 0;
+        }
         sSpriteGs = 0;
         // Review D (finding 6): the sprite table's program has no delta, so its sprites stood still in the in-between
         // picture, and its set-up marked the delta uniforms without writing them (a stale index on the next frame).
@@ -380,6 +511,7 @@ static COLD NOINLINE void ikey_frame_start(void) {
         sIkeyGen += 2; // Nothing from before the switch matches
     }
     sIkeyOn = on;
+    sIkeyOne = on && !gfxb_interp_rows();
     if (!on) {
         return;
     }
@@ -398,7 +530,9 @@ static COLD NOINLINE void ikey_frame_start(void) {
     for (i = 0; i < 4; i++) {
         __builtin_memcpy(sIkeySlot[i], sIkeyI, sizeof(sIkeyI));
         sIkeyKeep[i] = 0;
+        sIkeyIsWorld[i] = 0;
     }
+    sIkeyMoving = FALSE;
     __builtin_memcpy(sIkeyForce, sIkeyI, sizeof(sIkeyI)); // The backend starts each frame with the identity
 }
 
@@ -413,19 +547,19 @@ static COLD NOINLINE void ikey_frame_end(void) {
     ikey_send(valid ? GFX_INTERP_END_VALID : GFX_INTERP_END_NOT, sIkeyI);
     if (sFrameCount % 300 == 0) {
         plat_log("60 Hz picture walk: frames %u valid, %u not (%u no world matrix, %u camera cut, %u two viewports); "
-                 "matrices %u matched, %u new, %u not sane; %u deltas sent",
+                 "matrices %u matched, %u new, %u not sane; %u deltas sent, %u things moved in the world",
                  sIkeyStats[4], sIkeyStats[5], sIkeyStats[8], sIkeyStats[9], sIkeyStats[10], sIkeyStats[0],
-                 sIkeyStats[1], sIkeyStats[2], sIkeyStats[3]);
+                 sIkeyStats[1], sIkeyStats[2], sIkeyStats[3], sIkeyStats[11]);
         if (sIkeyCheck) {
             plat_log("60 Hz picture walk check: %u deltas checked, %u wrong", sIkeyStats[6], sIkeyStats[7]);
         }
     }
 }
 
-/* For the bench results and the host test: the walk check's counts and frames valid / not. */
-void gfx_interp_walk_counts(unsigned int out[4]) {
-    out[0] = sIkeyStats[6];
-    out[1] = sIkeyStats[7];
-    out[2] = sIkeyStats[4];
-    out[3] = sIkeyStats[5];
+/* For the bench results: frames the walk found not fit for two pictures, since the start, for no world matrix, a camera
+ * cut and a second viewport. */
+void gfx_interp_walk_counts(unsigned int out[3]) {
+    out[0] = sIkeyStats[8];
+    out[1] = sIkeyStats[9];
+    out[2] = sIkeyStats[10];
 }

@@ -196,7 +196,7 @@ static const BenchConfig sBenchConfigs[] = {
  * is raced at its usual setting and, by itself, at its test setting; a switch can set up to five variables together,
  * and several switches can share a variable (one that the others need).
  */
-#define BENCH_SWITCH_VARS 8 // (6 until Bench 36's 3D shader row)
+#define BENCH_SWITCH_VARS 27 // (6 until Bench 36's 3D shader row, 8 until the 60 fps bench's together row)
 typedef struct BenchSwitch {
     const char *name; // For the results: what the test setting does.
     const char *env[BENCH_SWITCH_VARS];
@@ -536,29 +536,83 @@ static const BenchSwitch sSwitchesShelved[] = {
  * row here. Performance rows race full laps, checks one.
  */
 static const BenchSwitch sSwitches60[] = {
-    // The same build at the Old 3DS's 30 fps, mode defaults kept: what 60 costs, frame for frame.
-    { "30 fps cap, same defaults", { "DKR_FPS_PIN", NULL }, -1, 30, 1, 0 },
-    // What anti-aliasing (the bench's 2x) costs at 60: gate 0 needs the GPU with it off at 8 ms or less.
-    { "anti-aliasing 2x kept at 60", { "DKR_O3DS_60_AA", NULL }, 0, 1, 1, 0 },
-    // The other karts at 4-player model distances in the 60 mode (brings back the swap #548 fixed: owner's call).
-    { "far karts simpler (owner's OK)", { "DKR_O3DS_60_LOD", NULL }, 0, 1, 1, 0 },
-    // Where each core's time goes at 60 (the parts' timing costs fps, so one lap and left out of nothing else).
-    { "walk/draw parts timed (1 lap)", { "DKR_WALK_PARTS", "DKR_DRAW_PARTS", NULL }, -1, 1, 1, 1 },
-    // Rows dropped as "the renderer core is not the limit", which holds at 30 only
-    // (proposals/3ds-perf-audit-2026-11-23.md).
-    { "settings written once (REWRITE 0)", { "DKR_REWRITE", NULL }, -1, 0, 1, 0 },
-    { "state cache 2", { "DKR_STATE_CACHE", NULL }, -1, 2, 1, 0 },
-    { "depth clear as a memory fill", { "DKR_DEPTH_FILL", NULL }, -1, 1, 1, 0 },
-    // Mega build (2026-11-23): the sprite table shader (P65 rank 1) has not run on hardware yet, so it is a row here
-    // and not in the 60 mode's defaults (plat_common.c s60Defaults) until the Old 3DS bench passes its self-check.
-    { "sprite table 1 at 60 (P65 rank 1)", { "DKR_SPRITE_TABLE", NULL }, -1, 1, 1, 0 },
-    // S8 / P39 (proposals/3ds-interp60-plan.md): the 60 Hz picture by interpolation, the route plan's fallback if the
-    // mode can't hold 60: the game at the 30 cap, each frame's GPU commands run twice (a picture every retrace). It
-    // only works at the 30 cap, so the row pins it. Read the GPU ms (about twice), both cores (should not move) and the
-    // log's "60 Hz picture" lines. A row, not a mode default, until the Old 3DS has run it.
-    { "60 Hz picture at the 30 cap (S8 / P39)", { "DKR_FPS_PIN", "DKR_INTERP60=1", NULL }, -1, 30, 1, 0 },
-    // The 3D slider up drops the mode to 30 (DKR_STEREO3D=2: 3D whatever the slider says). Check: 30 fps, clean 3D.
-    { "3D forced on: must run at 30 (1 lap)", { "DKR_STEREO3D", NULL }, 0, 2, 1, 1 },
+    { "everything together",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3",
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
+      1, 2, 1, 0 },
+    // Run 128: without the leftovers on the GPU and the particle join the renderer core had 1.35 ms less to do
+    // (55.1 fps against 53.6), so they are out of "everything"; this row is the old one, to confirm.
+    { "everything + GPU leftovers and join",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_GPU_LEFTOVERS=14", "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_FX_JOIN=1",
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
+      1, 2, 1, 0 },
+    { "direct sprites self-check (1 lap)",
+      { "DKR_SPRITE_LANE=1", "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT_CHECK=1", NULL }, -1, 1, 1, 1 },
+    { "direct sprites check broken (K6, 1 lap)",
+      { "DKR_SPRITE_LANE=1", "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT_CHECK=2", NULL }, -1, 1, 1, 1 },
+    // P93, 2026-12-29: the game core's cache misses by section, on Whale Bay with everything on (DKR_PMU_SECTIONS;
+    // port_profile.c): is laying the hot code out again worth it (82 KB of it, a 16 KB instruction cache)? Read the
+    // table "cache misses by section" under the race in autorun_cores.txt: "fetch stall" is the most a layout can win
+    // back, "data stall" and "load/store full" are what it can't touch. chk 0 wrong, or the counters can't be trusted.
+    // A measurement: the draw mix of these races reads 0 ms (its clock reads are off) and their fps is no result.
+    // Twice, a few races apart, as one Whale Bay race differs from the next.
+    { "everything together, cache misses",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_PMU_SECTIONS=1",
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
+      1, 2, 1, 0 },
+    // P39, 2026-12-29: the smoothed 60 (DKR_INTERP60): the game at 30 and each frame shown as two pictures, a 60 fps
+    // mode of its own (owner). Against the same settings at the 30 cap: fps must stay at 30, and autorun_cores.txt must
+    // say nearly every frame was shown as two pictures (run 128: 5-13%, fixed since; the line says why the others were
+    // not). The GPU draws twice, so read its ms: a frame has 33.3. Then the
+    // self-check (chk: 0 wrong) and one matrix row a frame lost on purpose (rule K6: 1 wrong or more).
+    { "30 cap, everything on",
+      { "DKR_FPS_PIN", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3", "DKR_KART_WHEELS=1",
+        "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3",
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
+      0, 30, 1, 0 },
+    { "smoothed 60",
+      { "DKR_FPS_PIN", "DKR_INTERP60=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3",
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
+      0, 30, 1, 0 },
+    { "smoothed 60 self-check (1 lap)",
+      { "DKR_FPS_PIN", "DKR_INTERP60=1", "DKR_INTERP60_CHECK=1", "DKR_WATER_KIT=1", "DKR_TRACK_KIT=3", NULL },
+      0, 30, 1, 1 },
+    { "smoothed 60 check broken (K6, 1 lap)",
+      { "DKR_FPS_PIN", "DKR_INTERP60=1", "DKR_INTERP60_CHECK=4", "DKR_WATER_KIT=1", "DKR_TRACK_KIT=3", NULL },
+      0, 30, 1, 1 },
+    { "everything together, again",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3",
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
+      1, 2, 1, 0 },
+    { "everything together, cache misses again",
+      { "BENCH_RENDER_AHEAD", "DKR_O3DS_60_TRIPLE=1", "DKR_NDSP_CORE=1", "DKR_HUD_BATCH=1", "DKR_SPRITE_LANE=1",
+        "DKR_TRACK_KEEP=1", "DKR_BOX_QUICK=1", "DKR_WATER_KIT=1", "DKR_BOX_SCREEN=3",
+        "DKR_KART_WHEELS=1", "DKR_KIT_FAST=3", "DKR_KIT_IDS=1", "DKR_KART_ANIM30=3", "DKR_KART_STEP30=1",
+        "DKR_KART_SHADOW_ALT=1", "DKR_SHADOW_STILL=1", "DKR_OBJ_LISTS=3", "DKR_PMU_SECTIONS=1",
+        "DKR_TRACK_KIT=3", "DKR_KIT_CORE1=3",
+        "DKR_NATIVE_PARTICLES=1", "DKR_PART_DIRECT=1", "DKR_LANE_FLAT=1", NULL },
+      1, 2, 1, 0 },
     { NULL, { NULL, NULL, NULL, NULL, NULL }, 0, 0 },
 };
 static s32 sShort; // (Defined again below: the whole game run's short variant, the shelved switches bench (New 3DS)
@@ -762,6 +816,22 @@ s32 port_autorun_batch_info(s32 index, s32 *races, s32 *minutes, s32 *shader) {
 }
 /* Whether this switch bench run is the Old 3DS 60 fps bench. */
 #define BENCH_60 (plat_old_3ds() && sShort)
+
+/* The 60 fps bench (P93): Whale Bay, its first track, races every row. The tracks after it race only the usual
+ * settings, everything together twice, and the smoothed 60 pair (the third screen buffer's rows went after run 128). */
+static s32 bench60_row_everywhere(const char *name) {
+    return __builtin_strcmp(name, "everything together") == 0 ||
+           __builtin_strcmp(name, "everything together, again") == 0 ||
+           __builtin_strcmp(name, "30 cap, everything on") == 0 || __builtin_strcmp(name, "smoothed 60") == 0;
+}
+
+static s32 bench60_skips(s32 t, s32 config) {
+    if (!BENCH_60 || t == 0 || config < 1 || config >= SWITCH_CONFIGS) {
+        return FALSE;
+    }
+    return !bench60_row_everywhere(sSwitches[config - 1].name);
+}
+
 /* With two switches or more (not counting the cost rows), a last race flips them all together: gains don't always add
  * up. */
 static s32 switch_all_config(void) {
@@ -1473,6 +1543,9 @@ static void build_short_list(void) {
                                               ASSET_LEVEL_JUNGLEFALLS, 8 };
     // Whale Bay, Windmill Plains, EverFrost Peak (#326's worst); Jungle Falls for its tunnel (T1, 2026-11-14).
     static const s8 sSwitchTracksOld3ds[] = { 8, 20, 13, 29 };
+    // The 60 fps bench (P93): Whale Bay (the heaviest, the target: every row), then EverFrost Peak (second) and
+    // Jungle Falls (light) with four races each (bench60_skips).
+    static const s8 sSwitchTracks60[] = { 8, 13, 29 };
     static const s8 sQuickTracks[] = { 31, 29, 10, 8, 13 }; // Haunted Woods, Jungle Falls, Crescent Island,
                                                             // Whale Bay, EverFrost Peak
     static const s8 sBossTracks[] = {
@@ -1487,13 +1560,13 @@ static void build_short_list(void) {
                               : quick     ? sQuickTracks
                               : batch     ? batch_tracks(sBatch)
                               : newSwitch ? sSwitchTracksNew3ds
-                              : oldSwitch ? sSwitchTracksOld3ds
+                              : oldSwitch ? (sShort ? sSwitchTracks60 : sSwitchTracksOld3ds)
                                           : sBenchTracks;
     s32 numDefault = boss        ? (s32) ARRAY_COUNT(sBossTracks)
                      : quick     ? (s32) ARRAY_COUNT(sQuickTracks)
                      : batch     ? batch_track_count(sBatch)
                      : newSwitch ? (s32) ARRAY_COUNT(sSwitchTracksNew3ds)
-                     : oldSwitch ? (s32) ARRAY_COUNT(sSwitchTracksOld3ds)
+                     : oldSwitch ? (sShort ? (s32) ARRAY_COUNT(sSwitchTracks60) : (s32) ARRAY_COUNT(sSwitchTracksOld3ds))
                                  : (s32) ARRAY_COUNT(sBenchTracks);
     const char *prefix = boss                    ? "DKR_AUTORUN_BOSS"
                          : quick                 ? "DKR_AUTORUN_QUICK"
@@ -1529,7 +1602,7 @@ static void build_short_list(void) {
             continue;
         }
         for (pass = 0; pass < passes && sNumRaces < MAX_RACES; pass++) {
-            if (batch && batch_skips(t, configs[pass])) {
+            if ((batch && batch_skips(t, configs[pass])) || (sMode == MODE_SWITCH && bench60_skips(t, configs[pass]))) {
                 continue;
             }
             sRaces[sNumRaces].track = tracks[t];
@@ -2116,6 +2189,36 @@ static s32 config_uncapped(s32 config) {
     return FALSE;
 }
 
+/* P39: the smoothed 60's frames since the race's start (start: they are counted from here): shown as two pictures, as
+ * one, and of those for no world matrix, a camera cut, two viewports, and no free screen buffer. */
+#define INTERP_COUNTS 6
+static void interp_counts(unsigned int out[INTERP_COUNTS], s32 start) {
+    static unsigned int sAt[INTERP_COUNTS];
+    unsigned int now[INTERP_COUNTS], stats[6];
+    s32 i;
+    gfxb_interp_stats(stats);
+    now[0] = stats[0];
+    now[1] = stats[1];
+    gfx_interp_walk_counts(&now[2]);
+    now[5] = stats[5];
+    for (i = 0; i < INTERP_COUNTS; i++) {
+        if (start) {
+            sAt[i] = now[i];
+        }
+        out[i] = now[i] - sAt[i];
+    }
+}
+
+/* DKR_INTERP60_CHECK: a race that shows under three frames in four as two pictures is wrong. (Run 128's self-check
+ * passed with 5% of them: it only looked at the frames that were.) */
+static void interp_share_report(void) {
+    unsigned int n[INTERP_COUNTS];
+    if (plat_switch("DKR_INTERP60", 0) != 0 && plat_switch("DKR_INTERP60_CHECK", 0) != 0) {
+        interp_counts(n, FALSE);
+        plat_check_report("60 Hz picture share", n[0] < 3 * n[1] || n[0] == 0);
+    }
+}
+
 /* The uncapped section of the switch bench's issue: the usual and uncapped rows' races of this launch, with what
  * each core took and where the game core's time went (the parts-timed row's breakdown in full). */
 #define CORE_LINES 16
@@ -2139,6 +2242,22 @@ static void record_cores(const char *outcome, const ProfCoreStats *c, const Prof
                   c->ms[PROF_CORE_GPU], c->limitPct[PROF_CORE_GAME], c->limitPct[PROF_CORE_RENDER],
                   c->limitPct[PROF_CORE_GPU], c->ceilingFps, c->ceilingLow1Fps, c->ceilingPct60, breakdown);
     append_file(CORES_FILE, text, NULL);
+    if (prof_pmu_sections(breakdown, sizeof(breakdown)) > 0) { // P93: on lines of its own (the race's line is full)
+        plat_snprintf(text, sizeof(text), "run %d race %d, %s, %s, %s", (int) sRun, (int) sNext + 1, stop_name(race),
+                      config >= 0 ? config_name(config) : "-", breakdown);
+        append_file(CORES_FILE, text, NULL);
+        port_log("%s", "autorun: cache misses by section written to " CORES_FILE);
+    }
+    if (plat_switch("DKR_INTERP60", 0) != 0) { // P39: whether the race was shown at 60, and why not
+        unsigned int n[INTERP_COUNTS];
+        interp_counts(n, FALSE);
+        plat_snprintf(text, sizeof(text),
+                      "run %d race %d, %s, %s, smoothed 60: %u frames shown as two pictures, %u as one (camera cut %u, "
+                      "no world matrix %u, two viewports %u, no free buffer %u)\n",
+                      (int) sRun, (int) sNext + 1, stop_name(race), config >= 0 ? config_name(config) : "-", n[0], n[1],
+                      n[3], n[2], n[4], n[5]);
+        append_file(CORES_FILE, text, NULL);
+    }
     if ((config == 0 || config_uncapped(config)) && sCoreLineCount < CORE_LINES) {
         s32 parts = config_uncapped(config) && sSwitches[config - 1].env[1] != NULL &&
                     str_equal(sSwitches[config - 1].env[1], "DKR_WALK_PARTS");
@@ -2328,7 +2447,8 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
                   "umap_mark,frame_ms,core0_busy_ms,core0_idle_ms,core1_busy_ms,core1_idle_ms,core1_record_wait_ms,"
                   "gpu_busy_ms,gpu_idle_ms,gov_mark,remote_share_pct,sound_bias8,cb_core1_idle,cb_core0_idle,"
                   "cb_busy_core1,cb_busy_core0,ld_mark,load_ms,load_textures_ms,load_vram_ms,load_vram_copies,"
-                  "load_vram_early,load_vram_jobs,load_sd_wait_ms,load_linear_low_kb,load_stage_peak_kb,load_stage_refused\n",
+                  "load_vram_early,load_vram_jobs,load_sd_wait_ms,load_linear_low_kb,load_stage_peak_kb,load_stage_refused,"
+                  "mem_mark,linear_free_kb,textures_failed\n",
                   sModes[sMode].extraColumn ? "," : "", sModes[sMode].extraColumn ? sModes[sMode].extraColumn : "");
     if (stats == NULL) {
         bzero(&empty, sizeof(empty));
@@ -2444,6 +2564,8 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
     }
     if (stats != &empty) {
         plat_audio_checks_report(); // (before the checks are taken: record_cores' sound line comes after this row)
+        plat_gfx_checks_report();
+        interp_share_report();
     }
     screen_check_cells(line + length, sizeof(line) - length, stats == &empty ? NULL : stats);
     // Then (2026-11-30, P75 U1) the idle map, after the "umap" mark: the game's frame period, core 0 busy and idle,
@@ -2473,6 +2595,16 @@ static void record_result(const char *outcome, s32 position, const ProfStats *st
         plat_snprintf(line + length, sizeof(line) - length, ",%u", (unsigned) sSdWaitMs);
         length = strlen(line);
         gfx_load_linear_cells(line + length, (s32) sizeof(line) - length); // (#742: linear memory at the load)
+    }
+    // Then (2026-12-22, P93) after the "mem" mark: the linear memory free now, at the race's end, and the textures
+    // the GPU had no memory for since the last race's row (drawn white). A row that takes memory shows it here.
+    {
+        static u32 sFailedAt;
+        u32 failed = gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED];
+        length = strlen(line);
+        plat_snprintf(line + length, sizeof(line) - length, ",mem,%u,%u", plat_gfx_linear_free_kb(),
+                      (unsigned) (failed - sFailedAt));
+        sFailedAt = failed;
     }
     length = strlen(line);
     plat_snprintf(line + length, sizeof(line) - length, "\n");
@@ -2729,6 +2861,16 @@ s32 port_autorun_switch_count(void) {
 }
 
 /* The shelved switches bench's switches on a New 3DS; on an Old 3DS, the same button's 60 fps bench's rows. */
+/* The Old 3DS 60 fps bench's races (its menu row's hint): every row and the usual settings on its first track, the
+ * few of bench60_row_everywhere on each of the other two (bench60_skips). */
+s32 port_autorun_bench60_races(void) {
+    s32 i, everywhere = 1;
+    for (i = 0; sSwitches60[i].name != NULL; i++) {
+        everywhere += bench60_row_everywhere(sSwitches60[i].name);
+    }
+    return i + 1 + 2 * everywhere;
+}
+
 s32 port_autorun_shelved_count(void) {
     return plat_old_3ds() ? (s32) ARRAY_COUNT(sSwitches60) - 1 : (s32) ARRAY_COUNT(sSwitchesShelved) - 1;
 }
@@ -4498,6 +4640,7 @@ static void end_race(const char *outcome, s32 position) {
     outcome = page_race_problem(outcome);
     outcome = texture_race_problem(outcome);
     port_hover_float_report(); /* (its check goes in this race's chk cells) */
+    port_kart_checks_report(); /* (and these) */
     sOutcome = outcome;
     record_result(outcome, position, sPhase == PHASE_RACING ? &sRaceStats : NULL);
     record_hitches(outcome);
@@ -4751,7 +4894,9 @@ void port_autorun_frame(s32 updateRate) {
                     unsigned run, wrong;
                     const char *first;
                     int vramWrong;
+                    unsigned int interp[INTERP_COUNTS];
                     plat_checks_take(&run, &wrong, &first); /* the race's checks from here on */
+                    interp_counts(interp, TRUE);
                     if (gfx_load_vram_check_take(&vramWrong)) {
                         // P85: the load's VRAM copy check ran before the race's checks start; counted in its race
                         plat_check_report("load VRAM copies", vramWrong != 0);
@@ -4772,6 +4917,7 @@ void port_autorun_frame(s32 updateRate) {
                     }
                 }
                 port_hover_float_start();
+                port_kart_checks_start();
                 {
                     char none[8];
                     rec_slow_take(none, sizeof(none)); // The slowest frames are listed from here, as worst_frame_ms

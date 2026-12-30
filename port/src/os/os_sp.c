@@ -359,9 +359,12 @@ static int gfx_idle(void) {
     return (s32) (sGfxTasksFinished - sGfxWaitTarget) >= 0;
 }
 
+void port_core1_wait(void); // gfx_core1_kit.inc: level memory read by calls on the backend's thread
+
 void port_rcp_wait_idle(void) {
     int wasDisabled;
     if (sGfxTasksPending <= 0) {
+        port_core1_wait();
         return;
     }
     // Callers may have "interrupts" disabled, but the frame can only finish if the VI and RCP threads can still
@@ -373,5 +376,6 @@ void port_rcp_wait_idle(void) {
     }
     port_kwait_until(gfx_idle);
     plat_kunlock();
+    port_core1_wait();
     port_int_restore(wasDisabled);
 }

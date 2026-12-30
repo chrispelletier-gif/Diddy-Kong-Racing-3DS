@@ -17,6 +17,8 @@
 #define gfxb_cpu_cull_ok refb_cpu_cull_ok
 #define gfxb_cpu_cull_margin refb_cpu_cull_margin
 #define gfxb_model_check refb_model_check
+#define gfxb_model_band refb_model_band
+#define gfxb_box_test_band refb_box_test_band
 #define gfxb_draw_model refb_draw_model
 #define gfxb_mesh_create refb_mesh_create
 #define gfxb_mesh_free refb_mesh_free
@@ -49,6 +51,8 @@
 #define gfxb_draw_kart refb_draw_kart
 #define gfxb_draw_kart_call refb_draw_kart_call
 #define gfxb_interp_frame refb_interp_frame
+#define gfxb_interp_rows refb_interp_rows
+#define gfxb_interp_stats refb_interp_stats
 #define gfxb_interp_call refb_interp_call
 #define gfxb_interp_check_counts refb_interp_check_counts
 #define gfxb_walk_frame_start refb_walk_frame_start

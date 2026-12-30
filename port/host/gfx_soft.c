@@ -1420,13 +1420,24 @@ int gfxb_gpu_transform(void) {
 
 /* No guard band to keep to here; DKR_HOST_BAND (a band in screen widths, e.g. 1.5) makes one up the way the 3DS's
  * check works, so the PC frames also cover model draws left to the CPU path or left out. */
-int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short boxMax[3]) {
+static float host_band(void) {
     static float band = -1.0f;
-    int all = 31, any = 0, i;
     if (band < 0.0f) {
         const char *env = plat_getenv("DKR_HOST_BAND");
         band = env != NULL ? (float) atof(env) : 0.0f;
     }
+    return band;
+}
+
+int gfxb_model_band(float *bandX, float *bandY) {
+    float band = host_band();
+    *bandX = *bandY = band > 0.0f ? band : 1e6f;
+    return 1;
+}
+
+int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short boxMax[3]) {
+    float band = host_band();
+    int all = 31, any = 0, i;
     if (band <= 0.0f) {
         return GFX_MODEL_GPU;
     }
@@ -1441,6 +1452,13 @@ int gfxb_model_check(const float mtx[4][4], const short boxMin[3], const short b
         any |= out;
     }
     return (all & 15) ? GFX_MODEL_HIDDEN : any ? GFX_MODEL_CPU : GFX_MODEL_GPU;
+}
+
+int gfxb_box_test_band(float *bandX, float *bandY, float *nearW) {
+    float band = host_band();
+    *bandX = *bandY = band;
+    *nearW = 1.0f;
+    return band <= 0.0f ? 1 : 2;
 }
 
 volatile int gGfxbModelSplitOn; // P61 M3: the 3DS backend's split; this one has none
@@ -1772,8 +1790,8 @@ static float (*sIpDeltas)[4][4];
 static int sIpNumDeltas, sIpCapDeltas;
 /*
  * The in-between picture's whole-screen copies (3 MB), taken from the heap only when the 60 Hz picture is on. As
- * static arrays they sat in the 3DS build too (3ds/gfx_ref.c builds this file in as the reference renderer, where
- * getenv is always NULL so the mode is never on): 41de820's executable took 3.5 MB more memory than b2096b8's, the
+ * static arrays they sat in the 3DS build too (3ds/gfx_ref.c builds this file in as the reference renderer, where the
+ * mode is never on): 41de820's executable took 3.5 MB more memory than b2096b8's, the
  * Old 3DS's heap ran out at the first cutscene, textures could not be made and were drawn white (karts white, smoke
  * as squares, missing text), and sending a bug report crashed.
  */
@@ -1789,16 +1807,22 @@ static IpBuffers *sIpBuf;
 #define sIpStartDepthF (sIpBuf->startDepthF)
 static unsigned int sIpStats[6]; /* Frames two pictures, one; moving frames compared, in between; checks, wrong */
 
+/* Read at every frame's start, as the 3DS does, so a bench row or the menu turns it on (the 3DS's reference renderer
+ * never does: see IpBuffers). */
 static void ip_read(void) {
     if (!sIpRead) {
-        const char *e = getenv("DKR_INTERP60");
-        sIpMode = e != NULL ? atoi(e) : 0;
-        sIpMode = sIpMode == 1 || sIpMode == 2 ? sIpMode : 0;
-        e = getenv("DKR_INTERP60_DUMP");
+        const char *e = getenv("DKR_INTERP60_DUMP");
+        int was = sIpMode;
         sIpDump = e != NULL ? atoi(e) : 0;
-        e = getenv("DKR_INTERP60_CHECK");
-        sIpCheck = e != NULL ? atoi(e) : 0;
-        if (sIpMode && (sIpBuf = calloc(1, sizeof(IpBuffers))) == NULL) {
+#ifndef GFX_SOFT_HEAP_BUFFERS
+        sIpMode = plat_switch("DKR_INTERP60", 0);
+        sIpMode = sIpMode == 1 || sIpMode == 2 ? sIpMode : 0;
+        sIpCheck = plat_switch("DKR_INTERP60_CHECK", 0);
+#endif
+        if (sIpMode != was) {
+            sIpHavePrev = 0;
+        }
+        if (sIpMode && sIpBuf == NULL && (sIpBuf = calloc(1, sizeof(IpBuffers))) == NULL) {
             fprintf(stderr, "60 Hz picture: no memory for its pictures, left off\n");
             sIpMode = 0;
         }
@@ -1809,6 +1833,11 @@ static void ip_read(void) {
 int gfxb_interp_frame(void) {
     ip_read();
     return sIpMode;
+}
+
+/* (Every draw here is triangles by the time it is moved, two-matrix karts too: DKR_INTERP60_ROWS=0 is the walk's) */
+int gfxb_interp_rows(void) {
+    return plat_switch("DKR_INTERP60_ROWS", 1) != 0;
 }
 
 static void *ip_grow(void *p, int *cap, int need, size_t size) {
@@ -1852,6 +1881,12 @@ void gfxb_interp_call(void *payload) {
     }
 }
 
+void gfxb_interp_stats(unsigned int out[6]) {
+    out[0] = sIpStats[0];
+    out[1] = sIpStats[1];
+    out[2] = out[3] = out[4] = out[5] = 0; /* No command words here */
+}
+
 void gfxb_interp_check_counts(unsigned int *checked, unsigned int *wrong) {
     *checked = sIpStats[4];
     *wrong = sIpStats[5];
@@ -1859,6 +1894,7 @@ void gfxb_interp_check_counts(unsigned int *checked, unsigned int *wrong) {
 
 /* gfxb_start_frame: the picture the frame starts from, for the in-between picture. */
 static void ip_frame_start(void) {
+    sIpRead = 0;
     ip_read();
     sIpNumOps = sIpNumVerts = sIpNumDeltas = 0;
     sIpDelta = -1;

@@ -59,6 +59,13 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
          writes citro3d's stale settings over its raw block) must be reported, which also proves the water drew.
   return (once the backend has DKR_HOME_GAS) the kart record with a trip to the HOME menu and back: as many karts
          copied after it as without it, the raw words' registers those of citro3d, and the fix off (rule K6) reported.
+  interp (once the backend has DKR_INTERP60_ROWS) Whale Bay and EverFrost Peak recorded as an Old 3DS with every 60 fps
+         kit on and the 60 Hz picture's deltas (DKR_INTERP60=1), replayed with the screens as on the 3DS so both of a
+         frame's pictures are drawn: at every draw the real picture's registers, matrices and vertices must be the ones of
+         the mode off, and the in-between picture's the same but for its matrices, which must be the delta times the real
+         ones (the delta read from the old way, DKR_INTERP60_ROWS=0, whose shader multiplies them). Karts must have
+         been copied, the backend's own check (DKR_INTERP60_CHECK=1) must count 0 wrong, and one matrix row a frame
+         lost on purpose (=4, rule K6) must be reported by it and by the comparison.
   picture (once the backend has DKR_HOME_PICTURE) the title intro with the HOME menu opened every 5 frames, both
          consoles in every screen mode, with the GPU queue and the screens as on the 3DS: the picture on screen going out
          and coming back must be the last finished frame's. Also with the renderer not
@@ -85,6 +92,7 @@ for the PC, and writes down the PICA200 command words of every draw and the GPU 
   backend_replay.py vram --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py room --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py return --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
+  backend_replay.py interp --exe port/build/host/dkr --rom baserom.z64 --head HEAD_REPLAY --out DIR
   backend_replay.py ci --deps DEPS --exe dkr --rom baserom.z64 --work DIR [--base-port OLD/port]
 
 `ci` does them all (the "Backend replay" step in .github/workflows/Port.yml). Writes DIR/report.md (also appended to
@@ -1570,6 +1578,140 @@ def check_home_picture(head, rec, out_dir):
     return ok, lines
 
 
+# DKR_INTERP60: the kits of the 60 fps mode on in the record, so their draws are in both pictures.
+# In widescreen, as the console's races are: in 4:3 the walk's camera check passed what it refused there (run 128).
+INTERP_RECORD_ENV = {
+    "DKR_HOST_OLD3DS": "1", "DKR_WIDESCREEN": "2", "DKR_INTERP60": "1", "DKR_KART_CHUNK": "1",
+    "DKR_HUD_BATCH": "1", "DKR_SPRITE_LANE": "1",
+    "DKR_GPU_LEFTOVERS": "14", "DKR_TRACK_KEEP": "1", "DKR_BOX_QUICK": "1", "DKR_WATER_KIT": "1",
+    "DKR_BOX_SCREEN": "3", "DKR_KART_WHEELS": "1", "DKR_KIT_FAST": "3", "DKR_KIT_IDS": "1", "DKR_KART_ANIM30": "3",
+    "DKR_KART_SHADOW_ALT": "1", "DKR_SHADOW_STILL": "1", "DKR_OBJ_LISTS": "3", "DKR_FX_JOIN": "1",
+    "DKR_TRACK_KIT": "3", "DKR_KIT_CORE1": "3"}
+# replay.c's PairDraw: run, chain, prog, at, data, regs, then the matrix, the second one, the delta (4 rows of w z y x)
+# and ipk.
+PAIR = struct.Struct("<4I2Q48f4f")
+INTERP_NEAR = 1e-5
+
+
+def has_interp_rows(port_dir):
+    with open(os.path.join(port_dir, "3ds", "gpu_interp.inc")) as f:
+        return "DKR_INTERP60_ROWS" in f.read()
+
+
+def record_interp(exe, rom, out_dir, every=RECORD_EVERY):
+    scenario = {"name": "interp-tracks", "frames": 450 + 180 * 2,
+                "env": {"DKR_WARP": "8,13", "DKR_WARP_SECONDS": "5"}}
+    return record_one(exe, rom, scenario, out_dir, every, INTERP_RECORD_ENV)
+
+
+def read_pairs(path, two):
+    """The frames in a REPLAY_PAIRS file: (the in-between picture's draws or None, the real one's draws). two: how many
+    frames the backend drew twice; the last one's second run may come after the record's end, and is then left out."""
+    runs = []
+    with open(path, "rb") as f:
+        data = f.read()
+    for d in PAIR.iter_unpack(data):
+        if not runs or runs[-1][0][0] != d[0]:
+            runs.append([])
+        runs[-1].append(d)
+    frames, i = [], 0
+    while i < len(runs):
+        if i + 1 < len(runs) and runs[i][0][1] != 2 and runs[i + 1][0][1] == 2:
+            frames.append((runs[i], runs[i + 1]))
+            i += 2
+        else:
+            frames.append((None, runs[i]))
+            i += 1
+    if sum(1 for mid, _ in frames if mid) < two and frames and frames[-1][0] is None:
+        frames.pop()
+    return frames
+
+
+def rows_far(got, want):
+    scale = max(abs(v) for v in want) + 1e-9
+    return max(abs(a - b) for a, b in zip(got, want)) > INTERP_NEAR * scale
+
+
+def moved_rows(delta, m):
+    """delta times m, both as rows of w z y x."""
+    return [sum(delta[r * 4 + 3 - k] * m[k * 4 + c] for k in range(4)) for r in range(4) for c in range(4)]
+
+
+def interp_compare(off, rows, shader):
+    """(draws in pairs, moved ones, real ones wrong, in-between ones wrong, what is wrong with the first few)"""
+    draws = moved = real_wrong = mid_wrong = 0
+    shown = []
+    for n, ((_, o), (mid, real), (_, old)) in enumerate(zip(off, rows, shader)):
+        if len(o) != len(real) or len(old) != len(real) or (mid is not None and len(mid) != len(real)):
+            real_wrong += 1
+            shown.append("frame %d: %d draws, %d with the mode off" % (n, len(real), len(o)))
+            continue
+        for i, r in enumerate(real):
+            # (every word but the run, its number and where its vertices lie; the delta's rows aren't this program's)
+            if o[i][2] != r[2] or o[i][4:38] != r[4:38]:
+                real_wrong += 1
+                shown.append("frame %d draw %d: the real picture's draw isn't the one of the mode off" % (n, i))
+            if mid is None:
+                continue
+            m, delta = mid[i], old[i][38:54]
+            draws += 1
+            moved += m[6:22] != r[6:22]
+            if (m[2] != r[2] or m[4:6] != r[4:6] or rows_far(m[6:22], moved_rows(delta, r[6:22])) or
+                    (any(r[22:38]) and rows_far(m[22:38], moved_rows(delta, r[22:38])))):
+                mid_wrong += 1
+                shown.append("frame %d draw %d: the in-between picture's draw isn't the real one moved" % (n, i))
+    return draws, moved, real_wrong, mid_wrong, shown[:MAX_SHOWN]
+
+
+def check_interp(head, rec, out_dir):
+    """The interp check (see the top). Returns (ok, report lines)."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = ["### Smoothed 60 (DKR_INTERP60, DKR_INTERP60_ROWS): both pictures of a frame, Old 3DS", ""]
+    base = {"REPLAY_OLD3DS": "1", "REPLAY_SCREENS": "1", "DKR_KART_CHUNK": "1"}
+    runs = {"off": {"DKR_INTERP60": "0"}, "rows": {"DKR_INTERP60": "1"},
+            "old way": {"DKR_INTERP60": "1", "DKR_INTERP60_ROWS": "0"},
+            "check": {"DKR_INTERP60": "1", "DKR_INTERP60_CHECK": "1"},
+            "broken": {"DKR_INTERP60": "1", "DKR_INTERP60_CHECK": "4"}}
+    res, pairs = {}, {}
+    paths = {name: os.path.join(out_dir, "interp-%s.pairs" % name.replace(" ", "-")) for name in runs}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {name: pool.submit(replay, head, rec, dict(base, REPLAY_PAIRS=paths[name], **env))
+                for name, env in runs.items()}
+        for name, j in jobs.items():
+            try:
+                res[name] = j.result()
+            except RuntimeError as e:
+                lines.append("- replay failed (%s):\n\n```\n%s\n```" % (name, e))
+                return False, lines
+    for name in runs:
+        if name != "check":
+            pairs[name] = read_pairs(paths[name], int(res[name].get("in_two", 0)))
+        os.remove(paths[name])
+    if len({len(pairs[n]) for n in ("rows", "old way", "broken")}) != 1 or len(pairs["off"]) < len(pairs["rows"]):
+        lines.append("**Other numbers of frames: %s.**" % ", ".join("%s %d" % (n, len(p)) for n, p in pairs.items()))
+        return False, lines
+    draws, moved, real_wrong, mid_wrong, shown = interp_compare(pairs["off"], pairs["rows"], pairs["old way"])
+    _, _, breal, bmid, _ = interp_compare(pairs["off"], pairs["broken"], pairs["old way"])
+    two, one = int(res["rows"].get("in_two", 0)), int(res["rows"].get("in_one", 0))
+    hits, old_hits = int(res["rows"].get("kc_hits", 0)), int(res["off"].get("kc_hits", 0))
+    checked, wrong = int(res["check"].get("in_checked", 0)), int(res["check"].get("in_wrong", 0))
+    bchecked, bwrong = int(res["broken"].get("in_checked", 0)), int(res["broken"].get("in_wrong", 0))
+    second = sum(1 for _, real in pairs["rows"] for d in real if any(d[22:38]))
+    ok = (two > one * 10 and draws > 0 and moved > 0 and second > 0 and hits > 0 and real_wrong == 0 and
+          mid_wrong == 0 and checked > 0 and wrong == 0 and bwrong > 0 and breal + bmid > 0)
+    lines.append("%d frames as two pictures, %d as one; most matrix rows in a frame %d; karts copied %d (mode off %d)."
+                 % (two, one, int(res["rows"].get("in_rows_max", 0)), hits, old_hits))
+    lines.append("%d draws in both pictures, %d of them moved, %d by two matrices: %d real ones and %d in-between ones "
+                 "wrong." % (draws, moved, second, real_wrong, mid_wrong))
+    lines.append("The backend's check read %d frames back, %d wrong. One row a frame lost on purpose: it reported %d "
+                 "of %d frames, the comparison %d draws." % (checked, wrong, bwrong, bchecked, breal + bmid))
+    if shown:
+        lines += ["```"] + shown + ["```"]
+    if not ok:
+        lines.append("**FAILED: too few frames or draws of a kind seen, something wrong, or a break not reported.**")
+    return ok, lines
+
+
 def has_home_picture(port_dir):
     with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
         return "DKR_HOME_PICTURE" in f.read()
@@ -1800,6 +1942,13 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--record", help="a shader water record made before (else one is made)")
     p.add_argument("--every", type=int, default=RECORD_EVERY)
+    p = sub.add_parser("interp")
+    p.add_argument("--exe", required=True)
+    p.add_argument("--rom", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--record", help="an interp record made before (else one is made)")
+    p.add_argument("--every", type=int, default=RECORD_EVERY)
     p = sub.add_parser("ci")
     p.add_argument("--deps", required=True)
     p.add_argument("--exe", required=True)
@@ -1867,6 +2016,11 @@ def main():
     elif args.cmd == "water":
         rec = args.record or record_water2(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
         ok, lines = check_water2(args.head, rec, args.out)
+        print("\n".join(lines))
+        sys.exit(0 if ok else 1)
+    elif args.cmd == "interp":
+        rec = args.record or record_interp(args.exe, args.rom, os.path.join(args.out, "records"), args.every)
+        ok, lines = check_interp(args.head, rec, args.out)
         print("\n".join(lines))
         sys.exit(0 if ok else 1)
     else:
@@ -1987,6 +2141,17 @@ def main():
                     f.write("\n" + text)
             print(text)
             ok = ok and water_ok
+        if has_interp_rows(PORT_DIR):
+            rec = record_interp(args.exe, args.rom, os.path.join(args.work, "records"), args.every)
+            interp_ok, lines = check_interp(head, rec, out)
+            text = "\n".join(lines) + "\n"
+            with open(os.path.join(out, "report.md"), "a") as f:
+                f.write("\n" + text)
+            if os.environ.get("GITHUB_STEP_SUMMARY"):
+                with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                    f.write("\n" + text)
+            print(text)
+            ok = ok and interp_ok
         # The replays' outputs are hundreds of MB; the report and the diffs stay.
         for name in os.listdir(out):
             if name.endswith(".words") or name.endswith(".state"):

@@ -350,8 +350,106 @@ static uint64_t draw_data_hash(int elements) {
     return h;
 }
 
+/*
+ * REPLAY_PAIRS=path (backend_replay.py interp; DKR_INTERP60): one PairDraw a draw. run counts the display transfers,
+ * so a frame shown as two pictures is two runs of the same draws: the in-between picture's, then the real one's
+ * (chain 2). regs is a hash of every setting but the matrices, given beside it.
+ */
+extern void gfxb_interp_layout(int out[6]) __attribute__((weak)); // Uniform rows: mtx, mtx2, dlt, ipk; sInterpChain;
+                                                                  // the two-matrix program's entry point
+extern void gfxb_interp_stats(unsigned int out[6]) __attribute__((weak));
+extern void gfxb_interp_call(void *payload) __attribute__((weak));
+typedef struct PairDraw {
+    uint32_t run, chain, prog, at; // at: where its vertices are
+    uint64_t data, regs;
+    uint32_t mtx[16], mtx2[16], dlt[16], ipk[4];
+} PairDraw;
+static FILE *sPairsOut;
+static unsigned int sRunCount;
+
+/* As draw_data_hash, but only the vertices the draw uses: between a joined mesh draw's first and last vertex lie other
+ * meshes', which may be written again before the second run. */
+static uint64_t pair_data_hash(int elements) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    uint32_t base = (sRegs[REG_ATTRIBBUFFERS_LOC] & 0x1FFFFFFF) << 3, count = sRegs[REG_NUMVERTICES], i;
+    uint32_t cfg = sRegs[REG_INDEXBUFFER_CONFIG], stride = (sRegs[REG_ATTRIBBUFFER0_OFFSET + 2] >> 16) & 0xFF;
+    uint32_t off = sRegs[REG_ATTRIBBUFFER0_OFFSET];
+    const uint16_t *idx = replay_phys_to_virt(base + (cfg & 0x0FFFFFFF), count * 2);
+    if (!elements || !(cfg >> 31) || idx == NULL) {
+        return draw_data_hash(elements);
+    }
+    for (i = 0; i < count; i++) {
+        const void *v = replay_phys_to_virt(base + off + idx[i] * stride, stride);
+        if (v == NULL) {
+            return 0;
+        }
+        h = hash_bytes(h, v, stride);
+    }
+    return h;
+}
+
+static void write_pair(int elements) {
+    static int sPortVs = -1;
+    PairDraw d;
+    int loc[6] = { -1, -1, -1, -1, 0, -1 }, k;
+    unsigned int r;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    const uint32_t *vs;
+    memset(&d, 0, sizeof(d));
+    for (k = 0; k < NUM_PORTS && sPortVs < 0; k++) {
+        sPortVs = sPorts[k].indexReg == 0x2C0 ? k : -1;
+    }
+    vs = sPorts[sPortVs].mem;
+    if (gfxb_interp_layout != NULL) {
+        gfxb_interp_layout(loc);
+    }
+    d.run = sRunCount;
+    d.chain = (uint32_t) loc[4];
+    d.prog = sRegs[0x2BA] & 0xFFFF; // GPUREG_VSH_ENTRYPOINT
+    d.at = sRegs[REG_ATTRIBBUFFER0_OFFSET];
+    d.data = pair_data_hash(elements);
+    for (r = 0; r < NUM_REGS; r++) {
+        uint32_t v = sRegs[r];
+        if (sNotState[r] || sPortOfReg[r] != 0) {
+            continue;
+        }
+        if (r == REG_TEXUNIT_CONFIG) {
+            v &= ~(1u << 16);
+        }
+        if (r == REG_ATTRIBBUFFERS_LOC || r == REG_ATTRIBBUFFER0_OFFSET || r == REG_INDEXBUFFER_CONFIG ||
+            (r >= 0x085 && r <= 0x08A) || r == 0x095 || r == 0x09D || r == 0x11C || r == 0x11D) {
+            continue; // Addresses: another run's memory is laid out otherwise (data has what is there)
+        }
+        h = (h ^ v ^ ((uint64_t) r << 32)) * 0x100000001b3ULL;
+    }
+    if ((sRegs[0x0E0] & 7) == 5) { // GPUREG_TEXENV_UPDATE_BUFFER's fog mode: GPU_FOG
+        h = hash_bytes(h, sPorts[0].mem, sPorts[0].size * 4); // The fog table
+    }
+    for (r = 0; r < 96; r++) {
+        int in = 0;
+        for (k = 0; k < 4; k++) {
+            uint32_t *to = k == 0 ? d.mtx : k == 1 ? d.mtx2 : k == 2 ? d.dlt : d.ipk;
+            unsigned int rows = k == 3 ? 1 : 4;
+            if (loc[k] >= 0 && r >= (unsigned) loc[k] && r < (unsigned) loc[k] + rows) {
+                if (k != 1 || (int) d.prog == loc[5]) { // (another program's draw: the second matrix isn't read)
+                    memcpy(&to[(r - (unsigned) loc[k]) * 4], &vs[r * 4], 16);
+                }
+                in = 1;
+            }
+        }
+        if (!in) {
+            h = hash_bytes(h, &vs[r * 4], 16);
+        }
+    }
+    d.regs = h;
+    fwrite(&d, sizeof(d), 1, sPairsOut);
+}
+
 static void write_draw(int elements) {
     unsigned int i;
+    if (sPairsOut != NULL) {
+        write_pair(elements);
+    }
     if (sWordsOut != NULL) {
         fprintf(sWordsOut, "%u %u:", sFrame, sDrawInFrame);
         for (i = 0; i < sNumPending; i++) {
@@ -443,6 +541,7 @@ void replay_command_list(const uint32_t *words, uint32_t count) {
 void replay_gx_job(const char *what, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g,
                    uint32_t h) {
     sJobs++;
+    sRunCount += strcmp(what, "transfer") == 0;
     if (sWordsOut != NULL) {
         fprintf(sWordsOut, "%u job %s %08x %08x %08x %08x %08x %08x %08x %08x\n", sFrame, what, a, b, c, d, e, f, g, h);
     }
@@ -633,6 +732,10 @@ int main(int argc, char **argv) {
     }
     model_init();
     replay_memory_init();
+    if (getenv("REPLAY_PAIRS") != NULL && (sPairsOut = fopen(getenv("REPLAY_PAIRS"), "wb")) == NULL) {
+        fprintf(stderr, "c3d_replay: can't write %s\n", getenv("REPLAY_PAIRS"));
+        return 2;
+    }
     {
         const char *walk = getenv("REPLAY_WALK");
         sWalk = walk != NULL && atoi(walk) != 0 && gfxb_walk_frame_start != NULL && gfxb_walk_draw_indexed != NULL;
@@ -858,6 +961,14 @@ int main(int argc, char **argv) {
                 break;
             }
 #endif
+            case REC_INTERP: {
+                GfxInterpCall call;
+                read_bytes(&call, sizeof(call));
+                if (gfxb_interp_call != NULL) {
+                    gfxb_interp_call(&call);
+                }
+                break;
+            }
             case REC_TO_VRAM:
                 if (read_s32() == 0) {
                     gfxb_textures_to_vram_now();
@@ -958,6 +1069,11 @@ done:
             printf("lv_stages_held %u ", gfxb_load_stages_held());
         }
     }
+    if (gfxb_interp_stats != NULL) {
+        unsigned int v[6];
+        gfxb_interp_stats(v);
+        printf("in_two %u in_one %u in_rows_max %u in_checked %u in_wrong %u ", v[0], v[1], v[2], v[3], v[4]);
+    }
     printf("tex_checked %u tex_wrong %u ", sPixelsChecked, sPixelsWrong);
     printf("tex_failed %u tex_missing %u tex_missing_worst %u tex_missing_shown %u linear_low_kb %u aa_end %d ",
            gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED], missing_now(), sWorstMissing, sWorstShown,
@@ -979,6 +1095,9 @@ done:
     }
     if (sStateOut != NULL) {
         fclose(sStateOut);
+    }
+    if (sPairsOut != NULL) {
+        fclose(sPairsOut);
     }
     return 0;
 }

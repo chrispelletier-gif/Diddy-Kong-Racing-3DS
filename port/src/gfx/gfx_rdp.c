@@ -194,6 +194,7 @@ static unsigned long sTabStats[10];
 /* The batch of model triangles (GPU vertex maths, P30), see sModelVerts, and the batch of mesh parts (P31, P34),
  * see mesh_part, which share the state and parameters: only one of the three batches holds triangles at a time. */
 static s32 sModelCount;
+static s32 sFxJoinOpen; // P93 (DKR_FX_JOIN): the waiting model batch holds joined effect records (native_fx_join)
 static GfxDrawState sModelState;
 static s32 sMeshPartCount;
 /* Changes whenever the batch's vertices become invalid (a flush, or a new triangle command): entries of the
@@ -542,6 +543,7 @@ static u32 sTexFull[TEX_CACHE_SIZE];
 /* P61 W2 (DKR_NMAT_ONCE): moves whenever a cache entry stops being usable (free_entry, free_entry_later: used cleared,
  * gen moved), so a material whose textures were found usable earlier in this frame, at this epoch, still has them. */
 static u32 sTexFreeEpoch;
+static u32 sLaneEpoch = 1; // P93 (DKR_SPRITE_LANE): moves when a texture's place in a pinned page may have (lane_tile)
 /* The texture queue's position (see prewarm_textures) that decodes are stamped with: the notice being run, or during a
  * frame the next one. */
 static u32 sTexSeqNow;
@@ -932,6 +934,7 @@ static void free_entry(TexCacheEntry *e) {
     gfx_split_texture_free(&e->tex);
     entry_pixels_free(e);
     e->atlasState[0] = e->atlasState[1] = 0; // Its place in a page is not given out again (see atlas_place)
+    sLaneEpoch++;
     e->used = FALSE;
     e->gen++;
     sTexFreeEpoch++; // P61 W2
@@ -970,6 +973,7 @@ static void free_entry_later(TexCacheEntry *e) {
         entry_pixels_free(e);
     }
     e->atlasState[0] = e->atlasState[1] = 0;
+    sLaneEpoch++;
     e->used = FALSE;
     e->gen++;
     sTexFreeEpoch++; // P61 W2
@@ -1563,6 +1567,7 @@ __attribute__((noinline)) static TexCacheEntry *decode_into_cache(TexCacheEntry 
     e->tex.packed = 0;
     e->hdBytes = 0;
     e->atlasState[0] = e->atlasState[1] = 0;
+    sLaneEpoch++;
     if (UNLIKELY(sTexPackOn)) {
         texpack_replace(e, load, tile, width, height, tlut);
     }
@@ -2070,6 +2075,18 @@ static s32 sHudBatchCheck;  // DKR_HUD_BATCH_CHECK: 1 checks, 2 broken on purpos
 static s32 sSpriteBatch;      // P80 E: DKR_SPRITE_BATCH (native_sprite_free, spr_batch_begin)
 static s32 sSpriteBatchCheck; // DKR_SPRITE_BATCH_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteKit;         // P90: DKR_SPRITE_KIT (sprite_kit_tile)
+static s32 sSpriteLane;        // P93: DKR_SPRITE_LANE (lane_tile)
+static s32 sWheelKit;          // P93: DKR_KART_WHEELS (native_wheels)
+static s32 sWheelKitCheck;     // DKR_KART_WHEELS_CHECK (test builds): 1 on, 2 broken on purpose (K6); 3: obj_asm.c's
+static s32 sSpriteLaneCheck;   // DKR_SPRITE_LANE_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sPartDirect;        // P93: DKR_PART_DIRECT (native_particle_direct)
+static s32 sLaneFlat;          // P93: DKR_LANE_FLAT (lane_tile draws the HUD's and menus' flat sprites too)
+static s32 sPartDirectCheck;   // DKR_PART_DIRECT_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static u32 sPartChkArmed;      // The check is waiting for the usual way's tile to reach the lane (part_chk_note)
+static s32 sTrackKeep;         // DKR_TRACK_KEEP (P93): a track batch goes straight to its material's bucket (track_keep)
+static s32 sTrackKeepCheck;    // DKR_TRACK_KEEP_CHECK: 1 checks, 2 broken on purpose (rule K6)
+static s32 sBoxQuick;          // DKR_BOX_QUICK (P93): a track batch's box test from its centre and extents (box_quick)
+static s32 sBoxQuickCheck;     // DKR_BOX_QUICK_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteKitCheck;    // DKR_SPRITE_KIT_CHECK: 1 checks, 2 broken on purpose (rule K6)
 static s32 sSpriteRunOn;       // P80 S: DKR_SPRITE_RUN (or its check): the walk draws a sprite's run as one
 static s32 sSpriteRunCheck;    // DKR_SPRITE_RUN_CHECK: 1 checks, 2 broken on purpose (rule K6)
@@ -2133,6 +2150,7 @@ static void atlas_reset_kind(s32 kind) {
     }
     sAtlasLastReset[kind] = sFrameCount;
     sAtlasStats[2]++;
+    sLaneEpoch++;
 }
 
 /* Starts every page set again and forgets which textures may go in (after DKR_TEX_ATLAS changes). */
@@ -2806,6 +2824,9 @@ static inline void kind_switch(u32 tag) {
         flush_batch(); // The batch so far is the last kind's (it would carry on across the tag)
         gpu_kind_send(tag & (PROF_KINDS - 1));
     }
+    if (UNLIKELY(sFxJoinOpen) && (tag & (PROF_KINDS - 1)) != sDrawKind) {
+        flush_model_batch(); // P93 (DKR_FX_JOIN): the joined effects are counted as effects
+    }
     sDrawKind = (u8) (tag & (PROF_KINDS - 1));
     sDrawObj = (u8) (obj < PROF_OBJ_BUCKETS ? obj : PROF_OBJ_NONE);
 }
@@ -2931,7 +2952,8 @@ static void kind_frame_start(u32 frame) {
     sDrawKind = PORT_DRAW_OTHER;
     sDrawObj = PROF_OBJ_NONE;
     sMix.frames++;
-    sKindTimed = profiling && (!plat_old_3ds() || frame % 8 == 0);
+    // (P93: no kind timing while the cache misses are counted by section: its clock reads use the caches too)
+    sKindTimed = profiling && !gPortPmuTurns && (!plat_old_3ds() || frame % 8 == 0);
     sGpuKindMarks = gfxb_gpu_kinds_frame((int) frame);
     sAuditFrame = profiling && sWalkAudit && frame % 8 == 4;
     if (PLAT_DEBUG_TOOLS && UNLIKELY(sWalkBy8) && profiling) {
@@ -3662,6 +3684,11 @@ static s32 sNativeTrackSwitch; // DKR_NATIVE_TRACK (NR4), see native_track
 static s32 sTrackNmatCheck;    // DKR_TRACK_NMAT_CHECK (P79 L1, test builds): 1 the self-check, 2 broken on purpose (K6)
 static u32 sTrackNmatStats[5]; // L1: drawn by material, drawn as records (not from the GPU copy), dropped, checked, wrong
 static s32 sWaveSwitch;        // DKR_WAVE_SHADER (P65 rank 3), see native_wave
+static s32 sWaterCheck;        // DKR_WATER_KIT_CHECK (gfx_water_kit.inc)
+static s32 sBoxScreen;         // DKR_BOX_SCREEN: 1 opaque track, 2 see-through (track_box_off_screen)
+static s32 sBoxScreenCheck;    // DKR_BOX_SCREEN_CHECK
+static s32 sTrackKitCheck;     // DKR_TRACK_KIT_CHECK (gfx_track_kit.inc)
+static s32 sKitCore1, sKitCore1Check; // DKR_KIT_CORE1 (bits: 1 water, 2 track) and its _CHECK (gfx_core1_kit.inc)
 static s32 sWaveCheck;         // DKR_WAVE_SHADER_CHECK: 1 compares the wave meshes with the game's sums, 2 breaks it (K6)
 static s32 sTrackBakeSwitch;  // DKR_TRACK_BAKE (P55 S1), see track_bake
 static s32 sTrackBakeCheck;   // DKR_TRACK_BAKE_CHECK: 1 the self-check, 2 the check broken on purpose (rule K6)
@@ -3671,6 +3698,9 @@ static s32 sGpuLeftovers;      // DKR_GPU_LEFTOVERS (P79 L4, bits): 1 sky, 2 dyn
 static s32 sGpuLeftoversCheck; // DKR_GPU_LEFTOVERS_CHECK (test builds): 1 the corner check, 2 broken on purpose (K6)
 static u32 sGpuLeftStats[4][3]; // L4 by bit: drawn by the GPU, left out, left to the CPU
 static u32 sGpuLeftChecks[2];  // L4 check: draws compared, wrong
+static s32 sFxJoin;            // DKR_FX_JOIN (P93): effect records the GPU draws join their neighbours' draw
+static s32 sFxJoinCheck;       // DKR_FX_JOIN_CHECK (test builds): 1 the record check, 2 broken on purpose (K6)
+static u32 sFxJoinStats[6];    // records joined, draws started, records with their alpha folded, checked, wrong
 static s32 sKartCounts;        // DKR_KART_COUNTS (P65 rank 2): the native kart batches counted (kart_count)
 static s32 sKartBatch;         // DKR_KART_BATCH (P68): 1 same-material runs as one draw, 2 slim records (native_gpu_run)
 static s32 sKartBatchCheck;    // DKR_KART_BATCH_CHECK (test builds): 1 the check, 2-4 broken on purpose (rule K6)
@@ -3825,6 +3855,46 @@ static COLD void read_switches_now(void) {
     // until Bench 27 has raced it.
     // P90: a sprite tile's corners written straight into the batch (sprite_kit_tile). Off until Bench 36 has raced
     // it.
+    // P93 cut 1: a sprite tile from what its material keeps (lane_tile). Off until a console has raced it.
+    sSpriteLane = plat_switch("DKR_SPRITE_LANE", 0) != 0;
+    sTrackKeep = plat_switch("DKR_TRACK_KEEP", 0) != 0;
+    sBoxQuick = plat_switch("DKR_BOX_QUICK", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sSpriteLaneCheck = plat_switch("DKR_SPRITE_LANE_CHECK", 0); // 2: broken on purpose (lane_checked)
+    sTrackKeepCheck = plat_switch("DKR_TRACK_KEEP_CHECK", 0);   // 2: broken on purpose (track_keep_hit)
+    if (sSpriteLaneCheck != 0) {
+        sSpriteLane = 1;
+    }
+    if (sTrackKeepCheck != 0) {
+        sTrackKeep = 1;
+    }
+    sBoxQuickCheck = plat_switch("DKR_BOX_QUICK_CHECK", 0); // 2: broken on purpose (track_box_check)
+    if (sBoxQuickCheck != 0) {
+        sBoxQuick = 1;
+    }
+#endif
+    // P93: a racer's wheels, a record each (obj_asm.c writes them with the same switch), drawn in one go. Off until a
+    // console has raced it. (Only the fast way: a record is always understood.)
+    sWheelKit = plat_switch("DKR_KART_WHEELS", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sWheelKitCheck = plat_switch("DKR_KART_WHEELS_CHECK", 0);
+    if (sWheelKitCheck != 0) {
+        sWheelKit = 1;
+    }
+#endif
+    // P93: a one-tile sprite particle as one record, drawn without the three records' own paths (obj_asm.c writes it
+    // with the same switch; needs the sprite lane, DKR_SPRITE_LANE). Off until a console has raced it.
+    sPartDirect = plat_switch("DKR_PART_DIRECT", 0) != 0;
+    // P93: the sprite lane also takes the tiles drawn flat on the screen (the race HUD's sprites: 13 a frame on Whale
+    // Bay, each of which built its whole state anew). Off until a console has raced it; DKR_SPRITE_LANE_CHECK checks
+    // it.
+    sLaneFlat = plat_switch("DKR_LANE_FLAT", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sPartDirectCheck = plat_switch("DKR_PART_DIRECT_CHECK", 0);
+    if (sPartDirectCheck != 0) {
+        sPartDirect = 1;
+    }
+#endif
     sSpriteKit = plat_switch("DKR_SPRITE_KIT", 0) != 0;
 #if PLAT_DEBUG_TOOLS
     sSpriteKitCheck = plat_switch("DKR_SPRITE_KIT_CHECK", 0); // 2: broken on purpose (sprite_kit_checked)
@@ -3909,6 +3979,16 @@ static COLD void read_switches_now(void) {
     sGpuLeftoversCheck = plat_switch("DKR_GPU_LEFTOVERS_CHECK", 0); // 2: broken on purpose (gpu_leftover_check)
     if (sGpuLeftoversCheck != 0 && sGpuLeftovers == 0) {
         sGpuLeftovers = 15;
+    }
+#endif
+    // P93: the effect records among those leftovers (line and point particles: one small draw each) share a draw
+    // with the records next to them (native_fx_join). Needs DKR_GPU_LEFTOVERS bit 2.
+    sFxJoin = plat_switch("DKR_FX_JOIN", 0) != 0;
+#if PLAT_DEBUG_TOOLS
+    sFxJoinCheck = plat_switch("DKR_FX_JOIN_CHECK", 0); // 2: broken on purpose (fx_join_check)
+    if (sFxJoinCheck != 0) {
+        sFxJoin = TRUE;
+        sGpuLeftovers |= 4;
     }
 #endif
     // P68 step 5: kart batches of two vertex loads (two matrices) drawn by transform2.v.pica instead of the CPU path.
@@ -4022,6 +4102,20 @@ static COLD void read_switches_now(void) {
     // P65 rank 3: wave tiles drawn by waves.v.pica (native_wave); like the native track, GPU vertex maths for itself.
     sWaveSwitch = plat_switch("DKR_WAVE_SHADER", 0) != 0;
     sWaveCheck = plat_switch("DKR_WAVE_SHADER_CHECK", 0);
+    sBoxScreen = plat_switch("DKR_BOX_SCREEN", 0); // P93 item 6 (gfx_water_kit.inc)
+    sKitCore1 = plat_switch("DKR_KIT_CORE1", 0) & 3; // P93 (gfx_core1_kit.inc)
+#if PLAT_DEBUG_TOOLS
+    sWaterCheck = plat_switch("DKR_WATER_KIT_CHECK", 0);
+    sBoxScreenCheck = plat_switch("DKR_BOX_SCREEN_CHECK", 0);
+    sTrackKitCheck = plat_switch("DKR_TRACK_KIT_CHECK", 0);
+    sKitCore1Check = plat_switch("DKR_KIT_CORE1_CHECK", 0);
+    if (sKitCore1Check != 0 && sKitCore1 == 0) {
+        sKitCore1 = 3;
+    }
+    if (sBoxScreenCheck != 0 && sBoxScreen == 0) {
+        sBoxScreen = 3;
+    }
+#endif
     if (!plat_switch("DKR_GPU_TRANSFORM", plat_gpu_maths_setting() >= 1)) {
         sGpuKinds = 0;
     }
@@ -4600,6 +4694,7 @@ static COLD void flush_model_batch(void) {
     walk_switch(part);
     sModelCount = 0;
     sModelVertices = 0;
+    sFxJoinOpen = FALSE;
     sBatchGeneration++;
 }
 
@@ -5175,11 +5270,13 @@ typedef struct TrackBucket {
     GfxDrawState state;
     GfxModelParams params;
     s32 numParts, numTriangles;
+    u32 tkOwner, tkSerial, tkMtx, tkHash; // DKR_TRACK_KEEP: the kept state that made it (0: none), and its hash
     GfxMeshPart parts[GFX_MAX_MESH_PARTS];
 } TrackBucket;
 
 static TrackMesh sTrackMeshes[TRACK_TABLE_SIZE];
 static u32 sTrackMeshCount, sTrackBytes, sTrackLoads;
+static u32 sTrackGen = 1; // Moves when a GPU copy goes (the track kit keeps their addresses)
 static s32 sNativeTrack; // This frame's DKR_NATIVE_TRACK (with GPU vertex maths)
 static TrackBucket sTrackBuckets[TRACK_BUCKETS];
 static s32 sTrackBucketCount;
@@ -5220,6 +5317,7 @@ static COLD void track_drop_all(void) {
     __builtin_memset(sTrackMeshes, 0, sizeof(sTrackMeshes));
     sTrackMeshCount = 0;
     sTrackBytes = 0;
+    sTrackGen++;
 }
 
 /* At a frame's start (native_tris_take): the game changed these triangles in place (a texture scroll). Their mesh is
@@ -5235,6 +5333,7 @@ static void track_tris_mark(const void *tris) {
             if (c->mesh != NULL) {
                 gfx_split_mesh_free(c->mesh);
                 c->mesh = NULL;
+                sTrackGen++;
             }
             c->changed = TRUE;
             c->failed = TRUE;
@@ -5265,6 +5364,234 @@ static void track_draw_bucket(TrackBucket *b) {
     walk_switch(part);
     b->numParts = 0;
     b->numTriangles = 0;
+}
+
+/*
+ * P93 (DKR_TRACK_KEEP, default 0; the owner's ask of 2026-12-23 to make the walk smaller). A track batch cost the
+ * walk about 1,000 instructions on the PC's model, 102 times a frame on Whale Bay: its material's state copied with
+ * this moment's colours, its texture factors worked out from the tiles, and that state compared with each bucket's
+ * until one matched. A material's state only changes with what it takes from the moment (colours, fog, scissor), so
+ * each track material keeps it built (TkKeep: the state, the factors, a hash of both), made again when that moment
+ * (sTkStateMoment), the texture cache's epoch (sLaneEpoch), the textured bit or the material itself changes. A bucket
+ * remembers which kept state made it (tkOwner, tkSerial) and under which matrix (tkMtx), so a batch finds its bucket
+ * by comparing those numbers. If none is its own, it looks for one with the same hash and compares that one in full
+ * (another material with an equal state: the usual way would share its bucket, and so must this), and else makes a
+ * bucket from the kept state. The buckets come out the same, in the same order, with the same parts.
+ * DKR_TRACK_KEEP_CHECK=1 (not in release builds; turns the switch on): for each run the state is built the usual way
+ * too, and the bucket chosen must be the first whose state equals it, or a new one exactly when none does, made with
+ * an equal state ("track keep"). 2 breaks it on purpose (rule K6), once a race: the run is sent to the bucket after
+ * its own, which the check must report (the run is then drawn the usual way).
+ */
+#define TK_SLOTS 128
+typedef struct TkKeep {
+    GfxDrawState state; // cullMode 0
+    GfxModelParams params; // mtx not used
+    u32 hash, serial, stateMoment, epoch;
+    u16 id; // The material's index + 1; 0: unused
+    u8 textured, sortable;
+} TkKeep;
+static TkKeep sTkKeeps[TK_SLOTS];
+static u32 sTkNext, sTkSerial;
+static u32 sTkStateMoment = 1, sTkMtxMoment = 1;
+static struct TkAmbient {
+    u32 prim, env, fog, mtxIndex, mtxGen;
+    s16 fogMul, fogOffset, scissor[4];
+    u8 lod;
+} sTkAmbient;
+static u32 sTkStats[5]; // Runs sent by the kept state, the usual way, states made, compared, wrong
+static u32 sTkBreakEpoch = ~0u;
+
+/* Moves the moments if what a track batch's state takes from this moment differs from the batch before. */
+static inline void track_keep_moment(void) {
+    struct TkAmbient *a = &sTkAmbient;
+    u32 prim, env, fog;
+    __builtin_memcpy(&prim, g.prim, 4);
+    __builtin_memcpy(&env, g.env, 4);
+    __builtin_memcpy(&fog, g.fogColor, 4);
+    if (UNLIKELY(a->mtxIndex != (u32) g.curMatrix || a->mtxGen != sMtxGen)) {
+        a->mtxIndex = (u32) g.curMatrix;
+        a->mtxGen = sMtxGen;
+        sTkMtxMoment++;
+    }
+    if (UNLIKELY(prim != a->prim || env != a->env || fog != a->fog || a->fogMul != g.fogMul ||
+                 a->fogOffset != g.fogOffset || a->lod != g.primLodFrac ||
+                 __builtin_memcmp(a->scissor, g.scissor, sizeof(a->scissor)) != 0)) {
+        a->prim = prim;
+        a->env = env;
+        a->fog = fog;
+        a->fogMul = g.fogMul;
+        a->fogOffset = g.fogOffset;
+        a->lod = g.primLodFrac;
+        __builtin_memcpy(a->scissor, g.scissor, sizeof(a->scissor));
+        sTkStateMoment++;
+    }
+}
+
+/* A hash of a state (its cull mode left out) and a draw's parameters after the matrix. */
+static NOINLINE u32 track_keep_hash(const GfxDrawState *state, const GfxModelParams *params) {
+    GfxDrawState st = *state;
+    const u32 *w = (const u32 *) &st;
+    const u8 *p = (const u8 *) params->texScale;
+    u32 h = 2166136261u, i;
+    st.cullMode = 0;
+    for (i = 0; i < sizeof(st) / 4; i++) {
+        h = (h ^ w[i]) * 16777619u;
+    }
+    for (i = 0; i < sizeof(*params) - __builtin_offsetof(GfxModelParams, texScale); i++) {
+        h = (h ^ p[i]) * 16777619u;
+    }
+    return h;
+}
+#define TK_CULL_HASH(cull) ((u32) (cull) * 0x9E3779B1u)
+
+/*
+ * P93 (DKR_BOX_QUICK, default 0). The box test of a track batch (gfxb_model_check) carries its box's eight corners
+ * through the matrix and tests each against the band's four sides and the camera's plane: 88 multiplications, 102
+ * times a frame on Whale Bay, with one matrix for all of them. The same answer from the box's centre and extents: on
+ * each plane the corners' distances lie between A - R and A + R (A the centre's distance, R the extents against the
+ * plane's absolute normal), and the planes of a matrix are kept (sBoxPlanes, made again when the matrix or the band
+ * differs). 35 multiplications. Rounding differs from the corners' own sums, so a distance within a margin of 0
+ * (BOX_QUICK_EPS of the largest sum it could be made of) decides nothing: that box gets the corners' test.
+ * DKR_BOX_QUICK_CHECK=1 (not in release builds; turns the switch on): every box gets the corners' test as well and the
+ * two verdicts must be equal ("box quick"). 2 breaks it on purpose (rule K6), once a race: a box inside the band is
+ * called left to the CPU, which the check must report. The corners' verdict is the one used in both.
+ */
+#define BOX_QUICK_EPS 1.0e-4f
+static struct BoxPlanes {
+    float mtx[4][4];
+    float bandX, bandY, nearW;
+    float a[5][3], d[5], absA[5][3], sumA[5];
+    s32 mode; // gfxb_box_test_band's; -1: none kept
+} sBoxPlanes = { .mode = -1 };
+static u32 sBoxStats[4]; // Decided quickly, left to the corners, compared, wrong
+static u32 sBoxBreakEpoch = ~0u;
+
+static NOINLINE void box_planes_make(const float mtx[4][4]) {
+    struct BoxPlanes *p = &sBoxPlanes;
+    s32 k, i;
+    __builtin_memcpy(p->mtx, mtx, sizeof(p->mtx));
+    p->mode = gfxb_box_test_band(&p->bandX, &p->bandY, &p->nearW);
+    for (i = 0; i < 3; i++) {
+        p->a[0][i] = mtx[i][0] - p->bandX * mtx[i][3];
+        p->a[1][i] = -mtx[i][0] - p->bandX * mtx[i][3];
+        p->a[2][i] = mtx[i][1] - p->bandY * mtx[i][3];
+        p->a[3][i] = -mtx[i][1] - p->bandY * mtx[i][3];
+        p->a[4][i] = mtx[i][3];
+    }
+    p->d[0] = mtx[3][0] - p->bandX * mtx[3][3];
+    p->d[1] = -mtx[3][0] - p->bandX * mtx[3][3];
+    p->d[2] = mtx[3][1] - p->bandY * mtx[3][3];
+    p->d[3] = -mtx[3][1] - p->bandY * mtx[3][3];
+    p->d[4] = mtx[3][3] - p->nearW;
+    for (k = 0; k < 5; k++) {
+        // The margin's scale: every product a corner's sum could hold, band times w and x apart
+        float wide = k < 2 ? p->bandX + 1.0f : k < 4 ? p->bandY + 1.0f : 1.0f;
+        p->sumA[k] = 0.0f;
+        for (i = 0; i < 3; i++) {
+            p->absA[k][i] = __builtin_fabsf(p->a[k][i]);
+            p->sumA[k] += (k < 4 ? __builtin_fabsf(mtx[i][k >> 1]) : 0.0f) + wide * __builtin_fabsf(mtx[i][3]);
+        }
+        p->sumA[k] *= BOX_QUICK_EPS;
+    }
+}
+
+/* gfxb_model_check's verdict for the box, or -1 if a plane is too close to say. */
+static inline s32 box_quick(const float mtx[4][4], const short boxMin[3], const short boxMax[3]) {
+    struct BoxPlanes *p = &sBoxPlanes;
+    float bx, by, nw, c[3], e[3], big, far;
+    s32 mode = gfxb_box_test_band(&bx, &by, &nw), k, any = 0, mx;
+    if (mode != 2) {
+        return mode == 0 ? GFX_MODEL_CPU : GFX_MODEL_GPU;
+    }
+    if (UNLIKELY(p->mode != 2 || bx != p->bandX || by != p->bandY || nw != p->nearW ||
+                 __builtin_memcmp(p->mtx, mtx, sizeof(p->mtx)) != 0)) {
+        box_planes_make(mtx);
+    }
+    mx = 1;
+    for (k = 0; k < 3; k++) {
+        s32 lo = boxMin[k], hi = boxMax[k], al = lo < 0 ? -lo : lo, ah = hi < 0 ? -hi : hi;
+        c[k] = (float) (lo + hi) * 0.5f;
+        e[k] = (float) (hi - lo) * 0.5f;
+        mx = al > mx ? al : mx;
+        mx = ah > mx ? ah : mx;
+    }
+    big = (float) mx;
+    far = __builtin_fabsf(p->mtx[3][0]) + __builtin_fabsf(p->mtx[3][1]) + (bx + by + 2.0f) * __builtin_fabsf(p->mtx[3][3]);
+    for (k = 0; k < 4; k++) {
+        float A = p->a[k][0] * c[0] + p->a[k][1] * c[1] + p->a[k][2] * c[2] + p->d[k];
+        float R = p->absA[k][0] * e[0] + p->absA[k][1] * e[1] + p->absA[k][2] * e[2];
+        float T = p->sumA[k] * big + BOX_QUICK_EPS * far;
+        float lo = A - R, hi = A + R;
+        if (lo > T) {
+            return GFX_MODEL_HIDDEN; // Every corner beyond this side
+        }
+        if (lo > -T) {
+            return -1;
+        }
+        if (hi > T) {
+            any = 1;
+        } else if (hi > -T) {
+            return -1;
+        }
+    }
+    {
+        float A = p->a[4][0] * c[0] + p->a[4][1] * c[1] + p->a[4][2] * c[2] + p->d[4];
+        float R = p->absA[4][0] * e[0] + p->absA[4][1] * e[1] + p->absA[4][2] * e[2];
+        float T = p->sumA[4] * big + BOX_QUICK_EPS * (far + nw);
+        if (A - R < -T) {
+            any = 1; // A corner behind
+        } else if (A - R <= T) {
+            return -1;
+        }
+    }
+    return any ? GFX_MODEL_CPU : GFX_MODEL_GPU;
+}
+
+/* A track batch's box test (DKR_BOX_QUICK). */
+static inline s32 track_box_check(const float mtx[4][4], const short boxMin[3], const short boxMax[3]) {
+    s32 quick = box_quick(mtx, boxMin, boxMax);
+#if PLAT_DEBUG_TOOLS
+    if (UNLIKELY(sBoxQuickCheck)) {
+        s32 exact = gfxb_model_check(mtx, boxMin, boxMax);
+        if (quick >= 0) {
+            if (sBoxQuickCheck == 2 && quick == GFX_MODEL_GPU && sBoxBreakEpoch != plat_checks_epoch()) {
+                sBoxBreakEpoch = plat_checks_epoch();
+                quick = GFX_MODEL_CPU; // Rule K6
+            }
+            sBoxStats[2]++;
+            sBoxStats[3] += quick != exact;
+            plat_check_report("box quick", quick != exact);
+            sBoxStats[0]++;
+        } else {
+            sBoxStats[1]++;
+        }
+        return exact;
+    }
+#endif
+    if (quick >= 0) {
+        sBoxStats[0]++;
+        return quick;
+    }
+    sBoxStats[1]++;
+    return gfxb_model_check(mtx, boxMin, boxMax);
+}
+
+static COLD void track_keep_log(void) {
+    if (sBoxQuick) {
+        plat_log("box quick (DKR_BOX_QUICK): %lu boxes decided from the centre, %lu left to the corners; check %lu "
+                 "compared, %lu wrong (600 frames)",
+                 (unsigned long) sBoxStats[0], (unsigned long) sBoxStats[1], (unsigned long) sBoxStats[2],
+                 (unsigned long) sBoxStats[3]);
+        __builtin_memset(sBoxStats, 0, sizeof(sBoxStats));
+    }
+    if (!sTrackKeep) {
+        return;
+    }
+    plat_log("track keep (DKR_TRACK_KEEP): %lu runs by the kept state, %lu the usual way, %lu states made; check %lu "
+             "compared, %lu wrong (600 frames)",
+             (unsigned long) sTkStats[0], (unsigned long) sTkStats[1], (unsigned long) sTkStats[2],
+             (unsigned long) sTkStats[3], (unsigned long) sTkStats[4]);
+    __builtin_memset(sTkStats, 0, sizeof(sTkStats));
 }
 
 /* Draws what the sorted track holds back: the buckets, then the late parts in their order. */
@@ -5341,6 +5668,10 @@ static void track_part(const GfxDrawState *state, const GfxModelParams *params, 
             }
             b->state = *state;
             b->params = *params;
+            if (UNLIKELY(sTrackKeep)) {
+                b->tkOwner = 0;
+                b->tkHash = track_keep_hash(state, params) ^ TK_CULL_HASH(state->cullMode);
+            }
         }
     } else {
         if (sTrackLateCount > 0 && bucket_is(&sTrackLate[sTrackLateCount - 1], state, params)) {
@@ -5398,6 +5729,7 @@ static NOINLINE TrackMesh *track_find(const Triangle *tris, s32 count, const Ver
             if (e->mesh != NULL) {
                 gfx_split_mesh_free(e->mesh);
                 e->mesh = NULL;
+                sTrackGen++;
             }
             break;
         }
@@ -5658,9 +5990,13 @@ void port_ttc_walk_kept(int seeThrough, int numTris);
 #define TTC_WALK_KEPT(...) ((void) 0)
 #endif
 struct NMat;
+static s32 track_keep_hit(struct NMat *mat, s32 textured, u8 cull, const GfxModelParams *params, void *mesh,
+                          s32 firstIndex, s32 numTriangles);
 static s32 native_track_mat_ok(struct NMat *mat, u32 id);
 static s32 native_track_records(const Gfx *dl, s32 remaining, struct NMat *mat);
 static void native_track_state(struct NMat *mat, s32 textured, GfxDrawState *state, GfxModelParams *params);
+static NOINLINE s32 track_box_off_screen(const GfxModelParams *params, const s16 *bmin, const s16 *bmax,
+                                         const Vertex *vtx, s32 numVerts);
 static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat) {
     u32 w0, w1;
     s32 numVerts, count, textured, verdict, i;
@@ -5671,6 +6007,7 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat)
     GfxModelParams params;
     float(*m)[4];
     u8 frontCull = g.vpScale[0] < 0.0f ? 2 : 1;
+    s32 keep, built = FALSE;
 
     if (!sNativeTrack || remaining < 2 || g.billboard || UNLIKELY(sTracing) || UNLIKELY(sAuditFrame | sGxBigOn) ||
         UNLIKELY(gGfxSweep) || REF_ACTIVE()) {
@@ -5708,14 +6045,19 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat)
         }
         return mat != NULL ? native_track_records(dl, remaining, mat) : 0;
     }
-    if (sFlatNow && sFlatRes) {
-        res_params_matrix(m, &params); // P55 S4 stage 2
+    if ((sFlatNow && sFlatRes) || (sTrackKeep && !sFlatResCheck)) {
+        res_params_matrix(m, &params); // P55 S4 stage 2; P93: the track's matrix is one for the whole frame
     } else {
         model_params_matrix(m, &params);
     }
-    verdict = gfxb_model_check(params.mtx, e->boxMin, e->boxMax);
+    verdict = sBoxQuick ? track_box_check(params.mtx, e->boxMin, e->boxMax)
+                        : gfxb_model_check(params.mtx, e->boxMin, e->boxMax);
     if (sDrawKind == PORT_DRAW_TRACK || sDrawKind == PORT_DRAW_SEE_THROUGH) {
         TTC_BATCH(sDrawKind == PORT_DRAW_SEE_THROUGH, tris, count, src, numVerts, params.mtx, e->boxMin, e->boxMax);
+    }
+    if (verdict == GFX_MODEL_CPU && UNLIKELY(sBoxScreen & (sDrawKind == PORT_DRAW_TRACK ? 1 : 2)) &&
+        track_box_off_screen(&params, e->boxMin, e->boxMax, src, numVerts)) {
+        verdict = GFX_MODEL_HIDDEN;
     }
     if (verdict == GFX_MODEL_CPU) {
         sTrackStats[2]++;
@@ -5737,28 +6079,44 @@ static NOINLINE s32 native_track(const Gfx *dl, s32 remaining, struct NMat *mat)
         sTrackStats[1]++;
         return 2;
     }
-    if (mat != NULL) {
-        // P79 L1: the material's state, tiles and fog bit (the lists that would have set them didn't run)
-        native_track_state(mat, textured, &state, &params);
-        sTrackNmatStats[0]++;
-    } else {
-        if (!sTriStateValid) {
-            build_draw_state(&sTriState, FALSE);
-            sTriStateValid = TRUE;
-        }
-        state = sTriState;
-        if (!textured) {
-            state.textures[0] = NULL;
-            state.textures[1] = NULL;
-        }
-        state.flat = 0;
-        model_params_rest(&state, g.fogMul, g.fogOffset, &params);
+    keep = sTrackKeep && mat != NULL && sDrawKind == PORT_DRAW_TRACK;
+    if (keep) {
+        track_keep_moment();
     }
-    params.pad[1] = GFX_MODEL_PROG_TRACK; // P65 5b: the backend may draw it with the slim track shader (DKR_TRACK_SLIM)
+    if (mat != NULL) {
+        sTrackNmatStats[0]++;
+    }
     for (i = 0; i < e->numRuns; i++) {
-        state.cullMode = e->runs[i].doubleSided ? 0 : frontCull;
+        u8 cull = e->runs[i].doubleSided ? 0 : frontCull;
+        if (keep && track_keep_hit(mat, textured, cull, &params, e->mesh, e->runs[i].firstIndex,
+                                   e->runs[i].numTriangles)) {
+            continue;
+        }
+        if (!built) {
+            built = TRUE;
+            if (mat != NULL) {
+                // P79 L1: the material's state, tiles and fog bit (the lists that would have set them didn't run)
+                native_track_state(mat, textured, &state, &params);
+            } else {
+                if (!sTriStateValid) {
+                    build_draw_state(&sTriState, FALSE);
+                    sTriStateValid = TRUE;
+                }
+                state = sTriState;
+                if (!textured) {
+                    state.textures[0] = NULL;
+                    state.textures[1] = NULL;
+                }
+                state.flat = 0;
+                model_params_rest(&state, g.fogMul, g.fogOffset, &params);
+            }
+            // P65 5b: the backend may draw it with the slim track shader (DKR_TRACK_SLIM)
+            params.pad[1] = GFX_MODEL_PROG_TRACK;
+        }
+        state.cullMode = cull;
         if (sDrawKind == PORT_DRAW_TRACK) {
             track_part(&state, &params, e->mesh, e->runs[i].firstIndex, e->runs[i].numTriangles);
+            sTkStats[1] += keep;
         } else {
             mesh_part(&state, &params, e->mesh, e->runs[i].firstIndex, e->runs[i].numTriangles);
         }
@@ -5789,6 +6147,9 @@ static u32 sNopStaticCount, sNopStaticWords;
 #endif
 /* The renderer's logs every 600 frames (track_frame_start). Cold (P57 D): one frame in 600 runs it. */
 static void wave_log_600(void);
+static void water_log_600(void);
+static void track_kit_log_600(void);
+static void core1_log_600(void);
 static COLD void frame_logs_600(void) {
 #ifdef PORT_NATIVE_OPS
     if (sNopStats[0] > 0) {
@@ -5817,6 +6178,9 @@ static COLD void frame_logs_600(void) {
         census_log();
     }
     wave_log_600();
+    water_log_600();
+    track_kit_log_600();
+    core1_log_600();
     if (sOpCountOn && sFrameCount > 0) {
         char line[1024];
         s32 n = 0, i;
@@ -5918,6 +6282,15 @@ static COLD void frame_logs_600(void) {
         }
         __builtin_memset(sGpuLeftStats, 0, sizeof(sGpuLeftStats));
         __builtin_memset(sGpuLeftChecks, 0, sizeof(sGpuLeftChecks));
+    }
+    if (sFxJoin) {
+        plat_log("fx join (DKR_FX_JOIN): %u effect records in %u draws, %u with their alpha folded",
+                 (unsigned) sFxJoinStats[0], (unsigned) sFxJoinStats[1], (unsigned) sFxJoinStats[2]);
+        if (sFxJoinCheck) {
+            plat_log("fx join check: %u records compared, %u wrong%s", (unsigned) sFxJoinStats[3],
+                     (unsigned) sFxJoinStats[4], sFxJoinStats[4] ? " (WRONG)" : "");
+        }
+        __builtin_memset(sFxJoinStats, 0, sizeof(sFxJoinStats));
     }
     if (sNativeGpuSwitch) {
         plat_log("native GPU maths: %u draws by the GPU, %u left out, %u left to the CPU (GPU maths %s)",
@@ -7207,6 +7580,7 @@ static NOINLINE HOT_WALK s32 native_mesh(const Gfx *dl, s32 remaining) {
  * time (gPortNMatBad).
  */
 #define NMAT_MAX 1024
+static u8 sTkOf[NMAT_MAX]; // DKR_TRACK_KEEP: a material's kept state + 1 (sTkKeeps)
 typedef struct NMat {
     GfxDrawState state;
     Tile tiles[2];
@@ -7259,11 +7633,13 @@ static s32 same_cache_texture(const GfxTexture *a, const GfxTexture *b) {
            x->wrapS == y->wrapS && x->wrapT == y->wrapT && x->tlutType == y->tlutType;
 }
 
+static void lane_forget(u32 id);
 static COLD void nmat_capture(u32 id) {
     NMat *m = &sNMats[id & (NMAT_MAX - 1)];
     u32 decodesFailed = sDecodesFailed;
     s32 k;
     NMAT_KART_MOVED(id);
+    lane_forget(id); // (P93: what the sprite lane keeps of this material)
     if (PLAT_DEBUG_TOOLS && UNLIKELY(sNMatDropCheck == 2) && sNMatDropBreakEpoch != plat_checks_epoch()) {
         // DKR_NMAT_DROPPED_CHECK=2 (rule K6), once a race: this capture is left unrun, as one in a list the renderer
         // never got; the check must count it (the game sent it). Dropped as a gone material is, so it's made again.
@@ -7512,6 +7888,138 @@ static void native_track_state(NMat *mat, s32 textured, GfxDrawState *state, Gfx
     nmat_state(mat, state, textured);
     state->flat = 0;
     model_params_tiles(state, mat->tiles, mat->fog, g.fogMul, g.fogOffset, params);
+}
+
+/* Makes (again) what a track material keeps. */
+static NOINLINE void track_keep_build(TkKeep *e, NMat *mat, s32 textured) {
+    native_track_state(mat, textured, &e->state, &e->params);
+    e->params.pad[1] = GFX_MODEL_PROG_TRACK;
+    e->state.cullMode = 0;
+    e->sortable = (u8) track_sortable(&e->state);
+    e->hash = track_keep_hash(&e->state, &e->params);
+    e->id = (u16) ((mat - sNMats) + 1);
+    e->textured = (u8) textured;
+    e->stateMoment = sTkStateMoment;
+    e->epoch = sLaneEpoch;
+    e->serial = ++sTkSerial;
+    sTkStats[2]++;
+}
+
+/* Whether bucket b's state and parameters equal the kept ones with this cull mode and matrix. */
+static NOINLINE s32 track_keep_same(const TrackBucket *b, const TkKeep *e, u8 cull, const GfxModelParams *params) {
+    GfxDrawState st = e->state;
+    st.cullMode = cull;
+    return draw_states_equal(&st, &b->state) &&
+           __builtin_memcmp(b->params.mtx, params->mtx, sizeof(params->mtx)) == 0 &&
+           __builtin_memcmp(b->params.texScale, e->params.texScale,
+                            sizeof(*params) - __builtin_offsetof(GfxModelParams, texScale)) == 0;
+}
+
+/* DKR_TRACK_KEEP_CHECK: whether bucket at (-1: a new one) is what the usual way would pick for this run, and a new
+ * one would get the state the usual way builds. */
+static NOINLINE COLD s32 track_keep_right(NMat *mat, s32 textured, u8 cull, const GfxModelParams *params,
+                                          const TkKeep *e, s32 at) {
+    GfxDrawState state, kept = e->state;
+    GfxModelParams p = *params, kp = e->params;
+    s32 i;
+    native_track_state(mat, textured, &state, &p);
+    p.pad[1] = GFX_MODEL_PROG_TRACK;
+    state.cullMode = cull;
+    kept.cullMode = cull;
+    __builtin_memcpy(kp.mtx, params->mtx, sizeof(kp.mtx));
+    if (!track_sortable(&state) || !draw_states_equal(&state, &kept) || __builtin_memcmp(&p, &kp, sizeof(p)) != 0) {
+        return FALSE;
+    }
+    for (i = 0; i < sTrackBucketCount; i++) {
+        if (bucket_is(&sTrackBuckets[i], &state, &p)) {
+            return i == at;
+        }
+    }
+    return at < 0;
+}
+
+/* DKR_TRACK_KEEP: the run added to its material's bucket by what the material keeps (see TkKeep). FALSE: not this
+ * way (not sortable, or the buckets are full: track_part knows what to do). */
+static inline s32 track_keep_hit(NMat *mat, s32 textured, u8 cull, const GfxModelParams *params, void *mesh,
+                                 s32 firstIndex, s32 numTriangles) {
+    u32 id = (u32) (mat - sNMats), slot = sTkOf[id], key, hash;
+    TkKeep *e;
+    TrackBucket *b;
+    s32 i, at = -1;
+    if (sBatchCount > 0 || sModelCount > 0 || sMeshPartCount > 0) {
+        flush_batch(); // (as track_part: the CPU path's waiting triangles came first)
+    }
+    if (slot == 0 || sTkKeeps[slot - 1].id != (u16) (id + 1)) {
+        slot = (sTkNext++ & (TK_SLOTS - 1)) + 1;
+        sTkKeeps[slot - 1].id = 0;
+        sTkOf[id] = (u8) slot;
+    }
+    e = &sTkKeeps[slot - 1];
+    if (UNLIKELY(e->id == 0 || e->stateMoment != sTkStateMoment || e->epoch != sLaneEpoch ||
+                 e->textured != (u8) textured)) {
+        track_keep_build(e, mat, textured);
+    }
+    if (!e->sortable) {
+        return FALSE;
+    }
+    key = (slot << 2) | cull;
+    for (i = 0; i < sTrackBucketCount; i++) {
+        b = &sTrackBuckets[i];
+        if (b->tkOwner == key && b->tkSerial == e->serial && b->tkMtx == sTkMtxMoment) {
+            at = i;
+            break;
+        }
+    }
+    hash = e->hash ^ TK_CULL_HASH(cull);
+    if (at < 0) {
+        for (i = 0; i < sTrackBucketCount; i++) {
+            if (sTrackBuckets[i].tkHash == hash && track_keep_same(&sTrackBuckets[i], e, cull, params)) {
+                at = i;
+                break;
+            }
+        }
+        if (at < 0 && sTrackBucketCount == TRACK_BUCKETS) {
+            return FALSE;
+        }
+    }
+#if PLAT_DEBUG_TOOLS
+    if (UNLIKELY(sTrackKeepCheck)) {
+        s32 wrong;
+        if (sTrackKeepCheck == 2 && sTkBreakEpoch != plat_checks_epoch() && at >= 0 && at + 1 < sTrackBucketCount) {
+            sTkBreakEpoch = plat_checks_epoch();
+            at++; // Rule K6: the bucket after its own
+        }
+        wrong = !track_keep_right(mat, textured, cull, params, e, at);
+        sTkStats[3]++;
+        sTkStats[4] += wrong;
+        plat_check_report("track keep", wrong);
+        if (wrong) {
+            return FALSE;
+        }
+    }
+#endif
+    if (at < 0) {
+        b = &sTrackBuckets[sTrackBucketCount++];
+        b->numParts = 0;
+        b->numTriangles = 0;
+        b->state = e->state;
+        b->state.cullMode = cull;
+        b->params = e->params;
+        __builtin_memcpy(b->params.mtx, params->mtx, sizeof(params->mtx));
+        b->tkOwner = key;
+        b->tkSerial = e->serial;
+        b->tkMtx = sTkMtxMoment;
+        b->tkHash = hash;
+    } else {
+        b = &sTrackBuckets[at];
+        if (b->numParts == GFX_MAX_MESH_PARTS || b->numTriangles + numTriangles > MESH_BATCH_TRIANGLES) {
+            track_draw_bucket(b);
+        }
+    }
+    bucket_add(b, mesh, firstIndex, numTriangles);
+    sTrackPending = TRUE;
+    sTkStats[0]++;
+    return TRUE;
 }
 
 static NOINLINE s32 native_track_records(const Gfx *dl, s32 remaining, NMat *mat) {
@@ -8451,6 +8959,614 @@ static COLD void sprite_kit_log(void) {
     }
 }
 
+/*
+ * P93 cut 1 (DKR_SPRITE_LANE, proposals/3ds-60fps-05-plan.md item 3): a sprite tile (a particle, a banana, a balloon:
+ * about 54 a frame on Whale Bay) drawn from what its material already knows. DKR_SPRITE_BATCH (P80 E) put the tiles'
+ * textures in pinned pages and their colours in the corners so that tiles of different textures share a draw, but
+ * worked all of it out again for every tile (the state copied twice, the colour fold's combiner scan, the page's
+ * lookup, the axes moved, the general triangle routine), which cost the game core more than the shared draws saved.
+ * Here that work is done once for a material and kept (SprLane): the folded combiner, the page and the axes moved
+ * into it. A tile then costs its corners and one compare of the colours that are not in the corners; tiles after one
+ * another with the same kept state go into the batch without the batch's state compare.
+ * What a kept entry depends on, and what drops it: the material (nmat_capture: lane_forget), the page set and every
+ * texture's place in it (atlas_reset_kind, the texture cache's frees: sLaneEpoch), and the tile's triangle list.
+ * Opaque sprites (the opaque sorter's buckets join them) keep their own texture and colours: the same draw as the
+ * usual way's, from the kept state and axes.
+ * Left to the usual way (nothing done, FALSE): flat sprites (menus, the HUD), two textures, a texture with no room in
+ * a page, and everything the sprite kit leaves (audit frames, traces, mirrors).
+ * DKR_SPRITE_LANE_CHECK=1 (test builds): each tile is first drawn as DKR_SPRITE_BATCH draws it (an opaque one the
+ * usual way), its corners and state
+ * kept and taken back out of the batch, then by the lane, and the two compared ("sprite lane" chk cell). =2 (rule
+ * K6): one tile's second corner has its texture coordinate moved a texel, once in each race.
+ */
+#define LANE_SLOTS 128 // (A power of two under 255: sLaneOf)
+typedef struct SprLane {
+    GfxDrawState state;   // As the batch gets it: the page, the folded combiner, this moment's other colours
+    TexAxis au, av;       // The tile's axes, moved into the page
+    const Triangle *tris; // The tile whose coordinates were found inside the texture
+    u32 epoch;            // sLaneEpoch when made
+    u32 seq;              // Moves whenever state changes
+    u32 foldAnd, orMask;  // A corner's colour: (its own & foldAnd) | (the folded colour & orMask)
+    u32 keepMask;         // What of the folded colour stays in the state (its alpha, with fog)
+    u16 id;               // The material + 1 (0: empty)
+    u8 count;
+    u8 ok;                // 1 drawn by the lane, 2 left to the usual way
+    u8 src;               // The folded colour: 0 none, 1 primitive, 2 environment
+    u8 paged;             // Made for a kind that takes pages (lane_paged_kind)
+    // The tile's corners in the order its triangles first use them (one for each slot and texture coordinate pair,
+    // as the usual way shares them), their finished texture coordinates, and each triangle's three
+    u8 nc;                // (0: more than the tables hold: the triangle loop)
+    u8 maxSlot;           // The highest vertex slot of them
+    u8 cslot[SKIT_TRIS * 3];
+    u8 tcorner[SKIT_TRIS][3];
+    float cu[SKIT_TRIS * 3], cv[SKIT_TRIS * 3];
+} SprLane;
+static SprLane sLanes[LANE_SLOTS];
+static u8 sLaneOf[NMAT_MAX]; // A material's entry + 1 (0: none); an entry's id says whose it is still
+static u32 sLaneNext;        // The entry given out next (in turn: the oldest goes)
+static const SprLane *sLaneBatch; // The entry whose state the batch was last given, at sLaneBatchSeq and
+static u32 sLaneBatchSeq, sLaneBatchFlushes; // sCpuFlushes then
+static Viewport sLaneVp;
+static float sLaneVpKey[4];
+static unsigned long sLaneStats[6]; // Tiles by the lane, the usual way, entries made, checked, wrong, not comparable
+static u32 sLaneBreakEpoch = ~0u;
+static u32 sLaneShown;
+
+/* The kinds whose see-through tiles go in pinned pages, as DKR_SPRITE_BATCH's: objects and effects. A racer's wheels
+ * and the rest keep their own texture and colours (the same draw as the usual way's). */
+static inline s32 lane_paged_kind(void) {
+    return sDrawKind == PORT_DRAW_OBJECTS || sDrawKind == PORT_DRAW_EFFECTS;
+}
+
+static void lane_forget(u32 id) {
+    sLaneOf[id & (NMAT_MAX - 1)] = 0;
+    sTkOf[id & (NMAT_MAX - 1)] = 0; // (DKR_TRACK_KEEP: the material's state is another now)
+}
+
+static inline SprLane *lane_of(u32 id) {
+    u32 at = sLaneOf[id & (NMAT_MAX - 1)];
+    SprLane *e;
+    if (at != 0 && sLanes[at - 1].id == (u16) ((id & (NMAT_MAX - 1)) + 1)) {
+        return &sLanes[at - 1];
+    }
+    at = sLaneNext++ & (LANE_SLOTS - 1);
+    e = &sLanes[at];
+    e->id = 0;
+    sLaneOf[id & (NMAT_MAX - 1)] = (u8) (at + 1);
+    return e;
+}
+
+/* A material's entry made (see above). The fold is asked with both colours white: what it leaves of the one it takes
+ * (nothing, or its alpha) and what it gives the corners do not depend on the colour. */
+static COLD void lane_corners(SprLane *e, const Triangle *tris, s32 count) {
+    u32 keys[SKIT_TRIS * 3];
+    s32 i, k, q, n = 0;
+    e->nc = 0;
+    e->maxSlot = 0;
+    if (count > SKIT_TRIS) {
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        const Triangle *t = &tris[i];
+        const u8 *idx = &t->verticesArray[1];
+        TexCoords uv[3];
+        uv[0] = t->uv0;
+        uv[1] = t->uv1;
+        uv[2] = t->uv2;
+        for (k = 0; k < 3; k++) {
+            for (q = 0; q < n; q++) {
+                if (e->cslot[q] == idx[k] && keys[q] == uv[k].texCoords) {
+                    break;
+                }
+            }
+            if (q == n) {
+                e->cslot[n] = idx[k];
+                e->maxSlot = idx[k] > e->maxSlot ? idx[k] : e->maxSlot;
+                keys[n] = uv[k].texCoords;
+                e->cu[n] = tex_axis_coord(&e->au, uv[k].u);
+                e->cv[n] = tex_axis_coord(&e->av, uv[k].v);
+                n++;
+            }
+            e->tcorner[i][k] = (u8) q;
+        }
+    }
+    e->nc = (u8) n;
+}
+
+static NOINLINE COLD void lane_build(SprLane *e, NMat *mat, u32 id, const Triangle *tris, s32 count) {
+    GfxDrawState st;
+    TexAxis ax[4], u, v;
+    GfxTexture *page;
+    u32 rgba = 0, white = 0xFFFFFFFFu, left;
+    s32 keepAlpha = FALSE, i, k, minU = 0x7FFF, maxU = -0x8000, minV = 0x7FFF, maxV = -0x8000;
+    e->id = (u16) ((id & (NMAT_MAX - 1)) + 1);
+    e->epoch = sLaneEpoch;
+    e->tris = tris;
+    e->count = (u8) count;
+    e->ok = 2;
+    e->seq++;
+    sLaneStats[2]++;
+    nmat_state(mat, &st, TRUE);
+    if (st.textures[0] == NULL || st.textures[1] != NULL) {
+        return;
+    }
+    nmat_axes(mat, &st, TRUE, ax);
+    if (!mat->axReady) {
+        return;
+    }
+    u = mat->axes[0];
+    v = mat->axes[1];
+    e->src = 0;
+    e->foldAnd = ~0u;
+    e->orMask = 0;
+    e->keepMask = ~0u;
+    e->paged = (u8) lane_paged_kind();
+    if (!e->paged || opaque_sortable(&st)) {
+        // The opaque sorter's (its buckets join them), or another kind's: its own texture and colours, as the usual
+        // way draws it
+        st.flat = 0;
+        st.cullMode = 0;
+        e->state = st;
+        e->au = u;
+        e->av = v;
+        e->ok = 1;
+        lane_corners(e, tris, count);
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        const TexCoords *c = &tris[i].uv0;
+        for (k = 0; k < 3; k++) {
+            minU = c[k].u < minU ? c[k].u : minU;
+            maxU = c[k].u > maxU ? c[k].u : maxU;
+            minV = c[k].v < minV ? c[k].v : minV;
+            maxV = c[k].v > maxV ? c[k].v : maxV;
+        }
+    }
+    page = atlas_page_for(st.textures[0], &u, &v, minU, maxU, minV, maxV, TRUE);
+    if (page == NULL) {
+        return;
+    }
+    __builtin_memcpy(st.prim, &white, 4);
+    __builtin_memcpy(st.env, &white, 4);
+    if (fold_colour(&st, mat->fog || st.fogEnabled, &rgba, &keepAlpha)) {
+        __builtin_memcpy(&left, st.prim, 4);
+        e->src = left != white ? 1 : 2;
+        if (e->src == 2) {
+            __builtin_memcpy(&left, st.env, 4);
+        }
+        e->keepMask = left;
+        e->orMask = rgba;
+        e->foldAnd = keepAlpha ? 0xFF000000u : 0;
+    }
+    st.textures[0] = page;
+    st.flat = 0;
+    st.cullMode = 0;
+    // (The colours, fog and scissor are this moment's at every tile: lane_tile)
+    __builtin_memset(st.prim, 0, 4);
+    __builtin_memset(st.env, 0, 4);
+    e->state = st;
+    e->au = u;
+    e->av = v;
+    e->ok = 1;
+    lane_corners(e, tris, count);
+}
+
+/* The material's entry, made if it has none that holds. */
+static inline SprLane *lane_entry(NMat *mat, u32 id, const Triangle *tris, s32 count) {
+    SprLane *e = lane_of(id);
+    if (e->id != (u16) ((id & (NMAT_MAX - 1)) + 1) || e->epoch != sLaneEpoch || e->tris != tris || e->count != count ||
+        e->paged != (u8) lane_paged_kind()) {
+        lane_build(e, mat, id, tris, count);
+    }
+    return e;
+}
+
+/* The entry's colours, fog and scissor made this moment's, as nmat_state gives them (prim, env: less what the fold put
+ * in the corners). */
+static inline __attribute__((always_inline)) void lane_state_now(SprLane *e, u32 prim, u32 env) {
+    GfxDrawState *st = &e->state;
+    u32 sp, se, sf, fogc, changed;
+    __builtin_memcpy(&fogc, g.fogColor, 4);
+    __builtin_memcpy(&sp, st->prim, 4);
+    __builtin_memcpy(&se, st->env, 4);
+    __builtin_memcpy(&sf, st->fog, 4);
+    changed = (sp ^ prim) | (se ^ env) | (sf ^ fogc) | (u32) (st->fogMul ^ g.fogMul) |
+              (u32) (st->fogOffset ^ g.fogOffset) | (u32) (st->primLodFrac ^ g.primLodFrac) |
+              (u32) (st->scissor[0] ^ g.scissor[0]) | (u32) (st->scissor[1] ^ g.scissor[1]) |
+              (u32) (st->scissor[2] ^ g.scissor[2]) | (u32) (st->scissor[3] ^ g.scissor[3]);
+    if (changed) {
+        __builtin_memcpy(st->prim, &prim, 4);
+        __builtin_memcpy(st->env, &env, 4);
+        __builtin_memcpy(st->fog, &fogc, 4);
+        st->fogMul = g.fogMul;
+        st->fogOffset = g.fogOffset;
+        st->primLodFrac = g.primLodFrac;
+        __builtin_memcpy(st->scissor, g.scissor, sizeof(st->scissor));
+        e->seq++;
+    }
+}
+
+static inline void lane_viewport(void) {
+    if (sLaneVpKey[0] != g.vpScale[0] || sLaneVpKey[1] != g.vpScale[1] || sLaneVpKey[2] != g.vpTrans[0] ||
+        sLaneVpKey[3] != g.vpTrans[1]) {
+        sLaneVpKey[0] = g.vpScale[0], sLaneVpKey[1] = g.vpScale[1];
+        sLaneVpKey[2] = g.vpTrans[0], sLaneVpKey[3] = g.vpTrans[1];
+        viewport_init(&sLaneVp);
+    }
+}
+
+static NOINLINE s32 lane_tile(NMat *mat, u32 id, const Triangle *tris, s32 count, s32 breakIt) {
+    const RspVertex *V = sSprVerts;
+    SprLane *e;
+    GfxDrawState *st;
+    u32 keys[SKIT_TRIS * 3], all = 0x1F, prim, env, foldOr, foldAnd;
+    u16 made[SKIT_TRIS * 3];
+    u8 slot[SKIT_TRIS * 3];
+    s32 i, k, n = 0, fog = mat->fog, drawn = 0;
+    u8 frontCull = g.vpScale[0] < 0.0f ? 2 : 1;
+    float keepSign;
+
+    if (count > SKIT_TRIS || !sWalkLean || (sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1)) ||
+        UNLIKELY(sAuditFrame | sGxBigOn | sGxMirrorOn) || UNLIKELY(sTracing) || REF_ACTIVE()) {
+        return FALSE;
+    }
+    e = lane_entry(mat, id, tris, count);
+    if (e->ok != 1) {
+        return FALSE;
+    }
+    for (i = 0; i < count; i++) {
+        const u8 *idx = &tris[i].verticesArray[1];
+        if (idx[0] >= MAX_VERTICES || idx[1] >= MAX_VERTICES || idx[2] >= MAX_VERTICES) {
+            return FALSE;
+        }
+        if (sSprFlat && !sLaneFlat && V[idx[0]].flat && V[idx[1]].flat && V[idx[2]].flat) {
+            return FALSE; // Drawn flat on the screen (a menu's or the HUD's sprite, as draw_triangles_impl decides it)
+        }
+    }
+    // The state's colours, fog and scissor as nmat_state gives them, less what the fold put in the corners.
+    st = &e->state;
+    __builtin_memcpy(&prim, g.prim, 4);
+    __builtin_memcpy(&env, g.env, 4);
+    foldOr = 0;
+    if (e->src == 1) {
+        foldOr = prim & e->orMask;
+        prim &= e->keepMask;
+    } else if (e->src == 2) {
+        foldOr = env & e->orMask;
+        env &= e->keepMask;
+    }
+    foldAnd = e->foldAnd;
+    lane_state_now(e, prim, env);
+    lane_viewport();
+    sObjTris[sDrawObj] += count;
+    if (fog && UNLIKELY(sFogSkip) && !g.combinerShadeAlpha) {
+        fog = FALSE; // P60 C, as draw_triangles_impl
+    }
+    keepSign = (sLaneVp.scaleX * sLaneVp.scaleY < 0.0f) != (frontCull == 2) ? -1.0f : 1.0f;
+    sBatchGeneration++;
+    if (e->nc != 0 && !sSprFlat && sBatchCount + count <= MAX_BATCH_TRIANGLES &&
+        sBatchVertices + count * 3 <= MAX_BATCH_VERTICES) {
+        // The whole tile at once: each corner's place and edges worked out once, and when no triangle is past an
+        // edge or facing away (nearly every tile) the corners and indices go in as the loop below would have put
+        // them. Anything else is left to the loop, with nothing written.
+        float px[SKIT_TRIS * 3], py[SKIT_TRIS * 3];
+        u8 oc[SKIT_TRIS * 3];
+        s32 nc = e->nc, good = TRUE;
+        for (k = 0; k < nc; k++) {
+            const RspVertex *in = &V[e->cslot[k]];
+            float w = in->w, x = in->x * sLaneVp.scaleX + w * sLaneVp.transX,
+                  y = in->y * sLaneVp.scaleY + w * sLaneVp.transY;
+            px[k] = x;
+            py[k] = y;
+            oc[k] = (u8) (float_sign(w - x) | (float_sign(x + w) << 1) | (float_sign(w - y) << 2) |
+                          (float_sign(y + w) << 3) | ((float_sign(1e-3f - w) ^ 1u) << 4));
+        }
+        for (i = 0; i < count && good; i++) {
+            const u8 *tc = e->tcorner[i];
+            if ((oc[tc[0]] & oc[tc[1]] & oc[tc[2]]) != 0) {
+                good = FALSE;
+            } else if (!(tris[i].flags & BACKFACE_DRAW)) {
+                good = sCpuCull && face_test(&V[e->cslot[tc[0]]], &V[e->cslot[tc[1]]], &V[e->cslot[tc[2]]],
+                                             keepSign) == FACE_FRONT;
+            }
+        }
+        if (good) {
+            GfxVertex *v;
+            u16 base;
+            if (!(sLaneBatch == e && sLaneBatchSeq == e->seq && sLaneBatchFlushes == sCpuFlushes && sBatchCount > 0 &&
+                  (sModelCount | sMeshPartCount | sBatchPoints | sBatchTable) == 0)) {
+                batch_reserve(st, count, count * 3);
+                sLaneBatch = e;
+                sLaneBatchSeq = e->seq;
+                sLaneBatchFlushes = sCpuFlushes;
+            }
+            base = (u16) sBatchVertices;
+            v = &sBatchVerts[base];
+            for (k = 0; k < nc; k++, v++) {
+                const RspVertex *in = &V[e->cslot[k]];
+                u32 rgba = (in->rgba & foldAnd) | foldOr;
+                v->x = px[k];
+                v->y = py[k];
+                v->z = in->z;
+                v->w = in->w;
+                if (fog) {
+                    rgba = (rgba & 0x00FFFFFFu) | (in->fogFlat << 24);
+                }
+                __builtin_memcpy(&v->r, &rgba, 4);
+                v->u0 = e->cu[k];
+                v->v0 = e->cv[k];
+            }
+#if PLAT_DEBUG_TOOLS
+            if (UNLIKELY(breakIt) && nc >= 2) {
+                sBatchVerts[base + 1].u0 += 1.0f / 32.0f; // Rule K6: the check broken on purpose
+            }
+#endif
+            sBatchVertices += nc;
+            for (i = 0; i < count; i++) {
+                u16 *out = &sBatchIndices[sBatchCount++ * 3];
+                out[0] = (u16) (base + e->tcorner[i][0]);
+                out[1] = (u16) (base + e->tcorner[i][1]);
+                out[2] = (u16) (base + e->tcorner[i][2]);
+            }
+            return TRUE;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        const Triangle *t = &tris[i];
+        const u8 *idx = &t->verticesArray[1];
+        TexCoords uv[3];
+        u32 c0 = vertex_outcode(&V[idx[0]], &sLaneVp), c1 = vertex_outcode(&V[idx[1]], &sLaneVp),
+            c2 = vertex_outcode(&V[idx[2]], &sLaneVp);
+        u8 cull = (t->flags & BACKFACE_DRAW) ? 0 : frontCull, flat = 0;
+        u16 *out;
+        if (sSprFlat) {
+            // DKR_LANE_FLAT: drawn flat on the screen, as draw_record_triangles decides it
+            u8 flat0 = V[idx[0]].flat, flat1 = V[idx[1]].flat, flat2 = V[idx[2]].flat;
+            flat = (flat0 && flat1 && flat2) ? (flat0 | flat1 | flat2) : 0;
+            if (flat == 1 && !flat_triangle_spans_screen(V, idx, &sLaneVp)) {
+                flat = GFX_FLAT_PLACED;
+            }
+        }
+        all &= c0 & c1 & c2;
+        if (!flat && (c0 & c1 & c2) != 0) {
+            sWalkRejectedTris++;
+            continue;
+        }
+        if (sCpuCull && cull != 0 && !flat) {
+            s32 face = face_test(&V[idx[0]], &V[idx[1]], &V[idx[2]], keepSign);
+            if (face == FACE_AWAY) {
+                continue;
+            }
+            if (face == FACE_FRONT) {
+                cull = 0;
+            }
+        }
+        if (cull == 0 && !flat) {
+            if (sLaneBatch == e && sLaneBatchSeq == e->seq && sLaneBatchFlushes == sCpuFlushes && sBatchCount > 0 &&
+                batch_has_room() && (sModelCount | sMeshPartCount | sBatchPoints | sBatchTable) == 0) {
+                out = &sBatchIndices[sBatchCount++ * 3]; // The batch's state is this entry's still
+            } else {
+                u32 generation = sBatchGeneration;
+                out = batch_triangle(st);
+                sLaneBatch = e;
+                sLaneBatchSeq = e->seq;
+                sLaneBatchFlushes = sCpuFlushes;
+                if (sBatchGeneration != generation) {
+                    n = 0; // The batch was flushed: its corners are gone
+                }
+            }
+        } else {
+            // Nearly edge on in 3D (face_test's FACE_GPU), culling left to the GPU, or flat on the screen: its own
+            // state
+            GfxDrawState own = *st;
+            u32 generation = sBatchGeneration;
+            own.cullMode = cull;
+            own.flat = flat;
+            out = batch_triangle(&own);
+            sLaneBatch = NULL;
+            if (sBatchGeneration != generation) {
+                n = 0;
+            }
+        }
+        drawn++;
+        uv[0] = t->uv0;
+        uv[1] = t->uv1;
+        uv[2] = t->uv2;
+        for (k = 0; k < 3; k++) {
+            u32 key = uv[k].texCoords;
+            const RspVertex *in = &V[idx[k]];
+            GfxVertex *v;
+            u32 rgba;
+            s32 q;
+            for (q = 0; q < n; q++) {
+                if (slot[q] == idx[k] && keys[q] == key) {
+                    break;
+                }
+            }
+            if (q < n) {
+                out[k] = made[q];
+                continue;
+            }
+            slot[n] = idx[k];
+            keys[n] = key;
+            made[n] = out[k] = (u16) sBatchVertices++;
+            v = &sBatchVerts[made[n]];
+            n++;
+            v->x = in->x * sLaneVp.scaleX + in->w * sLaneVp.transX;
+            v->y = in->y * sLaneVp.scaleY + in->w * sLaneVp.transY;
+            v->z = in->z;
+            v->w = in->w;
+            rgba = (in->rgba & foldAnd) | foldOr;
+            if (fog) {
+                rgba = (rgba & 0x00FFFFFFu) | (in->fogFlat << 24);
+            }
+            __builtin_memcpy(&v->r, &rgba, 4);
+            v->u0 = tex_axis_coord(&e->au, uv[k].u);
+            v->v0 = tex_axis_coord(&e->av, uv[k].v);
+#if PLAT_DEBUG_TOOLS
+            if (UNLIKELY(breakIt) && n == 2) { // (The second corner made)
+                v->u0 += 1.0f / 32.0f; // Rule K6: the check broken on purpose
+            }
+#endif
+        }
+    }
+    (void) breakIt;
+    if (drawn == 0 && all != 0 && sWalkReject && !sSprFlat) {
+        sWalkRejected++; // As command_off_screen counts a tile wholly past one edge
+    }
+    return TRUE;
+}
+
+#if PLAT_DEBUG_TOOLS
+static NOINLINE HOT void draw_record_triangles(const RspVertex *verts, s32 flatBits, const Triangle *tris, s32 count,
+                                           s32 textured);
+/* The tile as DKR_SPRITE_BATCH draws it (the lane's reference, and the usual way of a tile the lane left while its
+ * check is on). */
+static NOINLINE COLD void lane_reference(NMat *mat, const Triangle *tris, s32 count) {
+    s32 pinned;
+    nmat_state(mat, &sTriState, TRUE);
+    sTriStateValid = TRUE;
+    native_preset_axes(mat, TRUE);
+    pinned = lane_paged_kind() && !opaque_sortable(&sTriState); // (Else the usual way, which is what the lane draws)
+    if (pinned) {
+        spr_batch_begin(TRUE);
+    }
+    draw_record_triangles(sSprVerts, (s32) sSprFlat, tris, count, TRUE);
+    if (pinned) {
+        spr_batch_end();
+    }
+    sPresetAxes = NULL;
+}
+
+/* Whether the entry keeps the state the reference drew with. A tile flat on the screen (DKR_LANE_FLAT) is drawn with
+ * the kept state bar its flat mark and culling, which lane_tile sets for each triangle: those two are the reference's
+ * here, and the batch's own state is compared whole by the caller. */
+static s32 lane_kept_equal(const GfxDrawState *old, const SprLane *e) {
+    GfxDrawState kept = e->state;
+    if (old->flat != 0) {
+        kept.flat = old->flat;
+        kept.cullMode = old->cullMode;
+    }
+    return draw_states_equal(old, &kept);
+}
+
+/* DKR_SPRITE_LANE_CHECK: the tile the reference way, taken back out of the batch, then by the lane; triangles,
+ * corners and state compared. Returns whether the lane drew it. */
+static NOINLINE COLD s32 lane_checked(NMat *mat, u32 id, const Triangle *tris, s32 count) {
+    static GfxVertex oldV[SKIT_TRIS * 3];
+    GfxDrawState oldState;
+    s32 base = sBatchCount, baseV = sBatchVertices, oldTris, i, wrong = 0, breakIt = FALSE, opaque;
+    u32 flushes = sCpuFlushes, rejTris = sWalkRejectedTris, rej = sWalkRejected, rejTrisOld, rejOld;
+    unsigned long objTris = sObjTris[sDrawObj], pinned = sAtlasPinnedStats[0];
+    nmat_state(mat, &oldState, TRUE);
+    opaque = !lane_paged_kind() || opaque_sortable(&oldState);
+    lane_reference(mat, tris, count);
+    if ((!opaque && sAtlasPinnedStats[0] == pinned) || sCpuFlushes > flushes + 1) {
+        // Not from a page, or the batch filled inside the tile: nothing to compare; it is drawn
+        sLaneStats[5]++;
+        return -1;
+    }
+    if (sCpuFlushes != flushes) {
+        base = 0; // The batch before it was drawn: the tile began a new one
+        baseV = 0;
+    }
+    oldTris = sBatchCount - base;
+    if (oldTris < 0 || oldTris > SKIT_TRIS) {
+        sLaneStats[5]++;
+        return -1;
+    }
+    for (i = 0; i < oldTris * 3; i++) {
+        oldV[i] = sBatchVerts[sBatchIndices[base * 3 + i]];
+    }
+    oldState = sBatchState;
+    rejTrisOld = sWalkRejectedTris - rejTris;
+    rejOld = sWalkRejected - rej;
+    sBatchCount = base; // The reference's corners taken back out, and its counts
+    sBatchVertices = baseV;
+    sWalkRejectedTris = rejTris;
+    sWalkRejected = rej;
+    sObjTris[sDrawObj] = objTris;
+    flushes = sCpuFlushes;
+    if (sSpriteLaneCheck == 2 && sLaneBreakEpoch != plat_checks_epoch() && oldTris > 0) {
+        breakIt = TRUE;
+    }
+    if (!lane_tile(mat, id, tris, count, breakIt)) {
+        return FALSE; // (Left to the usual way though the reference took a page: drawn by the caller, not compared)
+    }
+    if (breakIt) {
+        sLaneBreakEpoch = plat_checks_epoch();
+    }
+    if (sCpuFlushes != flushes || sBatchCount - base != oldTris || sWalkRejectedTris - rejTris != rejTrisOld ||
+        sWalkRejected - rej != rejOld ||
+        (oldTris > 0 && (!draw_states_equal(&oldState, &sBatchState) || !lane_kept_equal(&oldState, lane_of(id))))) {
+        wrong = TRUE;
+    } else {
+        for (i = 0; i < oldTris * 3 && !wrong; i++) {
+            const GfxVertex *a = &oldV[i], *b = &sBatchVerts[sBatchIndices[base * 3 + i]];
+            u32 ca, cb;
+            __builtin_memcpy(&ca, &a->r, 4);
+            __builtin_memcpy(&cb, &b->r, 4);
+            wrong = a->x != b->x || a->y != b->y || a->z != b->z || a->w != b->w || ca != cb || a->u0 != b->u0 ||
+                    a->v0 != b->v0;
+        }
+    }
+    sLaneStats[3]++;
+    sLaneStats[4] += (unsigned long) wrong;
+    plat_check_report("sprite lane", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sLaneShown < 5 && !breakIt) {
+        sLaneShown++;
+        plat_log("sprite lane check: a tile of %d triangles differs from the sprite batch's, frame %d, kind %d",
+                 (int) count, (int) sFrameCount, (int) sDrawKind);
+    }
+    return TRUE;
+}
+#endif
+
+static void part_direct_log(void);
+static COLD void sprite_lane_log(void) {
+    if ((sLaneStats[0] | sLaneStats[1]) != 0) {
+        plat_log("sprite lane (DKR_SPRITE_LANE): %lu tiles by the lane, %lu the usual way, %lu entries made; check%s "
+                 "%lu compared, %lu wrong, %lu not comparable; pinned pages: %lu textures found no room (600 frames)",
+                 sLaneStats[0], sLaneStats[1], sLaneStats[2], sSpriteLaneCheck == 2 ? " (broken on purpose, K6)" : "",
+                 sLaneStats[3], sLaneStats[4], sLaneStats[5], sAtlasPinnedStats[1]);
+        __builtin_memset(sLaneStats, 0, sizeof(sLaneStats));
+    }
+}
+
+/* DKR_SPRITE_LANE: the tile by the lane (or, with its check on, by the check); FALSE: the usual way draws it. Out of
+ * native_sprite_free's hot code: only the switch's test stays there. */
+static void part_chk_note(const NMat *mat, const Triangle *tris, s32 count);
+static NOINLINE s32 lane_try(NMat *mat, const Triangle *tris, s32 count) {
+    s32 did;
+#if PLAT_DEBUG_TOOLS
+    if (UNLIKELY(sPartChkArmed)) {
+        part_chk_note(mat, tris, count); // DKR_PART_DIRECT_CHECK: what the usual way brings to the lane
+    }
+#endif
+    if (sTabLoadNoted) {
+        return FALSE; // DKR_SPRITE_TABLE: the load was only noted, sSprVerts holds an earlier sprite's corners
+    }
+#if PLAT_DEBUG_TOOLS
+    if (UNLIKELY(sSpriteLaneCheck)) {
+        did = lane_checked(mat, (u32) (mat - sNMats), tris, count);
+        if (did < 0) {
+            sLaneStats[1]++;
+            return TRUE; // (Drawn by the check's reference)
+        }
+        if (!did) {
+            sLaneStats[1]++;
+            lane_reference(mat, tris, count);
+            return TRUE;
+        }
+        sLaneStats[0]++;
+        return TRUE;
+    }
+#endif
+    did = lane_tile(mat, (u32) (mat - sNMats), tris, count, FALSE);
+    sLaneStats[did ? 0 : 1]++;
+    return did;
+}
+
 /* A sprite tile: the vertices it loads go where the frame's appending load would have put them, and the tiles after
  * it that load none (four of five) use them again. Returns FALSE (nothing done) for a tile that loads none with no
  * load of this frame's kept. */
@@ -8493,6 +9609,9 @@ static NOINLINE HOT s32 native_sprite_free(NMat *mat, const Vertex *vtx, s32 num
         g.geometryMode = mat->fog ? (geometry | G_FOG) : (geometry & ~G_FOG);
     } else {
         return FALSE;
+    }
+    if (UNLIKELY(sSpriteLane) && textured && lane_try(mat, tris, count)) {
+        goto kit_done; // P93: the tile from what its material keeps (lane_tile)
     }
     nmat_state(mat, &sTriState, textured);
     sTriStateValid = TRUE;
@@ -9493,6 +10612,9 @@ static inline s32 gpu_leftover_bit(s32 dynamic) {
     return (b >= 0 && ((sGpuLeftovers >> b) & 1)) ? b : -1;
 }
 
+static NOINLINE s32 native_fx_join(NMat *mat, s32 textured, const Vertex *vtx, s32 total, s32 count,
+                                   const NativeMesh *mesh, s32 matrix, u8 frontCull);
+
 static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, s32 total, s32 count,
                                     const NativeMesh *mesh, s32 matrix, u8 frontCull) {
     GfxDrawState state;
@@ -9501,6 +10623,11 @@ static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, 
     s32 i, k, verdict, n[2] = { 0, 0 };
     u32 numCorners = mesh->numCorners, ws;
 
+    if (UNLIKELY(sFxJoin) && sDrawKind == PORT_DRAW_EFFECTS) {
+        // P93 (DKR_FX_JOIN): an effects record reaches here only as a leftover (DKR_GPU_LEFTOVERS bit 2). Asked here,
+        // not by the caller: that is one of the hot stretch's functions (hot_size).
+        return native_fx_join(mat, textured, vtx, total, count, mesh, matrix, frontCull);
+    }
     if (numCorners > NATIVE_MAX_CORNERS || count > MAX_BATCH_TRIANGLES || total <= 0) {
         return FALSE;
     }
@@ -9578,6 +10705,231 @@ static NOINLINE s32 native_gpu_draw(NMat *mat, s32 textured, const Vertex *vtx, 
 }
 
 /*
+ * P93 (DKR_FX_JOIN, default 0; needs DKR_GPU_LEFTOVERS bit 2): the effect records the GPU draws (line and point
+ * particles, about 13 a frame on Whale Bay, each a draw of its own of 6 triangles) go into the walk's waiting model
+ * batch instead, which the next record of the same state and matrix joins: neighbours share one draw. Anything else
+ * drawn flushes the batch first, as it does for the model path's, so the order is the game's.
+ * Two records of one texture mostly differ in the prim colour alone (a line's fading alpha, a point's brightness).
+ * Where the material's alpha is texel0 * shade * prim and nothing else reads prim or the shade's alpha (fx_fold_ok),
+ * prim's alpha is multiplied into each corner's and prim goes in as white, so such records join too. The product is
+ * rounded once here and once by the combiner instead of twice by the combiner: a pixel's alpha can be 1 off (only where
+ * prim's alpha is not 255).
+ * DKR_FX_JOIN_CHECK (test builds): each record's triangles as they stand in the batch are compared with the corners
+ * native_gpu_draw would have sent, the batch's state and matrix with native_gpu_params', and a folded corner's alpha
+ * with the unfolded one times prim's (within 1). Rule K6: =2 leaves one corner's alpha unfolded once in each race,
+ * which must be reported.
+ */
+static u32 sFxJoinBreakEpoch = ~0u;
+static u32 sFxJoinShown;
+
+static inline s32 fx_fold_ok(const GfxDrawState *st, const NMat *mat) {
+    const GfxCombiner *c = &st->combiner;
+    s32 i;
+    if (c->numCycles != 2 || mat->fog || st->fogEnabled || st->alphaTest) {
+        return FALSE; // (fog: the shade's alpha is the fog factor, not the corner's)
+    }
+    if (c->alpha[0].a != GFX_CC_TEXEL0 || c->alpha[0].b != GFX_CC_ZERO || c->alpha[0].c != GFX_CC_SHADE ||
+        c->alpha[0].d != GFX_CC_ZERO || c->alpha[1].a != GFX_CC_COMBINED || c->alpha[1].b != GFX_CC_ZERO ||
+        c->alpha[1].c != GFX_CC_PRIM || c->alpha[1].d != GFX_CC_ZERO) {
+        return FALSE;
+    }
+    for (i = 0; i < 2; i++) {
+        const unsigned char in[4] = { c->rgb[i].a, c->rgb[i].b, c->rgb[i].c, c->rgb[i].d };
+        s32 k;
+        for (k = 0; k < 4; k++) {
+            if (in[k] == GFX_CC_PRIM || in[k] == GFX_CC_PRIM_ALPHA || in[k] == GFX_CC_SHADE_ALPHA ||
+                in[k] == GFX_CC_COMBINED_ALPHA) {
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
+static inline u8 fx_fold_alpha(u32 a, u32 primA) {
+    return (u8) ((a * primA * 2 + 255) / 510);
+}
+
+static NOINLINE COLD void fx_join_check(NMat *mat, s32 textured, const Vertex *vtx, const NativeMesh *mesh, s32 count,
+                                        s32 matrix, s32 group, s32 base, s32 first, u8 frontCull) {
+    GfxDrawState refState;
+    GfxModelParams refParams;
+    s32 t, c, at = 0, wrong = 0, fold;
+    u32 primA;
+    const char *what = NULL;
+    model_params_matrix(g.matrices[matrix], &refParams);
+    native_gpu_params(mat, textured, &refState, &refParams);
+    fold = fx_fold_ok(&refState, mat);
+    primA = refState.prim[3];
+    if (fold) {
+        refState.prim[0] = refState.prim[1] = refState.prim[2] = refState.prim[3] = 255;
+    }
+    refState.cullMode = group == 0 ? 0 : frontCull;
+    if (__builtin_memcmp(&refState, &sModelState, sizeof(refState)) != 0 ||
+        __builtin_memcmp(&refParams, &sModelParams, sizeof(refParams)) != 0) {
+        wrong = 1, what = "state";
+    }
+    for (t = 0; t < count; t++) {
+        const u16 *idx;
+        if ((mesh->backface[t] ? 0 : 1) != group) {
+            continue;
+        }
+        idx = &sModelIndices[(first + at) * 3];
+        at++;
+        for (c = 0; c < 3; c++) {
+            u32 corner = mesh->triCorners[t * 3 + c];
+            GfxModelVertex ref;
+            const GfxModelVertex *got = &sModelVerts[idx[c]];
+            native_gpu_corner(&ref, &vtx[mesh->cornerVertex[corner]], mesh->cornerUv[corner]);
+            if ((s32) idx[c] != base + (s32) corner || (s32) idx[c] >= sModelVertices) {
+                wrong = 1, what = "index";
+                break;
+            }
+            if (fold) {
+                // The corner's alpha times prim's, against the folded corner's (times white): within 1
+                s32 was = ((s32) ref.a * (s32) primA + 127) / 255, is = got->a;
+                if (is - was > 1 || was - is > 1) {
+                    wrong = 1, what = "folded alpha";
+                }
+                ref.a = got->a;
+            }
+            if (__builtin_memcmp(&ref, got, sizeof(ref)) != 0) {
+                wrong = 1, what = what != NULL ? what : "corner";
+            }
+        }
+    }
+    if (first + at != sModelCount) {
+        wrong = 1, what = "count";
+    }
+    sFxJoinStats[3]++;
+    sFxJoinStats[4] += (u32) wrong;
+    plat_check_report("fx join", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sFxJoinShown < 5) {
+        sFxJoinShown++;
+        plat_log("fx join check: a joined record's triangles (group %d of %d) differ from the ones drawn by themselves "
+                 "(%s), frame %d", (int) group, (int) count, what, (int) sFrameCount);
+    }
+}
+
+static NOINLINE s32 native_fx_join(NMat *mat, s32 textured, const Vertex *vtx, s32 total, s32 count,
+                                   const NativeMesh *mesh, s32 matrix, u8 frontCull) {
+    GfxDrawState state;
+    GfxModelParams params;
+    s16 boxMin[3], boxMax[3];
+    s32 i, k, verdict, n[2] = { 0, 0 }, first, base = -1, fold;
+    u32 numCorners = mesh->numCorners, ws, primA;
+
+    if (numCorners > NATIVE_MAX_CORNERS || count > MAX_BATCH_TRIANGLES || (s32) numCorners > MAX_BATCH_VERTICES ||
+        total <= 0) {
+        return FALSE;
+    }
+    ws = walk_step(WS_KART_SETUP);
+    boxMin[0] = boxMax[0] = vtx[0].x;
+    boxMin[1] = boxMax[1] = vtx[0].y;
+    boxMin[2] = boxMax[2] = vtx[0].z;
+    for (i = 1; i < total; i++) {
+        s16 c[3] = { vtx[i].x, vtx[i].y, vtx[i].z };
+        for (k = 0; k < 3; k++) {
+            boxMin[k] = c[k] < boxMin[k] ? c[k] : boxMin[k];
+            boxMax[k] = c[k] > boxMax[k] ? c[k] : boxMax[k];
+        }
+    }
+    model_params_matrix(g.matrices[matrix], &params);
+    verdict = gfxb_model_check(params.mtx, boxMin, boxMax);
+    if (verdict == GFX_MODEL_HIDDEN) {
+        sNGpuStats[1]++;
+        walk_step(ws);
+        return TRUE;
+    }
+    if (verdict != GFX_MODEL_GPU) {
+        sNGpuStats[2]++;
+        walk_step(ws);
+        return FALSE;
+    }
+    native_gpu_params(mat, textured, &state, &params);
+    fold = fx_fold_ok(&state, mat);
+    primA = state.prim[3];
+    if (fold) {
+        state.prim[0] = state.prim[1] = state.prim[2] = state.prim[3] = 255;
+        sFxJoinStats[2]++;
+    }
+    walk_step(WS_KART_LOOPS);
+    for (i = 0; i < (s32) numCorners; i++) {
+        native_gpu_corner(&sNGpuVerts[i], &vtx[mesh->cornerVertex[i]], mesh->cornerUv[i]);
+    }
+    for (i = 0; i < count; i++) {
+        n[mesh->backface[i] ? 0 : 1]++;
+    }
+    walk_step(WS_KART_QUEUE);
+    if (sBatchCount > 0 || sMeshPartCount > 0) {
+        flush_batch(); // What the CPU path left waiting came first
+    }
+    if (UNLIKELY(sGpuLeftoversCheck)) {
+        gpu_leftover_check(&params, vtx, mesh, matrix);
+    }
+    for (k = 0; k < 2; k++) {
+        // The uncull group, then the culled one, as native_gpu_draw sends them: each joins the waiting batch when
+        // that is of its state and matrix and has the room, and starts one otherwise.
+        u16 *out;
+        if (n[k] == 0) {
+            continue;
+        }
+        state.cullMode = k == 0 ? 0 : frontCull;
+        if (sModelCount > 0 &&
+            (sModelCount + n[k] > MAX_BATCH_TRIANGLES || sModelVertices + (s32) numCorners > MAX_BATCH_VERTICES ||
+             !draw_states_equal(&state, &sModelState) ||
+             __builtin_memcmp(&params, &sModelParams, sizeof(params)) != 0)) {
+            flush_model_batch();
+            base = -1;
+        }
+        if (sModelCount == 0) {
+            sModelState = state;
+            sModelParams = params;
+            sFxJoinStats[1]++;
+            base = -1;
+        }
+        if (base < 0) {
+            // The record's corners, once for each batch it has triangles in
+            GfxModelVertex *v = &sModelVerts[sModelVertices];
+            base = sModelVertices;
+            __builtin_memcpy(v, sNGpuVerts, numCorners * sizeof(GfxModelVertex));
+            if (fold && primA != 255) {
+                for (i = 0; i < (s32) numCorners; i++) {
+                    v[i].a = fx_fold_alpha(v[i].a, primA);
+                }
+                if (PLAT_DEBUG_TOOLS && sFxJoinCheck == 2 && sFxJoinBreakEpoch != plat_checks_epoch() &&
+                    sNGpuVerts[0].a >= 8 && primA < 224) {
+                    sFxJoinBreakEpoch = plat_checks_epoch();
+                    v[0].a = sNGpuVerts[0].a; // Rule K6's break: one corner's alpha left unfolded, once a race
+                }
+            }
+            sModelVertices += (s32) numCorners;
+        }
+        first = sModelCount;
+        out = &sModelIndices[sModelCount * 3];
+        for (i = 0; i < count; i++) {
+            if ((mesh->backface[i] ? 0 : 1) == k) {
+                out[0] = (u16) (base + mesh->triCorners[i * 3]);
+                out[1] = (u16) (base + mesh->triCorners[i * 3 + 1]);
+                out[2] = (u16) (base + mesh->triCorners[i * 3 + 2]);
+                out += 3;
+            }
+        }
+        sModelCount += n[k];
+        sFxJoinOpen = TRUE;
+        if (UNLIKELY(sFxJoinCheck)) {
+            fx_join_check(mat, textured, vtx, mesh, count, matrix, k, base, first, frontCull);
+        }
+    }
+    sFxJoinStats[0]++;
+    sNGpuStats[0]++;
+    sBatchGeneration++;
+    sTriStateValid = FALSE;
+    walk_step(ws);
+    return TRUE;
+}
+
+/*
  * P68 step 5 (DKR_KART_MTX2, default 0): a kart batch of two vertex loads (render_mesh's vertOverride: vertices
  * 0..start-1 with the object's matrix, start..total-1 with matrix index 2, the racer's head turned apart from the body)
  * drawn by the GPU with transform2.v.pica (GFX_MODEL_PROG_MTX2) instead of the CPU path: each corner's `one` says which
@@ -9628,7 +10980,7 @@ static NOINLINE s32 native_gpu_draw2(NMat *mat, s32 textured, const Vertex *vtx,
     if (numCorners > NATIVE_MAX_CORNERS || count > MAX_BATCH_TRIANGLES || start <= 0 || start >= total) {
         return FALSE;
     }
-    if (sLightOn || sIkeyOn || !gfxb_model_mtx2_ok()) {
+    if (sLightOn || sIkeyOne || !gfxb_model_mtx2_ok()) {
         sKartMtx2Stats[3]++;
         return FALSE;
     }
@@ -10888,6 +12240,24 @@ static inline __attribute__((always_inline)) NativeMesh *res_find(u32 id, const 
     return res_find_miss(h, tris, count);
 }
 
+/*
+ * A record that is not drawn: its material was never captured, or one of its textures has gone (textureGone, P61 W2).
+ * Out of native_record_body since P93's track kit: rare, and the record's hot stretch had no room left (hot_size.py).
+ */
+static COLD NOINLINE s32 native_record_drop(const Gfx *dl, u32 id, NMat *mat, s32 flat, s32 textureGone) {
+    if (textureGone) {
+        mat->valid = FALSE;
+        NMAT_KART_MOVED(id);
+    }
+    gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
+    sNDrawStats[2]++;
+    NR_CENSUS(dl - 1, CENSUS_RECORD_DROP, textureGone ? CENSUS_OP_DROP_TEXTURE : CENSUS_OP_DROP_MATERIAL);
+    if (UNLIKELY(sTracing)) {
+        plat_log("NDRAW %03lX dropped: %s", (unsigned long) id, textureGone ? "texture gone" : "not captured");
+    }
+    return 2;
+}
+
 static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *dl, s32 remaining, u32 id, const s32 flat) {
     struct {
         const Vertex *src;
@@ -10948,24 +12318,10 @@ static inline __attribute__((always_inline)) s32 native_record_body(const Gfx *d
         start = numVerts; // (Bad data: the first load would have run past the vertex slots, sNativeVerts.)
     }
     if (!mat->valid) {
-        gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
-        sNDrawStats[2]++;
-        NR_CENSUS(dl - 1, CENSUS_RECORD_DROP, CENSUS_OP_DROP_MATERIAL);
-        if (UNLIKELY(sTracing)) {
-            plat_log("NDRAW %03lX dropped: not captured", (unsigned long) id);
-        }
-        return 2;
+        return native_record_drop(dl, id, mat, flat, FALSE);
     }
     if (!nmat_textures_ok(mat)) { // P61 W2
-        mat->valid = FALSE;
-        NMAT_KART_MOVED(id);
-        gPortNMatBad[id & (NMAT_MAX - 1)] = 1;
-        sNDrawStats[2]++;
-        NR_CENSUS(dl - 1, CENSUS_RECORD_DROP, CENSUS_OP_DROP_TEXTURE);
-        if (UNLIKELY(sTracing)) {
-            plat_log("NDRAW %03lX dropped: texture gone", (unsigned long) id);
-        }
-        return 2;
+        return native_record_drop(dl, id, mat, flat, TRUE);
     }
     if (dl[1].words.w0 & 0x40000) {
         if (!sNativeRecords) {
@@ -11728,6 +13084,12 @@ static NOINLINE s32 native_record_flat(const Gfx *dl, s32 remaining, u32 id) {
 }
 
 #include "gfx_kart_kit.inc" // P77 kart kit (DKR_KART_KIT): a racer's opaque pass as one record (PORT_KART_TAG)
+
+#include "gfx_water_kit.inc" // P93 item 6: the water kit (PORT_WATER_TAG), track boxes off the screen
+
+#include "gfx_core1_kit.inc" // P93: parts of both kits on the backend's thread (DKR_KIT_CORE1)
+
+#include "gfx_track_kit.inc" // P93 item 8: the track kit (PORT_TRACK_KIT_TAG)
 
 /******************************** RDP rectangles ********************************/
 
@@ -13040,11 +14402,15 @@ static NOINLINE COLD void census_command(const Gfx *at, u32 w0, u32 w1, s32 dept
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL);
         } else if (w1 == PORT_WAVE_TAG) {
             census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL); // P65 rank 3: a wave tile
+        } else if (w1 == PORT_WATER_TAG) {
+            census_add(at, depth, CENSUS_RECORD, CENSUS_OP_NATIVE_TRACK, NULL); // P93 item 6: the water's sheet
         } else if ((w1 & 0xFFFF0000) == PORT_NDRAW_TAG) {
             u32 flags = at[2].words.w0; /* The record's second data word (written with the tag) */
             census_add(at, depth, CENSUS_RECORD,
                        (flags & 0x40000) ? CENSUS_OP_SPRITE : ((flags & 0x20000) ? CENSUS_OP_NDRAW_DYNAMIC : CENSUS_OP_NDRAW),
                        NULL);
+        } else if ((w1 & 0xFFFF0000) == PORT_WHEEL_TAG) {
+            census_add(at, depth, CENSUS_RECORD, CENSUS_OP_SPRITE, NULL);
         } else if ((w1 & 0xFFFF0000) == PORT_NMAT_TAG) {
             census_add(at, depth, CENSUS_STATE, CENSUS_OP_NMAT, NULL);
             CENSUS_MATERIAL();
@@ -13252,6 +14618,490 @@ static inline void native_particle_end(u32 w1) {
 }
 
 /*
+ * P93 (DKR_PART_DIRECT, default 0; needs DKR_SPRITE_LANE): a billboard or sprite particle of one tile as one record
+ * (port_drawtag.h PORT_PARTD_TAG, obj_asm.c port_particle_record). The usual way is three records for a particle (its
+ * start, its sprite record, its end), six commands for any other billboard (anchor, matrix, billboard mode, sprite
+ * record, matrix select, billboard mode off) and, for the tile, the record's path down to the lane: native_record,
+ * native_record_append, native_sprite_free, lane_try. Here the one record does the start's work (part_direct_begin, as
+ * native_particle_begin), loads the tile's vertices where native_sprite_free would have (part_direct_load) and hands
+ * them to the lane (lane_tile) itself, then the end's work. The same corners and state go into the same batch. A tile
+ * the lane leaves, and any record while the switch or the lane is off or a reference, trace or lane check frame is
+ * on, is drawn by the usual records' own code (part_direct_usual).
+ * DKR_PART_DIRECT_CHECK=1 (test builds): each particle is drawn the usual way, and what that brings to the lane (the
+ * material, triangles, vertices, colours, tiles, matrix and modes: part_chk_hash, taken in lane_try) is compared with
+ * what this path had ready for it ("particle direct" check); a particle this path would have drawn that the usual way
+ * never brought to the lane is wrong too. =2 (rule K6): once a race this path's primitive colour is off by one.
+ */
+static unsigned long sPartDStats[5]; // Drawn here, the usual way, checked, wrong, left by the lane
+static u32 sPartChkHash, sPartChkHits, sPartChkVerts, sPartDBreakEpoch = ~0u, sPartDShown;
+
+static COLD void part_direct_log(void) {
+    if ((sPartDStats[0] | sPartDStats[1]) != 0) {
+        plat_log("particle direct (DKR_PART_DIRECT): %lu sprites drawn from one record, %lu the usual way (%lu left "
+                 "by the lane); check%s %lu compared, %lu wrong (600 frames)",
+                 sPartDStats[0], sPartDStats[1], sPartDStats[4],
+                 sPartDirectCheck == 2 ? " (broken on purpose, K6)" : "", sPartDStats[2], sPartDStats[3]);
+        __builtin_memset(sPartDStats, 0, sizeof(sPartDStats));
+    }
+}
+
+/* Everything lane_tile reads of a particle's tile, as one number: the vertices (the anchor and the numVerts after
+ * it), the colours, the tiles, the billboard's matrix and the modes. */
+static NOINLINE COLD u32 part_chk_hash(const NMat *mat, const Triangle *tris, s32 count, u32 numVerts) {
+    u32 h = 2166136261u, words[8], i;
+    const u8 *b;
+#define PART_HASH(ptr, size)                                                                                           \
+    for (b = (const u8 *) (ptr), i = 0; i < (u32) (size); i++) {                                                       \
+        h = (h ^ b[i]) * 16777619u;                                                                                    \
+    }
+    words[0] = (u32) (mat - sNMats);
+    words[1] = (u32) (size_t) tris;
+    words[2] = (u32) count;
+    words[3] = g.geometryMode;
+    words[4] = (u32) g.combinerShadeAlpha | (u32) g.curMatrix << 8 | (u32) g.billboard << 16 |
+               (u32) sTabLoadNoted << 24;
+    words[5] = sSprFlat;
+    words[6] = (u32) sSprValid | (sSprFrame == (u32) sFrameCount ? 2u : 0u);
+    words[7] = numVerts;
+    PART_HASH(words, sizeof(words));
+    PART_HASH(sSprVerts, (numVerts + 1) * sizeof(RspVertex));
+    PART_HASH(g.prim, 4);
+    PART_HASH(g.env, 4);
+    PART_HASH(&g.tiles[0], sizeof(g.tiles[0]) * 2);
+    PART_HASH(g.matrices[2], sizeof(g.matrices[2]));
+#undef PART_HASH
+    return h;
+}
+
+/* DKR_PART_DIRECT_CHECK: the usual way's tile has reached the lane (lane_try). */
+static void part_chk_note(const NMat *mat, const Triangle *tris, s32 count) {
+    sPartChkHash = part_chk_hash(mat, tris, count, sPartChkVerts);
+    sPartChkHits++;
+}
+
+/* The start, as native_particle_begin does it from a particle's record, and a billboard's anchor, matrix load,
+ * billboard mode and white primitive colour commands do. */
+static inline void part_direct_begin(const Gfx *dl) {
+    u32 info = dl[2].words.w0;
+    BC(bc_sprite_start());
+    sTriStateValid = FALSE;
+    if (info & (1u << 28)) {
+        unpack_rgba(dl[3].words.w0, g.env);
+        unpack_rgba(dl[3].words.w1, g.prim);
+        g.primLodFrac = 0;
+    } else if (info & (1u << 29)) {
+        unpack_rgba(0xFFFFFFFFu, g.prim); // (the game's white primitive colour before a billboard's sprite)
+        g.primLodFrac = 0;
+    }
+    if (sAnyPending) {
+        forget_slots(0, 1);
+    }
+    g.vertexIndex = 0;
+    load_vertices_now((const Vertex *) seg_addr(dl[0].words.w1), 1, 0, g.matrices[g.curMatrix],
+                      (g.geometryMode & G_FOG) != 0, g.billboard);
+    g.vertexIndex = 1;
+    sMtxGen++;
+    __builtin_memcpy(g.matrices[2], seg_addr(dl[0].words.w0), sizeof(g.matrices[2]));
+    g.curMatrix = 2;
+    g.billboard = 1;
+    if (UNLIKELY(sIkeyOn)) {
+        ikey_load(2);
+    }
+}
+
+/* The tile by the sprite record the usual way reads (as wheel_usual and sprite_run_tiles make it). */
+static NOINLINE void part_direct_usual(const Gfx *dl) {
+    Gfx rec[3];
+    u32 info = dl[2].words.w0;
+    rec[0].words.w0 = (u32) (u8) G_NOOP << 24;
+    rec[0].words.w1 = PORT_NDRAW_TAG | (info & 0xFFFF);
+    rec[1] = dl[1];
+    rec[2].words.w0 = ((info >> 16) & 0xFF) | ((info >> 24) & 1) << 16 | (1u << 17) | (1u << 18);
+    rec[2].words.w1 = dl[2].words.w1;
+    native_record(&rec[1], 2, info & 0xFFFF);
+    sPartDStats[1]++;
+}
+
+/* What the record's path sets before the lane (native_record_append, native_sprite_free): the material's alpha mode,
+ * tiles and fog, and the tile's vertices after the anchor in sSprVerts. part_direct_unload puts back what it does
+ * after the tile. */
+typedef struct PartKeep {
+    Tile t0, t1;
+    u32 geometry;
+    u8 shadeAlpha;
+} PartKeep;
+
+static NOINLINE void part_direct_load(NMat *mat, const Vertex *vtx, s32 numVerts, PartKeep *keep) {
+    u32 f, flatBits, ws;
+    keep->t0 = g.tiles[0];
+    keep->t1 = g.tiles[1];
+    keep->geometry = g.geometryMode;
+    keep->shadeAlpha = g.combinerShadeAlpha;
+    if (sFogMat) {
+        g.combinerShadeAlpha = mat->shadeAlpha;
+    }
+    if (sAnyPending) {
+        resolve_slots(0, 1); // The billboard's anchor
+        forget_slots(1, 1 + numVerts);
+    }
+    sSprVerts[0] = g.verts[0];
+    flatBits = sSprVerts[0].flat;
+    g.tiles[0] = mat->tiles[0];
+    g.tiles[1] = mat->tiles[1];
+    g.geometryMode = mat->fog ? (keep->geometry | G_FOG) : (keep->geometry & ~G_FOG);
+    ws = walk_step(WS_SPR_CORNERS);
+    sTabLoadNoted = FALSE;
+    load_vertices_core(sSprVerts, &g.verts[0], vtx, numVerts, 1, g.matrices[g.curMatrix], mat->fog, g.billboard, &f);
+    sSprFlat = flatBits | f;
+    walk_step(ws);
+    sSprFrame = (u32) sFrameCount;
+    sSprValid = TRUE;
+}
+
+static inline void part_direct_unload(const PartKeep *keep) {
+    sPresetAxes = NULL;
+    g.vertexIndex = 0;
+    g.tiles[0] = keep->t0;
+    g.tiles[1] = keep->t1;
+    g.geometryMode = keep->geometry;
+    g.combinerShadeAlpha = keep->shadeAlpha;
+    sTriStateValid = FALSE;
+}
+
+#if PLAT_DEBUG_TOOLS
+/* DKR_PART_DIRECT_CHECK: this path's vertices and settings made but not drawn, then the particle the usual way with
+ * lane_try's note taken, and the two compared. */
+static NOINLINE COLD void part_direct_checked(const Gfx *dl, NMat *mat, const Vertex *vtx, const Triangle *tris,
+                                              s32 count, s32 numVerts, s32 curMatrix, s32 billboard) {
+    PartKeep keep;
+    u32 mine;
+    s32 wrong, breakIt = sPartDirectCheck == 2 && sPartDBreakEpoch != plat_checks_epoch();
+    part_direct_load(mat, vtx, numVerts, &keep);
+    if (breakIt) {
+        g.prim[0] ^= 1; // Rule K6: the check broken on purpose
+    }
+    mine = part_chk_hash(mat, tris, count, (u32) numVerts);
+    if (breakIt) {
+        // Put back: a billboard that sets no colour draws the usual way with the colour as it stands, so a colour
+        // left off by one was off on both sides and the break went unreported (Old 3DS run 128, 0 wrong of 29,244).
+        g.prim[0] ^= 1;
+    }
+    part_direct_unload(&keep);
+    g.curMatrix = curMatrix; // The usual way's start again, from where the record began: the same colours, anchor
+    g.billboard = billboard; // and matrix
+    part_direct_begin(dl);
+    sPartChkVerts = (u32) numVerts;
+    sPartChkHits = 0;
+    sPartChkArmed = 1;
+    part_direct_usual(dl);
+    sPartChkArmed = 0;
+    if (sPartChkHits == 0 && sTabLoadNoted) {
+        return; // (DKR_SPRITE_TABLE took the tile: not the lane's, nothing to compare)
+    }
+    wrong = sPartChkHits != 1 || sPartChkHash != mine;
+    if (breakIt) {
+        sPartDBreakEpoch = plat_checks_epoch();
+    }
+    sPartDStats[2]++;
+    sPartDStats[3] += (unsigned long) wrong;
+    plat_check_report("particle direct", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sPartDShown < 5 && !breakIt) {
+        sPartDShown++;
+        plat_log("particle direct check: a particle's tile differs from the usual records' (%u lane notes), frame %d",
+                 (unsigned) sPartChkHits, (int) sFrameCount);
+    }
+}
+#endif
+
+static NOINLINE s32 native_particle_direct(const Gfx *dl, s32 remaining) {
+    u32 info, id, ws;
+    s32 count, numVerts, curMatrix = g.curMatrix, billboard = g.billboard;
+    NMat *mat;
+    const Vertex *vtx;
+    const Triangle *tris;
+    if (remaining < 4) {
+        return remaining; // (Bad data)
+    }
+    ws = walk_step(WS_ENTRY);
+    info = dl[2].words.w0;
+    id = info & (NMAT_MAX - 1);
+    count = (s32) dl[2].words.w1;
+    numVerts = (s32) ((info >> 16) & 0xFF);
+    mat = &sNMats[id];
+    vtx = (const Vertex *) seg_addr(dl[1].words.w0);
+    tris = (const Triangle *) seg_addr(dl[1].words.w1);
+    part_direct_begin(dl);
+    // What the record's path tests on its way to the lane (native_record_body, native_record_append_now,
+    // native_sprite_free); the lane tests the rest itself.
+    if (sPartDirect && sSpriteLane && sNativeRecords && !sSpriteTable && !sSpriteLaneCheck && ((info >> 24) & 1) &&
+        count > 0 && numVerts > 0 && 1 + numVerts <= MAX_VERTICES && mat->valid && nmat_textures_ok(mat)) {
+#if PLAT_DEBUG_TOOLS
+        if (UNLIKELY(sPartDirectCheck)) {
+            part_direct_checked(dl, mat, vtx, tris, count, numVerts, curMatrix, billboard);
+        } else
+#endif
+        {
+            PartKeep keep;
+            s32 did;
+            if (UNLIKELY(sFogSkip)) {
+                fog_mat_count(mat->shadeAlpha, mat->fog);
+            }
+            part_direct_load(mat, vtx, numVerts, &keep);
+            did = lane_tile(mat, id, tris, count, FALSE);
+            part_direct_unload(&keep);
+            if (did) {
+                sLaneStats[0]++;
+                sNDrawStats[0]++;
+                sPartDStats[0]++;
+            } else {
+                sPartDStats[4]++;
+                part_direct_usual(dl); // (Its own lane_try counts the tile as left)
+            }
+        }
+    } else {
+        part_direct_usual(dl);
+    }
+    native_particle_end(((info >> 25) & 1) << 1 | ((info >> 26) & 1) << 3 | ((info >> 27) & 1) << 4);
+    walk_step(ws);
+    return 4;
+}
+
+/*
+ * P93 (DKR_KART_WHEELS, default 0): a racer's wheels (port_drawtag.h PORT_WHEEL_TAG, one record each, in a row) drawn
+ * in one go. The usual way ran five records and the whole sprite path for each wheel's two triangles, most of it
+ * instruction cache misses. Here each wheel is its four vertices, its corners from what the sprite lane's table keeps
+ * of its material (SprLane, lane_build; the table works with DKR_SPRITE_LANE off too) and one append to its opaque
+ * bucket: the same corners and state in the same bucket and order as the usual way. A wheel on a screen edge or with a
+ * triangle facing away, and a see-through one (a plane's propeller), goes into the batch by lane_tile; anything else
+ * unusual (another kind of object, the 60 Hz picture, a reference or trace frame) is given to the usual records
+ * (wheel_usual).
+ * DKR_KART_WHEELS_CHECK=1 (test builds): each wheel is first drawn the usual way, taken back out of the batch and
+ * compared with its corners and state here ("kart wheels" check). =2 (rule K6): once a race, one wheel's second corner
+ * has its texture coordinate moved a texel.
+ */
+static unsigned long sWheelStats[5]; // Wheels drawn here, by lane_tile, the usual way; checked, wrong
+static u32 sWheelBreakEpoch = ~0u, sWheelShown;
+
+static COLD NOINLINE void wheel_log(void) {
+    plat_log("kart wheels (DKR_KART_WHEELS): %lu wheels drawn in one go, %lu by the lane, %lu the usual way; "
+             "check%s %lu compared, %lu wrong (600 frames)",
+             sWheelStats[0], sWheelStats[1], sWheelStats[2],
+             sWheelKitCheck == 2 ? " (broken on purpose, K6)" : "", sWheelStats[3], sWheelStats[4]);
+    __builtin_memset(sWheelStats, 0, sizeof(sWheelStats));
+}
+
+/* A wheel's record as the ones it stands for (its three words at dl). */
+static COLD NOINLINE void wheel_usual(const Gfx *dl) {
+    Gfx rec[3];
+    u32 info = dl[2].words.w0;
+    sMtxGen++;
+    __builtin_memcpy(g.matrices[2], seg_addr(dl[0].words.w0), sizeof(g.matrices[2]));
+    g.curMatrix = 2;
+    if (UNLIKELY(sIkeyOne)) {
+        ikey_load(2); // (Otherwise its kart's delta, as the wheels drawn in one go take)
+    }
+    if (sAnyPending) {
+        forget_slots(0, 1);
+    }
+    g.vertexIndex = 0;
+    load_vertices_now((const Vertex *) seg_addr(dl[0].words.w1), 1, 0, g.matrices[2], (g.geometryMode & G_FOG) != 0,
+                      g.billboard);
+    g.vertexIndex = 1;
+    BC(bc_sprite_start());
+    rec[0].words.w0 = (u32) (u8) G_NOOP << 24;
+    rec[0].words.w1 = PORT_NDRAW_TAG | (info & 0xFFFF);
+    rec[1] = dl[1];
+    rec[2].words.w0 = ((info >> 16) & 0xFF) | ((info >> 24) & 1) << 16 | (1u << 17) | (1u << 18);
+    rec[2].words.w1 = dl[2].words.w1;
+    native_record(&rec[1], 2, info & 0xFFFF);
+    native_particle_end(((info >> 25) & 1) << 1); // (the matrix index, billboards off)
+    sWheelStats[2]++;
+}
+
+/* A wheel's corners and indices from its vertices (sSprVerts), as lane_tile makes them. FALSE: a triangle is past an
+ * edge or not plainly facing; -1: the whole wheel is past one edge. */
+static inline s32 wheel_corners(const SprLane *e, const Triangle *tris, s32 count, s32 fog, float keepSign,
+                                GfxVertex *out, u16 *indices) {
+    u8 oc[SKIT_TRIS * 3], all = 0x1F;
+    s32 i, k, nc = e->nc;
+    for (k = 0; k < nc; k++, out++) {
+        const RspVertex *in = &sSprVerts[e->cslot[k]];
+        float w = in->w, x = in->x * sLaneVp.scaleX + w * sLaneVp.transX,
+              y = in->y * sLaneVp.scaleY + w * sLaneVp.transY;
+        u32 rgba = in->rgba;
+        oc[k] = (u8) (float_sign(w - x) | (float_sign(x + w) << 1) | (float_sign(w - y) << 2) |
+                      (float_sign(y + w) << 3) | ((float_sign(1e-3f - w) ^ 1u) << 4));
+        all &= oc[k];
+        out->x = x;
+        out->y = y;
+        out->z = in->z;
+        out->w = w;
+        if (fog) {
+            rgba = (rgba & 0x00FFFFFFu) | (in->fogFlat << 24);
+        }
+        __builtin_memcpy(&out->r, &rgba, 4);
+        out->u0 = e->cu[k];
+        out->v0 = e->cv[k];
+    }
+    if (all != 0) {
+        return -1;
+    }
+    for (i = 0; i < count; i++, indices += 3) {
+        const u8 *tc = e->tcorner[i];
+        if ((oc[tc[0]] & oc[tc[1]] & oc[tc[2]]) != 0 ||
+            (!(tris[i].flags & BACKFACE_DRAW) &&
+             !(sCpuCull && face_test(&sSprVerts[e->cslot[tc[0]]], &sSprVerts[e->cslot[tc[1]]],
+                                     &sSprVerts[e->cslot[tc[2]]], keepSign) == FACE_FRONT))) {
+            return FALSE;
+        }
+        indices[0] = tc[0];
+        indices[1] = tc[1];
+        indices[2] = tc[2];
+    }
+    return TRUE;
+}
+
+#if PLAT_DEBUG_TOOLS
+/* DKR_KART_WHEELS_CHECK: the wheel the usual way into the (empty) batch, compared and taken back out. */
+static NOINLINE COLD void wheel_check(NMat *mat, const SprLane *e, const Triangle *tris, s32 count,
+                                      const GfxVertex *verts, const u16 *indices) {
+    u32 flushes = sCpuFlushes, rejTris = sWalkRejectedTris, rej = sWalkRejected;
+    unsigned long objTris = sObjTris[sDrawObj];
+    s32 i, wrong;
+    lane_reference(mat, tris, count);
+    wrong = sCpuFlushes != flushes || sBatchCount != count || !draw_states_equal(&sBatchState, &e->state);
+    for (i = 0; i < count * 3 && !wrong; i++) {
+        const GfxVertex *a = &sBatchVerts[sBatchIndices[i]], *b = &verts[indices[i]];
+        u32 ca, cb;
+        __builtin_memcpy(&ca, &a->r, 4);
+        __builtin_memcpy(&cb, &b->r, 4);
+        wrong = a->x != b->x || a->y != b->y || a->z != b->z || a->w != b->w || ca != cb || a->u0 != b->u0 ||
+                a->v0 != b->v0;
+    }
+    sBatchCount = 0;
+    sBatchVertices = 0;
+    sWalkRejectedTris = rejTris;
+    sWalkRejected = rej;
+    sObjTris[sDrawObj] = objTris;
+    sTriStateValid = FALSE;
+    sWheelStats[3]++;
+    sWheelStats[4] += (unsigned long) wrong;
+    plat_check_report("kart wheels", wrong); /* the race's checks_run / checks_wrong (CSV "chk" cells) */
+    if (wrong && sWheelShown < 5) {
+        sWheelShown++;
+        plat_log("kart wheels check: a wheel differs from the usual way's, frame %d%s", (int) sFrameCount,
+                 sWheelKitCheck == 2 ? " (broken on purpose, DKR_KART_WHEELS_CHECK=2)" : "");
+    }
+}
+#endif
+
+/* The wheel records from here on, dl at the first one's data words. Returns the words used after the first tag. */
+static NOINLINE s32 native_wheels(const Gfx *dl, s32 remaining) {
+    const Gfx *start = dl, *last = NULL;
+    // What the usual way tests for each tile, the same for all of these
+    s32 fast = sWheelKit && sNativeRecords && sWalkLean && !lane_paged_kind() && sOpaqueSortSwitch && !sRemote &&
+               sDrawKind != PORT_DRAW_SKY && !g.billboard && !(sAtlasOn && ((sAtlasKinds >> sDrawKind) & 1)) &&
+               !UNLIKELY(sAuditFrame | sGxBigOn | sGxMirrorOn | sGxWater | sLightOn | sIkeyOne) &&
+               !UNLIKELY(sTracing) && !REF_ACTIVE();
+    u8 shadeAlpha = g.combinerShadeAlpha;
+    float keepSign = 1.0f;
+    if (fast) {
+        lane_viewport();
+        keepSign = (sLaneVp.scaleX * sLaneVp.scaleY < 0.0f) != (g.vpScale[0] < 0.0f) ? -1.0f : 1.0f;
+    }
+    while (remaining >= 3) {
+        u32 info = dl[2].words.w0, id = info & (NMAT_MAX - 1), flat;
+        s32 count = (s32) dl[2].words.w1, numVerts = (s32) ((info >> 16) & 0xFF), fog, shown, done = FALSE;
+        const Triangle *tris = (const Triangle *) seg_addr(dl[1].words.w1);
+        NMat *mat = &sNMats[id];
+        if (fast && mat->valid && ((info >> 24) & 1) && count > 0 && count <= SKIT_TRIS && numVerts <= 8 &&
+            nmat_textures_ok(mat)) {
+            SprLane *e = lane_entry(mat, id, tris, count);
+            float(*m)[4] = (float(*)[4]) seg_addr(dl[0].words.w0);
+            if (e->ok == 1 && e->nc != 0 && e->src == 0 && e->maxSlot <= numVerts &&
+                (e->state.textures[0] == NULL || !e->state.textures[0]->atlas)) {
+                GfxVertex verts[SKIT_TRIS * 3];
+                u16 indices[SKIT_TRIS * 3];
+                if (sFogMat) {
+                    g.combinerShadeAlpha = mat->shadeAlpha;
+                }
+                load_vertices_core(sSprVerts, &sSprVerts[0], (const Vertex *) seg_addr(dl[1].words.w0), numVerts, 1, m,
+                                   mat->fog, FALSE, &flat);
+                if (!flat) {
+                    u32 now[2];
+                    __builtin_memcpy(&now[0], g.prim, 4);
+                    __builtin_memcpy(&now[1], g.env, 4);
+                    lane_state_now(e, now[0], now[1]);
+                    fog = mat->fog && !(UNLIKELY(sFogSkip) && !g.combinerShadeAlpha); // P60 C, as draw_triangles_impl
+                    // (A propeller or a fading kart's wheel is see-through: its order counts, so into the batch)
+                    shown = opaque_sortable(&e->state)
+                                ? wheel_corners(e, tris, count, fog, keepSign, verts, indices)
+                                : FALSE;
+                    if (shown < 0) {
+                        // Nothing to draw (lane_tile's counts for a tile wholly past one edge)
+                        sObjTris[sDrawObj] += count;
+                        sWalkRejectedTris += (u32) count;
+                        sWalkRejected += sWalkReject != 0;
+                        sWheelStats[0]++;
+                        done = TRUE;
+                    } else if (shown) {
+                        flush_batch(); // (what came before it, in order; almost always empty)
+#if PLAT_DEBUG_TOOLS
+                        if (UNLIKELY(sWheelKitCheck)) {
+                            if (sWheelKitCheck == 2 && sWheelBreakEpoch != plat_checks_epoch()) {
+                                sWheelBreakEpoch = plat_checks_epoch();
+                                verts[1].u0 += 1.0f / 32.0f; // Rule K6: the check broken on purpose
+                            }
+                            wheel_check(mat, e, tris, count, verts, indices);
+                        }
+#endif
+                        opaque_append(&e->state, verts, e->nc, indices, count);
+                        sOpaquePending = TRUE;
+                        sOpaqueStats[0]++;
+                        prof_count(PROF_TRIANGLES, count);
+                        sMix.kinds[sDrawKind].tris += count;
+                        sObjTris[sDrawObj] += count;
+                        sWheelStats[0]++;
+                        done = TRUE;
+                    } else {
+                        sSprFlat = 0;
+                        done = lane_tile(mat, id, tris, count, FALSE);
+                        sWheelStats[1] += (unsigned long) done;
+                    }
+                    sNDrawStats[0] += (unsigned long) done;
+                }
+                g.combinerShadeAlpha = shadeAlpha;
+            }
+        }
+        if (done) {
+            last = dl;
+        } else {
+            wheel_usual(dl);
+            last = NULL;
+        }
+        dl += 3;
+        remaining -= 3;
+        if (remaining < 4 || dl->words.w1 != PORT_WHEEL_TAG || (dl->words.w0 >> 24) != (u32) (u8) G_NOOP) {
+            break;
+        }
+        dl++;
+        remaining--;
+    }
+    if (last != NULL) {
+        // What the usual records leave behind them
+        sMtxGen++;
+        __builtin_memcpy(g.matrices[2], seg_addr(last[0].words.w0), sizeof(g.matrices[2]));
+        g.curMatrix = (last[2].words.w0 >> 25) & 1;
+        g.vertexIndex = 0;
+        if (sAnyPending) {
+            forget_slots(0, 1);
+        }
+    }
+    sTriStateValid = FALSE;
+    return (s32) (dl - start);
+}
+
+/*
  * The port's tags in a frame (a no-op whose second word is a tag): draw kinds, the native records and the words they
  * own. dl is the word after the tag, remaining the words left in the list from there. Returns the words the tag used
  * after itself. Shared by the walk (run_command_list) and the record dispatcher (nframe.c, through gfx_frame_tag).
@@ -13320,6 +15170,27 @@ static COLD void flat_frame_end(void) {
                      (unsigned long) sResStats[3], (unsigned long) sResStats[4]);
         }
     }
+}
+
+/* The tags a frame has few of (P93: the water kit's one, a racer's wheels), kept out of run_tag's copies in the walk's
+ * hot code: run_tag comes here with any tag it doesn't know. Returns the commands used. */
+static NOINLINE s32 rare_tag(const Gfx *dl, u32 w1, s32 remaining) {
+    if (w1 == PORT_WATER_TAG) {
+        return native_water_kit(dl, remaining);
+    }
+    if (w1 == PORT_TRACK_KIT_TAG) {
+        return native_track_kit(dl, remaining);
+    }
+    if ((w1 & 0xFFFF0000) == PORT_WHEEL_TAG) {
+        return native_wheels(dl, remaining);
+    }
+    if (w1 == PORT_PARTD_TAG) {
+        return native_particle_direct(dl, remaining);
+    }
+    if ((w1 & 0xFFFF0000) == PORT_IMOVE_TAG) {
+        return ikey_move(dl, w1, remaining); // DKR_INTERP60: draws that move with an object
+    }
+    return 0;
 }
 
 static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, s32 remaining, s32 depth,
@@ -13423,6 +15294,8 @@ static inline __attribute__((always_inline)) s32 run_tag(const Gfx *dl, u32 w1, 
         dl += 4;
     } else if (w1 == PORT_LIGHT_TAG) {
         sLightOn = FALSE;
+    } else {
+        dl += rare_tag(dl, w1, remaining); // (the water kit's and the wheels' records)
     }
     return (s32) (dl - start);
 }
@@ -14479,6 +16352,19 @@ NOINLINE void port_gfx_run_frame(const void *frameDl, int solo) {
 #endif
     if (UNLIKELY(sSpriteKit) && sFrameCount % 600 == 0) {
         sprite_kit_log();
+    }
+    if (UNLIKELY(sSpriteLane)) {
+        atlas_pinned_frame();
+        if (sFrameCount % 600 == 0) {
+            sprite_lane_log();
+            part_direct_log();
+        }
+    }
+    if (UNLIKELY(sTrackKeep | sBoxQuick) && sFrameCount % 600 == 0) {
+        track_keep_log();
+    }
+    if (UNLIKELY(sWheelKit) && sFrameCount % 600 == 0) {
+        wheel_log();
     }
     if (UNLIKELY(sHudBatch | sSpriteBatch)) {
         atlas_pinned_frame();

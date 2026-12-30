@@ -122,8 +122,9 @@ unsigned long long plat_ticks(void) {
 unsigned long long plat_ticks_per_second(void) {
     return 1000000000ULL;
 }
+extern void svcSleepThread(long long ns); // stubs_ctru.c: the GPU goes on meanwhile (REPLAY_SCREENS)
 void plat_sleep_ns(unsigned long long ns) {
-    (void) ns;
+    svcSleepThread((long long) ns);
 }
 
 const char *plat_data_dir(void) {
