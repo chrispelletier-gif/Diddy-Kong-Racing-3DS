@@ -1579,8 +1579,10 @@ def check_home_picture(head, rec, out_dir):
 
 
 # DKR_INTERP60: the kits of the 60 fps mode on in the record, so their draws are in both pictures.
+# In widescreen, as the console's races are: in 4:3 the walk's camera check passed what it refused there (run 128).
 INTERP_RECORD_ENV = {
-    "DKR_HOST_OLD3DS": "1", "DKR_INTERP60": "1", "DKR_KART_CHUNK": "1", "DKR_HUD_BATCH": "1", "DKR_SPRITE_LANE": "1",
+    "DKR_HOST_OLD3DS": "1", "DKR_WIDESCREEN": "2", "DKR_INTERP60": "1", "DKR_KART_CHUNK": "1",
+    "DKR_HUD_BATCH": "1", "DKR_SPRITE_LANE": "1",
     "DKR_GPU_LEFTOVERS": "14", "DKR_TRACK_KEEP": "1", "DKR_BOX_QUICK": "1", "DKR_WATER_KIT": "1",
     "DKR_BOX_SCREEN": "3", "DKR_KART_WHEELS": "1", "DKR_KIT_FAST": "3", "DKR_KIT_IDS": "1", "DKR_KART_ANIM30": "3",
     "DKR_KART_SHADOW_ALT": "1", "DKR_SHADOW_STILL": "1", "DKR_OBJ_LISTS": "3", "DKR_FX_JOIN": "1",
