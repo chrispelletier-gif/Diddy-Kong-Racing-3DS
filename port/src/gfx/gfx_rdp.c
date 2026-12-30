@@ -14781,6 +14781,11 @@ static NOINLINE COLD void part_direct_checked(const Gfx *dl, NMat *mat, const Ve
         g.prim[0] ^= 1; // Rule K6: the check broken on purpose
     }
     mine = part_chk_hash(mat, tris, count, (u32) numVerts);
+    if (breakIt) {
+        // Put back: a billboard that sets no colour draws the usual way with the colour as it stands, so a colour
+        // left off by one was off on both sides and the break went unreported (Old 3DS run 128, 0 wrong of 29,244).
+        g.prim[0] ^= 1;
+    }
     part_direct_unload(&keep);
     g.curMatrix = curMatrix; // The usual way's start again, from where the record began: the same colours, anchor
     g.billboard = billboard; // and matrix
