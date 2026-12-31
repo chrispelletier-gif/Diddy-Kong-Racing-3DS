@@ -1324,6 +1324,45 @@ def check_room(head, rec, out_dir):
     return not problems, lines
 
 
+# As on an Old 3DS: a page's texels go back once uploaded (KEEP=0), and the GPU is three walk frames behind.
+PAGE_MEMORY_RECORD_ENV = dict(VRAM_RECORD_ENV, DKR_RECORD_SCRATCH="1", DKR_KART_PAGE="2", DKR_KART_CHUNK="1",
+                              DKR_WIDESCREEN="2", DKR_KART_PAGE_KEEP="0", DKR_HOST_KIT_LAG="3")
+
+
+def record_page_memory(exe, rom, out_dir, every, give):
+    """Whale Bay, then EverFrost Peak, whose race start ran out of memory (#766 race 15)."""
+    scenario = {"name": "page-memory", "frames": 870, "env": {"DKR_WARP": "8,13", "DKR_WARP_SECONDS": "6"}}
+    return record_one(exe, rom, scenario, out_dir, every, dict(PAGE_MEMORY_RECORD_ENV, DKR_KIT_PAGE_GIVE=give),
+                      "-give" + give)
+
+
+def check_page_memory(head, exe, rom, rec_dir, every):
+    """DKR_KIT_PAGE_GIVE: the kart pages made at a race's start, in an Old 3DS's linear memory. No texture and no page's
+    texels may be refused with it on; with it off (rule K6's break) some must be. Returns (ok, lines)."""
+    os.makedirs(rec_dir, exist_ok=True)
+
+    def run(give):
+        rec = record_page_memory(exe, rom, rec_dir, every, give)
+        return replay(head, rec, {"REPLAY_OLD3DS": "1", "REPLAY_LINEAR_KB": str(ROOM_LINEAR_KB)})
+
+    lines = ["### Kart pages made at a race's start (DKR_KIT_PAGE_GIVE): Old 3DS memory", "",
+             "| texels given back | asked | refused | textures failed | least memory free (KB) |",
+             "|---|---|---|---|---|"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        new, old = pool.map(run, ("1", "0"))
+    for name, r in (("before the next page", new), ("when the GPU is done (old way)", old)):
+        lines.append("| %s | %d | %d | %d | %d |" % (name, r["scratch_asked"], r["scratch_refused"], r["tex_failed"],
+                                                     r["linear_low_kb"]))
+    lines.append("")
+    problems = []
+    if not new["scratch_asked"] or new["scratch_refused"] or new["tex_failed"]:
+        problems.append("a kart page or a texture found no memory, or no page was made")
+    if not old["scratch_refused"] + old["tex_failed"]:
+        problems.append("the old way found memory for everything: the check is blind")
+    lines += ["**FAILED: %s**" % p for p in problems]
+    return not problems, lines
+
+
 def check_home(head, rec, out_dir):
     """DKR_HOME_SAFE (plat_3ds.c): the HOME menu asked for in the middle of a load's GPU copies to VRAM (the title
     screen's scenes load textures at every camera cut). After the n-th copy job no other copy may be handed to the GPU
@@ -1593,6 +1632,11 @@ def has_load_vram_batch(port_dir):
 def has_tex_room(port_dir):
     with open(os.path.join(port_dir, "3ds", "gfx_c3d.c")) as f:
         return "gpu_tex_room.inc" in f.read()
+
+
+def has_page_give(port_dir):
+    with open(os.path.join(port_dir, "src", "gfx", "gfx_rdp.c")) as f:
+        return "DKR_KIT_PAGE_GIVE" in f.read()
 
 
 def record_vram(exe, rom, out_dir, every=RECORD_EVERY):
@@ -1968,6 +2012,11 @@ def main():
                 room_ok, more = check_room(head, rec, out)
                 lines += [""] + more
                 vram_ok = vram_ok and room_ok
+            if has_page_give(PORT_DIR):
+                page_ok, more = check_page_memory(head, args.exe, args.rom, os.path.join(args.work, "records"),
+                                                  args.every)
+                lines += [""] + more
+                vram_ok = vram_ok and page_ok
             text = "\n".join(lines) + "\n"
             with open(os.path.join(out, "report.md"), "a") as f:
                 f.write("\n" + text)

@@ -141,6 +141,9 @@ enum {
     KIT_PAGE_STAMPS, // ... and looks at the textures only (kit_page_stamp)
     KIT_PAGE_MADE, KIT_PAGE_RECTS_MADE, KIT_PAGE_LEFT, // Pages made, their rectangles, batches left out of one
     KIT_PAGE_CHECKS, KIT_PAGE_WRONG,
+    KIT_PAGE_GIVEN,  // DKR_KIT_PAGE_GIVE: pages whose texels were given back before the next page took memory
+    KIT_PAGE_HELD,   // ... and looks at a page whose texels are kept: its upload found no memory yet
+    KIT_GIVE_CHECKS, KIT_GIVE_WRONG,
     KIT_LOOKS_KEPT,  // P91: karts whose batches weren't looked up (the kept look stood)
     KIT_LOOKS_PART,  // ... and those with only the batches due their 64th-frame compare
     KIT_FAST_CHECKS, KIT_FAST_WRONG,
@@ -967,6 +970,7 @@ static u32 sKitPageMadeFrame; // One page made a walk frame (the copy and the up
 static u32 sKitPageBytes;     // The pages' texels (16 bits each, with the smaller level)
 static u32 sKitPageBreakEpoch = ~0u;
 static u32 sKitPageShown;
+static u32 sKitGiveBreakEpoch = ~0u;
 
 static inline s32 kit_floor_div(s32 a, s32 b) {
     s32 q = a / b;
@@ -1238,6 +1242,65 @@ static s32 kit_page_pack(KitRect *rects, const u8 *order, s32 count, s32 pw, s32
     return TRUE;
 }
 
+/* DKR_KIT_PAGE_GIVE: whether the page has its GPU copy, so nothing reads its texels again. The PC's renderer keeps no
+ * copy (it never runs out of memory either). The backend must have run the page's upload. */
+static s32 kit_page_uploaded(const KitPage *pg) {
+#ifdef __arm__
+    return pg->tex.backendData != NULL;
+#else
+    (void) pg;
+    return TRUE;
+#endif
+}
+
+#if PLAT_DEBUG_TOOLS
+/* DKR_KIT_PAGE_GIVE_CHECK: the GPU copy holds the texels about to be given back. */
+static COLD NOINLINE void kit_page_give_check(KitPage *pg) {
+    s32 right;
+    if (sKitPageGiveCheck == 2 && sKitGiveBreakEpoch != plat_checks_epoch()) {
+        sKitGiveBreakEpoch = plat_checks_epoch();
+        pg->pixels[0] = ~pg->pixels[0]; // Rule K6's break, once a race: a texel that isn't the copy's
+    }
+    right = gfxb_texture_right(&pg->tex);
+    if (right < 0) {
+        return; // (in VRAM already, which the CPU doesn't read)
+    }
+    sKitStats[KIT_GIVE_CHECKS]++;
+    sKitStats[KIT_GIVE_WRONG] += (u32) !right;
+    plat_check_report("kart page give", !right);
+}
+#endif
+
+/*
+ * DKR_KIT_PAGE_GIVE (2026-12-31, benches #765 and #766: one texture a run found no memory). At a race's start each
+ * kart's page is made a frame after the last, and each held its texels (128 or 256 KB of the ~1.3 MB of linear memory
+ * free) until the GPU had finished the frame that drew it, three or four frames on: together they left no room for the
+ * next page's texture (white for a frame) or texels (that kart without its page for the race). The upload has already
+ * copied them, so they go back before the next page asks. The backend is idle (after gfx_split_drain).
+ */
+static COLD NOINLINE void kit_page_give_uploaded(void) {
+    s32 i;
+    for (i = 0; i < KIT_PLANS; i++) {
+        KitPage *pg = sKitPlans[i].page;
+        if (pg == NULL || pg->pixels == NULL) {
+            continue;
+        }
+        if (!kit_page_uploaded(pg)) {
+            sKitStats[KIT_PAGE_HELD]++;
+            continue; // (the upload is tried again from them: DKR_TEX_RETRY)
+        }
+#if PLAT_DEBUG_TOOLS
+        if (sKitPageGiveCheck) {
+            kit_page_give_check(pg);
+        }
+#endif
+        gfxb_scratch_free(pg->pixels);
+        pg->pixels = NULL;
+        pg->tex.pixels = NULL;
+        sKitStats[KIT_PAGE_GIVEN]++;
+    }
+}
+
 /* The plan's page, made from what its batches want now. NULL: no memory, or nothing to put in one. */
 static COLD NOINLINE KitPage *kit_page_make(KitPlan *p, KitWant *want, s32 n, const GfxDrawState *sig,
                                             const u8 kind[4], s32 *pending) {
@@ -1367,6 +1430,9 @@ static COLD NOINLINE KitPage *kit_page_make(KitPlan *p, KitWant *want, s32 n, co
         }
     } else {
         gfx_split_drain();
+        if (sKitPageGive && !sKartPageKeep) {
+            kit_page_give_uploaded();
+        }
         pg->pixels = (unsigned int *) gfxb_scratch_alloc((u32) pw * (u32) ph * 4u);
     }
     if (pg->pixels == NULL) {
@@ -1796,6 +1862,10 @@ static void kit_page_frame(void) {
     for (i = 0; i < KIT_PLANS; i++) {
         KitPage *pg = sKitPlans[i].page;
         if (pg != NULL && pg->pixels != NULL && (s32) (gfxb_kit_done() - pg->uploadFrame) > 0) {
+            if (sKitPageGive && !kit_page_uploaded(pg)) {
+                sKitStats[KIT_PAGE_HELD]++;
+                continue; // No GPU copy yet: without its texels the kart would stay white
+            }
             kit_scratch_give_back(pg->pixels);
             pg->pixels = NULL;
             pg->tex.pixels = NULL;
@@ -2325,6 +2395,14 @@ static COLD void kit_log(void) {
                  (unsigned) sKitStats[KIT_PAGE_RECTS_MADE], (unsigned) sKitStats[KIT_PAGE_LEFT],
                  (unsigned) (sKitPageBytes / 1024), (unsigned) gPlatCounters[PLAT_COUNTER_KIT_PAGE_NOMEM],
                  (unsigned) gPlatCounters[PLAT_COUNTER_KIT_PAGE_EMPTY]);
+        if (sKitPageGive) {
+            plat_log("kart page texels (DKR_KIT_PAGE_GIVE): %u given back before the next page, %u waits for an upload",
+                     (unsigned) sKitStats[KIT_PAGE_GIVEN], (unsigned) sKitStats[KIT_PAGE_HELD]);
+            if (sKitPageGiveCheck) {
+                plat_log("kart page give check: %u compared, %u wrong%s", (unsigned) sKitStats[KIT_GIVE_CHECKS],
+                         (unsigned) sKitStats[KIT_GIVE_WRONG], sKitPageGiveCheck == 2 ? " (broken on purpose)" : "");
+            }
+        }
         if (sKartPageCheck) {
             plat_log("kart page check: %u karts compared, %u wrong%s", (unsigned) sKitStats[KIT_PAGE_CHECKS],
                      (unsigned) sKitStats[KIT_PAGE_WRONG], sKartPageCheck == 2 ? " (broken on purpose)" : "");

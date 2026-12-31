@@ -39,6 +39,9 @@ enum RecOp {
     REC_WATER2,        /* Shader water (gfxb_draw_water2_call): GfxDrawState, the rest of the GfxWater2Draw after its
                           state, GfxWater2Vertex[numVerts], u16[numTriangles * 3] */
     REC_GX_BIG,        /* The two big upgrades' marker call (gfxb_gx_big_call): s32 which */
+    REC_SCRATCH_ALLOC, /* A kart page's texels taken (gfxb_scratch_alloc): u32 id, u32 bytes; recorded only with
+                          DKR_RECORD_SCRATCH=1 (they share the linear memory textures start in) */
+    REC_SCRATCH_FREE,  /* u32 id */
     REC_END = 0xFF
 };
 

@@ -360,6 +360,38 @@ void __wrap_gfxb_textures_to_vram_early(void) {
     __real_gfxb_textures_to_vram_early();
 }
 
+/* DKR_RECORD_SCRATCH=1 (backend_replay.py's kart page memory check): a kart page's texels (P86) taken and given back,
+ * linear memory on the console, which the textures' uploads need too. Not recorded otherwise. */
+static int record_scratch(void) {
+    static int sOn = -1;
+    if (sOn < 0) {
+        const char *v = getenv("DKR_RECORD_SCRATCH");
+        sOn = v != NULL && atoi(v) != 0;
+    }
+    return sOn && on();
+}
+
+void *__real_gfxb_scratch_alloc(unsigned int bytes);
+void *__wrap_gfxb_scratch_alloc(unsigned int bytes) {
+    void *memory = __real_gfxb_scratch_alloc(bytes);
+    if (record_scratch() && memory != NULL) {
+        put_op(REC_SCRATCH_ALLOC);
+        put_s32((int) map_new(memory));
+        put_s32((int) bytes);
+    }
+    return memory;
+}
+
+void __real_gfxb_scratch_free(void *memory);
+void __wrap_gfxb_scratch_free(void *memory) {
+    if (record_scratch() && map_get(memory) != 0) {
+        put_op(REC_SCRATCH_FREE);
+        put_s32((int) map_get(memory));
+        map_remove(memory);
+    }
+    __real_gfxb_scratch_free(memory);
+}
+
 void *__real_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,
                               int numIndices);
 void *__wrap_gfxb_mesh_create(const GfxModelVertex *verts, int numVerts, const unsigned short *indices,
