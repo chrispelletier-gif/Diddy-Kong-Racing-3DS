@@ -756,6 +756,11 @@ run made again at their next use (log: `materials: N captures in a list the rend
 logs `material check: N captures compared, M never run by the renderer` (a wrong one counts in `checks_wrong`); `=2`
 breaks it on purpose (rule K6): the fix off, and once a race one capture left unrun, so it must report wrong ones.
 
+Models drawn flat (2026-12-31, fix for the time trial's T.T. clock): the HUD draws the clock as a 3D model with an
+orthographic matrix. The kept meshes' path takes every model for part of the 3D world, so in widescreen the clock was a
+quarter too wide and partly off the left edge. `DKR_FLAT_MODELS` (default 1, `0` the old way) sends such models through
+the renderer's vertex slots, which keep flat draws in their 4:3 shape and place.
+
 ### Live monitor
 
 While the readout is on, the bottom screen is a live monitor: a graph of the last 158 frames (the newest on the

@@ -8994,14 +8994,24 @@ s16 timetrial_ghost_full(void) {
     return gGhostNodeFull[gCurrentGhostIndex];
 }
 
+#ifdef AVOID_UB
+// The spline takes four nodes. The original's arrays hold three and count on the next variable on its stack being
+// free to hold the fourth: with another layout, X's fourth node lands on Y's first and the ghost leaps off the track.
+#define GHOST_SPLINE_NODES 4
+#define GHOST_SPLINE_LAST (ARRAY_COUNT(vectorY) - 1)
+#else
+#define GHOST_SPLINE_NODES 3
+#define GHOST_SPLINE_LAST ARRAY_COUNT(vectorY)
+#endif
+
 s32 timetrial_ghost_read(Object *obj) {
     f32 catmullX;
     s32 temp;
-    f32 vectorX[3];
+    f32 vectorX[GHOST_SPLINE_NODES];
     s32 rotDiff;
-    f32 vectorY[3];
+    f32 vectorY[GHOST_SPLINE_NODES];
     Object_Racer *racer;
-    f32 vectorZ[3];
+    f32 vectorZ[GHOST_SPLINE_NODES];
     s32 commonUnk0s32;
     s32 ghostDataIndex;
     s32 pad_sp58;
@@ -9038,7 +9048,7 @@ s32 timetrial_ghost_read(Object *obj) {
     }
     nodeIndex = commonUnk0s32 - 1;
 
-    for (i = 0; i <= ARRAY_COUNT(vectorY); i++) {
+    for (i = 0; i <= GHOST_SPLINE_LAST; i++) {
         curGhostNode = &gGhostData[ghostDataIndex][nodeIndex];
         if (nodeIndex == -1) {
             vectorX[i] = ((curGhostNode + 1)->x + (curGhostNode + 1)->x) - (curGhostNode + 2)->x;
