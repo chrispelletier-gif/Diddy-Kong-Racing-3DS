@@ -2,11 +2,11 @@
 
 <p align="center">
 An unofficial, native port of the N64 game to every 3DS, 2DS and New 3DS.<br>
-<b>Version 0.4 alpha: The Christmas Miracle</b>
+<b>Version 0.4.1 alpha: The Christmas Miracle</b>
 </p>
 
 <p align="center">
-<b><a href="../../releases/tag/v0.4.0-alpha">Download</a></b> &nbsp;·&nbsp;
+<b><a href="../../releases/latest">Download</a></b> &nbsp;·&nbsp;
 <a href="#installing">Install</a> &nbsp;·&nbsp;
 <a href="#the-new-bottom-screen">Bottom screen</a> &nbsp;·&nbsp;
 <a href="#playing">Controls and settings</a> &nbsp;·&nbsp;
@@ -151,7 +151,7 @@ The original 3DS also runs at 30 fps in stereo 3D on every track, with anti-alia
 
 ## Installing
 
-1. Download `dkr.3dsx` or `dkr.cia` from the [0.4 alpha release](../../releases/tag/v0.4.0-alpha).
+1. Download `dkr.3dsx` or `dkr.cia` from the [latest release](../../releases/latest).
 2. Put your ROM on the SD card as `sdmc:/3ds/dkr/baserom.z64`. (Any name works if it's in `sdmc:/3ds/dkr/`,
    `sdmc:/3ds/` or the root of the SD card.)
 3. Either:
@@ -276,7 +276,8 @@ The most useful reports right now are from the later Adventure worlds, and from 
 
 | Version | Date | What it brought |
 | --- | --- | --- |
-| **0.4** | Dec&nbsp;2026 | The new bottom screen, D‑Pad steering, and full-detail racers at 30 fps on the original 3DS |
+| [**0.4.1**](../../releases/tag/v0.4.1-alpha) | Dec&nbsp;31,&nbsp;2026 | Bug fixes, and a new HOME Menu icon and jingle |
+| [**0.4**](../../releases/tag/v0.4.0-alpha) | Dec&nbsp;25,&nbsp;2026 | The new bottom screen, D‑Pad steering, and full-detail racers at 30 fps on the original 3DS |
 | [**0.3**](../../releases/tag/v0.3.0-alpha) | Nov&nbsp;13,&nbsp;2026 | A native renderer, and a locked 30 fps on the original 3DS |
 | [**0.2**](../../releases/tag/v0.2.0-alpha) | Nov&nbsp;2,&nbsp;2026 | A steady 60 fps on New 3DS, and the first version playable on the original 3DS |
 | [**0.1**](../../releases/tag/v0.1.0-alpha) | Oct&nbsp;28,&nbsp;2026 | The first public build, for New 3DS |
