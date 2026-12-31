@@ -39,6 +39,8 @@
 #include "plat/gx_settings.h"
 #ifdef TARGET_PORT
 static s32 sPortClipOnce; // v31 DKR_SHADOW_CLIP_ONCE (func_8002FF6C), read at each shadow_update
+s32 gPortShadowMost; // The most polygons a shadow has had, for the Boss fights run (port_autorun.c, fly_at_poles)
+static s32 sShadowRoom; // DKR_SHADOW_ROOM (shadow_lists_room), read at each shadow_update
 static s32 sPortShc; // P74 DKR_SHADOW_COUNT (port_profile.c), read at each shadow_update
 #endif
 #endif
@@ -122,12 +124,25 @@ s32 gTrackTexAnimOffset;
 u32 gTrackTexAnimFlags;
 s32 D_8011B118;
 s32 D_8011B11C;
+#ifdef AVOID_UB
+// The game never checks these lists. A kart's shadow beside the flag poles of Smokey's races has more than 32 polygons,
+// and ran on into whatever follows them (on the N64 mostly lists a shadow on land doesn't use; elsewhere anything).
+// D_8011B330 holds four lists of 32. See shadow_lists_room for what happens when these are full.
+unk8011B120 D_8011B120[128];
+s32 D_8011B320[4];
+unk8011B330 D_8011B330[4 * 32];
+#else
 unk8011B120 D_8011B120[32]; // Struct sizeof(0x10) / sizeof(16)
 s32 D_8011B320[4];
 unk8011B330 D_8011B330[120]; // Struct sizeof(0x20) / sizeof(32)
+#endif
 s32 D_8011C230;
 s32 D_8011C234;
+#ifdef AVOID_UB
+unk8011C238 D_8011C238[128];
+#else
 unk8011C238 D_8011C238[32]; // Struct sizeof(0xC) / sizeof(12)
+#endif
 unk8011C3B8 D_8011C3B8[64];
 unk8011C8B8 D_8011C8B8[128];
 s32 D_8011D0B8;
@@ -4201,6 +4216,7 @@ void shadow_update(s32 group, s32 waterGroup, s32 updateRate) {
     // header are read (nothing below touches it then: most objects in a race), instead of after.
     s32 portQuick = plat_switch("DKR_SHADOW_QUICK", 1) != 0;
     sPortClipOnce = plat_switch("DKR_SHADOW_CLIP_ONCE", 1) != 0;
+    sShadowRoom = plat_switch("DKR_SHADOW_ROOM", 1) != 0;
     sPortShc = group == SHADOW_ACTORS && port_shadow_count_begin(); // (The scenery's group: at a level's start only)
     unsigned long long portShcStart = sPortShc ? port_shadow_clock() : 0;
 #endif
@@ -4543,6 +4559,25 @@ void shadow_generate(Object *obj, s32 isWater) {
     }
 }
 
+#ifdef TARGET_PORT
+/* DKR_SHADOW_ROOM (default 1): whether the lists the shadow's polygons are gathered in, and the frame's shadow
+ * meshes, have room for one more triangle's polygon. When they don't, the shadow keeps the polygons it has. */
+#define SHADOW_MESH_BATCHES 400 // As track_init allocates them
+#define SHADOW_MESH_TRIS 800
+#define SHADOW_MESH_VERTS 2000
+#define SHADOW_POLYGON_CORNERS 8 // unk8011C238.unk2
+static s32 shadow_lists_room(void) {
+    return !sShadowRoom || (D_8011C230 < (s32) ARRAY_COUNT(D_8011C238) &&
+                            D_8011B118 <= (s32) ARRAY_COUNT(D_8011B120) - SHADOW_POLYGON_CORNERS);
+}
+static s32 shadow_mesh_room(void) {
+    // (One batch is left for shadow_update's end mark.)
+    return !sShadowRoom || (gShadowTail < SHADOW_MESH_BATCHES - 1 &&
+                            gNewShadowTriCount <= SHADOW_MESH_TRIS - (SHADOW_POLYGON_CORNERS - 2) &&
+                            gNewShadowVtxCount <= SHADOW_MESH_VERTS - SHADOW_POLYGON_CORNERS);
+}
+#endif
+
 void func_8002E904(LevelModelSegment *arg0, s32 arg1, s32 arg2) {
     unk8011C8B8 sp100[8];
     Vec2f spD0[4];
@@ -4641,6 +4676,11 @@ void func_8002E904(LevelModelSegment *arg0, s32 arg1, s32 arg2) {
                                     if (D_8011D0F0 > 0.0f) {
                                         func_800304C8(sp100);
                                     }
+#ifdef TARGET_PORT
+                                    if (!shadow_lists_room()) {
+                                        return;
+                                    }
+#endif
                                     someCount = func_8002FF6C(3, sp100, 4, spD0);
                                     if (someCount >= 3) {
                                         D_8011C238[D_8011C230].unk1 = 0;
@@ -4753,6 +4793,11 @@ void func_8002EEEC(s32 arg0) {
                     spA8[var_v0].unkC_union.s.unkE = -1;
                 }
 
+#ifdef TARGET_PORT
+                if (!shadow_lists_room()) {
+                    break;
+                }
+#endif
                 D_8011D0BC = &D_8011C8B8[D_8011D0B8 + var_s4];
                 temp_v0_3 = func_8002FF6C(3, spA8, 4, sp88);
                 if (temp_v0_3 >= 3) {
@@ -4863,7 +4908,17 @@ void func_8002F440(void) {
     }
     alpha *= gShadowOpacity;
     var_s2 = 25;
+#ifdef TARGET_PORT
+    if (D_8011C230 > gPortShadowMost) {
+        gPortShadowMost = D_8011C230;
+    }
+#endif
     for (spAC = 0; spAC < D_8011C230; spAC++) {
+#ifdef TARGET_PORT
+        if (!shadow_mesh_room()) {
+            break;
+        }
+#endif
         if ((D_8011C238[spAC].unk0 + var_s2) >= 24) {
             gCurrShadowHeapData[gShadowTail].texture = gNewShadowTexture;
             gCurrShadowHeapData[gShadowTail].triCount = gNewShadowTriCount;

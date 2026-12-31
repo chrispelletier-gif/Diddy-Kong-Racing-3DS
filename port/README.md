@@ -880,8 +880,11 @@ this races each of the ten boss fights once (Tricky, Bluey, Bubbler, Smokey and 
 Bumper and the AI driving: about half an hour. The results issue ("[3DS test run] boss fights ...") has one line per
 fight with its outcome, time, place, frame rate and how often the kart had to be put back on the course; a fall
 through the ground shows up as unsticks or as a race that never finishes. The races are in `boss_test_results.csv`
-(the test run's columns plus `build`). `DKR_AUTORUN_BOSS=1` runs it at every start; `DKR_AUTORUN_BOSS_TRACKS`,
-`DKR_AUTORUN_BOSS_CHARACTER` and `DKR_AUTORUN_BOSS_PASSES` change the levels, the character and the races per boss.
+(the test run's columns plus `build`). In both Smokey fights the plane is first flown at the two flag poles by the
+finish line, where its shadow used to crash the game (`DKR_SHADOW_ROOM`); the notes say how many polygons the shadow
+had: more than 32, which was all the game had room for, means that it reached the poles. `DKR_AUTORUN_POLES=0` leaves
+that out. `DKR_AUTORUN_BOSS=1` runs it at every start; `DKR_AUTORUN_BOSS_TRACKS`, `DKR_AUTORUN_BOSS_CHARACTER` and
+`DKR_AUTORUN_BOSS_PASSES` change the levels, the character and the races per boss.
 
 ### Whole game
 
