@@ -382,8 +382,9 @@ PLAT_COLD static void missing_load_end(void) {
     sMissingNew = 0;
 }
 
-#ifdef DKR_BACKEND_REPLAY
-/* The "room" check: whether a texture's GPU copy holds its picture's first level (1 yes, 0 no, -1 has none). */
+#if PLAT_DEBUG_TOOLS || defined(DKR_BACKEND_REPLAY)
+/* The "room" check and DKR_KIT_PAGE_GIVE_CHECK: whether a texture's GPU copy holds its picture's first level (1 yes,
+ * 0 no, -1 has none, or on the console one in VRAM). */
 int gfxb_texture_right(const GfxTexture *tex) {
     const C3DTexture *t = (const C3DTexture *) tex->backendData;
     unsigned int bytes, x, y;
@@ -391,6 +392,11 @@ int gfxb_texture_right(const GfxTexture *tex) {
     if (t == NULL) {
         return -1;
     }
+#ifndef DKR_BACKEND_REPLAY
+    if (in_vram(t->tex.data)) {
+        return -1;
+    }
+#endif
     bytes = gfx_texel_bytes(format);
     for (y = 0; y < t->tex.height; y += 8) {
         for (x = 0; x < t->tex.width; x += 8) {

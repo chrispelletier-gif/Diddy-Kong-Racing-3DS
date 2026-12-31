@@ -194,6 +194,7 @@ static u32 sNMatFrameAny, sNMatSealed, sNMatDroppedLists, sNMatDroppedIds;
 volatile unsigned short gPortNMatSeen[NMAT_KEYS];
 static int sNMatCheck; // DKR_NMAT_DROPPED_CHECK (test builds): 1 checks, 2 also breaks the fix on purpose (rule K6)
 
+static int sFlatModels; // DKR_FLAT_MODELS: HUD and menu models drawn flat (port_flat_models)
 static void sprite_plan_clear(void);
 
 static void nmat_level_reset(void) {
@@ -239,6 +240,7 @@ static void nmat_level_reset(void) {
         sSpriteRun = sNativeDraw && (plat_switch("DKR_SPRITE_RUN", 0) != 0 ||
                                      (PLAT_DEBUG_TOOLS && plat_switch("DKR_SPRITE_RUN_CHECK", 0) != 0));
         sprite_plan_clear();
+        sFlatModels = plat_switch("DKR_FLAT_MODELS", 1) != 0;
         // Fix for missing pause menu letters (2026-12-01): captures in a list the renderer never runs are made again
         sNMatDropped = sNativeDraw && plat_switch("DKR_NMAT_DROPPED", 1) != 0;
         sNMatCheck = PLAT_DEBUG_TOOLS && sNativeDraw ? plat_switch("DKR_NMAT_DROPPED_CHECK", 0) : 0;
@@ -258,6 +260,13 @@ static inline __attribute__((always_inline)) void nmat_level_check(void) {
 int port_native_draw(void) {
     nmat_level_check();
     return sNativeDraw;
+}
+
+/* DKR_FLAT_MODELS (port_drawtag.h) */
+int port_flat_models(void) {
+    extern MtxF gViewProjMatrixF; // camera.c
+    return sFlatModels && gViewProjMatrixF[0][3] == 0.0f && gViewProjMatrixF[1][3] == 0.0f &&
+           gViewProjMatrixF[2][3] == 0.0f;
 }
 
 /* P72 A (port_drawtag.h): kart vertices stamped by the writer */

@@ -385,6 +385,27 @@ static inline void mix_pairs_simd(s16 *dst, const s16 *src, s16 gain, s32 n) {
     }
 }
 
+/*
+ * DKR_ENV_LINEAR (default 1, 0 = as before): how a volume moves to its target. DKR's microcode is not the common ABI 1
+ * one but the variant it shares with Blast Corps (its data has 0x1e3c1390 at 0x28), and its env.c hands over a rate
+ * that is added every 8 samples. The common one multiplies by it, which with these rates ends every ramp almost at
+ * once: a chime's strike was gone in a few samples.
+ */
+static s32 env_linear(void) {
+    static s32 sLinear = -1;
+    if (sLinear < 0) {
+        sLinear = plat_switch("DKR_ENV_LINEAR", 1) != 0;
+    }
+    return sLinear;
+}
+
+/* The change a sample, never past the target: a rate for an immediate change would overflow the value. */
+static inline s32 linear_step(const Ramp *ramp, s32 rate) {
+    s32 left = ramp->target - ramp->value;
+    s32 step = rate >> 3;
+    return (left > 0) ? ((step > left) ? left : step) : ((step < left) ? left : step);
+}
+
 static void cmd_envmixer(u32 w0, u32 w1) {
     u8 flags = w0 >> 16;
     s32 aux = flags & A_AUX;
@@ -399,6 +420,7 @@ static void cmd_envmixer(u32 w0, u32 w1) {
     s32 expSeq[2], expRates[2];
     s32 x, y, ptr = 0;
     s32 simd = simd_enabled();
+    s32 linear = env_linear();
 
     if (flags & A_INIT) {
         dry = sAudio.dry;
@@ -427,11 +449,18 @@ static void cmd_envmixer(u32 w0, u32 w1) {
     ramps[1].step = ramps[1].target - ramps[1].value;
 
     for (y = 0; y < sAudio.count; y += 16) {
-        if (ramps[0].step != 0) {
+        if (linear) {
+            if (ramps[0].step != 0) {
+                ramps[0].step = linear_step(&ramps[0], expRates[0]);
+            }
+            if (ramps[1].step != 0) {
+                ramps[1].step = linear_step(&ramps[1], expRates[1]);
+            }
+        } else if (ramps[0].step != 0) {
             expSeq[0] = (s32) (((s64) expSeq[0] * (s64) expRates[0]) >> 16);
             ramps[0].step = (expSeq[0] - ramps[0].value) >> 3;
         }
-        if (ramps[1].step != 0) {
+        if (!linear && ramps[1].step != 0) {
             expSeq[1] = (s32) (((s64) expSeq[1] * (s64) expRates[1]) >> 16);
             ramps[1].step = (expSeq[1] - ramps[1].value) >> 3;
         }

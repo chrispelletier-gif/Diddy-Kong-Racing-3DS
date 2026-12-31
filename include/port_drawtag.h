@@ -314,6 +314,12 @@ void port_nmat_frame_end(int sent);
 void port_nmat_list_restart(void);
 #define PORT_NMAT_LIST_RESTART() port_nmat_list_restart()
 int port_native_draw(void);
+/* DKR_FLAT_MODELS (default 1; 0 = the old way): whether models are being drawn with an orthographic matrix now (the
+ * HUD's and menus', mtx_ortho). Their records are marked PORT_NDRAW_DYNAMIC, whose path knows flat draws; the kept
+ * meshes' path takes every model for part of the 3D world, and in widescreen drew the time trial's T.T. clock a
+ * quarter too wide and partly off the screen's left edge. */
+int port_flat_models(void);
+#define PORT_NDRAW_DYNAMIC 0x20000 /* In a draw record's third word: through the renderer's vertex slots if flat */
 /*
  * P72 A (DKR_KART_STAMP, default 0, needs native draws; proposals/3ds-racer-rdp-cost-p72.md): kart vertices stamped by
  * the writer. Each ModelInstance vertex buffer has a write count (portVertStamp), bumped right after the game writes the

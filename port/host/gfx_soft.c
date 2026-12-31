@@ -306,6 +306,44 @@ void gfxb_clear_depth(const int16_t rect[4]) {
     }
 }
 
+#ifndef __arm__
+/* DKR_KIT_PAGE_GIVE_CHECK: there is no GPU copy here, so a kart page's texels are compared with a sum of what its
+ * upload was given. */
+#define PAGE_SUMS 32
+static struct {
+    const GfxTexture *tex;
+    unsigned int sum;
+} sPageSums[PAGE_SUMS];
+
+static unsigned int page_sum(const GfxTexture *tex) {
+    unsigned int i, sum = 2166136261u;
+    for (i = 0; i < tex->width * tex->height; i++) {
+        sum = (sum ^ tex->pixels[i]) * 16777619u;
+    }
+    return sum;
+}
+
+static void page_uploaded(const GfxTexture *tex) {
+    static unsigned int next;
+    unsigned int i;
+    for (i = 0; i < PAGE_SUMS && sPageSums[i].tex != tex; i++) {
+    }
+    i = i < PAGE_SUMS ? i : next++ % PAGE_SUMS;
+    sPageSums[i].tex = tex;
+    sPageSums[i].sum = page_sum(tex);
+}
+
+int gfxb_texture_right(const GfxTexture *tex) {
+    unsigned int i;
+    for (i = 0; i < PAGE_SUMS; i++) {
+        if (sPageSums[i].tex == tex && tex->pixels != NULL) {
+            return page_sum(tex) == sPageSums[i].sum;
+        }
+    }
+    return -1;
+}
+#endif
+
 void gfxb_texture_upload(GfxTexture *tex) {
     static int count, sMismatches;
     const char *dir = getenv("DKR_DUMP_TEXTURES");
@@ -322,6 +360,11 @@ void gfxb_texture_upload(GfxTexture *tex) {
             break;
         }
     }
+#ifndef __arm__
+    if (tex->kartPage) {
+        page_uploaded(tex);
+    }
+#endif
     build_mips(tex);
     if (dir != NULL && count < 2000) {
         char path[512];
@@ -479,6 +522,10 @@ static void sample(const GfxTexture *tex, float u, float v, float dudx, float dv
     float lod, x, y, rho, frac, other[4];
     int level, k;
 
+    if (tex->pixels == NULL && tex->hdPixels == NULL) {
+        out[0] = out[1] = out[2] = out[3] = 1.0f; // A kart page's texels given back (DKR_KART_PAGE_KEEP=0): white
+        return;
+    }
     if (m == NULL) {
         unsigned int w, h;
         const unsigned int *image = gfx_tex_image(tex, &w, &h); // (G8)
@@ -1641,10 +1688,16 @@ void gfxb_scratch_free(void *memory) {
     free(memory);
 }
 
+/* DKR_HOST_KIT_LAG=N (host only): a frame counts as drawn N walk frames late, as on the console, whose GPU is behind
+ * the walk (the backend replay's kart page record: a page's texels are given back as late as there). */
 unsigned int gfxb_kit_done(void) {
+    static int lag = -1;
     unsigned int done = sKitDone;
+    if (lag < 0) {
+        lag = plat_switch("DKR_HOST_KIT_LAG", 0);
+    }
     __sync_synchronize();
-    return done;
+    return done > (unsigned int) lag ? done - (unsigned int) lag : 0;
 }
 
 /* The backend recorder's view of a mesh (backend_record.c, which re-records a mesh rewritten in place). */

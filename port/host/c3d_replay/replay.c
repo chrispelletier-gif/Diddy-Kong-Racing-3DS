@@ -480,6 +480,7 @@ static void *scratch(int which, size_t bytes) {
 typedef struct Thing {
     void *p;
     unsigned int *pixels; // A texture's
+    void *scratch;        // A kart page's texels (REC_SCRATCH_ALLOC)
 } Thing;
 static Thing *sThings;
 static unsigned int sNumThings;
@@ -559,6 +560,7 @@ static unsigned int missing_now(void) {
     return n;
 }
 static unsigned int sWorstMissing, sPixelsChecked, sPixelsWrong;
+static unsigned int sScratchAsked, sScratchRefused; // REC_SCRATCH_ALLOC
 static unsigned int sWorstShown; // The same at the end of every frame drawn: what the player would see white
 extern int gfxb_texture_right(const GfxTexture *tex) __attribute__((weak)); // Weak: older backends have none
 
@@ -868,6 +870,22 @@ int main(int argc, char **argv) {
                     gfxb_textures_to_vram_early();
                 }
                 break;
+            case REC_SCRATCH_ALLOC: {
+                Thing *t = thing((unsigned int) read_s32());
+                unsigned int bytes = (unsigned int) read_s32();
+                t->scratch = gfxb_scratch_alloc(bytes);
+                sScratchAsked++;
+                sScratchRefused += t->scratch == NULL;
+                replay_log("frame %u: scratch %u KB %s, linear free %u KB", sFrame, bytes / 1024,
+                           t->scratch != NULL ? "taken" : "REFUSED", linearSpaceFree() / 1024);
+                break;
+            }
+            case REC_SCRATCH_FREE: {
+                Thing *t = thing((unsigned int) read_s32());
+                gfxb_scratch_free(t->scratch); // (NULL: there was none to be had)
+                t->scratch = NULL;
+                break;
+            }
             case REC_KART: {
                 // P84 s7 #2: a kit kart's draws in one call (gfxb_draw_kart)
                 GfxKartHead *head = scratch(0, sizeof(GfxKartHead) + sizeof(GfxKartDraw) * GFX_KART_MAX_DRAWS);
@@ -959,6 +977,7 @@ done:
         }
     }
     printf("tex_checked %u tex_wrong %u ", sPixelsChecked, sPixelsWrong);
+    printf("scratch_asked %u scratch_refused %u ", sScratchAsked, sScratchRefused);
     printf("tex_failed %u tex_missing %u tex_missing_worst %u tex_missing_shown %u linear_low_kb %u aa_end %d ",
            gPlatCounters[PLAT_COUNTER_TEXTURE_FAILED], missing_now(), sWorstMissing, sWorstShown,
            replay_linear_low() / 1024, plat_antialias());

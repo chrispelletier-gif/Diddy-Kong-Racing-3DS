@@ -40,8 +40,9 @@ libcurl and Mbed TLS are linked into the player build too, though only the debug
 
 The 3DS icon and HOME menu banner (`port/3ds/icon.png`, `port/3ds/cia/`) are original artwork for this project. Their
 lettering is set in the [Lilita One](https://fonts.google.com/specimen/Lilita+One) font, under the SIL Open Font
-License 1.1, which allows it in images; the font file itself is not included. The banner jingle was synthesized
-for this project. No Nintendo or Rare artwork, logos or audio are used.
+License 1.1, which allows it in images; the font file itself is not included. The banner jingle is a new
+arrangement of the first 9 notes of the game's main theme (the tune itself is Rare's), played on the free FluidR3 GM
+instruments (Frank Wen, MIT). No Nintendo or Rare artwork, logos or recordings are used.
 
 ## Bottom screen fonts
 

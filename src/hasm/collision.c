@@ -125,6 +125,12 @@ s32 generate_collision_candidates(s32 numPoints, Vec3f *origins, Vec3f *targets,
     for (i = 0; i < counter; i++) {
         LevelModelSegment *seg = segments[i];
 
+#ifdef AVOID_UB
+        // The check below only stops at exactly MAX_COLLISION_CANDIDATES, so a segment in the last place ran past it.
+        if (j >= MAX_COLLISION_CANDIDATES - 1) {
+            break;
+        }
+#endif
         // Insert the segment pointer encoded with MSB = 0 to differentiate from collision facets
         gCollisionCandidates[j] = COLLISION_SEGMENT_ENTRY(seg);
         j++;

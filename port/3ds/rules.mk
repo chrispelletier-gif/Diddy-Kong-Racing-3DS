@@ -37,6 +37,9 @@ APP_ICON        := $(firstword $(wildcard 3ds/icon.png) $(CTRULIB)/default_icon.
 MAKEROM         ?= makerom
 BANNERTOOL      ?= bannertool
 CIA_DIR         := 3ds/cia
+# The .cia's title version (major.minor.micro). The repaired 0.4.0 dkr.cia went out as 0.4.2 (#762), and the HOME Menu
+# keeps a title's old icon and banner unless the version goes up, so the last number is the release's plus two.
+CIA_VERSION_MICRO := $(shell expr $(PORT_VERSION_MICRO) + 2)
 
 SYS_CFLAGS += -I$(BUILD_DIR)/shader
 
@@ -99,19 +102,23 @@ $(BUILD_DIR)/dkr.3dsx: $(EXE) $(BUILD_DIR)/dkr.smdh
 	@$(TOOLS_BIN)/3dsxtool $(EXE) $@ --smdh=$(BUILD_DIR)/dkr.smdh
 
 # The HOME menu banner and its sound (port/3ds/cia/README.md). BANNER3D=1 (default): the 3D model banner.cgfx (the
-# vector logo as a solid, made by tools/banner3d/); BANNER3D=0: the old flat 256x128 picture banner.png.
+# vector logo as a solid, made by tools/banner3d/), which must pass check_banner_cgfx.py because the one in the first
+# 0.4 dkr.cia froze players' HOME menus. BANNER3D=0: the old flat 256x128 picture banner.png.
 BANNER3D        ?= 1
 ifeq ($(BANNER3D),1)
 BANNER_ART      := $(CIA_DIR)/banner.cgfx
 BANNER_ARG      := -ci $(CIA_DIR)/banner.cgfx
-# The .cia's SMDH also says "allow 3D" (0x4) and "extended banner" (0x20), as the hardware-tested 3D banners do.
-CIA_SMDH_FLAGS  ?= 36
+BANNER_CHECK    := python3 tools/banner3d/check_banner_cgfx.py $(BANNER_ART)
+# The .cia's SMDH also says "allow 3D" (0x4). Not "extended banner" (0x20): that sends HOME to the title's extdata.
+CIA_SMDH_FLAGS  ?= 4
 else
 BANNER_ART      := $(CIA_DIR)/banner.png
 BANNER_ARG      := -i $(CIA_DIR)/banner.png
+BANNER_CHECK    := :
 CIA_SMDH_FLAGS  ?= 0
 endif
 $(BUILD_DIR)/dkr.bnr: $(BANNER_ART) $(CIA_DIR)/banner.wav
+	@$(BANNER_CHECK)
 	@$(BANNERTOOL) makebanner $(BANNER_ARG) -a $(CIA_DIR)/banner.wav -o $@
 
 # The .3dsx keeps smdhtool's flags; the .cia's copy ORs CIA_SMDH_FLAGS into the flags word (u32 at 0x2028 = 8232;
@@ -127,7 +134,7 @@ $(BUILD_DIR)/dkr.cia: $(EXE) $(BUILD_DIR)/dkr_cia.smdh $(BUILD_DIR)/dkr.bnr $(CI
 	@$(MAKEROM) -f cia -o $@ -elf $(EXE) -rsf $(CIA_DIR)/dkr.rsf -icon $(BUILD_DIR)/dkr_cia.smdh \
 		-banner $(BUILD_DIR)/dkr.bnr -exefslogo -target t \
 		-DAPP_TITLE="$(APP_TITLE)" -DAPP_PRODUCT_CODE=$(CIA_PRODUCT) -DAPP_UNIQUE_ID=$(CIA_UNIQUE_ID) \
-		-major $(PORT_VERSION_MAJOR) -minor $(PORT_VERSION_MINOR) -micro $(PORT_VERSION_MICRO)
+		-major $(PORT_VERSION_MAJOR) -minor $(PORT_VERSION_MINOR) -micro $(CIA_VERSION_MICRO)
 
 .PHONY: cia
 cia: $(BUILD_DIR)/dkr.cia

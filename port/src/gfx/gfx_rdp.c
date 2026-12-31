@@ -3710,6 +3710,8 @@ static s32 sKartPageCheck;     // DKR_KART_PAGE_CHECK (test builds): 1 the check
 static s32 sKartPageMips = 1;  // DKR_KART_PAGE_MIPS: the page has its first smaller level
 u32 gPortKitPageLoad[2];       // The page failure counters at the last switch read (port_autorun.c's problem text)
 static s32 sKitPageAsync;      // DKR_KIT_PAGE_ASYNC: a page's memory taken and given back on the backend's thread
+static s32 sKitPageGive;       // DKR_KIT_PAGE_GIVE: a page's texels given back before the next page takes memory
+static s32 sKitPageGiveCheck;  // DKR_KIT_PAGE_GIVE_CHECK (test builds): 1 the check, 2 broken on purpose (K6)
 static s32 sKartPageKeep;      // DKR_KART_PAGE_KEEP: a page's texels are kept after its upload (the PC's renderer
                                // reads them)
 static void kit_drop_all(void);
@@ -3962,6 +3964,7 @@ static COLD void read_switches_now(void) {
     // drain (a wait for the backend's whole queue, 40-70 ms in each of the race's first frames, "STALL in frame
     // start"); its texels given back the same way. 0 = as before.
     sKitPageAsync = plat_switch("DKR_KIT_PAGE_ASYNC", 0) != 0;
+    sKitPageGive = plat_switch("DKR_KIT_PAGE_GIVE", 0) != 0;
     // (__arm__, the compiler's own: this file is built with the game's flags, which never define __3DS__, so build
     // 10's "#ifdef __3DS__" here kept every page's texels on the console too. The PC build is x86.)
 #ifdef __arm__
@@ -3970,6 +3973,8 @@ static COLD void read_switches_now(void) {
     sKartPageKeep = plat_switch("DKR_KART_PAGE_KEEP", 1) != 0;
 #endif
 #if PLAT_DEBUG_TOOLS
+    sKitPageGiveCheck = plat_switch("DKR_KIT_PAGE_GIVE_CHECK", 0);
+    sKitPageGive |= sKitPageGiveCheck != 0;
     sKartPageCheck = plat_switch("DKR_KART_PAGE_CHECK", 0);
     if (sKartPageCheck != 0) {
         sKartPage = sKartPage == 0 ? 1 : sKartPage;

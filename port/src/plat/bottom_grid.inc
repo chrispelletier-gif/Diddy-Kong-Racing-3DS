@@ -1487,6 +1487,7 @@ static int gbtn_track(void) {
 /* Where each bar button was last drawn, for the touch screen (bs_grid_button_hit): -1 where none is shown */
 static volatile short sGBtnX0[8], sGBtnX1[8];
 static volatile int sGBtnCount;
+static volatile int sGBtnY1 = GBTN_Y1; // ... and the bar's bottom (gbtn_y1), which the touch thread must not measure itself
 
 static void gbuttons(const char (*buttons)[40], int count) {
     int i, shownCount = 0, slot = 0;
@@ -1494,6 +1495,7 @@ static void gbuttons(const char (*buttons)[40], int count) {
         sGBtnX0[i] = sGBtnX1[i] = -1;
     }
     sGBtnCount = count < 8 ? count : 8;
+    sGBtnY1 = gbtn_y1();
     /* a lone "-" only keeps two buttons apart: the buttons shown share the bar equally instead */
     int noIcons = 0;
     for (i = 0; i < count; i++) {
@@ -1513,7 +1515,7 @@ static void gbuttons(const char (*buttons)[40], int count) {
         const char *label = buttons[i];
         /* "-" disabled, "+" on, "*" pressed (preview of the touch feedback) */
         int grey = label[0] == '-', on = label[0] == '+', pressed = label[0] == '*', focus = label[0] == '^', x0, x1,
-            y0 = GBTN_Y0, y1 = gbtn_y1();
+            y0 = GBTN_Y0, y1 = sGBtnY1;
         const char *t = label + (grey || on || pressed || focus);
         char shown[40];
         Colour ink = grey ? (Colour){ 150, 155, 178, 255 } : WHITE, top, bottom, edge, hole;

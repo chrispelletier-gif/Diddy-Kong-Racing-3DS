@@ -1152,6 +1152,8 @@ static s32 sStuckRetraces; // Game time since the kart last got further than eve
 static s32 sBestProgress;
 static f32 sLastPosition[3]; // The kart's position last frame, for saying where it left the race.
 static s32 sDriving;         // The kart has got going (a boss first talks to the player for a while).
+static s32 sPoleFlights;     // Flights at Smokey's flag poles so far (fly_at_poles), and retraces to the next.
+static s32 sPoleRetraces;
 static s32 sRaceLevel;       // The level the kart got going in.
 static s32 sUnsticks;        // Times this race the kart was put at the next checkpoint.
 static s32 sLastUnstick;     // Lap * 1000 + the checkpoint the kart was last put at.
@@ -3439,6 +3441,8 @@ s32 port_autorun_title(void) {
     sBestProgress = -0x10000;
     sDriving = FALSE;
     sUnsticks = 0;
+    sPoleFlights = 0;
+    sPoleRetraces = 0;
     sUnstuckAt[0] = '\0';
     sLingerRetraces = 0;
     show_status();
@@ -4682,6 +4686,65 @@ static s32 falling_off_tricky(Object *obj) {
     return FALSE;
 }
 
+/*
+ * The two flag poles at the finish line of Smokey's races: a plane's shadow there has up to 51 polygons, more than
+ * the game's lists held, which crashed the 3DS (DKR_SHADOW_ROOM, tracks.c). The AI keeps clear of them, so in the Boss
+ * fights run the plane is flown at each pole twice, then goes on from the checkpoint it was heading for. The most
+ * polygons a shadow had goes in the notes: over 32 means that it reached the poles. DKR_AUTORUN_POLES=0: leave it out.
+ */
+#define POLE_FLIGHTS 4
+#define POLE_RETRACES 150
+#define POLE_DISTANCE 260.0f
+#define POLE_SPEED 12.0f
+extern s32 gPortShadowMost;
+static s32 fly_at_poles(Object *obj, Object_Racer *racer, s32 updateRate) {
+    static const f32 sPoles[2][2] = { { -2184.0f, 2866.0f }, { -2163.0f, 3413.0f } };
+    CheckpointNode *node;
+    f32 xDir, zDir;
+    char what[96];
+    s32 angle;
+
+    if (sMode != MODE_BOSS || !sDriving || sPoleFlights > POLE_FLIGHTS ||
+        (sRaceLevel != ASSET_LEVEL_SMOKEY1 && sRaceLevel != ASSET_LEVEL_SMOKEY2) ||
+        !plat_switch("DKR_AUTORUN_POLES", 1)) {
+        return FALSE;
+    }
+    sPoleRetraces -= updateRate;
+    if (sPoleRetraces > 0) {
+        return TRUE;
+    }
+    sPoleRetraces = POLE_RETRACES;
+    if (sPoleFlights == POLE_FLIGHTS) {
+        sPoleFlights++;
+        plat_snprintf(what, sizeof(what), "note: flew at the flag poles, at most %d polygons in a shadow",
+                      (int) gPortShadowMost);
+        record_problem(what);
+        node = find_next_checkpoint_node(racer->nextCheckpoint, racer->isOnAlternateRoute);
+        if (node != NULL) {
+            place_kart(obj, racer, node->x - node->rotationXFrac * 20.0f, node->y,
+                       node->z - node->rotationZFrac * 20.0f, arctan2_f(node->rotationXFrac, node->rotationZFrac));
+        }
+        return TRUE;
+    }
+    if (sPoleFlights == 0) {
+        gPortShadowMost = 0;
+    }
+    // From the course's side, a little further round and at another height each time.
+    angle = 0x1C00 * sPoleFlights;
+    xDir = -coss_f(angle);
+    zDir = sins_f(angle);
+    if (xDir > 0.0f) {
+        xDir = -xDir;
+    }
+    place_kart(obj, racer, sPoles[sPoleFlights & 1][0] + xDir * POLE_DISTANCE, 120.0f + 20.0f * sPoleFlights,
+               sPoles[sPoleFlights & 1][1] + zDir * POLE_DISTANCE, arctan2_f(xDir, zDir));
+    obj->x_velocity = -xDir * POLE_SPEED;
+    obj->z_velocity = -zDir * POLE_SPEED;
+    racer->velocity = -POLE_SPEED;
+    sPoleFlights++;
+    return TRUE;
+}
+
 /* Called once per game frame, with the number of retraces it took. */
 void port_autorun_frame(s32 updateRate) {
     Object *obj;
@@ -4870,7 +4933,7 @@ void port_autorun_frame(s32 updateRate) {
                 sDriving = TRUE;
                 sRaceLevel = level_id();
             }
-            if (manual_now()) {
+            if (manual_now() || fly_at_poles(obj, racer, updateRate)) {
                 sStuckRetraces = 0;
             } else if (!sDriving) {
                 // Not going yet: no time without progress.

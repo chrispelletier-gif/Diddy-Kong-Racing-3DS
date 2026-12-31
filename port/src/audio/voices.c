@@ -506,6 +506,7 @@ typedef struct Voice {
     s32 unity;
     f32 curL, curR, tgtL, tgtR; /* envelope gains, in the N64's 0..32767 units */
     f32 rampLeft;               /* synthesizer samples until the target is reached */
+    double rampTime;            /* the synthesizer time curL and curR stand at (ramp_catch_up) */
     f32 mix[PV_MIX_COUNT];
 } Voice;
 
@@ -623,6 +624,43 @@ void pv_resync(void) {
              (int) dropped);
 }
 
+/*
+ * DKR_ENV_ATTACK (default 1, 0 = as before): a volume change starts from where the ramp before it had got to at the
+ * change's own time. The ramps move once a DSP frame (4.9 ms), so a note's attack and the decay after it often come due
+ * in the same frame. Without this the decay replaced an attack that had not moved yet: the note never reached its full
+ * volume and rose from silence to its decayed volume instead. Two instruments have a 1 ms attack and then a decay, and
+ * lost their strike this way: 105, the chimes of Frosty Village's opening melody, and 115.
+ */
+static s32 sEnvAttack = -1;
+
+static s32 env_attack_on(void) {
+    if (sEnvAttack < 0) {
+        sEnvAttack = plat_switch("DKR_ENV_ATTACK", 1) != 0;
+    }
+    return sEnvAttack;
+}
+
+/* Moves a voice's ramp on by this many synthesizer samples. */
+static void ramp_step(Voice *v, f32 samples) {
+    f32 f = (samples >= v->rampLeft) ? 1.0f : samples / v->rampLeft;
+    v->curL += (v->tgtL - v->curL) * f;
+    v->curR += (v->tgtR - v->curR) * f;
+    v->rampLeft -= samples;
+    if (v->rampLeft <= 0) {
+        v->rampLeft = 0;
+        v->curL = v->tgtL;
+        v->curR = v->tgtR;
+    }
+}
+
+/* Before a volume change due at this time: the part of the ramp under way that the frame ticks have not played yet. */
+static void ramp_catch_up(Voice *v, double time) {
+    if (v->rampLeft > 0 && time > v->rampTime && env_attack_on()) {
+        ramp_step(v, (f32) (time - v->rampTime));
+    }
+    v->rampTime = time;
+}
+
 static void apply_event(const Event *ev) {
     Voice *v = &sVoices[ev->voice];
     s32 ch = ev->voice;
@@ -642,6 +680,7 @@ static void apply_event(const Event *ev) {
                 v->curL = 1.0f;
                 v->curR = 1.0f;
                 v->rampLeft = (f32) ev->samples;
+                v->rampTime = (double) ev->time;
             } else {
                 v->curL = v->tgtL;
                 v->curR = v->tgtR;
@@ -669,6 +708,7 @@ static void apply_event(const Event *ev) {
             pv_backend_stop(ch);
             break;
         case EV_VOLUME:
+            ramp_catch_up(v, (double) ev->time);
             v->volume = ev->volume;
             voice_targets(v);
             v->rampLeft = (f32) ev->samples;
@@ -784,15 +824,8 @@ events_done:
         playing++;
         memcpy(mixBefore, v->mix, sizeof(mixBefore));
         if (v->rampLeft > 0) {
-            f32 f = (step >= v->rampLeft) ? 1.0f : step / v->rampLeft;
-            v->curL += (v->tgtL - v->curL) * f;
-            v->curR += (v->tgtR - v->curR) * f;
-            v->rampLeft -= step;
-            if (v->rampLeft <= 0) {
-                v->rampLeft = 0;
-                v->curL = v->tgtL;
-                v->curR = v->tgtR;
-            }
+            ramp_step(v, step);
+            v->rampTime += step;
         }
         voice_mix(v);
         for (k = 0; k < PV_MIX_COUNT && !sMuted; k++) {

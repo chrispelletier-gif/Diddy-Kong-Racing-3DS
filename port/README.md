@@ -756,6 +756,11 @@ run made again at their next use (log: `materials: N captures in a list the rend
 logs `material check: N captures compared, M never run by the renderer` (a wrong one counts in `checks_wrong`); `=2`
 breaks it on purpose (rule K6): the fix off, and once a race one capture left unrun, so it must report wrong ones.
 
+Models drawn flat (2026-12-31, fix for the time trial's T.T. clock): the HUD draws the clock as a 3D model with an
+orthographic matrix. The kept meshes' path takes every model for part of the 3D world, so in widescreen the clock was a
+quarter too wide and partly off the left edge. `DKR_FLAT_MODELS` (default 1, `0` the old way) sends such models through
+the renderer's vertex slots, which keep flat draws in their 4:3 shape and place.
+
 ### Live monitor
 
 While the readout is on, the bottom screen is a live monitor: a graph of the last 158 frames (the newest on the
@@ -880,8 +885,11 @@ this races each of the ten boss fights once (Tricky, Bluey, Bubbler, Smokey and 
 Bumper and the AI driving: about half an hour. The results issue ("[3DS test run] boss fights ...") has one line per
 fight with its outcome, time, place, frame rate and how often the kart had to be put back on the course; a fall
 through the ground shows up as unsticks or as a race that never finishes. The races are in `boss_test_results.csv`
-(the test run's columns plus `build`). `DKR_AUTORUN_BOSS=1` runs it at every start; `DKR_AUTORUN_BOSS_TRACKS`,
-`DKR_AUTORUN_BOSS_CHARACTER` and `DKR_AUTORUN_BOSS_PASSES` change the levels, the character and the races per boss.
+(the test run's columns plus `build`). In both Smokey fights the plane is first flown at the two flag poles by the
+finish line, where its shadow used to crash the game (`DKR_SHADOW_ROOM`); the notes say how many polygons the shadow
+had: more than 32, which was all the game had room for, means that it reached the poles. `DKR_AUTORUN_POLES=0` leaves
+that out. `DKR_AUTORUN_BOSS=1` runs it at every start; `DKR_AUTORUN_BOSS_TRACKS`, `DKR_AUTORUN_BOSS_CHARACTER` and
+`DKR_AUTORUN_BOSS_PASSES` change the levels, the character and the races per boss.
 
 ### Whole game
 

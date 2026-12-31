@@ -3,6 +3,7 @@
  * pictures to PNG files, to see them without a 3DS. DKR_MONO_FONT can name a file with the 8x8 font the 3DS uses for
  * dense text (libctru's, 2048 bytes); without it the small font stands in.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -221,6 +222,72 @@ static int panel_cache_test(void) {
     return 0;
 }
 
+static volatile int sTapping;
+static volatile unsigned sTaps;
+
+static void *tap_thread(void *arg) {
+    (void) arg;
+    while (sTapping) {
+        bs_setup_hit(BS_WIDTH / 2, 220);
+        sTaps++;
+    }
+    return NULL;
+}
+
+/*
+ * DKR_SETUP_TAP_SAFE, part of the check below: on the 3DS taps come from another thread than the drawing. Here a
+ * thread taps without a pause while each look's setup page is drawn again and again: every picture must be the one
+ * drawn with no taps, and so must one drawn after the taps stop. DKR_SETUP_TAP_SAFE=0 is the break that must fail
+ * (rule K6). Returns the pictures that differ.
+ */
+static int setup_tap_race(void) {
+    static unsigned short sWant[BS_WIDTH * BS_HEIGHT], sGot[BS_WIDTH * BS_HEIGHT];
+    static SetupScreen screen;
+    int look, i, area, pictures = 0, differ = 0, stuck = 0;
+    unsigned taps = 0;
+    bs_set_grid(1);
+    memset(&screen, 0, sizeof(screen));
+    screen.page = SETUP_PAGE_STYLE;
+    snprintf(screen.question, sizeof(screen.question), "TAP CHECK");
+    snprintf(screen.buttons[0], sizeof(screen.buttons[0]), "BACK");
+    snprintf(screen.buttons[2], sizeof(screen.buttons[2]), "NEXT");
+    for (look = 0; look < 8; look++) {
+        pthread_t thread;
+        apply_look(look);
+        bs_set_setup(&screen);
+        bs_take_changes();
+        for (area = 0; area < BS_AREA_COUNT; area++) {
+            bs_draw(sWant, area);
+        }
+        sTapping = 1;
+        sTaps = 0;
+        if (pthread_create(&thread, NULL, tap_thread, NULL) != 0) {
+            printf("setup tap check: no thread\n");
+            return 1;
+        }
+        for (i = 0; i <= 100; i++) {
+            if (i == 100) { // Once more with the taps over: nothing may be left behind
+                sTapping = 0;
+                pthread_join(thread, NULL);
+            }
+            memset(sGot, 0, sizeof(sGot));
+            for (area = 0; area < BS_AREA_COUNT; area++) {
+                bs_draw(sGot, area);
+            }
+            pictures++;
+            if (memcmp(sGot, sWant, sizeof(sGot)) != 0) {
+                differ++;
+                stuck += i == 100;
+            }
+        }
+        taps += sTaps;
+    }
+    bs_set_setup(NULL);
+    printf("setup tap check: %u taps while %d pictures were drawn: %d differ, %d of 8 looks still wrong afterwards\n",
+           taps, pictures, differ, stuck);
+    return differ + (taps == 0);
+}
+
 /*
  * Review B host test (DKR_SETUP_TAP_CHECK=1 with DKR_BOTTOM_PREVIEW): the first-run setup's buttons answer taps
  * wherever they are drawn. In every look, on the grid and in Classic, for the three button rows the setup shows (NEXT
@@ -307,6 +374,7 @@ static int setup_tap_test(void) {
         }
     }
     bs_set_setup(NULL);
+    failures += setup_tap_race();
     printf("setup tap check: %d button pixels checked, %d failures%s\n", checked, failures,
            failures == 0 && checked > 0 ? ", ok" : ", FAILED");
     return failures != 0 || checked == 0;
