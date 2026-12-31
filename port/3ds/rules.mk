@@ -37,6 +37,9 @@ APP_ICON        := $(firstword $(wildcard 3ds/icon.png) $(CTRULIB)/default_icon.
 MAKEROM         ?= makerom
 BANNERTOOL      ?= bannertool
 CIA_DIR         := 3ds/cia
+# The .cia's title version (major.minor.micro). The repaired 0.4.0 dkr.cia went out as 0.4.2 (#762), and the HOME Menu
+# keeps a title's old icon and banner unless the version goes up, so the last number is the release's plus two.
+CIA_VERSION_MICRO := $(shell expr $(PORT_VERSION_MICRO) + 2)
 
 SYS_CFLAGS += -I$(BUILD_DIR)/shader
 
@@ -131,7 +134,7 @@ $(BUILD_DIR)/dkr.cia: $(EXE) $(BUILD_DIR)/dkr_cia.smdh $(BUILD_DIR)/dkr.bnr $(CI
 	@$(MAKEROM) -f cia -o $@ -elf $(EXE) -rsf $(CIA_DIR)/dkr.rsf -icon $(BUILD_DIR)/dkr_cia.smdh \
 		-banner $(BUILD_DIR)/dkr.bnr -exefslogo -target t \
 		-DAPP_TITLE="$(APP_TITLE)" -DAPP_PRODUCT_CODE=$(CIA_PRODUCT) -DAPP_UNIQUE_ID=$(CIA_UNIQUE_ID) \
-		-major $(PORT_VERSION_MAJOR) -minor $(PORT_VERSION_MINOR) -micro $(PORT_VERSION_MICRO)
+		-major $(PORT_VERSION_MAJOR) -minor $(PORT_VERSION_MINOR) -micro $(CIA_VERSION_MICRO)
 
 .PHONY: cia
 cia: $(BUILD_DIR)/dkr.cia
